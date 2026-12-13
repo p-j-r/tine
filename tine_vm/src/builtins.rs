@@ -648,7 +648,167 @@ pub fn eval_builtin(
             let hid = heap.alloc_string(hex)?;
             Ok((Value::Heap(hid), fuel))
         }
-        _ => Err(VmError::InvalidBytecode(format!("unknown builtin `{path}`"))),
+        other => {
+            if let Some(res) = eval_numeric_assoc_fn(module, heap, locals, caps, other, args)? {
+                return Ok(res);
+            }
+            Err(VmError::InvalidBytecode(format!("unknown builtin `{path}`")))
+        }
+    }
+}
+
+fn read_byte_array_arg<const N: usize>(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+) -> Result<[u8; N], VmError> {
+    let peeled = peel_ref_or_box(module, heap, locals, val)?;
+    let Value::Heap(hid) = peeled else {
+        return Err(VmError::InvalidBytecode("expected byte array arg".into()));
+    };
+    let HeapObj::Array(elems) = heap.get(hid)? else {
+        return Err(VmError::InvalidBytecode("expected HeapObj::Array".into()));
+    };
+    if elems.len() != N {
+        return Err(VmError::InvalidBytecode(format!(
+            "expected [u8; {N}], got len {}",
+            elems.len()
+        )));
+    }
+    let mut buf = [0u8; N];
+    for (i, ev) in elems.iter().enumerate() {
+        let Value::U8(b) = *ev else {
+            return Err(VmError::InvalidBytecode("expected u8 in byte array".into()));
+        };
+        buf[i] = b;
+    }
+    Ok(buf)
+}
+
+fn eval_numeric_assoc_fn(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &dyn LocalReader,
+    caps: &CapTable,
+    path: &str,
+    args: &[Value],
+) -> Result<Option<(Value, u64)>, VmError> {
+    let Some((ty_name, fname)) = path.split_once("::") else {
+        return Ok(None);
+    };
+    if fname == "from" {
+        let dst = match ty_name {
+            "i8" => CheckedTy::I8,
+            "i16" => CheckedTy::I16,
+            "i32" => CheckedTy::I32,
+            "i64" => CheckedTy::I64,
+            "i128" => CheckedTy::I128,
+            "isize" => CheckedTy::Isize,
+            "u8" => CheckedTy::U8,
+            "u16" => CheckedTy::U16,
+            "u32" => CheckedTy::U32,
+            "u64" => CheckedTy::U64,
+            "u128" => CheckedTy::U128,
+            "usize" => CheckedTy::Usize,
+            "f32" => CheckedTy::F32,
+            "f64" => CheckedTy::F64,
+            _ => return Ok(None),
+        };
+        return eval_from_builtin(module, heap, locals, caps, &[dst], args).map(Some);
+    }
+
+    match (ty_name, fname) {
+        ("f32", "from_bits") => {
+            let Value::U32(b) = args[0] else {
+                return Err(VmError::InvalidBytecode("f32::from_bits expects u32".into()));
+            };
+            return Ok(Some((Value::F32(f32::from_bits(b)), 1)));
+        }
+        ("f64", "from_bits") => {
+            let Value::U64(b) = args[0] else {
+                return Err(VmError::InvalidBytecode("f64::from_bits expects u64".into()));
+            };
+            return Ok(Some((Value::F64(f64::from_bits(b)), 1)));
+        }
+        ("f32", "from_le_bytes") => {
+            let b = read_byte_array_arg::<4>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F32(f32::from_le_bytes(b)), 1)));
+        }
+        ("f32", "from_be_bytes") => {
+            let b = read_byte_array_arg::<4>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F32(f32::from_be_bytes(b)), 1)));
+        }
+        ("f32", "from_ne_bytes") => {
+            let b = read_byte_array_arg::<4>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F32(f32::from_ne_bytes(b)), 1)));
+        }
+        ("f64", "from_le_bytes") => {
+            let b = read_byte_array_arg::<8>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F64(f64::from_le_bytes(b)), 1)));
+        }
+        ("f64", "from_be_bytes") => {
+            let b = read_byte_array_arg::<8>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F64(f64::from_be_bytes(b)), 1)));
+        }
+        ("f64", "from_ne_bytes") => {
+            let b = read_byte_array_arg::<8>(module, heap, locals, &args[0])?;
+            return Ok(Some((Value::F64(f64::from_ne_bytes(b)), 1)));
+        }
+        _ => {}
+    }
+
+    macro_rules! int_assoc {
+        ($t:ty, $wrap:path, $n:expr) => {
+            match fname {
+                "from_le_bytes" => {
+                    let b = read_byte_array_arg::<$n>(module, heap, locals, &args[0])?;
+                    Ok(Some(($wrap(<$t>::from_le_bytes(b)), 1)))
+                }
+                "from_be_bytes" => {
+                    let b = read_byte_array_arg::<$n>(module, heap, locals, &args[0])?;
+                    Ok(Some(($wrap(<$t>::from_be_bytes(b)), 1)))
+                }
+                "from_ne_bytes" => {
+                    let b = read_byte_array_arg::<$n>(module, heap, locals, &args[0])?;
+                    Ok(Some(($wrap(<$t>::from_ne_bytes(b)), 1)))
+                }
+                "from_str_radix" => {
+                    let s = read_str(module, heap, locals, &args[0])?;
+                    let Value::U32(radix) = args[1] else {
+                        return Err(VmError::InvalidBytecode("from_str_radix expects u32".into()));
+                    };
+                    if !(2..=36).contains(&radix) {
+                        return Err(vm_panic(format!(
+                            "from_ascii_radix: radix must lie in the range `[2, 36]` - found {radix}"
+                        )));
+                    }
+                    let fuel = 2 + (s.len() as u64) / 8;
+                    let val = match <$t>::from_str_radix(s, radix) {
+                        Ok(v) => alloc_result_ok(heap, $wrap(v))?,
+                        Err(e) => alloc_result_err(heap, &TineError::InvalidInput(e.to_string()))?,
+                    };
+                    Ok(Some((val, fuel)))
+                }
+                _ => Ok(None),
+            }
+        };
+    }
+
+    match ty_name {
+        "i8" => int_assoc!(i8, Value::I8, 1),
+        "i16" => int_assoc!(i16, Value::I16, 2),
+        "i32" => int_assoc!(i32, Value::I32, 4),
+        "i64" => int_assoc!(i64, Value::I64, 8),
+        "i128" => int_assoc!(i128, Value::I128, 16),
+        "isize" => int_assoc!(i64, Value::Isize, 8),
+        "u8" => int_assoc!(u8, Value::U8, 1),
+        "u16" => int_assoc!(u16, Value::U16, 2),
+        "u32" => int_assoc!(u32, Value::U32, 4),
+        "u64" => int_assoc!(u64, Value::U64, 8),
+        "u128" => int_assoc!(u128, Value::U128, 16),
+        "usize" => int_assoc!(u64, Value::Usize, 8),
+        _ => Ok(None),
     }
 }
 
@@ -689,17 +849,120 @@ fn eval_from_builtin(
             let hid = heap.alloc(HeapObj::Grant(g))?;
             Ok((Value::Heap(hid), 2))
         }
+        Some(CheckedTy::I8) => match arg {
+            Value::I8(v) => Ok((Value::I8(*v), 1)),
+            Value::Bool(b) => Ok((Value::I8(i8::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for i8: {other:?}"))),
+        },
+        Some(CheckedTy::I16) => match arg {
+            Value::I16(v) => Ok((Value::I16(*v), 1)),
+            Value::I8(v) => Ok((Value::I16(*v as i16), 1)),
+            Value::U8(v) => Ok((Value::I16(*v as i16), 1)),
+            Value::Bool(b) => Ok((Value::I16(i16::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for i16: {other:?}"))),
+        },
+        Some(CheckedTy::I32) => match arg {
+            Value::I32(v) => Ok((Value::I32(*v), 1)),
+            Value::I8(v) => Ok((Value::I32(*v as i32), 1)),
+            Value::I16(v) => Ok((Value::I32(*v as i32), 1)),
+            Value::U8(v) => Ok((Value::I32(*v as i32), 1)),
+            Value::U16(v) => Ok((Value::I32(*v as i32), 1)),
+            Value::Bool(b) => Ok((Value::I32(i32::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for i32: {other:?}"))),
+        },
         Some(CheckedTy::I64) => match arg {
+            Value::I8(v) => Ok((Value::I64(*v as i64), 1)),
+            Value::I16(v) => Ok((Value::I64(*v as i64), 1)),
             Value::I32(v) => Ok((Value::I64(*v as i64), 1)),
             Value::U8(v) => Ok((Value::I64(*v as i64), 1)),
+            Value::U16(v) => Ok((Value::I64(*v as i64), 1)),
             Value::U32(v) => Ok((Value::I64(*v as i64), 1)),
             Value::I64(v) => Ok((Value::I64(*v), 1)),
+            Value::Bool(b) => Ok((Value::I64(i64::from(*b)), 1)),
             other => Err(VmError::InvalidBytecode(format!("From<..> for i64: {other:?}"))),
         },
+        Some(CheckedTy::I128) => match arg {
+            Value::I8(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::I16(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::I32(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::I64(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::I128(v) => Ok((Value::I128(*v), 1)),
+            Value::U8(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::U16(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::U32(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::U64(v) => Ok((Value::I128(*v as i128), 1)),
+            Value::Bool(b) => Ok((Value::I128(i128::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for i128: {other:?}"))),
+        },
+        Some(CheckedTy::Isize) => match arg {
+            Value::Isize(v) => Ok((Value::Isize(*v), 1)),
+            Value::I8(v) => Ok((Value::Isize(*v as i64), 1)),
+            Value::I16(v) => Ok((Value::Isize(*v as i64), 1)),
+            Value::U8(v) => Ok((Value::Isize(*v as i64), 1)),
+            Value::Bool(b) => Ok((Value::Isize(i64::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for isize: {other:?}"))),
+        },
+        Some(CheckedTy::U8) => match arg {
+            Value::U8(v) => Ok((Value::U8(*v), 1)),
+            Value::Bool(b) => Ok((Value::U8(u8::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for u8: {other:?}"))),
+        },
+        Some(CheckedTy::U16) => match arg {
+            Value::U16(v) => Ok((Value::U16(*v), 1)),
+            Value::U8(v) => Ok((Value::U16(*v as u16), 1)),
+            Value::Bool(b) => Ok((Value::U16(u16::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for u16: {other:?}"))),
+        },
+        Some(CheckedTy::U32) => match arg {
+            Value::U32(v) => Ok((Value::U32(*v), 1)),
+            Value::U8(v) => Ok((Value::U32(*v as u32), 1)),
+            Value::U16(v) => Ok((Value::U32(*v as u32), 1)),
+            Value::Char(c) => Ok((Value::U32(*c as u32), 1)),
+            Value::Bool(b) => Ok((Value::U32(u32::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for u32: {other:?}"))),
+        },
+        Some(CheckedTy::U64) => match arg {
+            Value::U64(v) => Ok((Value::U64(*v), 1)),
+            Value::U8(v) => Ok((Value::U64(*v as u64), 1)),
+            Value::U16(v) => Ok((Value::U64(*v as u64), 1)),
+            Value::U32(v) => Ok((Value::U64(*v as u64), 1)),
+            Value::Char(c) => Ok((Value::U64((*c as u32) as u64), 1)),
+            Value::Bool(b) => Ok((Value::U64(u64::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for u64: {other:?}"))),
+        },
+        Some(CheckedTy::U128) => match arg {
+            Value::U128(v) => Ok((Value::U128(*v), 1)),
+            Value::U8(v) => Ok((Value::U128(*v as u128), 1)),
+            Value::U16(v) => Ok((Value::U128(*v as u128), 1)),
+            Value::U32(v) => Ok((Value::U128(*v as u128), 1)),
+            Value::U64(v) => Ok((Value::U128(*v as u128), 1)),
+            Value::Char(c) => Ok((Value::U128((*c as u32) as u128), 1)),
+            Value::Bool(b) => Ok((Value::U128(u128::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for u128: {other:?}"))),
+        },
+        Some(CheckedTy::Usize) => match arg {
+            Value::Usize(v) => Ok((Value::Usize(*v), 1)),
+            Value::U8(v) => Ok((Value::Usize(*v as u64), 1)),
+            Value::U16(v) => Ok((Value::Usize(*v as u64), 1)),
+            Value::Bool(b) => Ok((Value::Usize(u64::from(*b)), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for usize: {other:?}"))),
+        },
+        Some(CheckedTy::F32) => match arg {
+            Value::I8(v) => Ok((Value::F32(*v as f32), 1)),
+            Value::I16(v) => Ok((Value::F32(*v as f32), 1)),
+            Value::U8(v) => Ok((Value::F32(*v as f32), 1)),
+            Value::U16(v) => Ok((Value::F32(*v as f32), 1)),
+            Value::F32(v) => Ok((Value::F32(*v), 1)),
+            other => Err(VmError::InvalidBytecode(format!("From<..> for f32: {other:?}"))),
+        },
         Some(CheckedTy::F64) => match arg {
+            Value::I8(v) => Ok((Value::F64(*v as f64), 1)),
+            Value::I16(v) => Ok((Value::F64(*v as f64), 1)),
             Value::I32(v) => Ok((Value::F64(*v as f64), 1)),
             Value::U8(v) => Ok((Value::F64(*v as f64), 1)),
+            Value::U16(v) => Ok((Value::F64(*v as f64), 1)),
             Value::U32(v) => Ok((Value::F64(*v as f64), 1)),
+            Value::F32(v) => Ok((Value::F64(*v as f64), 1)),
             Value::F64(v) => Ok((Value::F64(*v), 1)),
             other => Err(VmError::InvalidBytecode(format!("From<..> for f64: {other:?}"))),
         },
@@ -852,12 +1115,19 @@ pub fn construct_default_value(
         CheckedTy::Unit => Ok(Value::Unit),
         CheckedTy::Bool => Ok(Value::Bool(false)),
         CheckedTy::Char => Ok(Value::Char('\0')),
+        CheckedTy::I8 => Ok(Value::I8(0)),
+        CheckedTy::I16 => Ok(Value::I16(0)),
         CheckedTy::I32 => Ok(Value::I32(0)),
         CheckedTy::I64 => Ok(Value::I64(0)),
+        CheckedTy::I128 => Ok(Value::I128(0)),
+        CheckedTy::Isize => Ok(Value::Isize(0)),
         CheckedTy::U8 => Ok(Value::U8(0)),
+        CheckedTy::U16 => Ok(Value::U16(0)),
         CheckedTy::U32 => Ok(Value::U32(0)),
         CheckedTy::U64 => Ok(Value::U64(0)),
+        CheckedTy::U128 => Ok(Value::U128(0)),
         CheckedTy::Usize => Ok(Value::Usize(0)),
+        CheckedTy::F32 => Ok(Value::F32(0.0)),
         CheckedTy::F64 => Ok(Value::F64(0.0)),
         CheckedTy::String => Ok(Value::Heap(heap.alloc_string(String::new())?)),
         CheckedTy::Vec(_) => Ok(Value::Heap(heap.alloc(HeapObj::Vec(Vec::new()))?)),
@@ -1182,7 +1452,28 @@ pub fn make_source_iter(
             };
             let (cur_front, ty) = scalar_int_val(&sv)?;
             let (raw_end, _) = scalar_int_val(&ev)?;
-            if !inclusive {
+            if ty == tine_bc::ScalarTy::U128 {
+                let fu = cur_front as u128;
+                let eu = raw_end as u128;
+                if !inclusive {
+                    let empty = fu >= eu;
+                    let cur_back = if empty { fu } else { eu - 1 } as i128;
+                    IterNode::Range {
+                        cur_front,
+                        cur_back,
+                        ty,
+                        empty,
+                    }
+                } else {
+                    let empty = fu > eu;
+                    IterNode::Range {
+                        cur_front,
+                        cur_back: raw_end,
+                        ty,
+                        empty,
+                    }
+                }
+            } else if !inclusive {
                 let empty = cur_front >= raw_end;
                 let cur_back = if empty { cur_front } else { raw_end - 1 };
                 IterNode::Range {
@@ -1214,11 +1505,17 @@ pub fn make_source_iter(
 fn scalar_int_val(val: &Value) -> Result<(i128, tine_bc::ScalarTy), VmError> {
     use tine_bc::ScalarTy;
     match val {
+        Value::I8(v) => Ok((*v as i128, ScalarTy::I8)),
+        Value::I16(v) => Ok((*v as i128, ScalarTy::I16)),
         Value::I32(v) => Ok((*v as i128, ScalarTy::I32)),
         Value::I64(v) => Ok((*v as i128, ScalarTy::I64)),
+        Value::I128(v) => Ok((*v, ScalarTy::I128)),
+        Value::Isize(v) => Ok((*v as i128, ScalarTy::Isize)),
         Value::U8(v) => Ok((*v as i128, ScalarTy::U8)),
+        Value::U16(v) => Ok((*v as i128, ScalarTy::U16)),
         Value::U32(v) => Ok((*v as i128, ScalarTy::U32)),
         Value::U64(v) => Ok((*v as i128, ScalarTy::U64)),
+        Value::U128(v) => Ok((*v as i128, ScalarTy::U128)),
         Value::Usize(v) => Ok((*v as i128, ScalarTy::Usize)),
         Value::Char(c) => Ok(((*c as u32) as i128, ScalarTy::Char)),
         other => Err(VmError::InvalidBytecode(format!(
@@ -1412,7 +1709,8 @@ pub fn eval_method<L: LocalWriter>(
         "Ordering" => eval_ordering_method(module, heap, locals, method, receiver, args),
         "bool" => eval_bool_method(module, heap, locals, method, receiver, args),
         "char" => eval_char_method(module, heap, locals, method, receiver, args),
-        "f64" => eval_f64_method(method, receiver, args),
+        "f32" => eval_f32_method(module, heap, locals, method, receiver, args),
+        "f64" => eval_f64_method(module, heap, locals, method, receiver, args),
         "int" => eval_int_method(module, heap, locals, method, receiver, args),
         "Grant" => {
             // Ensure Caps unused warning is not triggered
@@ -1848,15 +2146,25 @@ fn parse_str_to_ty(
     ty: &CheckedTy,
 ) -> Result<Value, VmError> {
     let ok_val: Result<Value, String> = match ty {
+        CheckedTy::I8 => s.parse::<i8>().map(Value::I8).map_err(|e| e.to_string()),
+        CheckedTy::I16 => s.parse::<i16>().map(Value::I16).map_err(|e| e.to_string()),
         CheckedTy::I32 => s.parse::<i32>().map(Value::I32).map_err(|e| e.to_string()),
         CheckedTy::I64 => s.parse::<i64>().map(Value::I64).map_err(|e| e.to_string()),
+        CheckedTy::I128 => s.parse::<i128>().map(Value::I128).map_err(|e| e.to_string()),
+        CheckedTy::Isize => s
+            .parse::<i64>()
+            .map(Value::Isize)
+            .map_err(|e| e.to_string()),
         CheckedTy::U8 => s.parse::<u8>().map(Value::U8).map_err(|e| e.to_string()),
+        CheckedTy::U16 => s.parse::<u16>().map(Value::U16).map_err(|e| e.to_string()),
         CheckedTy::U32 => s.parse::<u32>().map(Value::U32).map_err(|e| e.to_string()),
         CheckedTy::U64 => s.parse::<u64>().map(Value::U64).map_err(|e| e.to_string()),
+        CheckedTy::U128 => s.parse::<u128>().map(Value::U128).map_err(|e| e.to_string()),
         CheckedTy::Usize => s
             .parse::<usize>()
             .map(|u| Value::Usize(u as u64))
             .map_err(|e| e.to_string()),
+        CheckedTy::F32 => s.parse::<f32>().map(Value::F32).map_err(|e| e.to_string()),
         CheckedTy::F64 => s.parse::<f64>().map(Value::F64).map_err(|e| e.to_string()),
         CheckedTy::Bool => s.parse::<bool>().map(Value::Bool).map_err(|e| e.to_string()),
         CheckedTy::Char => {
@@ -3684,72 +3992,122 @@ fn eval_char_method(
     Ok(MethodAction::Done { val, fuel: 1 })
 }
 
-fn eval_f64_method(method: &str, receiver: &Value, args: &[Value]) -> Result<MethodAction, VmError> {
-    let Value::F64(f) = *receiver else {
-        return Err(VmError::InvalidBytecode("expected f64 receiver".into()));
+macro_rules! impl_float_method {
+    ($fn_name:ident, $fty:ty, $variant:path, $bits_variant:path, $label:literal) => {
+        fn $fn_name(
+            module: &BcModule,
+            heap: &mut MeteredHeap,
+            locals: &dyn LocalReader,
+            method: &str,
+            receiver: &Value,
+            args: &[Value],
+        ) -> Result<MethodAction, VmError> {
+            let recv = peel_ref_or_box(module, heap, locals, receiver)?;
+            let $variant(f) = recv else {
+                return Err(VmError::InvalidBytecode(concat!("expected ", $label, " receiver").into()));
+            };
+            let val = match method {
+                "abs" => $variant(f.abs()),
+                "floor" => $variant(f.floor()),
+                "ceil" => $variant(f.ceil()),
+                "round" => $variant(f.round()),
+                "trunc" => $variant(f.trunc()),
+                "fract" => $variant(f.fract()),
+                "sqrt" => $variant(f.sqrt()),
+                "sin" => $variant(f.sin()),
+                "cos" => $variant(f.cos()),
+                "tan" => $variant(f.tan()),
+                "ln" => $variant(f.ln()),
+                "log10" => $variant(f.log10()),
+                "log2" => $variant(f.log2()),
+                "exp" => $variant(f.exp()),
+                "signum" => $variant(f.signum()),
+                "to_radians" => $variant(f.to_radians()),
+                "to_degrees" => $variant(f.to_degrees()),
+                "recip" => $variant(f.recip()),
+                "is_nan" => Value::Bool(f.is_nan()),
+                "is_finite" => Value::Bool(f.is_finite()),
+                "is_infinite" => Value::Bool(f.is_infinite()),
+                "is_normal" => Value::Bool(f.is_normal()),
+                "is_subnormal" => Value::Bool(f.is_subnormal()),
+                "is_sign_positive" => Value::Bool(f.is_sign_positive()),
+                "is_sign_negative" => Value::Bool(f.is_sign_negative()),
+                "to_bits" => $bits_variant(f.to_bits()),
+                "to_le_bytes" => {
+                    let elems: Vec<Value> = f.to_le_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
+                "to_be_bytes" => {
+                    let elems: Vec<Value> = f.to_be_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
+                "to_ne_bytes" => {
+                    let elems: Vec<Value> = f.to_ne_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
+                "powf" => {
+                    let $variant(e) = args[0] else {
+                        return Err(VmError::InvalidBytecode("powf arg mismatch".into()));
+                    };
+                    $variant(f.powf(e))
+                }
+                "min" => {
+                    let $variant(o) = args[0] else {
+                        return Err(VmError::InvalidBytecode("min arg mismatch".into()));
+                    };
+                    $variant(f.min(o))
+                }
+                "max" => {
+                    let $variant(o) = args[0] else {
+                        return Err(VmError::InvalidBytecode("max arg mismatch".into()));
+                    };
+                    $variant(f.max(o))
+                }
+                "copysign" => {
+                    let $variant(s) = args[0] else {
+                        return Err(VmError::InvalidBytecode("copysign arg mismatch".into()));
+                    };
+                    $variant(f.copysign(s))
+                }
+                "powi" => {
+                    let Value::I32(e) = args[0] else {
+                        return Err(VmError::InvalidBytecode("powi expects i32".into()));
+                    };
+                    $variant(f.powi(e))
+                }
+                "clamp" => {
+                    let ($variant(min), $variant(max)) = (&args[0], &args[1]) else {
+                        return Err(VmError::InvalidBytecode("clamp arg mismatch".into()));
+                    };
+                    if min.is_nan() || max.is_nan() {
+                        return Err(vm_panic("min > max, or either was NaN"));
+                    }
+                    if *min > *max {
+                        return Err(vm_panic("min > max"));
+                    }
+                    $variant(f.clamp(*min, *max))
+                }
+                "total_cmp" => {
+                    let other_v = peel_ref_or_box(module, heap, locals, &args[0])?;
+                    let $variant(o) = other_v else {
+                        return Err(VmError::InvalidBytecode("total_cmp arg mismatch".into()));
+                    };
+                    Value::Ordering(OrderingVal::from(f.total_cmp(&o)))
+                }
+                _ => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "unknown {} method `{method}`",
+                        $label
+                    )));
+                }
+            };
+            Ok(MethodAction::Done { val, fuel: 2 })
+        }
     };
-    let val = match method {
-        "abs" => Value::F64(f.abs()),
-        "floor" => Value::F64(f.floor()),
-        "ceil" => Value::F64(f.ceil()),
-        "round" => Value::F64(f.round()),
-        "trunc" => Value::F64(f.trunc()),
-        "fract" => Value::F64(f.fract()),
-        "sqrt" => Value::F64(f.sqrt()),
-        "sin" => Value::F64(f.sin()),
-        "cos" => Value::F64(f.cos()),
-        "tan" => Value::F64(f.tan()),
-        "ln" => Value::F64(f.ln()),
-        "log10" => Value::F64(f.log10()),
-        "log2" => Value::F64(f.log2()),
-        "exp" => Value::F64(f.exp()),
-        "is_nan" => Value::Bool(f.is_nan()),
-        "is_finite" => Value::Bool(f.is_finite()),
-        "is_infinite" => Value::Bool(f.is_infinite()),
-        "powf" => {
-            let Value::F64(e) = args[0] else {
-                return Err(VmError::InvalidBytecode("f64::powf expects f64".into()));
-            };
-            Value::F64(f.powf(e))
-        }
-        "min" => {
-            let Value::F64(o) = args[0] else {
-                return Err(VmError::InvalidBytecode("f64::min expects f64".into()));
-            };
-            Value::F64(f.min(o))
-        }
-        "max" => {
-            let Value::F64(o) = args[0] else {
-                return Err(VmError::InvalidBytecode("f64::max expects f64".into()));
-            };
-            Value::F64(f.max(o))
-        }
-        "powi" => {
-            let Value::I32(e) = args[0] else {
-                return Err(VmError::InvalidBytecode("f64::powi expects i32".into()));
-            };
-            Value::F64(f.powi(e))
-        }
-        "clamp" => {
-            let (Value::F64(min), Value::F64(max)) = (&args[0], &args[1]) else {
-                return Err(VmError::InvalidBytecode("f64::clamp expects f64 args".into()));
-            };
-            if min.is_nan() || max.is_nan() {
-                return Err(vm_panic("min > max, or either was NaN"));
-            }
-            if *min > *max {
-                return Err(vm_panic("min > max"));
-            }
-            Value::F64(f.clamp(*min, *max))
-        }
-        _ => {
-            return Err(VmError::InvalidBytecode(format!(
-                "unknown f64 method `{method}`"
-            )));
-        }
-    };
-    Ok(MethodAction::Done { val, fuel: 2 })
 }
+
+impl_float_method!(eval_f32_method, f32, Value::F32, Value::U32, "f32");
+impl_float_method!(eval_f64_method, f64, Value::F64, Value::U64, "f64");
 
 fn eval_int_method(
     module: &BcModule,
@@ -3784,7 +4142,7 @@ fn eval_int_method(
     }
 
     macro_rules! int_ops {
-        ($t:ty, $x:expr, $wrap:path) => {{
+        ($t:ty, $x:expr, $wrap:path, $u_t:ty, $u_wrap:path) => {{
             let x: $t = $x;
             let rhs = |idx: usize| -> Result<$t, VmError> {
                 match &args[idx] {
@@ -3793,6 +4151,17 @@ fn eval_int_method(
                         "mismatched int arg type {other:?}"
                     ))),
                 }
+            };
+            let u32_arg = |idx: usize| -> Result<u32, VmError> {
+                match &args[idx] {
+                    Value::U32(n) => Ok(*n),
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "expected u32 arg, got {other:?}"
+                    ))),
+                }
+            };
+            let mk_overflow_pair = |h: &mut MeteredHeap, v: $t, ov: bool| -> Result<Value, VmError> {
+                Ok(Value::Heap(h.alloc(HeapObj::Tuple(vec![$wrap(v), Value::Bool(ov)]))?))
             };
             let val = match method {
                 "min" => $wrap(x.min(rhs(0)?)),
@@ -3805,30 +4174,118 @@ fn eval_int_method(
                     }
                     $wrap(x.clamp(lo, hi))
                 }
+                "abs_diff" => $u_wrap(x.abs_diff(rhs(0)?) as $u_t),
                 "checked_add" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_add(rhs(0)?).map($wrap)))?),
                 "checked_sub" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_sub(rhs(0)?).map($wrap)))?),
                 "checked_mul" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_mul(rhs(0)?).map($wrap)))?),
                 "checked_div" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_div(rhs(0)?).map($wrap)))?),
                 "checked_rem" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_rem(rhs(0)?).map($wrap)))?),
+                "checked_neg" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_neg().map($wrap)))?),
+                "checked_shl" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_shl(u32_arg(0)?).map($wrap)))?),
+                "checked_shr" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_shr(u32_arg(0)?).map($wrap)))?),
+                "checked_pow" => Value::Heap(heap.alloc(HeapObj::Option(x.checked_pow(u32_arg(0)?).map($wrap)))?),
                 "saturating_add" => $wrap(x.saturating_add(rhs(0)?)),
                 "saturating_sub" => $wrap(x.saturating_sub(rhs(0)?)),
                 "saturating_mul" => $wrap(x.saturating_mul(rhs(0)?)),
+                "saturating_div" => {
+                    let d = rhs(0)?;
+                    if d == 0 {
+                        return Err(vm_panic("attempt to divide by zero"));
+                    }
+                    $wrap(x.saturating_div(d))
+                }
+                "saturating_pow" => $wrap(x.saturating_pow(u32_arg(0)?)),
                 "wrapping_add" => $wrap(x.wrapping_add(rhs(0)?)),
                 "wrapping_sub" => $wrap(x.wrapping_sub(rhs(0)?)),
                 "wrapping_mul" => $wrap(x.wrapping_mul(rhs(0)?)),
-                "pow" => {
-                    let Value::U32(exp) = args[0] else {
-                        return Err(VmError::InvalidBytecode("int::pow expects u32".into()));
-                    };
-                    match x.checked_pow(exp) {
-                        Some(v) => $wrap(v),
-                        None => return Err(vm_panic("attempt to multiply with overflow")),
+                "wrapping_div" => {
+                    let d = rhs(0)?;
+                    if d == 0 {
+                        return Err(vm_panic("attempt to divide by zero"));
                     }
+                    $wrap(x.wrapping_div(d))
                 }
+                "wrapping_rem" => {
+                    let d = rhs(0)?;
+                    if d == 0 {
+                        return Err(vm_panic("attempt to calculate the remainder with a divisor of zero"));
+                    }
+                    $wrap(x.wrapping_rem(d))
+                }
+                "wrapping_neg" => $wrap(x.wrapping_neg()),
+                "wrapping_shl" => $wrap(x.wrapping_shl(u32_arg(0)?)),
+                "wrapping_shr" => $wrap(x.wrapping_shr(u32_arg(0)?)),
+                "wrapping_pow" => $wrap(x.wrapping_pow(u32_arg(0)?)),
+                "overflowing_add" => {
+                    let (v, ov) = x.overflowing_add(rhs(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_sub" => {
+                    let (v, ov) = x.overflowing_sub(rhs(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_mul" => {
+                    let (v, ov) = x.overflowing_mul(rhs(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_div" => {
+                    let d = rhs(0)?;
+                    if d == 0 {
+                        return Err(vm_panic("attempt to divide by zero"));
+                    }
+                    let (v, ov) = x.overflowing_div(d);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_rem" => {
+                    let d = rhs(0)?;
+                    if d == 0 {
+                        return Err(vm_panic("attempt to calculate the remainder with a divisor of zero"));
+                    }
+                    let (v, ov) = x.overflowing_rem(d);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_neg" => {
+                    let (v, ov) = x.overflowing_neg();
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_shl" => {
+                    let (v, ov) = x.overflowing_shl(u32_arg(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_shr" => {
+                    let (v, ov) = x.overflowing_shr(u32_arg(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "overflowing_pow" => {
+                    let (v, ov) = x.overflowing_pow(u32_arg(0)?);
+                    mk_overflow_pair(heap, v, ov)?
+                }
+                "pow" => match x.checked_pow(u32_arg(0)?) {
+                    Some(v) => $wrap(v),
+                    None => return Err(vm_panic("attempt to multiply with overflow")),
+                },
                 "count_ones" => Value::U32(x.count_ones()),
                 "count_zeros" => Value::U32(x.count_zeros()),
                 "leading_zeros" => Value::U32(x.leading_zeros()),
                 "trailing_zeros" => Value::U32(x.trailing_zeros()),
+                "leading_ones" => Value::U32(x.leading_ones()),
+                "trailing_ones" => Value::U32(x.trailing_ones()),
+                "swap_bytes" => $wrap(x.swap_bytes()),
+                "reverse_bits" => $wrap(x.reverse_bits()),
+                "rotate_left" => $wrap(x.rotate_left(u32_arg(0)?)),
+                "rotate_right" => $wrap(x.rotate_right(u32_arg(0)?)),
+                "to_le_bytes" => {
+                    let elems: Vec<Value> = x.to_le_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
+                "to_be_bytes" => {
+                    let elems: Vec<Value> = x.to_be_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
+                "to_ne_bytes" => {
+                    let elems: Vec<Value> = x.to_ne_bytes().into_iter().map(Value::U8).collect();
+                    Value::Heap(heap.alloc(HeapObj::Array(elems))?)
+                }
                 _ => {
                     return Err(VmError::InvalidBytecode(format!(
                         "unknown integer method `{method}`"
@@ -3839,115 +4296,45 @@ fn eval_int_method(
         }};
     }
 
+    macro_rules! signed_int_ops {
+        ($t:ty, $x:expr, $wrap:path, $u_t:ty, $u_wrap:path) => {{
+            let x: $t = $x;
+            match method {
+                "abs" => match x.checked_abs() {
+                    Some(v) => Ok(MethodAction::Done { val: $wrap(v), fuel: 1 }),
+                    None => Err(vm_panic("attempt to negate with overflow")),
+                },
+                "unsigned_abs" => Ok(MethodAction::Done { val: $u_wrap(x.unsigned_abs() as $u_t), fuel: 1 }),
+                "signum" => Ok(MethodAction::Done { val: $wrap(x.signum()), fuel: 1 }),
+                "saturating_abs" => Ok(MethodAction::Done { val: $wrap(x.saturating_abs()), fuel: 1 }),
+                "wrapping_abs" => Ok(MethodAction::Done { val: $wrap(x.wrapping_abs()), fuel: 1 }),
+                "checked_abs" => {
+                    let v = Value::Heap(heap.alloc(HeapObj::Option(x.checked_abs().map($wrap)))?);
+                    Ok(MethodAction::Done { val: v, fuel: 1 })
+                }
+                "overflowing_abs" => {
+                    let (v, ov) = x.overflowing_abs();
+                    let pv = Value::Heap(heap.alloc(HeapObj::Tuple(vec![$wrap(v), Value::Bool(ov)]))?);
+                    Ok(MethodAction::Done { val: pv, fuel: 1 })
+                }
+                _ => int_ops!($t, x, $wrap, $u_t, $u_wrap),
+            }
+        }};
+    }
+
     match recv {
-        Value::I32(x) => {
-            if method == "abs" {
-                return match x.checked_abs() {
-                    Some(v) => Ok(MethodAction::Done {
-                        val: Value::I32(v),
-                        fuel: 1,
-                    }),
-                    None => Err(vm_panic("attempt to negate with overflow")),
-                };
-            }
-            int_ops!(i32, x, Value::I32)
-        }
-        Value::I64(x) => {
-            if method == "abs" {
-                return match x.checked_abs() {
-                    Some(v) => Ok(MethodAction::Done {
-                        val: Value::I64(v),
-                        fuel: 1,
-                    }),
-                    None => Err(vm_panic("attempt to negate with overflow")),
-                };
-            }
-            int_ops!(i64, x, Value::I64)
-        }
-        Value::U8(x) => int_ops!(u8, x, Value::U8),
-        Value::U32(x) => int_ops!(u32, x, Value::U32),
-        Value::U64(x) => int_ops!(u64, x, Value::U64),
-        Value::Usize(x) => {
-            let val = match method {
-                "min" => Value::Usize(x.min(as_usize_arg(&args[0], "min")? as u64)),
-                "max" => Value::Usize(x.max(as_usize_arg(&args[0], "max")? as u64)),
-                "clamp" => {
-                    let lo = as_usize_arg(&args[0], "clamp")? as u64;
-                    let hi = as_usize_arg(&args[1], "clamp")? as u64;
-                    if lo > hi {
-                        return Err(vm_panic("min > max"));
-                    }
-                    Value::Usize(x.clamp(lo, hi))
-                }
-                "checked_add" => Value::Heap(
-                    heap.alloc(HeapObj::Option(
-                        x.checked_add(as_usize_arg(&args[0], "checked_add")? as u64)
-                            .map(Value::Usize),
-                    ))?,
-                ),
-                "checked_sub" => Value::Heap(
-                    heap.alloc(HeapObj::Option(
-                        x.checked_sub(as_usize_arg(&args[0], "checked_sub")? as u64)
-                            .map(Value::Usize),
-                    ))?,
-                ),
-                "checked_mul" => Value::Heap(
-                    heap.alloc(HeapObj::Option(
-                        x.checked_mul(as_usize_arg(&args[0], "checked_mul")? as u64)
-                            .map(Value::Usize),
-                    ))?,
-                ),
-                "checked_div" => Value::Heap(
-                    heap.alloc(HeapObj::Option(
-                        x.checked_div(as_usize_arg(&args[0], "checked_div")? as u64)
-                            .map(Value::Usize),
-                    ))?,
-                ),
-                "checked_rem" => Value::Heap(
-                    heap.alloc(HeapObj::Option(
-                        x.checked_rem(as_usize_arg(&args[0], "checked_rem")? as u64)
-                            .map(Value::Usize),
-                    ))?,
-                ),
-                "saturating_add" => {
-                    Value::Usize(x.saturating_add(as_usize_arg(&args[0], "saturating_add")? as u64))
-                }
-                "saturating_sub" => {
-                    Value::Usize(x.saturating_sub(as_usize_arg(&args[0], "saturating_sub")? as u64))
-                }
-                "saturating_mul" => {
-                    Value::Usize(x.saturating_mul(as_usize_arg(&args[0], "saturating_mul")? as u64))
-                }
-                "wrapping_add" => {
-                    Value::Usize(x.wrapping_add(as_usize_arg(&args[0], "wrapping_add")? as u64))
-                }
-                "wrapping_sub" => {
-                    Value::Usize(x.wrapping_sub(as_usize_arg(&args[0], "wrapping_sub")? as u64))
-                }
-                "wrapping_mul" => {
-                    Value::Usize(x.wrapping_mul(as_usize_arg(&args[0], "wrapping_mul")? as u64))
-                }
-                "pow" => {
-                    let Value::U32(exp) = args[0] else {
-                        return Err(VmError::InvalidBytecode("usize::pow expects u32".into()));
-                    };
-                    match x.checked_pow(exp) {
-                        Some(v) => Value::Usize(v),
-                        None => return Err(vm_panic("attempt to multiply with overflow")),
-                    }
-                }
-                "count_ones" => Value::U32(x.count_ones()),
-                "count_zeros" => Value::U32(x.count_zeros()),
-                "leading_zeros" => Value::U32(x.leading_zeros()),
-                "trailing_zeros" => Value::U32(x.trailing_zeros()),
-                _ => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "unknown usize method `{method}`"
-                    )));
-                }
-            };
-            Ok(MethodAction::Done { val, fuel: 1 })
-        }
+        Value::I8(x) => signed_int_ops!(i8, x, Value::I8, u8, Value::U8),
+        Value::I16(x) => signed_int_ops!(i16, x, Value::I16, u16, Value::U16),
+        Value::I32(x) => signed_int_ops!(i32, x, Value::I32, u32, Value::U32),
+        Value::I64(x) => signed_int_ops!(i64, x, Value::I64, u64, Value::U64),
+        Value::I128(x) => signed_int_ops!(i128, x, Value::I128, u128, Value::U128),
+        Value::Isize(x) => signed_int_ops!(i64, x, Value::Isize, u64, Value::Usize),
+        Value::U8(x) => int_ops!(u8, x, Value::U8, u8, Value::U8),
+        Value::U16(x) => int_ops!(u16, x, Value::U16, u16, Value::U16),
+        Value::U32(x) => int_ops!(u32, x, Value::U32, u32, Value::U32),
+        Value::U64(x) => int_ops!(u64, x, Value::U64, u64, Value::U64),
+        Value::U128(x) => int_ops!(u128, x, Value::U128, u128, Value::U128),
+        Value::Usize(x) => int_ops!(u64, x, Value::Usize, u64, Value::Usize),
         other => Err(VmError::InvalidBytecode(format!(
             "expected integer receiver for `{method}`, got {other:?}"
         ))),

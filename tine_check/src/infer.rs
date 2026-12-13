@@ -112,7 +112,7 @@ pub enum InferredLit {
     Bool(bool),
     Char(char),
     Int { val: i128, raw_u128: u128, is_neg: bool },
-    Float(f64),
+    Float { val: f64, val32: f32 },
     Str(String),
     Byte(u8),
     ByteStr(Vec<u8>),
@@ -2376,11 +2376,17 @@ impl<'a> BodyChecker<'a> {
             }
             Lit::Int(il) => {
                 let ty = match il.suffix.as_deref() {
+                    Some("i8") => InferTy::I8,
+                    Some("i16") => InferTy::I16,
                     Some("i32") => InferTy::I32,
                     Some("i64") => InferTy::I64,
+                    Some("i128") => InferTy::I128,
+                    Some("isize") => InferTy::Isize,
                     Some("u8") => InferTy::U8,
+                    Some("u16") => InferTy::U16,
                     Some("u32") => InferTy::U32,
                     Some("u64") => InferTy::U64,
+                    Some("u128") => InferTy::U128,
                     Some("usize") => InferTy::Usize,
                     Some(other) => {
                         self.emit(
@@ -2400,9 +2406,16 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                 };
+                if il.value.is_none() {
+                    self.emit(
+                        "T0105",
+                        format!("integer literal `{}` out of range for `u128`", il.raw),
+                        span,
+                    );
+                }
                 let raw_u = il.value.unwrap_or(0);
                 let val = if is_neg {
-                    -(raw_u as i128)
+                    0i128.wrapping_sub(raw_u as i128)
                 } else {
                     raw_u as i128
                 };
@@ -2424,30 +2437,31 @@ impl<'a> BodyChecker<'a> {
             }
             Lit::Float(fl) => {
                 let ty = match fl.suffix.as_deref() {
-                    Some("f64") | None => {
-                        if fl.suffix.is_none() {
-                            if let Some(InferTy::F64) = expected.map(|e| self.tcx.resolve_shallow(e)) {
-                                InferTy::F64
-                            } else {
-                                self.tcx.fresh_float_var()
-                            }
-                        } else {
-                            InferTy::F64
-                        }
-                    }
+                    Some("f32") => InferTy::F32,
+                    Some("f64") => InferTy::F64,
+                    None => match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                        Some(InferTy::F32) => InferTy::F32,
+                        Some(InferTy::F64) => InferTy::F64,
+                        _ => self.tcx.fresh_float_var(),
+                    },
                     Some(other) => {
                         self.emit(
                             "T0101",
-                            format!("unsupported float literal suffix `{other}` in Tine (use `f64`)"),
+                            format!("unsupported float literal suffix `{other}` in Tine (use `f32` or `f64`)"),
                             span,
                         );
                         InferTy::Error
                     }
                 };
                 let val = fl.value.unwrap_or(0.0);
+                let val32 = fl.value_str.parse::<f32>().unwrap_or(val as f32);
                 let final_val = if is_neg { -val } else { val };
+                let final_val32 = if is_neg { -val32 } else { val32 };
                 InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Float(final_val)),
+                    kind: InferredExprKind::Lit(InferredLit::Float {
+                        val: final_val,
+                        val32: final_val32,
+                    }),
                     ty,
                     span,
                 }
@@ -2634,12 +2648,19 @@ impl<'a> BodyChecker<'a> {
                     BuiltinTypeTarget::HashSet => format!("HashSet::{leaf}"),
                     BuiltinTypeTarget::Box => format!("Box::{leaf}"),
                     BuiltinTypeTarget::Regex => format!("Regex::{leaf}"),
+                    BuiltinTypeTarget::I8 => format!("i8::{leaf}"),
+                    BuiltinTypeTarget::I16 => format!("i16::{leaf}"),
                     BuiltinTypeTarget::I32 => format!("i32::{leaf}"),
                     BuiltinTypeTarget::I64 => format!("i64::{leaf}"),
+                    BuiltinTypeTarget::I128 => format!("i128::{leaf}"),
+                    BuiltinTypeTarget::Isize => format!("isize::{leaf}"),
                     BuiltinTypeTarget::U8 => format!("u8::{leaf}"),
+                    BuiltinTypeTarget::U16 => format!("u16::{leaf}"),
                     BuiltinTypeTarget::U32 => format!("u32::{leaf}"),
                     BuiltinTypeTarget::U64 => format!("u64::{leaf}"),
+                    BuiltinTypeTarget::U128 => format!("u128::{leaf}"),
                     BuiltinTypeTarget::Usize => format!("usize::{leaf}"),
+                    BuiltinTypeTarget::F32 => format!("f32::{leaf}"),
                     BuiltinTypeTarget::F64 => format!("f64::{leaf}"),
                     BuiltinTypeTarget::Char => format!("char::{leaf}"),
                     BuiltinTypeTarget::Cap(c) => format!("{}::{leaf}", c.as_str()),
@@ -3319,137 +3340,31 @@ impl<'a> BodyChecker<'a> {
             };
         }
 
-        // Builtin associated constants (i32::MAX, f64::NAN, etc.)
-        match bpath {
-            "i32::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int {
-                        val: i32::MIN as i128,
-                        raw_u128: (i32::MIN as i64).unsigned_abs() as u128,
-                        is_neg: true,
-                    }),
-                    ty: InferTy::I32,
-                    span,
-                };
-            }
-            "i32::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int {
-                        val: i32::MAX as i128,
-                        raw_u128: i32::MAX as u128,
-                        is_neg: false,
-                    }),
-                    ty: InferTy::I32,
-                    span,
-                };
-            }
-            "i64::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int {
-                        val: i64::MIN as i128,
-                        raw_u128: i64::MIN.unsigned_abs() as u128,
-                        is_neg: true,
-                    }),
-                    ty: InferTy::I64,
-                    span,
-                };
-            }
-            "i64::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int {
-                        val: i64::MAX as i128,
-                        raw_u128: i64::MAX as u128,
-                        is_neg: false,
-                    }),
-                    ty: InferTy::I64,
-                    span,
-                };
-            }
-            "u8::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
-                    ty: InferTy::U8,
-                    span,
-                };
-            }
-            "u8::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: u8::MAX as i128, raw_u128: u8::MAX as u128, is_neg: false }),
-                    ty: InferTy::U8,
-                    span,
-                };
-            }
-            "u32::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
-                    ty: InferTy::U32,
-                    span,
-                };
-            }
-            "u32::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: u32::MAX as i128, raw_u128: u32::MAX as u128, is_neg: false }),
-                    ty: InferTy::U32,
-                    span,
-                };
-            }
-            "u64::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
-                    ty: InferTy::U64,
-                    span,
-                };
-            }
-            "u64::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: u64::MAX as i128, raw_u128: u64::MAX as u128, is_neg: false }),
-                    ty: InferTy::U64,
-                    span,
-                };
-            }
-            "usize::MIN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
-                    ty: InferTy::Usize,
-                    span,
-                };
-            }
-            "usize::MAX" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Int { val: usize::MAX as i128, raw_u128: usize::MAX as u128, is_neg: false }),
-                    ty: InferTy::Usize,
-                    span,
-                };
-            }
-            "f64::NAN" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Float(f64::NAN)),
-                    ty: InferTy::F64,
-                    span,
-                };
-            }
-            "f64::INFINITY" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Float(f64::INFINITY)),
-                    ty: InferTy::F64,
-                    span,
-                };
-            }
-            "f64::NEG_INFINITY" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Float(f64::NEG_INFINITY)),
-                    ty: InferTy::F64,
-                    span,
-                };
-            }
-            "f64::EPSILON" => {
-                return InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Float(f64::EPSILON)),
-                    ty: InferTy::F64,
-                    span,
-                };
-            }
-            _ => {}
+        // Builtin associated constants (i8::MIN..u128::MAX, BITS, f32/f64 MIN/MAX/NAN/...)
+        if let Some((lit, ty)) = lookup_numeric_assoc_const(bpath) {
+            return InferredExpr {
+                kind: InferredExprKind::Lit(lit),
+                ty,
+                span,
+            };
+        }
+
+        // Numeric associated functions (`from_le_bytes`, `from_be_bytes`, `from_ne_bytes`,
+        // `from_str_radix`, `from_bits`, `from`)
+        if let Some((params, ret)) = lookup_numeric_assoc_fn(bpath) {
+            return InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: bpath.to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: bpath.to_string(),
+                    type_args: vec![],
+                    params,
+                    ret: Box::new(ret),
+                },
+                span,
+            };
         }
 
         // Builtin associated constructors/functions
@@ -5436,14 +5351,21 @@ impl<'a> BodyChecker<'a> {
                             target_ty: target_t.clone(),
                             span,
                         });
-                        (
+                        let parse_targs = vec![target_t.clone()];
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "str",
+                            method,
                             ReceiverKind::Ref,
-                            vec![],
+                            &[],
                             InferTy::Result {
                                 ok: Box::new(target_t),
                                 err: Box::new(InferTy::TineError),
                             },
-                        )
+                            &parse_targs,
+                            args,
+                            span,
+                        ));
                     }
                     _ => return None,
                 };
@@ -6407,33 +6329,117 @@ impl<'a> BodyChecker<'a> {
                 };
                 return Some(self.build_builtin_method(cur_recv, "char", method, recv_k, &params, ret, targs, args, span));
             }
-            InferTy::F64 => {
+            InferTy::F32 | InferTy::F64 => {
+                let ft = cur_ty.clone();
+                let is_f32 = ft == InferTy::F32;
+                let tname = if is_f32 { "f32" } else { "f64" };
+                let bits_ty = if is_f32 { InferTy::U32 } else { InferTy::U64 };
+                let byte_len = if is_f32 { 4 } else { 8 };
                 let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
-                    "abs" | "floor" | "ceil" | "round" | "trunc" | "fract" | "sqrt" | "sin" | "cos"
-                    | "tan" | "ln" | "log10" | "log2" | "exp" => (ReceiverKind::Value, vec![], InferTy::F64),
-                    "powf" | "min" | "max" => (ReceiverKind::Value, vec![InferTy::F64], InferTy::F64),
-                    "powi" => (ReceiverKind::Value, vec![InferTy::I32], InferTy::F64),
-                    "clamp" => (ReceiverKind::Value, vec![InferTy::F64, InferTy::F64], InferTy::F64),
-                    "is_nan" | "is_finite" | "is_infinite" => (ReceiverKind::Value, vec![], InferTy::Bool),
+                    "abs" | "floor" | "ceil" | "round" | "trunc" | "fract" | "sqrt" | "sin"
+                    | "cos" | "tan" | "ln" | "log10" | "log2" | "exp" | "signum"
+                    | "to_radians" | "to_degrees" | "recip" => {
+                        (ReceiverKind::Value, vec![], ft)
+                    }
+                    "powf" | "min" | "max" | "copysign" => {
+                        (ReceiverKind::Value, vec![ft.clone()], ft)
+                    }
+                    "powi" => (ReceiverKind::Value, vec![InferTy::I32], ft),
+                    "clamp" => (ReceiverKind::Value, vec![ft.clone(), ft.clone()], ft),
+                    "is_nan"
+                    | "is_finite"
+                    | "is_infinite"
+                    | "is_normal"
+                    | "is_subnormal"
+                    | "is_sign_positive"
+                    | "is_sign_negative" => (ReceiverKind::Value, vec![], InferTy::Bool),
+                    "to_bits" => (ReceiverKind::Value, vec![], bits_ty),
+                    "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Array {
+                            elem: Box::new(InferTy::U8),
+                            len: byte_len,
+                        },
+                    ),
+                    "total_cmp" => (
+                        ReceiverKind::Ref,
+                        vec![InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(ft),
+                        }],
+                        InferTy::Ordering,
+                    ),
                     _ => return None,
                 };
-                return Some(self.build_builtin_method(cur_recv, "f64", method, recv_k, &params, ret, targs, args, span));
+                return Some(self.build_builtin_method(cur_recv, tname, method, recv_k, &params, ret, targs, args, span));
             }
             t if t.is_concrete_integer() => {
                 let it = t.clone();
+                let (byte_len, unsigned_ty, is_signed) = numeric_int_info(&it);
                 let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
-                    "abs" if it.is_signed_integer() => (ReceiverKind::Value, vec![], it),
+                    "abs" | "signum" | "saturating_abs" | "wrapping_abs" if is_signed => {
+                        (ReceiverKind::Value, vec![], it)
+                    }
+                    "unsigned_abs" if is_signed => (ReceiverKind::Value, vec![], unsigned_ty),
+                    "checked_abs" if is_signed => {
+                        (ReceiverKind::Value, vec![], InferTy::Option(Box::new(it)))
+                    }
+                    "overflowing_abs" if is_signed => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Tuple(vec![it, InferTy::Bool]),
+                    ),
                     "min" | "max" => (ReceiverKind::Value, vec![it.clone()], it),
                     "clamp" => (ReceiverKind::Value, vec![it.clone(), it.clone()], it),
+                    "abs_diff" => (ReceiverKind::Value, vec![it], unsigned_ty),
                     "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" => {
                         (ReceiverKind::Value, vec![it.clone()], InferTy::Option(Box::new(it)))
                     }
-                    "saturating_add" | "saturating_sub" | "saturating_mul" | "wrapping_add"
-                    | "wrapping_sub" | "wrapping_mul" => (ReceiverKind::Value, vec![it.clone()], it),
-                    "pow" => (ReceiverKind::Value, vec![InferTy::U32], it),
-                    "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
-                        (ReceiverKind::Value, vec![], InferTy::U32)
+                    "checked_shl" | "checked_shr" | "checked_pow" => {
+                        (ReceiverKind::Value, vec![InferTy::U32], InferTy::Option(Box::new(it)))
                     }
+                    "checked_neg" => (ReceiverKind::Value, vec![], InferTy::Option(Box::new(it))),
+                    "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_div"
+                    | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_div"
+                    | "wrapping_rem" => (ReceiverKind::Value, vec![it.clone()], it),
+                    "saturating_pow" | "wrapping_pow" | "wrapping_shl" | "wrapping_shr"
+                    | "rotate_left" | "rotate_right" | "pow" => {
+                        (ReceiverKind::Value, vec![InferTy::U32], it)
+                    }
+                    "wrapping_neg" | "swap_bytes" | "reverse_bits" => {
+                        (ReceiverKind::Value, vec![], it)
+                    }
+                    "overflowing_add" | "overflowing_sub" | "overflowing_mul"
+                    | "overflowing_div" | "overflowing_rem" => (
+                        ReceiverKind::Value,
+                        vec![it.clone()],
+                        InferTy::Tuple(vec![it, InferTy::Bool]),
+                    ),
+                    "overflowing_shl" | "overflowing_shr" | "overflowing_pow" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::U32],
+                        InferTy::Tuple(vec![it, InferTy::Bool]),
+                    ),
+                    "overflowing_neg" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Tuple(vec![it, InferTy::Bool]),
+                    ),
+                    "count_ones"
+                    | "count_zeros"
+                    | "leading_zeros"
+                    | "trailing_zeros"
+                    | "leading_ones"
+                    | "trailing_ones" => (ReceiverKind::Value, vec![], InferTy::U32),
+                    "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Array {
+                            elem: Box::new(InferTy::U8),
+                            len: byte_len,
+                        },
+                    ),
                     "is_ascii"
                     | "is_ascii_digit"
                     | "is_ascii_hexdigit"
@@ -7767,10 +7773,10 @@ impl<'a> BodyChecker<'a> {
                             continue;
                         }
                         FormatMode::LowerExp | FormatMode::UpperExp => {
-                            if r != InferTy::F64 && r != InferTy::Error {
+                            if !r.is_float() && r != InferTy::Error {
                                 self.emit(
                                     "T0105",
-                                    format!("scientific notation specifier requires `f64`, found `{}`", format_infer_ty(&r)),
+                                    format!("scientific notation specifier requires float type, found `{}`", format_infer_ty(&r)),
                                     *span,
                                 );
                             }
@@ -7885,6 +7891,20 @@ impl<'a> BodyChecker<'a> {
                         continue;
                     }
                     let ok = match r {
+                        InferTy::I8 => {
+                            if *is_neg {
+                                *val <= i8::MIN.unsigned_abs() as u128
+                            } else {
+                                *val <= i8::MAX as u128
+                            }
+                        }
+                        InferTy::I16 => {
+                            if *is_neg {
+                                *val <= i16::MIN.unsigned_abs() as u128
+                            } else {
+                                *val <= i16::MAX as u128
+                            }
+                        }
                         InferTy::I32 => {
                             if *is_neg {
                                 *val <= (i32::MIN as i64).unsigned_abs() as u128
@@ -7892,17 +7912,25 @@ impl<'a> BodyChecker<'a> {
                                 *val <= i32::MAX as u128
                             }
                         }
-                        InferTy::I64 => {
+                        InferTy::I64 | InferTy::Isize => {
                             if *is_neg {
                                 *val <= i64::MIN.unsigned_abs() as u128
                             } else {
                                 *val <= i64::MAX as u128
                             }
                         }
+                        InferTy::I128 => {
+                            if *is_neg {
+                                *val <= i128::MIN.unsigned_abs()
+                            } else {
+                                *val <= i128::MAX as u128
+                            }
+                        }
                         InferTy::U8 => !*is_neg && *val <= u8::MAX as u128,
+                        InferTy::U16 => !*is_neg && *val <= u16::MAX as u128,
                         InferTy::U32 => !*is_neg && *val <= u32::MAX as u128,
-                        InferTy::U64 => !*is_neg && *val <= u64::MAX as u128,
-                        InferTy::Usize => !*is_neg && *val <= usize::MAX as u128,
+                        InferTy::U64 | InferTy::Usize => !*is_neg && *val <= u64::MAX as u128,
+                        InferTy::U128 => !*is_neg,
                         _ => true,
                     };
                     if !ok {
@@ -8127,8 +8155,21 @@ impl<'a> BodyChecker<'a> {
         }
 
         match ty {
-            InferTy::Bool | InferTy::Char | InferTy::I32 | InferTy::I64 | InferTy::U8 | InferTy::U32 | InferTy::U64 | InferTy::Usize => true,
-            InferTy::F64 => !matches!(tr, BuiltinTrait::Eq | BuiltinTrait::Ord | BuiltinTrait::Hash | BuiltinTrait::TineJson),
+            InferTy::Bool
+            | InferTy::Char
+            | InferTy::I8
+            | InferTy::I16
+            | InferTy::I32
+            | InferTy::I64
+            | InferTy::I128
+            | InferTy::Isize
+            | InferTy::U8
+            | InferTy::U16
+            | InferTy::U32
+            | InferTy::U64
+            | InferTy::U128
+            | InferTy::Usize => true,
+            InferTy::F32 | InferTy::F64 => !matches!(tr, BuiltinTrait::Eq | BuiltinTrait::Ord | BuiltinTrait::Hash | BuiltinTrait::TineJson),
             InferTy::Unit => !matches!(tr, BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr),
             InferTy::String => !matches!(tr, BuiltinTrait::Copy),
             InferTy::Str => matches!(tr, BuiltinTrait::Debug | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::PartialEq | BuiltinTrait::Eq | BuiltinTrait::PartialOrd | BuiltinTrait::Ord | BuiltinTrait::Hash),
@@ -8366,6 +8407,96 @@ impl<'a> BodyChecker<'a> {
                 true
             }
             (InferTy::Vec(_), InferTy::JsonValue) => true,
+            (InferTy::Bool, dst)
+                if matches!(
+                    dst,
+                    InferTy::U8
+                        | InferTy::U16
+                        | InferTy::U32
+                        | InferTy::U64
+                        | InferTy::U128
+                        | InferTy::Usize
+                        | InferTy::I8
+                        | InferTy::I16
+                        | InferTy::I32
+                        | InferTy::I64
+                        | InferTy::I128
+                        | InferTy::Isize
+                ) =>
+            {
+                true
+            }
+            (InferTy::Char, dst) if matches!(dst, InferTy::U32 | InferTy::U64 | InferTy::U128) => true,
+            (InferTy::U8, dst)
+                if matches!(
+                    dst,
+                    InferTy::U16
+                        | InferTy::U32
+                        | InferTy::U64
+                        | InferTy::U128
+                        | InferTy::Usize
+                        | InferTy::I16
+                        | InferTy::I32
+                        | InferTy::I64
+                        | InferTy::I128
+                        | InferTy::Isize
+                        | InferTy::F32
+                        | InferTy::F64
+                ) =>
+            {
+                true
+            }
+            (InferTy::U16, dst)
+                if matches!(
+                    dst,
+                    InferTy::U32
+                        | InferTy::U64
+                        | InferTy::U128
+                        | InferTy::Usize
+                        | InferTy::I32
+                        | InferTy::I64
+                        | InferTy::I128
+                        | InferTy::F32
+                        | InferTy::F64
+                ) =>
+            {
+                true
+            }
+            (InferTy::U32, dst)
+                if matches!(
+                    dst,
+                    InferTy::U64 | InferTy::U128 | InferTy::I64 | InferTy::I128 | InferTy::F64
+                ) =>
+            {
+                true
+            }
+            (InferTy::U64, dst) if matches!(dst, InferTy::U128 | InferTy::I128) => true,
+            (InferTy::I8, dst)
+                if matches!(
+                    dst,
+                    InferTy::I16
+                        | InferTy::I32
+                        | InferTy::I64
+                        | InferTy::I128
+                        | InferTy::Isize
+                        | InferTy::F32
+                        | InferTy::F64
+                ) =>
+            {
+                true
+            }
+            (InferTy::I16, dst)
+                if matches!(
+                    dst,
+                    InferTy::I32 | InferTy::I64 | InferTy::I128 | InferTy::Isize | InferTy::F32 | InferTy::F64
+                ) =>
+            {
+                true
+            }
+            (InferTy::I32, dst) if matches!(dst, InferTy::I64 | InferTy::I128 | InferTy::F64) => {
+                true
+            }
+            (InferTy::I64, InferTy::I128) | (InferTy::F32, InferTy::F64) => true,
             _ => self.raw.trait_impls.iter().any(|imp| {
                 imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
                     && self.impl_matches_ty(&imp.self_ty, into)
@@ -8450,6 +8581,177 @@ fn has_unresolved_var(ty: &InferTy) -> bool {
         }
         InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => has_unresolved_var(item),
         _ => false,
+    }
+}
+
+fn numeric_int_info(ty: &InferTy) -> (usize, InferTy, bool) {
+    match ty {
+        InferTy::I8 => (1, InferTy::U8, true),
+        InferTy::I16 => (2, InferTy::U16, true),
+        InferTy::I32 => (4, InferTy::U32, true),
+        InferTy::I64 => (8, InferTy::U64, true),
+        InferTy::I128 => (16, InferTy::U128, true),
+        InferTy::Isize => (8, InferTy::Usize, true),
+        InferTy::U8 => (1, InferTy::U8, false),
+        InferTy::U16 => (2, InferTy::U16, false),
+        InferTy::U32 => (4, InferTy::U32, false),
+        InferTy::U64 => (8, InferTy::U64, false),
+        InferTy::U128 => (16, InferTy::U128, false),
+        InferTy::Usize => (8, InferTy::Usize, false),
+        _ => (4, InferTy::U32, false),
+    }
+}
+
+fn lookup_numeric_assoc_const(bpath: &str) -> Option<(InferredLit, InferTy)> {
+    let (ty_name, cname) = bpath.split_once("::")?;
+    match ty_name {
+        "f32" => {
+            let v32 = match cname {
+                "MIN" => f32::MIN,
+                "MAX" => f32::MAX,
+                "EPSILON" => f32::EPSILON,
+                "MIN_POSITIVE" => f32::MIN_POSITIVE,
+                "NAN" => f32::NAN,
+                "INFINITY" => f32::INFINITY,
+                "NEG_INFINITY" => f32::NEG_INFINITY,
+                _ => return None,
+            };
+            return Some((
+                InferredLit::Float {
+                    val: v32 as f64,
+                    val32: v32,
+                },
+                InferTy::F32,
+            ));
+        }
+        "f64" => {
+            let v64 = match cname {
+                "MIN" => f64::MIN,
+                "MAX" => f64::MAX,
+                "EPSILON" => f64::EPSILON,
+                "MIN_POSITIVE" => f64::MIN_POSITIVE,
+                "NAN" => f64::NAN,
+                "INFINITY" => f64::INFINITY,
+                "NEG_INFINITY" => f64::NEG_INFINITY,
+                _ => return None,
+            };
+            return Some((
+                InferredLit::Float {
+                    val: v64,
+                    val32: v64 as f32,
+                },
+                InferTy::F64,
+            ));
+        }
+        _ => {}
+    }
+
+    let (ity, bits, min_val, max_u, is_signed): (InferTy, u32, i128, u128, bool) = match ty_name {
+        "i8" => (InferTy::I8, i8::BITS, i8::MIN as i128, i8::MAX as u128, true),
+        "i16" => (InferTy::I16, i16::BITS, i16::MIN as i128, i16::MAX as u128, true),
+        "i32" => (InferTy::I32, i32::BITS, i32::MIN as i128, i32::MAX as u128, true),
+        "i64" => (InferTy::I64, i64::BITS, i64::MIN as i128, i64::MAX as u128, true),
+        "i128" => (InferTy::I128, i128::BITS, i128::MIN, i128::MAX as u128, true),
+        "isize" => (InferTy::Isize, 64, i64::MIN as i128, i64::MAX as u128, true),
+        "u8" => (InferTy::U8, u8::BITS, 0, u8::MAX as u128, false),
+        "u16" => (InferTy::U16, u16::BITS, 0, u16::MAX as u128, false),
+        "u32" => (InferTy::U32, u32::BITS, 0, u32::MAX as u128, false),
+        "u64" => (InferTy::U64, u64::BITS, 0, u64::MAX as u128, false),
+        "u128" => (InferTy::U128, u128::BITS, 0, u128::MAX, false),
+        "usize" => (InferTy::Usize, 64, 0, u64::MAX as u128, false),
+        _ => return None,
+    };
+
+    match cname {
+        "BITS" => Some((
+            InferredLit::Int {
+                val: bits as i128,
+                raw_u128: bits as u128,
+                is_neg: false,
+            },
+            InferTy::U32,
+        )),
+        "MIN" => Some((
+            InferredLit::Int {
+                val: min_val,
+                raw_u128: min_val.unsigned_abs(),
+                is_neg: is_signed,
+            },
+            ity,
+        )),
+        "MAX" => Some((
+            InferredLit::Int {
+                val: max_u as i128,
+                raw_u128: max_u,
+                is_neg: false,
+            },
+            ity,
+        )),
+        _ => None,
+    }
+}
+
+fn lookup_numeric_assoc_fn(bpath: &str) -> Option<(Vec<InferTy>, InferTy)> {
+    let (ty_name, fname) = bpath.split_once("::")?;
+    if ty_name == "f32" || ty_name == "f64" {
+        let (ft, bits_ty, byte_len) = if ty_name == "f32" {
+            (InferTy::F32, InferTy::U32, 4usize)
+        } else {
+            (InferTy::F64, InferTy::U64, 8usize)
+        };
+        return match fname {
+            "from_bits" => Some((vec![bits_ty], ft)),
+            "from_le_bytes" | "from_be_bytes" | "from_ne_bytes" => Some((
+                vec![InferTy::Array {
+                    elem: Box::new(InferTy::U8),
+                    len: byte_len,
+                }],
+                ft,
+            )),
+            "from" => Some((vec![InferTy::ImplInto(Box::new(ft.clone()))], ft)),
+            _ => None,
+        };
+    }
+
+    let (ity, byte_len) = match ty_name {
+        "i8" => (InferTy::I8, 1usize),
+        "i16" => (InferTy::I16, 2),
+        "i32" => (InferTy::I32, 4),
+        "i64" => (InferTy::I64, 8),
+        "i128" => (InferTy::I128, 16),
+        "isize" => (InferTy::Isize, 8),
+        "u8" => (InferTy::U8, 1),
+        "u16" => (InferTy::U16, 2),
+        "u32" => (InferTy::U32, 4),
+        "u64" => (InferTy::U64, 8),
+        "u128" => (InferTy::U128, 16),
+        "usize" => (InferTy::Usize, 8),
+        _ => return None,
+    };
+
+    match fname {
+        "from_le_bytes" | "from_be_bytes" | "from_ne_bytes" => Some((
+            vec![InferTy::Array {
+                elem: Box::new(InferTy::U8),
+                len: byte_len,
+            }],
+            ity,
+        )),
+        "from_str_radix" => Some((
+            vec![
+                InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::Str),
+                },
+                InferTy::U32,
+            ],
+            InferTy::Result {
+                ok: Box::new(ity),
+                err: Box::new(InferTy::TineError),
+            },
+        )),
+        "from" => Some((vec![InferTy::ImplInto(Box::new(ity.clone()))], ity)),
+        _ => None,
     }
 }
 

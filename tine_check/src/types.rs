@@ -111,12 +111,19 @@ pub enum InferTy {
     SelfTy,
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     Unit,
     Never,
@@ -219,11 +226,17 @@ impl InferTy {
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32
+            Self::I8
+                | Self::I16
+                | Self::I32
                 | Self::I64
+                | Self::I128
+                | Self::Isize
                 | Self::U8
+                | Self::U16
                 | Self::U32
                 | Self::U64
+                | Self::U128
                 | Self::Usize
                 | Self::IntVar(_)
         )
@@ -232,16 +245,36 @@ impl InferTy {
     pub fn is_concrete_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::Usize
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
         )
     }
 
     pub fn is_signed_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::IntVar(_))
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::IntVar(_)
+        )
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Self::F64 | Self::FloatVar(_))
+        matches!(self, Self::F32 | Self::F64 | Self::FloatVar(_))
     }
 
     pub fn is_numeric(&self) -> bool {
@@ -891,12 +924,19 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
         InferTy::SelfTy => "Self".to_string(),
         InferTy::Bool => "bool".to_string(),
         InferTy::Char => "char".to_string(),
+        InferTy::I8 => "i8".to_string(),
+        InferTy::I16 => "i16".to_string(),
         InferTy::I32 => "i32".to_string(),
         InferTy::I64 => "i64".to_string(),
+        InferTy::I128 => "i128".to_string(),
+        InferTy::Isize => "isize".to_string(),
         InferTy::U8 => "u8".to_string(),
+        InferTy::U16 => "u16".to_string(),
         InferTy::U32 => "u32".to_string(),
         InferTy::U64 => "u64".to_string(),
+        InferTy::U128 => "u128".to_string(),
         InferTy::Usize => "usize".to_string(),
+        InferTy::F32 => "f32".to_string(),
         InferTy::F64 => "f64".to_string(),
         InferTy::Unit => "()".to_string(),
         InferTy::Never => "!".to_string(),
@@ -1407,12 +1447,19 @@ pub fn parse_cap_ty_str(raw: &str, self_ty: Option<&InferTy>, generics: &[&str])
     match s {
         "bool" => InferTy::Bool,
         "char" => InferTy::Char,
+        "i8" => InferTy::I8,
+        "i16" => InferTy::I16,
         "i32" => InferTy::I32,
         "i64" => InferTy::I64,
+        "i128" => InferTy::I128,
+        "isize" => InferTy::Isize,
         "u8" => InferTy::U8,
+        "u16" => InferTy::U16,
         "u32" => InferTy::U32,
         "u64" => InferTy::U64,
+        "u128" => InferTy::U128,
         "usize" => InferTy::Usize,
+        "f32" => InferTy::F32,
         "f64" => InferTy::F64,
         "str" => InferTy::Str,
         "String" => InferTy::String,
@@ -1474,12 +1521,19 @@ pub fn is_checked_ty_copy(
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::Never
@@ -1524,12 +1578,19 @@ fn is_owned_ser_rec(
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::String

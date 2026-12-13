@@ -358,7 +358,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(ins_txt.contains("frame_count: 1"));
     assert!(ins_txt.contains("pending_host_call: clock.now"));
 
-    // 2. `snap migrate` V1 -> V2
+    // 2. `snap migrate` V1 -> V3 (latest)
     let fn_count_str = fn_count.to_string();
     let mig_out = run_tine(&[
         "snap",
@@ -375,11 +375,11 @@ pub async fn run(cx: Cx) -> Result<()> {
     );
     assert!(v2_path.is_file());
 
-    // 3. `snap inspect --json` on migrated V2 snapshot
+    // 3. `snap inspect --json` on migrated V3 snapshot
     let ins_v2 = run_tine(&["snap", "inspect", v2_path.to_str().unwrap(), "--json"]);
     assert!(ins_v2.status.success());
     let v2_meta: JsonValue = serde_json::from_str(&stdout_str(&ins_v2)).unwrap();
-    assert_eq!(v2_meta["version"], 2);
+    assert_eq!(v2_meta["version"], 3);
     assert_eq!(v2_meta["bytecode_hash"], expected_hash);
     assert_eq!(v2_meta["host_calls_used"], 1);
     assert_eq!(v2_meta["frame_count"], 1);

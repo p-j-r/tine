@@ -2120,12 +2120,19 @@ impl<'a> CodecEmitter<'a> {
             CheckedTy::Unit => "()".to_string(),
             CheckedTy::Bool => "bool".to_string(),
             CheckedTy::Char => "char".to_string(),
+            CheckedTy::I8 => "i8".to_string(),
+            CheckedTy::I16 => "i16".to_string(),
             CheckedTy::I32 => "i32".to_string(),
             CheckedTy::I64 => "i64".to_string(),
+            CheckedTy::I128 => "i128".to_string(),
+            CheckedTy::Isize => "isize".to_string(),
             CheckedTy::U8 => "u8".to_string(),
+            CheckedTy::U16 => "u16".to_string(),
             CheckedTy::U32 => "u32".to_string(),
             CheckedTy::U64 => "u64".to_string(),
+            CheckedTy::U128 => "u128".to_string(),
             CheckedTy::Usize => "usize".to_string(),
+            CheckedTy::F32 => "f32".to_string(),
             CheckedTy::F64 => "f64".to_string(),
             CheckedTy::String => "String".to_string(),
             CheckedTy::Ordering => "::std::cmp::Ordering".to_string(),
@@ -2217,13 +2224,28 @@ impl<'a> CodecEmitter<'a> {
             CheckedTy::Char => {
                 out.push_str("        ::tine_std::json::Value::String(val.to_string())\n")
             }
-            CheckedTy::I32 | CheckedTy::U8 | CheckedTy::U32 => {
+            CheckedTy::I8
+            | CheckedTy::I16
+            | CheckedTy::I32
+            | CheckedTy::U8
+            | CheckedTy::U16
+            | CheckedTy::U32 => {
                 out.push_str("        ::tine_std::json::Value::Int(*val as i64)\n")
             }
             CheckedTy::I64 => out.push_str("        ::tine_std::json::Value::Int(*val)\n"),
+            CheckedTy::Isize => {
+                out.push_str("        ::tine_std::json::Value::Int(*val as i64)\n")
+            }
+            CheckedTy::I128 => out.push_str(
+                "        if let Ok(i) = i64::try_from(*val) { ::tine_std::json::Value::Int(i) } else { ::tine_std::json::Value::String(val.to_string()) }\n",
+            ),
             CheckedTy::U64 | CheckedTy::Usize => out.push_str(
                 "        if let Ok(i) = i64::try_from(*val) { ::tine_std::json::Value::Int(i) } else { ::tine_std::json::Value::String(val.to_string()) }\n",
             ),
+            CheckedTy::U128 => out.push_str(
+                "        if let Ok(i) = i64::try_from(*val) { ::tine_std::json::Value::Int(i) } else { ::tine_std::json::Value::String(val.to_string()) }\n",
+            ),
+            CheckedTy::F32 => out.push_str("        ::tine_std::json::Value::Float(*val as f64)\n"),
             CheckedTy::F64 => out.push_str("        ::tine_std::json::Value::Float(*val)\n"),
             CheckedTy::String => {
                 out.push_str("        ::tine_std::json::Value::String(val.clone())\n")
@@ -2546,14 +2568,29 @@ impl<'a> CodecEmitter<'a> {
             CheckedTy::Char => out.push_str(
                 "        let s = v.as_str().ok_or_else(|| \"expected char string\".to_string())?;\n        let mut cs = s.chars();\n        let ch = cs.next().ok_or_else(|| \"empty char string\".to_string())?;\n        if cs.next().is_some() {{ return Err(\"expected single char\".into()); }}\n        Ok(ch)\n",
             ),
+            CheckedTy::I8 => out.push_str(
+                "        let i = v.as_i64().ok_or_else(|| \"expected i8\".to_string())?;\n        i8::try_from(i).map_err(|_| \"i8 overflow\".to_string())\n",
+            ),
+            CheckedTy::I16 => out.push_str(
+                "        let i = v.as_i64().ok_or_else(|| \"expected i16\".to_string())?;\n        i16::try_from(i).map_err(|_| \"i16 overflow\".to_string())\n",
+            ),
             CheckedTy::I32 => out.push_str(
                 "        let i = v.as_i64().ok_or_else(|| \"expected i32\".to_string())?;\n        i32::try_from(i).map_err(|_| \"i32 overflow\".to_string())\n",
             ),
             CheckedTy::I64 => out.push_str(
                 "        v.as_i64().ok_or_else(|| \"expected i64\".to_string())\n",
             ),
+            CheckedTy::I128 => out.push_str(
+                "        if let Some(i) = v.as_i64() { Ok(i as i128) } else if let Some(s) = v.as_str() { s.parse::<i128>().map_err(|_| \"expected i128\".to_string()) } else { Err(\"expected i128\".to_string()) }\n",
+            ),
+            CheckedTy::Isize => out.push_str(
+                "        let i = v.as_i64().ok_or_else(|| \"expected isize\".to_string())?;\n        isize::try_from(i).map_err(|_| \"isize overflow\".to_string())\n",
+            ),
             CheckedTy::U8 => out.push_str(
                 "        let u = v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| \"expected u8\".to_string())?;\n        u8::try_from(u).map_err(|_| \"u8 overflow\".to_string())\n",
+            ),
+            CheckedTy::U16 => out.push_str(
+                "        let u = v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| \"expected u16\".to_string())?;\n        u16::try_from(u).map_err(|_| \"u16 overflow\".to_string())\n",
             ),
             CheckedTy::U32 => out.push_str(
                 "        let u = v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| \"expected u32\".to_string())?;\n        u32::try_from(u).map_err(|_| \"u32 overflow\".to_string())\n",
@@ -2561,8 +2598,14 @@ impl<'a> CodecEmitter<'a> {
             CheckedTy::U64 => out.push_str(
                 "        v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| \"expected u64\".to_string())\n",
             ),
+            CheckedTy::U128 => out.push_str(
+                "        if let Some(s) = v.as_str() { s.parse::<u128>().map_err(|_| \"expected u128\".to_string()) } else { v.as_u64().map(u128::from).ok_or_else(|| \"expected u128\".to_string()) }\n",
+            ),
             CheckedTy::Usize => out.push_str(
                 "        let u = v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| \"expected usize\".to_string())?;\n        usize::try_from(u).map_err(|_| \"usize overflow\".to_string())\n",
+            ),
+            CheckedTy::F32 => out.push_str(
+                "        v.as_f64().map(|f| f as f32).ok_or_else(|| \"expected f32\".to_string())\n",
             ),
             CheckedTy::F64 => out.push_str(
                 "        v.as_f64().ok_or_else(|| \"expected f64\".to_string())\n",

@@ -363,11 +363,17 @@ impl IterEvalState {
 /// Constructs an integer [`Value`] from an `i128` for `Range` / `RangeInclusive` iteration.
 pub fn int_value_for_scalar(val: i128, ty: ScalarTy) -> Result<Value, VmError> {
     match ty {
+        ScalarTy::I8 => Ok(Value::I8(val as i8)),
+        ScalarTy::I16 => Ok(Value::I16(val as i16)),
         ScalarTy::I32 => Ok(Value::I32(val as i32)),
         ScalarTy::I64 => Ok(Value::I64(val as i64)),
+        ScalarTy::I128 => Ok(Value::I128(val)),
+        ScalarTy::Isize => Ok(Value::Isize(val as i64)),
         ScalarTy::U8 => Ok(Value::U8(val as u8)),
+        ScalarTy::U16 => Ok(Value::U16(val as u16)),
         ScalarTy::U32 => Ok(Value::U32(val as u32)),
         ScalarTy::U64 => Ok(Value::U64(val as u64)),
+        ScalarTy::U128 => Ok(Value::U128(val as u128)),
         ScalarTy::Usize => Ok(Value::Usize(val as u64)),
         ScalarTy::Char => char::from_u32(val as u32)
             .map(Value::Char)

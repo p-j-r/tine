@@ -55,10 +55,12 @@ use crate::error::SnapError;
 pub const MAGIC: &[u8; 4] = b"TINE";
 /// Legacy snapshot format version (no `PathTable`).
 pub const VERSION_V1: u16 = 1;
-/// Current snapshot format version (includes `PathTable`).
+/// Intermediate snapshot format version (includes `PathTable`).
 pub const VERSION_V2: u16 = 2;
+/// Current snapshot format version (B1/B2/B4/B5 numeric, format/iterator, RC/Cell, async extensions).
+pub const VERSION_V3: u16 = 3;
 /// Latest supported snapshot format version.
-pub const LATEST_VERSION: u16 = VERSION_V2;
+pub const LATEST_VERSION: u16 = VERSION_V3;
 
 const TRAILER_LEN: usize = 32;
 const MAX_PREALLOC: usize = 4_096;
@@ -87,6 +89,11 @@ pub struct SnapshotMeta {
     pub pending_host_call: Option<PendingHostCallMeta>,
 }
 
+/// Encodes a [`VmSnapshotData`] as a V3 (latest) binary snapshot with trailing BLAKE3 checksum.
+pub fn encode_v3(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
+    encode_with_version(data, VERSION_V3)
+}
+
 /// Encodes a [`VmSnapshotData`] as a V2 binary snapshot with trailing BLAKE3 checksum.
 pub fn encode_v2(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
     encode_with_version(data, VERSION_V2)
@@ -97,7 +104,7 @@ pub fn encode_v1(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
     encode_with_version(data, VERSION_V1)
 }
 
-/// Decodes a V2 binary snapshot after verifying its magic, version, and BLAKE3 trailer.
+/// Decodes a V3 (latest) binary snapshot after verifying its magic, version, and BLAKE3 trailer.
 pub fn decode_latest(bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
     let (version, payload) = verify_and_split_payload(bytes)?;
     if version != LATEST_VERSION {
@@ -106,7 +113,7 @@ pub fn decode_latest(bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
     decode_payload(version, payload, 0)
 }
 
-/// Decodes a V1 or V2 binary snapshot, migrating V1 to V2 using `PathTable::all_vm(fn_count)`.
+/// Decodes a V1, V2, or V3 binary snapshot, migrating V1 to latest using `PathTable::all_vm(fn_count)`.
 pub fn decode_and_migrate(bytes: &[u8], fn_count: usize) -> Result<VmSnapshotData, SnapError> {
     if fn_count > MAX_VEC_ELEMS {
         return Err(SnapError::LimitExceeded(format!(
@@ -137,13 +144,13 @@ pub fn inspect(bytes: &[u8]) -> Result<SnapshotMeta, SnapError> {
     })
 }
 
-/// Captures the state of a [`Vm`] and encodes it as a V2 binary snapshot.
+/// Captures the state of a [`Vm`] and encodes it as a V3 binary snapshot.
 pub fn snapshot_vm(vm: &Vm<'_>) -> Result<Vec<u8>, SnapError> {
     let data = VmSnapshotData::from_vm(vm);
-    encode_v2(&data)
+    encode_v3(&data)
 }
 
-/// Restores a [`Vm`] from a V1 or V2 binary snapshot, validating bytecode hash, hasher ID, and limits.
+/// Restores a [`Vm`] from a V1, V2, or V3 binary snapshot, validating bytecode hash, hasher ID, and limits.
 pub fn restore_vm<'h>(bytes: &[u8], module: BcModule) -> Result<Vm<'h>, SnapError> {
     let data = decode_and_migrate(bytes, module.functions.len())?;
     data.into_vm(module).map_err(SnapError::Vm)
@@ -160,7 +167,7 @@ pub(crate) fn verify_and_split_payload(bytes: &[u8]) -> Result<(u16, &[u8]), Sna
         return Err(SnapError::UnexpectedEof);
     }
     let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-    if version != VERSION_V1 && version != VERSION_V2 {
+    if version != VERSION_V1 && version != VERSION_V2 && version != VERSION_V3 {
         return Err(SnapError::UnsupportedVersion(version));
     }
     if bytes.len() < 6 + TRAILER_LEN {
@@ -178,13 +185,13 @@ pub(crate) fn verify_and_split_payload(bytes: &[u8]) -> Result<(u16, &[u8]), Sna
 }
 
 fn encode_with_version(data: &VmSnapshotData, version: u16) -> Result<Vec<u8>, SnapError> {
-    let mut enc = Encoder::new();
+    let mut enc = Encoder::new(version);
     enc.raw(MAGIC);
     enc.u16(version);
     enc.str(&data.bytecode_hash)?;
     enc.str(&data.hasher_id)?;
 
-    if version == VERSION_V2 {
+    if version == VERSION_V2 || version == VERSION_V3 {
         encode_path_table(&mut enc, &data.path_table)?;
     }
 
@@ -216,13 +223,13 @@ fn decode_payload(
     payload: &[u8],
     v1_fn_count: usize,
 ) -> Result<VmSnapshotData, SnapError> {
-    let mut dec = Decoder::new(payload);
+    let mut dec = Decoder::new(version, payload);
     let bytecode_hash = dec.read_string()?;
     let hasher_id = dec.read_string()?;
 
     let path_table = match version {
         VERSION_V1 => PathTable::all_vm(v1_fn_count),
-        VERSION_V2 => decode_path_table(&mut dec)?,
+        VERSION_V2 | VERSION_V3 => decode_path_table(&mut dec)?,
         other => return Err(SnapError::UnsupportedVersion(other)),
     };
 
@@ -270,13 +277,23 @@ fn decode_payload(
 // ── Primitive Encoder & Decoder ──────────────────────────────────────────
 
 struct Encoder {
+    version: u16,
     buf: Vec<u8>,
 }
 
 impl Encoder {
-    fn new() -> Self {
+    fn new(version: u16) -> Self {
         Self {
+            version,
             buf: Vec::with_capacity(512),
+        }
+    }
+
+    fn require_v3(&self) -> Result<(), SnapError> {
+        if self.version < VERSION_V3 {
+            Err(SnapError::UnsupportedVersion(self.version))
+        } else {
+            Ok(())
         }
     }
 
@@ -288,11 +305,19 @@ impl Encoder {
         self.buf.push(v);
     }
 
+    fn i8(&mut self, v: i8) {
+        self.buf.push(v as u8);
+    }
+
     fn bool(&mut self, v: bool) {
         self.u8(u8::from(v));
     }
 
     fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn i16(&mut self, v: i16) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
@@ -316,12 +341,20 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn usize_u64(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
     fn char(&mut self, c: char) {
         self.u32(c as u32);
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
     }
 
     fn f64(&mut self, v: f64) {
@@ -427,13 +460,26 @@ impl Encoder {
 }
 
 struct Decoder<'a> {
+    version: u16,
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+    fn new(version: u16, data: &'a [u8]) -> Self {
+        Self {
+            version,
+            data,
+            pos: 0,
+        }
+    }
+
+    fn require_v3(&self) -> Result<(), SnapError> {
+        if self.version < VERSION_V3 {
+            Err(SnapError::UnsupportedVersion(self.version))
+        } else {
+            Ok(())
+        }
     }
 
     fn remaining(&self) -> usize {
@@ -475,6 +521,10 @@ impl<'a> Decoder<'a> {
         Ok(self.read_exact(1)?[0])
     }
 
+    fn read_i8(&mut self) -> Result<i8, SnapError> {
+        Ok(self.read_u8()? as i8)
+    }
+
     fn read_bool(&mut self) -> Result<bool, SnapError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -486,6 +536,11 @@ impl<'a> Decoder<'a> {
     fn read_u16(&mut self) -> Result<u16, SnapError> {
         let b = self.read_exact(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, SnapError> {
+        let b = self.read_exact(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, SnapError> {
@@ -520,6 +575,14 @@ impl<'a> Decoder<'a> {
         ]))
     }
 
+    fn read_u128(&mut self) -> Result<u128, SnapError> {
+        let b = self.read_exact(16)?;
+        Ok(u128::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+
     fn read_usize_u64(&mut self) -> Result<usize, SnapError> {
         let v = self.read_u64()?;
         usize::try_from(v).map_err(|_| SnapError::LengthOverflow)
@@ -528,6 +591,10 @@ impl<'a> Decoder<'a> {
     fn read_char(&mut self) -> Result<char, SnapError> {
         let code = self.read_u32()?;
         char::from_u32(code).ok_or(SnapError::InvalidChar(code))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, SnapError> {
+        Ok(f32::from_bits(self.read_u32()?))
     }
 
     fn read_f64(&mut self) -> Result<f64, SnapError> {
@@ -1340,8 +1407,8 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, SnapError> {
     }
 }
 
-fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
-    e.u8(match ty {
+fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) -> Result<(), SnapError> {
+    let tag = match ty {
         ScalarTy::Bool => 0,
         ScalarTy::Char => 1,
         ScalarTy::I32 => 2,
@@ -1353,7 +1420,37 @@ fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
         ScalarTy::F64 => 8,
         ScalarTy::String => 9,
         ScalarTy::Str => 10,
-    });
+        ScalarTy::I8 => {
+            e.require_v3()?;
+            11
+        }
+        ScalarTy::I16 => {
+            e.require_v3()?;
+            12
+        }
+        ScalarTy::I128 => {
+            e.require_v3()?;
+            13
+        }
+        ScalarTy::Isize => {
+            e.require_v3()?;
+            14
+        }
+        ScalarTy::U16 => {
+            e.require_v3()?;
+            15
+        }
+        ScalarTy::U128 => {
+            e.require_v3()?;
+            16
+        }
+        ScalarTy::F32 => {
+            e.require_v3()?;
+            17
+        }
+    };
+    e.u8(tag);
+    Ok(())
 }
 
 fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, SnapError> {
@@ -1369,6 +1466,34 @@ fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, SnapError> {
         8 => Ok(ScalarTy::F64),
         9 => Ok(ScalarTy::String),
         10 => Ok(ScalarTy::Str),
+        11 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I8)
+        }
+        12 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I16)
+        }
+        13 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I128)
+        }
+        14 => {
+            d.require_v3()?;
+            Ok(ScalarTy::Isize)
+        }
+        15 => {
+            d.require_v3()?;
+            Ok(ScalarTy::U16)
+        }
+        16 => {
+            d.require_v3()?;
+            Ok(ScalarTy::U128)
+        }
+        17 => {
+            d.require_v3()?;
+            Ok(ScalarTy::F32)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "ScalarTy",
             tag,
@@ -1571,6 +1696,41 @@ fn encode_value(e: &mut Encoder, val: &Value, depth: usize) -> Result<(), SnapEr
             e.u8(15);
             encode_place(e, p, depth + 1)?;
         }
+        Value::I8(v) => {
+            e.require_v3()?;
+            e.u8(16);
+            e.i8(*v);
+        }
+        Value::I16(v) => {
+            e.require_v3()?;
+            e.u8(17);
+            e.i16(*v);
+        }
+        Value::I128(v) => {
+            e.require_v3()?;
+            e.u8(18);
+            e.i128(*v);
+        }
+        Value::Isize(v) => {
+            e.require_v3()?;
+            e.u8(19);
+            e.i64(*v);
+        }
+        Value::U16(v) => {
+            e.require_v3()?;
+            e.u8(20);
+            e.u16(*v);
+        }
+        Value::U128(v) => {
+            e.require_v3()?;
+            e.u8(21);
+            e.u128(*v);
+        }
+        Value::F32(v) => {
+            e.require_v3()?;
+            e.u8(22);
+            e.f32(*v);
+        }
     }
     Ok(())
 }
@@ -1594,6 +1754,34 @@ fn decode_value(d: &mut Decoder<'_>, depth: usize) -> Result<Value, SnapError> {
         13 => Ok(Value::Cap(CapId(d.read_u32()?))),
         14 => Ok(Value::Heap(HeapId(d.read_u32()?))),
         15 => Ok(Value::Ref(decode_place(d, depth + 1)?)),
+        16 => {
+            d.require_v3()?;
+            Ok(Value::I8(d.read_i8()?))
+        }
+        17 => {
+            d.require_v3()?;
+            Ok(Value::I16(d.read_i16()?))
+        }
+        18 => {
+            d.require_v3()?;
+            Ok(Value::I128(d.read_i128()?))
+        }
+        19 => {
+            d.require_v3()?;
+            Ok(Value::Isize(d.read_i64()?))
+        }
+        20 => {
+            d.require_v3()?;
+            Ok(Value::U16(d.read_u16()?))
+        }
+        21 => {
+            d.require_v3()?;
+            Ok(Value::U128(d.read_u128()?))
+        }
+        22 => {
+            d.require_v3()?;
+            Ok(Value::F32(d.read_f32()?))
+        }
         tag => Err(SnapError::InvalidTag { kind: "Value", tag }),
     }
 }
@@ -1712,6 +1900,36 @@ fn encode_value_key(e: &mut Encoder, vk: &ValueKey, depth: usize) -> Result<(), 
                 |e, v| encode_value_key(e, v, depth + 1),
             )?;
         }
+        ValueKey::I8(v) => {
+            e.require_v3()?;
+            e.u8(22);
+            e.i8(*v);
+        }
+        ValueKey::I16(v) => {
+            e.require_v3()?;
+            e.u8(23);
+            e.i16(*v);
+        }
+        ValueKey::I128(v) => {
+            e.require_v3()?;
+            e.u8(24);
+            e.i128(*v);
+        }
+        ValueKey::Isize(v) => {
+            e.require_v3()?;
+            e.u8(25);
+            e.i64(*v);
+        }
+        ValueKey::U16(v) => {
+            e.require_v3()?;
+            e.u8(26);
+            e.u16(*v);
+        }
+        ValueKey::U128(v) => {
+            e.require_v3()?;
+            e.u8(27);
+            e.u128(*v);
+        }
     }
     Ok(())
 }
@@ -1778,6 +1996,30 @@ fn decode_value_key(d: &mut Decoder<'_>, depth: usize) -> Result<ValueKey, SnapE
             kind: decode_cap_ty_kind(d)?,
             fields: d.read_btree_map(Decoder::read_string, |d| decode_value_key(d, depth + 1))?,
         }),
+        22 => {
+            d.require_v3()?;
+            Ok(ValueKey::I8(d.read_i8()?))
+        }
+        23 => {
+            d.require_v3()?;
+            Ok(ValueKey::I16(d.read_i16()?))
+        }
+        24 => {
+            d.require_v3()?;
+            Ok(ValueKey::I128(d.read_i128()?))
+        }
+        25 => {
+            d.require_v3()?;
+            Ok(ValueKey::Isize(d.read_i64()?))
+        }
+        26 => {
+            d.require_v3()?;
+            Ok(ValueKey::U16(d.read_u16()?))
+        }
+        27 => {
+            d.require_v3()?;
+            Ok(ValueKey::U128(d.read_u128()?))
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "ValueKey",
             tag,
@@ -2499,7 +2741,7 @@ fn encode_iter_node(e: &mut Encoder, node: &IterNode) -> Result<(), SnapError> {
             e.u8(16);
             e.i128(*cur_front);
             e.i128(*cur_back);
-            encode_scalar_ty(e, *ty);
+            encode_scalar_ty(e, *ty)?;
             e.bool(*empty);
         }
         IterNode::Map { inner, func } => {
@@ -3135,4 +3377,12 @@ pub(crate) fn decode_v1_for_migration(
         return Err(SnapError::UnsupportedVersion(version));
     }
     decode_payload(VERSION_V1, payload, fn_count)
+}
+
+pub(crate) fn decode_v2_for_migration(v2_bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
+    let (version, payload) = verify_and_split_payload(v2_bytes)?;
+    if version != VERSION_V2 {
+        return Err(SnapError::UnsupportedVersion(version));
+    }
+    decode_payload(VERSION_V2, payload, 0)
 }

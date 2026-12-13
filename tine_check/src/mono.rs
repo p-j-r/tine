@@ -679,8 +679,21 @@ impl<'a> Monomorphizer<'a> {
                     .any(|((k_eid, _), v_id)| k_eid == reid && v_id == eid)
             }
             (CheckedTy::Bool, InferTy::Bool)
+            | (CheckedTy::Char, InferTy::Char)
+            | (CheckedTy::I8, InferTy::I8)
+            | (CheckedTy::I16, InferTy::I16)
             | (CheckedTy::I32, InferTy::I32)
             | (CheckedTy::I64, InferTy::I64)
+            | (CheckedTy::I128, InferTy::I128)
+            | (CheckedTy::Isize, InferTy::Isize)
+            | (CheckedTy::U8, InferTy::U8)
+            | (CheckedTy::U16, InferTy::U16)
+            | (CheckedTy::U32, InferTy::U32)
+            | (CheckedTy::U64, InferTy::U64)
+            | (CheckedTy::U128, InferTy::U128)
+            | (CheckedTy::Usize, InferTy::Usize)
+            | (CheckedTy::F32, InferTy::F32)
+            | (CheckedTy::F64, InferTy::F64)
             | (CheckedTy::String, InferTy::String) => true,
             _ => false,
         }
@@ -702,12 +715,19 @@ impl<'a> Monomorphizer<'a> {
             InferTy::SelfTy => subst.self_ty.clone().unwrap_or(CheckedTy::Unit),
             InferTy::Bool => CheckedTy::Bool,
             InferTy::Char => CheckedTy::Char,
+            InferTy::I8 => CheckedTy::I8,
+            InferTy::I16 => CheckedTy::I16,
             InferTy::I32 | InferTy::IntVar(_) => CheckedTy::I32,
             InferTy::I64 => CheckedTy::I64,
+            InferTy::I128 => CheckedTy::I128,
+            InferTy::Isize => CheckedTy::Isize,
             InferTy::U8 => CheckedTy::U8,
+            InferTy::U16 => CheckedTy::U16,
             InferTy::U32 => CheckedTy::U32,
             InferTy::U64 => CheckedTy::U64,
+            InferTy::U128 => CheckedTy::U128,
             InferTy::Usize => CheckedTy::Usize,
+            InferTy::F32 => CheckedTy::F32,
             InferTy::F64 | InferTy::FloatVar(_) => CheckedTy::F64,
             InferTy::Unit | InferTy::TyVar(_) | InferTy::Error => CheckedTy::Unit,
             InferTy::Never => CheckedTy::Never,
@@ -1669,11 +1689,17 @@ fn lower_lit(lit: &InferredLit, ty: &CheckedTy) -> CheckedLit {
     match lit {
         InferredLit::Bool(b) => CheckedLit::Bool(*b),
         InferredLit::Char(c) => CheckedLit::Char(*c),
-        InferredLit::Int { val, .. } => CheckedLit::Int {
-            val: *val,
-            ty: ty.clone(),
+        InferredLit::Int { val, raw_u128, .. } => match ty {
+            CheckedTy::U128 => CheckedLit::UInt(*raw_u128),
+            _ => CheckedLit::Int {
+                val: *val,
+                ty: ty.clone(),
+            },
         },
-        InferredLit::Float(f) => CheckedLit::Float(*f),
+        InferredLit::Float { val, val32 } => match ty {
+            CheckedTy::F32 => CheckedLit::Float32(*val32),
+            _ => CheckedLit::Float(*val),
+        },
         InferredLit::Str(s) => CheckedLit::Str(s.clone()),
         InferredLit::Byte(b) => CheckedLit::Byte(*b),
         InferredLit::ByteStr(bs) => CheckedLit::ByteStr(bs.clone()),

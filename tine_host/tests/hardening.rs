@@ -1156,10 +1156,10 @@ pub async fn run(cx: Cx) -> Result<()> {
 
         let mut snap_wrapped = Vec::with_capacity(6 + snap_bytes.len() + 32);
         snap_wrapped.extend_from_slice(tine_snap::MAGIC);
-        let ver = if i % 2 == 0 {
-            tine_snap::VERSION_V2
-        } else {
-            tine_snap::VERSION_V1
+        let ver = match i % 3 {
+            0 => tine_snap::VERSION_V3,
+            1 => tine_snap::VERSION_V2,
+            _ => tine_snap::VERSION_V1,
         };
         snap_wrapped.extend_from_slice(&ver.to_be_bytes());
         snap_wrapped.extend_from_slice(&snap_bytes);

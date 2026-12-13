@@ -31,7 +31,9 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
         | Op::LoadBool { dst, .. }
         | Op::LoadChar { dst, .. }
         | Op::LoadInt { dst, .. }
+        | Op::LoadU128 { dst, .. }
         | Op::LoadFloat { dst, .. }
+        | Op::LoadF32 { dst, .. }
         | Op::LoadStr { dst, .. }
         | Op::LoadBytes { dst, .. }
         | Op::LoadFn { dst, .. }

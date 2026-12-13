@@ -1422,3 +1422,147 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(rep.vm.outcome, ExecutionOutcome::Ok);
     assert_eq!(rep.vm.stdout, "p=Packet { kind: 7 };v=42;tag=cold\n");
 }
+
+#[test]
+fn b1_missing_number_types_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // Literals, MIN/MAX/BITS, arithmetic, bitwise, shifts
+    let a8: i8 = -128i8;
+    let b8: i8 = 127;
+    let c16: i16 = -32768;
+    let u16v: u16 = 65535;
+    let i128v: i128 = -170141183460469231731687303715884105728;
+    let u128v: u128 = 340282366920938463463374607431768211455;
+    let iszv: isize = -42isize;
+
+    println!(
+        "bounds={}|{}|{}|{}|{}|{}|{}",
+        i8::BITS, i16::BITS, u16::BITS, i128::BITS, u128::BITS, isize::BITS, f32::MIN_POSITIVE
+    );
+    println!(
+        "minmax={}|{}|{}|{}|{}|{}",
+        a8 == i8::MIN, b8 == i8::MAX, c16 == i16::MIN, u16v == u16::MAX, i128v == i128::MIN, u128v == u128::MAX
+    );
+
+    // Arithmetic & bit methods
+    let sum16 = 1000i16 + 234i16 - 50;
+    let sh_u128 = (1u128 << 127) >> 3u8;
+    let rot = 0x1234u16.rotate_left(4).swap_bytes().reverse_bits();
+    let w8 = 120i8.wrapping_add(20);
+    let sat16 = (-30000i16).saturating_sub(5000);
+    let (ov_val, ov_flag) = 250u8.overflowing_add(10);
+    let (ov128, ov128_f) = u128::MAX.overflowing_add(1);
+    let chk = 100i16.checked_mul(400);
+    let abs_u8 = a8.unsigned_abs();
+    let adiff = (-5i8).abs_diff(3i8);
+    let sgn = iszv.signum();
+    println!(
+        "ops={sum16}|{sh_u128}|{rot}|{w8}|{sat16}|{ov_val}:{ov_flag}|{ov128}:{ov128_f}|{chk:?}|{abs_u8}|{adiff}|{sgn}"
+    );
+    println!(
+        "bits={}|{}|{}|{}",
+        0xF0u8.leading_ones(), 0x0Fu8.trailing_ones(), 1024u16.trailing_zeros(), 1u128.leading_zeros()
+    );
+
+    // Byte & radix conversions
+    let le16 = (-1234i16).to_le_bytes();
+    let be128 = (0x0102030405060708090a0b0c0d0e0f10u128).to_be_bytes();
+    let back16 = i16::from_le_bytes(le16);
+    let back128 = u128::from_be_bytes(be128);
+    let rad = i8::from_str_radix("-7f", 16)?;
+    let rad_u128 = u128::from_str_radix("ffffffffffffffffffffffffffffffff", 16)?;
+    println!("bytes={back16}|{back128:x}|{rad}|{rad_u128}");
+
+    // f32 native formatting (1.1f32), precision, subnormals, total_cmp, bytes/bits
+    let f1: f32 = 1.1f32;
+    let f2 = 2.2f32;
+    let fsum = f1 + f2;
+    let neg_zero = -0.0f32;
+    let sub: f32 = 1.4e-45f32;
+    let nan32 = f32::NAN;
+    let inf32 = f32::INFINITY;
+    println!(
+        "f32={f1}|{f1:?}|{fsum}|{:.6e}|{}|{}|{}|{}|{}|{}|{:?}",
+        f1,
+        f1.is_normal(),
+        sub.is_subnormal(),
+        neg_zero.is_sign_negative(),
+        nan32.is_nan(),
+        inf32.is_infinite(),
+        f1.to_bits(),
+        neg_zero.total_cmp(&0.0f32)
+    );
+    let f_bytes = f1.to_le_bytes();
+    let f_round = f32::from_le_bytes(f_bytes);
+    println!(
+        "f32m={}|{}|{}|{}|{}|{}",
+        f_round == f1,
+        (-3.2f32).abs(),
+        2.0f32.recip(),
+        (-2.5f32).copysign(1.0f32),
+        180.0f32.to_radians().round(),
+        1.0f32.to_degrees().round()
+    );
+
+    // As casts (including saturating float -> int) & From
+    let wide = i128::from(iszv as i64) + i128::from(c16);
+    let sat_cast_i8 = 999.9f32 as i8;
+    let sat_cast_u16 = f32::NAN as u16;
+    let sat_neg = (-50.0f32) as u16;
+    let f_trunc = 1.123456789012345f64 as f32;
+    println!("casts={wide}|{sat_cast_i8}|{sat_cast_u16}|{sat_neg}|{f_trunc}|{}", u16::from(200u8));
+
+    // Parsing, ranges (including high u128), BTreeMap/HashSet, formatting flags
+    let p8: i8 = "-128".parse()?;
+    let p128: u128 = "340282366920938463463374607431768211455".parse()?;
+    let pf32: f32 = "1.1".parse()?;
+    let mut range_sum = 0u128;
+    for x in (u128::MAX - 2)..=u128::MAX {
+        range_sum = range_sum.wrapping_add(x);
+    }
+    let mut map: BTreeMap<i128, u16> = BTreeMap::new();
+    map.insert(i128::MIN, 1u16);
+    map.insert(42, 9u16);
+    println!("misc={p8}|{p128}|{pf32}|{range_sum}|{}|{:04x}", map.len(), -1i8);
+    Ok(())
+}
+"#;
+    let rep = assert_ok_differential("b1_missing_number_types_parity", src);
+    assert!(rep.vm.stdout.contains("f32=1.1|1.1|"));
+
+    // Verify overflow & panic parity across new number types
+    for (label, panic_src) in [
+        (
+            "i8_add_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: i8 = 127; let _y = x + 1; Ok(()) }",
+        ),
+        (
+            "i8_neg_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x = i8::MIN; let _y = -x; Ok(()) }",
+        ),
+        (
+            "u16_shift_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: u16 = 1; let s: u32 = 16; let _y = x << s; Ok(()) }",
+        ),
+        (
+            "i128_mul_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: i128 = i128::MAX; let _y = x * 2; Ok(()) }",
+        ),
+        (
+            "invalid_radix_panic",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let _ = i8::from_str_radix(\"10\", 1); Ok(()) }",
+        ),
+    ] {
+        let rep = run_differential(panic_src, HostCallLog::default())
+            .unwrap_or_else(|e| panic!("{label}: panic parity failed: {e}"));
+        assert!(
+            matches!(rep.vm.outcome, ExecutionOutcome::Panic(_)),
+            "{label}: expected Panic, got {:?}",
+            rep.vm.outcome
+        );
+    }
+}

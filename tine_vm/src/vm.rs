@@ -1516,11 +1516,17 @@ impl<'h> Vm<'h> {
             Op::LoadChar { dst, val } => self.write_current_reg(dst, Value::Char(val))?,
             Op::LoadInt { dst, val, ty } => {
                 let v = match ty {
+                    ScalarTy::I8 => Value::I8(val as i8),
+                    ScalarTy::I16 => Value::I16(val as i16),
                     ScalarTy::I32 => Value::I32(val as i32),
                     ScalarTy::I64 => Value::I64(val as i64),
+                    ScalarTy::I128 => Value::I128(val),
+                    ScalarTy::Isize => Value::Isize(val as i64),
                     ScalarTy::U8 => Value::U8(val as u8),
+                    ScalarTy::U16 => Value::U16(val as u16),
                     ScalarTy::U32 => Value::U32(val as u32),
                     ScalarTy::U64 => Value::U64(val as u64),
+                    ScalarTy::U128 => Value::U128(val as u128),
                     ScalarTy::Usize => Value::Usize(val as u64),
                     other => {
                         return Err(VmError::InvalidBytecode(format!(
@@ -1530,8 +1536,14 @@ impl<'h> Vm<'h> {
                 };
                 self.write_current_reg(dst, v)?;
             }
+            Op::LoadU128 { dst, val } => {
+                self.write_current_reg(dst, Value::U128(val))?;
+            }
             Op::LoadFloat { dst, bits } => {
                 self.write_current_reg(dst, Value::F64(f64::from_bits(bits)))?;
+            }
+            Op::LoadF32 { dst, bits } => {
+                self.write_current_reg(dst, Value::F32(f32::from_bits(bits)))?;
             }
             Op::LoadStr { dst, pool_idx } => {
                 self.write_current_reg(dst, Value::Ref(Place::static_str(pool_idx)))?;
@@ -3577,17 +3589,26 @@ impl<'h> Vm<'h> {
             CheckedLit::Bool(b) => Ok(peeled.as_bool() == Some(*b)),
             CheckedLit::Char(c) => Ok(matches!(peeled, Value::Char(v) if v == *c)),
             CheckedLit::Int { val, .. } => Ok(match peeled {
+                Value::I8(x) => (x as i128) == *val,
+                Value::I16(x) => (x as i128) == *val,
                 Value::I32(x) => (x as i128) == *val,
-                Value::I64(x) => (x as i128) == *val,
+                Value::I64(x) | Value::Isize(x) => (x as i128) == *val,
+                Value::I128(x) => x == *val,
                 Value::U8(x) => (x as i128) == *val,
+                Value::U16(x) => (x as i128) == *val,
                 Value::U32(x) => (x as i128) == *val,
-                Value::U64(x) => (x as i128) == *val,
-                Value::Usize(x) => (x as i128) == *val,
+                Value::U64(x) | Value::Usize(x) => (x as i128) == *val,
+                Value::U128(x) => *val >= 0 && x == (*val as u128),
                 _ => false,
             }),
+            CheckedLit::UInt(target) => Ok(matches!(peeled, Value::U128(x) if x == *target)),
             CheckedLit::Float(bits) => {
                 let target = *bits;
                 Ok(matches!(peeled, Value::F64(f) if f == target))
+            }
+            CheckedLit::Float32(bits) => {
+                let target = *bits;
+                Ok(matches!(peeled, Value::F32(f) if f == target))
             }
             CheckedLit::Str(s) => {
                 let locals = ReadonlyLocals {
@@ -6660,7 +6681,30 @@ impl<'h> Vm<'h> {
                 if empty {
                     return Ok(None);
                 }
-                let val = if !reverse {
+                let val = if ty == ScalarTy::U128 {
+                    let mut uf = cur_front as u128;
+                    let mut ub = cur_back as u128;
+                    let v = if !reverse {
+                        let out = Value::U128(uf);
+                        if uf >= ub {
+                            empty = true;
+                        } else {
+                            uf = uf.wrapping_add(1);
+                            cur_front = uf as i128;
+                        }
+                        out
+                    } else {
+                        let out = Value::U128(ub);
+                        if uf >= ub {
+                            empty = true;
+                        } else {
+                            ub = ub.wrapping_sub(1);
+                            cur_back = ub as i128;
+                        }
+                        out
+                    };
+                    v
+                } else if !reverse {
                     let v = int_value_for_scalar(cur_front, ty)?;
                     if cur_front >= cur_back {
                         empty = true;
@@ -7224,15 +7268,29 @@ fn eval_unary_op(op: UnaryOp, ty: ScalarTy, sv: &Value) -> Result<Value, VmError
     match op {
         UnaryOp::Not => match (ty, sv) {
             (ScalarTy::Bool, Value::Bool(b)) => Ok(Value::Bool(!b)),
+            (ScalarTy::I8, Value::I8(x)) => Ok(Value::I8(!x)),
+            (ScalarTy::I16, Value::I16(x)) => Ok(Value::I16(!x)),
             (ScalarTy::I32, Value::I32(x)) => Ok(Value::I32(!x)),
             (ScalarTy::I64, Value::I64(x)) => Ok(Value::I64(!x)),
+            (ScalarTy::I128, Value::I128(x)) => Ok(Value::I128(!x)),
+            (ScalarTy::Isize, Value::Isize(x)) => Ok(Value::Isize(!x)),
             (ScalarTy::U8, Value::U8(x)) => Ok(Value::U8(!x)),
+            (ScalarTy::U16, Value::U16(x)) => Ok(Value::U16(!x)),
             (ScalarTy::U32, Value::U32(x)) => Ok(Value::U32(!x)),
             (ScalarTy::U64, Value::U64(x)) => Ok(Value::U64(!x)),
+            (ScalarTy::U128, Value::U128(x)) => Ok(Value::U128(!x)),
             (ScalarTy::Usize, Value::Usize(x)) => Ok(Value::Usize(!x)),
             other => Err(VmError::InvalidBytecode(format!("Unary::Not invalid {other:?}"))),
         },
         UnaryOp::Neg => match sv {
+            Value::I8(x) => x
+                .checked_neg()
+                .map(Value::I8)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::I16(x) => x
+                .checked_neg()
+                .map(Value::I16)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
             Value::I32(x) => x
                 .checked_neg()
                 .map(Value::I32)
@@ -7241,6 +7299,15 @@ fn eval_unary_op(op: UnaryOp, ty: ScalarTy, sv: &Value) -> Result<Value, VmError
                 .checked_neg()
                 .map(Value::I64)
                 .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::I128(x) => x
+                .checked_neg()
+                .map(Value::I128)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::Isize(x) => x
+                .checked_neg()
+                .map(Value::Isize)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::F32(f) => Ok(Value::F32(-f)),
             Value::F64(f) => Ok(Value::F64(-f)),
             other => Err(VmError::InvalidBytecode(format!("Unary::Neg invalid {other:?}"))),
         },
@@ -7288,12 +7355,19 @@ enum ParseWrap {
 
 fn scalar_to_checked_ty(st: ScalarTy) -> Option<CheckedTy> {
     match st {
+        ScalarTy::I8 => Some(CheckedTy::I8),
+        ScalarTy::I16 => Some(CheckedTy::I16),
         ScalarTy::I32 => Some(CheckedTy::I32),
         ScalarTy::I64 => Some(CheckedTy::I64),
+        ScalarTy::I128 => Some(CheckedTy::I128),
+        ScalarTy::Isize => Some(CheckedTy::Isize),
         ScalarTy::U8 => Some(CheckedTy::U8),
+        ScalarTy::U16 => Some(CheckedTy::U16),
         ScalarTy::U32 => Some(CheckedTy::U32),
         ScalarTy::U64 => Some(CheckedTy::U64),
+        ScalarTy::U128 => Some(CheckedTy::U128),
         ScalarTy::Usize => Some(CheckedTy::Usize),
+        ScalarTy::F32 => Some(CheckedTy::F32),
         ScalarTy::F64 => Some(CheckedTy::F64),
         ScalarTy::Bool => Some(CheckedTy::Bool),
         ScalarTy::Char => Some(CheckedTy::Char),
@@ -7310,12 +7384,19 @@ fn unwrap_ty_for_parse(ty: &CheckedTy, wrap: ParseWrap) -> Option<CheckedTy> {
         _ => return None,
     };
     match inner {
-        CheckedTy::I32
+        CheckedTy::I8
+        | CheckedTy::I16
+        | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Bool
         | CheckedTy::Char
@@ -7331,7 +7412,9 @@ fn def_reg_scalar_ty(code: &[Op], target_reg: Reg) -> Option<CheckedTy> {
             Op::LoadBool { dst, .. } if *dst == target_reg => return Some(CheckedTy::Bool),
             Op::LoadChar { dst, .. } if *dst == target_reg => return Some(CheckedTy::Char),
             Op::LoadInt { dst, ty, .. } if *dst == target_reg => return scalar_to_checked_ty(*ty),
+            Op::LoadU128 { dst, .. } if *dst == target_reg => return Some(CheckedTy::U128),
             Op::LoadFloat { dst, .. } if *dst == target_reg => return Some(CheckedTy::F64),
+            Op::LoadF32 { dst, .. } if *dst == target_reg => return Some(CheckedTy::F32),
             Op::LoadStr { dst, .. } if *dst == target_reg => return Some(CheckedTy::String),
             _ => {}
         }
@@ -7489,6 +7572,25 @@ fn infer_str_parse_target(
 }
 
 fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Value, VmError> {
+    if ty == ScalarTy::F32 {
+        let (Value::F32(a), Value::F32(b)) = (lv, rv) else {
+            return Err(VmError::InvalidBytecode("Binary F32 type mismatch".into()));
+        };
+        return Ok(match op {
+            BinOp::Add => Value::F32(a + b),
+            BinOp::Sub => Value::F32(a - b),
+            BinOp::Mul => Value::F32(a * b),
+            BinOp::Div => Value::F32(a / b),
+            BinOp::Rem => Value::F32(a % b),
+            BinOp::Eq => Value::Bool(a == b),
+            BinOp::Ne => Value::Bool(a != b),
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            other => return Err(VmError::InvalidBytecode(format!("F32 invalid op {other:?}"))),
+        });
+    }
     if ty == ScalarTy::F64 {
         let (Value::F64(a), Value::F64(b)) = (lv, rv) else {
             return Err(VmError::InvalidBytecode("Binary F64 type mismatch".into()));
@@ -7544,29 +7646,24 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
 
     let shift_amt = || -> Result<u32, VmError> {
         let width: u32 = match ty {
-            ScalarTy::U8 => 8,
+            ScalarTy::I8 | ScalarTy::U8 => 8,
+            ScalarTy::I16 | ScalarTy::U16 => 16,
             ScalarTy::I32 | ScalarTy::U32 => 32,
-            ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Usize => 64,
+            ScalarTy::I64 | ScalarTy::Isize | ScalarTy::U64 | ScalarTy::Usize => 64,
+            ScalarTy::I128 | ScalarTy::U128 => 128,
             _ => 64,
         };
         let raw: u128 = match rv {
-            Value::I32(x) => {
-                if *x < 0 {
-                    width as u128
-                } else {
-                    *x as u128
-                }
-            }
-            Value::I64(x) => {
-                if *x < 0 {
-                    width as u128
-                } else {
-                    *x as u128
-                }
-            }
+            Value::I8(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I16(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I32(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I64(x) | Value::Isize(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I128(x) => if *x < 0 { width as u128 } else { *x as u128 },
             Value::U8(x) => *x as u128,
+            Value::U16(x) => *x as u128,
             Value::U32(x) => *x as u128,
             Value::U64(x) | Value::Usize(x) => *x as u128,
+            Value::U128(x) => *x,
             other => {
                 return Err(VmError::InvalidBytecode(format!(
                     "shift rhs must be integer, got {other:?}"
@@ -7677,36 +7774,18 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
     if matches!(op, BinOp::Shl | BinOp::Shr) {
         let s = shift_amt()?;
         return match (ty, lv) {
-            (ScalarTy::I32, Value::I32(a)) => Ok(Value::I32(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::I64, Value::I64(a)) => Ok(Value::I64(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U8, Value::U8(a)) => Ok(Value::U8(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U32, Value::U32(a)) => Ok(Value::U32(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U64, Value::U64(a)) => Ok(Value::U64(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::Usize, Value::Usize(a)) => Ok(Value::Usize(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
+            (ScalarTy::I8, Value::I8(a)) => Ok(Value::I8(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I16, Value::I16(a)) => Ok(Value::I16(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I32, Value::I32(a)) => Ok(Value::I32(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I64, Value::I64(a)) => Ok(Value::I64(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I128, Value::I128(a)) => Ok(Value::I128(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::Isize, Value::Isize(a)) => Ok(Value::Isize(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U8, Value::U8(a)) => Ok(Value::U8(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U16, Value::U16(a)) => Ok(Value::U16(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U32, Value::U32(a)) => Ok(Value::U32(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U64, Value::U64(a)) => Ok(Value::U64(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U128, Value::U128(a)) => Ok(Value::U128(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::Usize, Value::Usize(a)) => Ok(Value::Usize(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
             other => Err(VmError::InvalidBytecode(format!(
                 "shift lhs type mismatch {other:?}"
             ))),
@@ -7714,14 +7793,18 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
     }
 
     match (ty, lv, rv) {
+        (ScalarTy::I8, Value::I8(a), Value::I8(b)) => signed_ops!(i8, *a, *b, Value::I8),
+        (ScalarTy::I16, Value::I16(a), Value::I16(b)) => signed_ops!(i16, *a, *b, Value::I16),
         (ScalarTy::I32, Value::I32(a), Value::I32(b)) => signed_ops!(i32, *a, *b, Value::I32),
         (ScalarTy::I64, Value::I64(a), Value::I64(b)) => signed_ops!(i64, *a, *b, Value::I64),
+        (ScalarTy::I128, Value::I128(a), Value::I128(b)) => signed_ops!(i128, *a, *b, Value::I128),
+        (ScalarTy::Isize, Value::Isize(a), Value::Isize(b)) => signed_ops!(i64, *a, *b, Value::Isize),
         (ScalarTy::U8, Value::U8(a), Value::U8(b)) => unsigned_ops!(u8, *a, *b, Value::U8),
+        (ScalarTy::U16, Value::U16(a), Value::U16(b)) => unsigned_ops!(u16, *a, *b, Value::U16),
         (ScalarTy::U32, Value::U32(a), Value::U32(b)) => unsigned_ops!(u32, *a, *b, Value::U32),
         (ScalarTy::U64, Value::U64(a), Value::U64(b)) => unsigned_ops!(u64, *a, *b, Value::U64),
-        (ScalarTy::Usize, Value::Usize(a), Value::Usize(b)) => {
-            unsigned_ops!(u64, *a, *b, Value::Usize)
-        }
+        (ScalarTy::U128, Value::U128(a), Value::U128(b)) => unsigned_ops!(u128, *a, *b, Value::U128),
+        (ScalarTy::Usize, Value::Usize(a), Value::Usize(b)) => unsigned_ops!(u64, *a, *b, Value::Usize),
         other => Err(VmError::InvalidBytecode(format!(
             "Binary type mismatch for {ty:?}: {other:?}"
         ))),
@@ -7729,127 +7812,65 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
 }
 
 fn eval_cast(_from: ScalarTy, to: ScalarTy, sv: &Value) -> Result<Value, VmError> {
+    macro_rules! cast_num {
+        ($x:expr, $allow_u8_char:expr) => {{
+            let x = $x;
+            match to {
+                ScalarTy::I8 => Ok(Value::I8(x as i8)),
+                ScalarTy::I16 => Ok(Value::I16(x as i16)),
+                ScalarTy::I32 => Ok(Value::I32(x as i32)),
+                ScalarTy::I64 => Ok(Value::I64(x as i64)),
+                ScalarTy::I128 => Ok(Value::I128(x as i128)),
+                ScalarTy::Isize => Ok(Value::Isize(x as i64)),
+                ScalarTy::U8 => Ok(Value::U8(x as u8)),
+                ScalarTy::U16 => Ok(Value::U16(x as u16)),
+                ScalarTy::U32 => Ok(Value::U32(x as u32)),
+                ScalarTy::U64 => Ok(Value::U64(x as u64)),
+                ScalarTy::U128 => Ok(Value::U128(x as u128)),
+                ScalarTy::Usize => Ok(Value::Usize(x as usize as u64)),
+                ScalarTy::F32 => Ok(Value::F32(x as f32)),
+                ScalarTy::F64 => Ok(Value::F64(x as f64)),
+                ScalarTy::Char if $allow_u8_char => Ok(Value::Char((x as u8) as char)),
+                other => Err(VmError::InvalidBytecode(format!("unsupported cast to {other:?}"))),
+            }
+        }};
+    }
+    macro_rules! cast_int_only {
+        ($x:expr, $self_ty:ident) => {{
+            let x = $x;
+            match to {
+                ScalarTy::$self_ty => Ok(sv.clone()),
+                ScalarTy::I8 => Ok(Value::I8(x as i8)),
+                ScalarTy::I16 => Ok(Value::I16(x as i16)),
+                ScalarTy::I32 => Ok(Value::I32(x as i32)),
+                ScalarTy::I64 => Ok(Value::I64(x as i64)),
+                ScalarTy::I128 => Ok(Value::I128(x as i128)),
+                ScalarTy::Isize => Ok(Value::Isize(x as i64)),
+                ScalarTy::U8 => Ok(Value::U8(x as u8)),
+                ScalarTy::U16 => Ok(Value::U16(x as u16)),
+                ScalarTy::U32 => Ok(Value::U32(x as u32)),
+                ScalarTy::U64 => Ok(Value::U64(x as u64)),
+                ScalarTy::U128 => Ok(Value::U128(x as u128)),
+                ScalarTy::Usize => Ok(Value::Usize(x as usize as u64)),
+                other => Err(VmError::InvalidBytecode(format!("unsupported cast to {other:?}"))),
+            }
+        }};
+    }
     match sv {
-        Value::Bool(b) => {
-            let n = u8::from(*b);
-            Ok(match to {
-                ScalarTy::Bool => Value::Bool(*b),
-                ScalarTy::U8 => Value::U8(n),
-                ScalarTy::I32 => Value::I32(n as i32),
-                ScalarTy::I64 => Value::I64(n as i64),
-                ScalarTy::U32 => Value::U32(n as u32),
-                ScalarTy::U64 => Value::U64(n as u64),
-                ScalarTy::Usize => Value::Usize(n as u64),
-                other => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "unsupported bool as {other:?}"
-                    )));
-                }
-            })
-        }
-        Value::Char(c) => {
-            let code = *c as u32;
-            Ok(match to {
-                ScalarTy::Char => Value::Char(*c),
-                ScalarTy::U8 => Value::U8(code as u8),
-                ScalarTy::U32 => Value::U32(code),
-                ScalarTy::U64 => Value::U64(code as u64),
-                ScalarTy::Usize => Value::Usize(code as u64),
-                ScalarTy::I32 => Value::I32(code as i32),
-                ScalarTy::I64 => Value::I64(code as i64),
-                other => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "unsupported char as {other:?}"
-                    )));
-                }
-            })
-        }
-        Value::I32(x) => Ok(match to {
-            ScalarTy::I32 => Value::I32(*x),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as usize as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported i32 as {other:?}"
-                )));
-            }
-        }),
-        Value::I64(x) => Ok(match to {
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as usize as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported i64 as {other:?}"
-                )));
-            }
-        }),
-        Value::U8(x) => Ok(match to {
-            ScalarTy::U8 => Value::U8(*x),
-            ScalarTy::Char => Value::Char(*x as char),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u8 as {other:?}"
-                )));
-            }
-        }),
-        Value::U32(x) => Ok(match to {
-            ScalarTy::U32 => Value::U32(*x),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u32 as {other:?}"
-                )));
-            }
-        }),
-        Value::U64(x) | Value::Usize(x) => Ok(match to {
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x),
-            ScalarTy::Usize => Value::Usize(*x),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u64/usize as {other:?}"
-                )));
-            }
-        }),
-        Value::F64(f) => Ok(match to {
-            ScalarTy::F64 => Value::F64(*f),
-            // Saturating float-to-int casts matching Rust semantics
-            ScalarTy::I32 => Value::I32(*f as i32),
-            ScalarTy::I64 => Value::I64(*f as i64),
-            ScalarTy::U8 => Value::U8(*f as u8),
-            ScalarTy::U32 => Value::U32(*f as u32),
-            ScalarTy::U64 => Value::U64(*f as u64),
-            ScalarTy::Usize => Value::Usize(*f as usize as u64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported f64 as {other:?}"
-                )));
-            }
-        }),
+        Value::Bool(b) => cast_int_only!(u8::from(*b), Bool),
+        Value::Char(c) => cast_int_only!(*c as u32, Char),
+        Value::I8(x) => cast_num!(*x, false),
+        Value::I16(x) => cast_num!(*x, false),
+        Value::I32(x) => cast_num!(*x, false),
+        Value::I64(x) | Value::Isize(x) => cast_num!(*x, false),
+        Value::I128(x) => cast_num!(*x, false),
+        Value::U8(x) => cast_num!(*x, true),
+        Value::U16(x) => cast_num!(*x, false),
+        Value::U32(x) => cast_num!(*x, false),
+        Value::U64(x) | Value::Usize(x) => cast_num!(*x, false),
+        Value::U128(x) => cast_num!(*x, false),
+        Value::F32(f) => cast_num!(*f, false),
+        Value::F64(f) => cast_num!(*f, false),
         other => Err(VmError::InvalidBytecode(format!(
             "cannot Cast non-scalar {other:?}"
         ))),

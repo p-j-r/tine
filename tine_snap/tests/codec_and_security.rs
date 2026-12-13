@@ -23,7 +23,7 @@ use tine_vm::vm::{CallFrame, ReturnTarget, SortByPhase, SortByState, SortKeyStat
 use tine_vm::VmSnapshotData;
 
 use tine_snap::{
-    LATEST_VERSION, MAGIC, SnapError, VERSION_V2, decode_and_migrate, decode_latest, encode_v2,
+    LATEST_VERSION, MAGIC, SnapError, VERSION_V3, decode_and_migrate, decode_latest, encode_v3,
     inspect, migrate_to_latest, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
 };
 
@@ -85,7 +85,7 @@ fn security_mismatch_and_corruption_rejections() {
     // 2. Wrong hasher_id
     let mut wrong_hasher = decode_latest(&valid_bytes).unwrap();
     wrong_hasher.hasher_id = "siphash-unknown".to_string();
-    let wrong_hasher_bytes = encode_v2(&wrong_hasher).unwrap();
+    let wrong_hasher_bytes = encode_v3(&wrong_hasher).unwrap();
     let err = restore_vm(&wrong_hasher_bytes, module.clone()).err().unwrap();
     assert!(matches!(err, SnapError::Vm(VmError::SnapshotMismatch(_))));
 
@@ -99,8 +99,8 @@ fn security_mismatch_and_corruption_rejections() {
         Err(SnapError::InvalidMagic)
     );
 
-    // 4. Wrong / unsupported version (0, 3, 99)
-    for bad_v in [0u16, 3u16, 99u16] {
+    // 4. Wrong / unsupported version (0, 4, 99)
+    for bad_v in [0u16, 4u16, 99u16] {
         let mut bad_ver = valid_bytes.clone();
         bad_ver[4..6].copy_from_slice(&bad_v.to_be_bytes());
         assert_eq!(
@@ -179,7 +179,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // 1. Huge string length prefix (u32::MAX) for bytecode_hash
     let mut bad_str = Vec::new();
     bad_str.extend_from_slice(MAGIC);
-    bad_str.extend_from_slice(&VERSION_V2.to_be_bytes());
+    bad_str.extend_from_slice(&VERSION_V3.to_be_bytes());
     bad_str.extend_from_slice(&u32::MAX.to_be_bytes());
     bad_str.extend_from_slice(b"abc");
     let bad_str = with_valid_blake3_trailer(bad_str);
@@ -191,7 +191,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // 2. Huge string length just under MAX_BYTE_LEN (e.g. 64 MiB) in tiny buffer -> UnexpectedEof
     let mut huge_str = Vec::new();
     huge_str.extend_from_slice(MAGIC);
-    huge_str.extend_from_slice(&VERSION_V2.to_be_bytes());
+    huge_str.extend_from_slice(&VERSION_V3.to_be_bytes());
     huge_str.extend_from_slice(&(64_000_000u32).to_be_bytes());
     huge_str.extend_from_slice(b"tiny");
     let huge_str = with_valid_blake3_trailer(huge_str);
@@ -200,7 +200,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // 3. Huge Vec count for PathTable modes (`1_000_000` inside tiny buffer)
     let mut bad_vec = Vec::new();
     bad_vec.extend_from_slice(MAGIC);
-    bad_vec.extend_from_slice(&VERSION_V2.to_be_bytes());
+    bad_vec.extend_from_slice(&VERSION_V3.to_be_bytes());
     // bytecode_hash = ""
     bad_vec.extend_from_slice(&0u32.to_be_bytes());
     // hasher_id = ""
@@ -221,24 +221,24 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // 5. Invalid UTF-8 in `bytecode_hash`
     let mut bad_utf8 = Vec::new();
     bad_utf8.extend_from_slice(MAGIC);
-    bad_utf8.extend_from_slice(&VERSION_V2.to_be_bytes());
+    bad_utf8.extend_from_slice(&VERSION_V3.to_be_bytes());
     bad_utf8.extend_from_slice(&2u32.to_be_bytes());
     bad_utf8.extend_from_slice(&[0xff, 0xfe]);
     let bad_utf8 = with_valid_blake3_trailer(bad_utf8);
     assert_eq!(decode_latest(&bad_utf8), Err(SnapError::InvalidUtf8));
 
     // 6. Deeply nested JsonValue inside PendingHostCall args (> MAX_DEPTH) -> DepthLimitExceeded
-    let (_, valid_v2) = minimal_valid_snapshot();
-    let mut snap = decode_latest(&valid_v2).unwrap();
+    let (_, valid_v3) = minimal_valid_snapshot();
+    let mut snap = decode_latest(&valid_v3).unwrap();
     let mut deep = JsonValue::Null;
     for _ in 0..600 {
         deep = JsonValue::Array(vec![deep]);
     }
     snap.pending_host_call.as_mut().unwrap().request.args = deep;
-    assert_eq!(encode_v2(&snap), Err(SnapError::DepthLimitExceeded));
+    assert_eq!(encode_v3(&snap), Err(SnapError::DepthLimitExceeded));
 
     // 7. Invalid regex pattern inside HeapObj::Regex
-    let mut snap_rx = decode_latest(&valid_v2).unwrap();
+    let mut snap_rx = decode_latest(&valid_v3).unwrap();
     snap_rx.heap.slots.push(HeapSlot {
         obj: HeapObj::Regex(CompiledRegex {
             pattern: "[unclosed".to_string(),
@@ -246,7 +246,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
         }),
         byte_cost: 128,
     });
-    let rx_bytes = encode_v2(&snap_rx).unwrap();
+    let rx_bytes = encode_v3(&snap_rx).unwrap();
     assert!(matches!(
         decode_latest(&rx_bytes),
         Err(SnapError::InvalidRegex(_))
@@ -255,7 +255,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // 8. Invalid char scalar (UTF-16 surrogate 0xD800) inside const_vals
     let mut bad_char = Vec::new();
     bad_char.extend_from_slice(MAGIC);
-    bad_char.extend_from_slice(&VERSION_V2.to_be_bytes());
+    bad_char.extend_from_slice(&VERSION_V3.to_be_bytes());
     // bytecode_hash = "", hasher_id = "", path_table = []
     bad_char.extend_from_slice(&0u32.to_be_bytes());
     bad_char.extend_from_slice(&0u32.to_be_bytes());
@@ -282,7 +282,7 @@ fn hostile_oom_length_prefixes_and_deep_nesting_never_panic_or_oom() {
     // Non-empty heap free_list must be rejected
     let mut bad_free_list = Vec::new();
     bad_free_list.extend_from_slice(MAGIC);
-    bad_free_list.extend_from_slice(&VERSION_V2.to_be_bytes());
+    bad_free_list.extend_from_slice(&VERSION_V3.to_be_bytes());
     // bytecode_hash = "", hasher_id = "", path_table = []
     bad_free_list.extend_from_slice(&0u32.to_be_bytes());
     bad_free_list.extend_from_slice(&0u32.to_be_bytes());
@@ -761,7 +761,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
         finished: false,
     };
 
-    let bytes = encode_v2(&snap).expect("encode_v2");
+    let bytes = encode_v3(&snap).expect("encode_v3");
     let meta = inspect(&bytes).expect("inspect");
     assert_eq!(meta.version, LATEST_VERSION);
     assert_eq!(meta.frame_count, 2);
@@ -781,7 +781,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
     let custom_nan = f64::from_bits(0x7ff8_1234_5678_9abc);
     let mut nan_snap = snap;
     nan_snap.frames[0].regs[2] = Value::F64(custom_nan);
-    let nan_bytes = encode_v2(&nan_snap).expect("encode nan");
+    let nan_bytes = encode_v3(&nan_snap).expect("encode nan");
     let nan_decoded = decode_latest(&nan_bytes).expect("decode nan");
     if let Value::F64(f) = nan_decoded.frames[0].regs[2] {
         assert_eq!(f.to_bits(), custom_nan.to_bits());
@@ -839,7 +839,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
     for kind in all_pending_kinds {
         let mut s = base_snap.clone();
         s.pending_host_call.as_mut().unwrap().kind = kind;
-        let enc = encode_v2(&s).unwrap();
+        let enc = encode_v3(&s).unwrap();
         assert_eq!(decode_latest(&enc).unwrap(), s);
     }
 
@@ -870,7 +870,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
     for rt in all_return_targets {
         let mut s = base_snap.clone();
         s.frames[0].return_target = rt;
-        let enc = encode_v2(&s).unwrap();
+        let enc = encode_v3(&s).unwrap();
         assert_eq!(decode_latest(&enc).unwrap(), s);
     }
 
@@ -1045,7 +1045,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
             obj: HeapObj::Iter(node),
             byte_cost: 64,
         });
-        let enc = encode_v2(&s).unwrap();
+        let enc = encode_v3(&s).unwrap();
         assert_eq!(decode_latest(&enc).unwrap(), s);
     }
 
@@ -1080,7 +1080,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
     for phase in all_iter_phases {
         let mut s = base_snap.clone();
         s.frames[0].active_iter.as_mut().unwrap().stack[0].phase = phase;
-        let enc = encode_v2(&s).unwrap();
+        let enc = encode_v3(&s).unwrap();
         assert_eq!(decode_latest(&enc).unwrap(), s);
     }
 }

@@ -95,3 +95,15 @@ impl From<&str> for TineError {
         TineError::Custom(msg.to_string())
     }
 }
+
+impl From<std::num::ParseIntError> for TineError {
+    fn from(err: std::num::ParseIntError) -> Self {
+        TineError::InvalidInput(err.to_string())
+    }
+}
+
+impl From<std::num::ParseFloatError> for TineError {
+    fn from(err: std::num::ParseFloatError) -> Self {
+        TineError::InvalidInput(err.to_string())
+    }
+}

@@ -13,9 +13,10 @@ use tine_std::json::Value as JsonValue;
 use tine_vm::{HeapObj, Value, Vm, VmLimits, VmOutcome, VmSnapshotData};
 
 use tine_snap::{
-    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, decode_latest, encode_v1,
-    encode_v2, inspect, migrate_to_latest, migrate_v1_to_v2, read_replay_jsonl, restore_vm,
-    sign_snapshot, snapshot_vm, verify_snapshot, write_replay_jsonl,
+    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_latest,
+    encode_v1, encode_v2, encode_v3, inspect, migrate_to_latest, migrate_v1_to_v2, migrate_v2_to_v3,
+    read_replay_jsonl, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
+    write_replay_jsonl,
 };
 
 fn compile_tine(src: &str) -> BcModule {
@@ -216,7 +217,7 @@ fn suspension_point_roundtrip_at_every_step() {
 
                 let meta = inspect(&snap_bytes).expect("inspect");
                 assert_eq!(meta.magic, *b"TINE");
-                assert_eq!(meta.version, VERSION_V2);
+                assert_eq!(meta.version, VERSION_V3);
                 assert_eq!(meta.bytecode_hash, module.blake3_hash());
                 assert_eq!(meta.fuel_used, vm.fuel_used);
                 assert_eq!(meta.heap_bytes, vm.heap.used_bytes);
@@ -379,37 +380,75 @@ fn v1_to_v2_migration_and_resumption() {
         Err(SnapError::UnsupportedVersion(VERSION_V1))
     );
 
-    // migrate_to_latest upgrades V1 -> V2
-    let v2_bytes = migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest");
+    // migrate_v1_to_v2 upgrades V1 -> V2
+    let v2_bytes = migrate_v1_to_v2(&v1_bytes, module.functions.len()).expect("migrate_v1_to_v2");
     let meta_v2 = inspect(&v2_bytes).expect("inspect migrated V2");
-    assert_eq!(meta_v2.version, LATEST_VERSION);
+    assert_eq!(meta_v2.version, VERSION_V2);
 
-    // migrate_to_latest on V2 is a validated no-op
-    let v2_noop = migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate V2 noop");
-    assert_eq!(v2_noop, v2_bytes);
+    // decode_latest rejects V2 now that LATEST_VERSION is V3
+    assert_eq!(
+        decode_latest(&v2_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V2))
+    );
 
-    // migrate_v1_to_v2 rejects an already-V2 snapshot
+    // migrate_v2_to_v3 upgrades V2 -> V3
+    let v3_from_v2 = migrate_v2_to_v3(&v2_bytes).expect("migrate_v2_to_v3");
+    let meta_v3_from_v2 = inspect(&v3_from_v2).expect("inspect migrated V3 from V2");
+    assert_eq!(meta_v3_from_v2.version, LATEST_VERSION);
+
+    // migrate_to_latest upgrades V1 -> V2 -> V3 and V2 -> V3
+    let v3_bytes = migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest");
+    let meta_v3 = inspect(&v3_bytes).expect("inspect migrated V3");
+    assert_eq!(meta_v3.version, LATEST_VERSION);
+    assert_eq!(v3_bytes, v3_from_v2);
+    assert_eq!(
+        migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate V2 to V3"),
+        v3_bytes
+    );
+
+    // migrate_to_latest on V3 is a validated no-op
+    let v3_noop = migrate_to_latest(&v3_bytes, module.functions.len()).expect("migrate V3 noop");
+    assert_eq!(v3_noop, v3_bytes);
+
+    // migrate_v1_to_v2 rejects V2/V3; migrate_v2_to_v3 rejects V1/V3
     assert_eq!(
         migrate_v1_to_v2(&v2_bytes, module.functions.len()),
         Err(SnapError::UnsupportedVersion(VERSION_V2))
     );
+    assert_eq!(
+        migrate_v2_to_v3(&v3_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V3))
+    );
+    assert_eq!(
+        migrate_v2_to_v3(&v1_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V1))
+    );
 
-    // Both migrated V2 and direct V1 restore cleanly and resume identically to reference
-    let mut vm_from_v2 = restore_vm(&v2_bytes, module.clone()).expect("restore migrated V2");
+    // V3, migrated V2, and direct V1 all restore cleanly and resume identically to reference
+    let mut vm_from_v3 = restore_vm(&v3_bytes, module.clone()).expect("restore migrated V3");
+    let mut vm_from_v2 = restore_vm(&v2_bytes, module.clone()).expect("restore V2 directly");
     let mut vm_from_v1 = restore_vm(&v1_bytes, module).expect("restore V1 directly");
 
-    for v in [&mut vm_ref, &mut vm_from_v2, &mut vm_from_v1] {
+    for v in [
+        &mut vm_ref,
+        &mut vm_from_v3,
+        &mut vm_from_v2,
+        &mut vm_from_v1,
+    ] {
         let mid = v.resume(Ok(JsonValue::Int(10)));
         assert!(matches!(mid, VmOutcome::HostCall(ref r) if r.capability == "rand"));
         let fin = v.resume(Ok(JsonValue::String("99".to_string())));
         assert_ok_unit(v, fin);
     }
 
-    assert_eq!(vm_from_v2.stdout, "31|99");
+    assert_eq!(vm_from_v3.stdout, "31|99");
+    assert_eq!(vm_from_v3.stdout, vm_ref.stdout);
     assert_eq!(vm_from_v1.stdout, vm_ref.stdout);
     assert_eq!(vm_from_v2.stdout, vm_ref.stdout);
+    assert_eq!(vm_from_v3.fuel_used, vm_ref.fuel_used);
     assert_eq!(vm_from_v2.fuel_used, vm_ref.fuel_used);
     assert_eq!(vm_from_v1.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_from_v3.fn_fuel_stats, vm_ref.fn_fuel_stats);
     assert_eq!(vm_from_v2.fn_fuel_stats, vm_ref.fn_fuel_stats);
 }
 
@@ -453,7 +492,7 @@ fn replay_jsonl_roundtrip_and_bit_exact_vm_replay() {
         let out = session.step_vm(&mut vm_sess).expect("step_vm");
         assert!(matches!(out, VmOutcome::HostCall(_)));
     }
-    let mid_snap = encode_v2(&VmSnapshotData::from_vm(&vm_sess)).expect("encode mid snap");
+    let mid_snap = encode_v3(&VmSnapshotData::from_vm(&vm_sess)).expect("encode mid snap");
     let mut vm_resumed = restore_vm(&mid_snap, module).expect("restore mid replay");
 
     let sess_out = session.run_vm(&mut vm_resumed).expect("run_vm");
@@ -485,4 +524,65 @@ fn replay_jsonl_roundtrip_and_bit_exact_vm_replay() {
         bad_session.run_vm(&mut vm_bad),
         Err(SnapError::Replay(_))
     ));
+}
+
+#[test]
+fn b1_v3_snapshot_preserves_new_number_types_and_v2_rejects() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let a: i8 = -128;
+    let b: i16 = 32000;
+    let c: u16 = 65500;
+    let d: isize = -999;
+    let e: i128 = i128::MIN + 7;
+    let f: u128 = u128::MAX - 5;
+    let g: f32 = -0.0f32;
+    let h: f32 = 1.1f32;
+    let mut map: BTreeMap<u16, f32> = BTreeMap::new();
+    map.insert(c, h);
+    let _t = cx.clock.now().await?;
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        a, b, c, d, e, f, g.is_sign_negative(), h, map.get(&65500u16).copied().unwrap_or(0.0)
+    );
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    let meta = inspect(&v3_bytes).expect("inspect V3");
+    assert_eq!(meta.version, VERSION_V3);
+
+    // V3-only values/keys cannot be encoded into V2
+    let mut decoded = decode_latest(&v3_bytes).expect("decode_latest V3");
+    assert_eq!(
+        encode_v2(&decoded),
+        Err(SnapError::UnsupportedVersion(VERSION_V2))
+    );
+
+    // Also verify f32 custom NaN bit pattern survives V3 snapshot roundtrip
+    let nan32 = f32::from_bits(0x7fc1_2345);
+    decoded.frames[0].regs.push(Value::F32(nan32));
+    let nan_v3 = encode_v3(&decoded).expect("encode nan f32 V3");
+    let nan_dec = decode_latest(&nan_v3).expect("decode nan f32 V3");
+    match nan_dec.frames[0].regs.last() {
+        Some(Value::F32(v)) => assert_eq!(v.to_bits(), nan32.to_bits()),
+        other => panic!("expected Value::F32, got {other:?}"),
+    }
+
+    // Restored V3 VM produces identical stdout & fuel to un-suspended VM
+    let mut vm_restored = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(1)));
+    let out_res = vm_restored.resume(Ok(JsonValue::Int(1)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_restored, out_res);
+    assert_eq!(vm_restored.stdout, vm_ref.stdout);
+    assert!(vm_ref.stdout.contains("|-128") || vm_ref.stdout.starts_with("-128|32000|65500|-999|"));
+    assert!(vm_ref.stdout.ends_with("|true|1.1|1.1\n"));
 }

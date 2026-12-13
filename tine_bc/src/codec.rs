@@ -169,12 +169,20 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn usize_u64(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
     fn char(&mut self, c: char) {
         self.u32(c as u32);
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
     }
 
     fn f64(&mut self, v: f64) {
@@ -292,6 +300,14 @@ impl<'a> Decoder<'a> {
         ]))
     }
 
+    fn u128(&mut self) -> Result<u128, CodecError> {
+        let b = self.read_exact(16)?;
+        Ok(u128::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+            b[14], b[15],
+        ]))
+    }
+
     fn usize_u64(&mut self) -> Result<usize, CodecError> {
         let v = self.u64()?;
         usize::try_from(v).map_err(|_| CodecError::LengthOverflow)
@@ -300,6 +316,10 @@ impl<'a> Decoder<'a> {
     fn char(&mut self) -> Result<char, CodecError> {
         let code = self.u32()?;
         char::from_u32(code).ok_or(CodecError::InvalidChar(code))
+    }
+
+    fn f32(&mut self) -> Result<f32, CodecError> {
+        Ok(f32::from_bits(self.u32()?))
     }
 
     fn f64(&mut self) -> Result<f64, CodecError> {
@@ -861,6 +881,13 @@ fn encode_checked_ty(e: &mut Encoder, ty: &CheckedTy) {
             e.str(name);
             e.bool(*is_copy);
         }
+        CheckedTy::I8 => e.u8(45),
+        CheckedTy::I16 => e.u8(46),
+        CheckedTy::I128 => e.u8(47),
+        CheckedTy::Isize => e.u8(48),
+        CheckedTy::U16 => e.u8(49),
+        CheckedTy::U128 => e.u8(50),
+        CheckedTy::F32 => e.u8(51),
     }
 }
 
@@ -943,6 +970,13 @@ fn decode_checked_ty(d: &mut Decoder<'_>) -> Result<CheckedTy, CodecError> {
             name: d.string()?,
             is_copy: d.bool()?,
         }),
+        45 => Ok(CheckedTy::I8),
+        46 => Ok(CheckedTy::I16),
+        47 => Ok(CheckedTy::I128),
+        48 => Ok(CheckedTy::Isize),
+        49 => Ok(CheckedTy::U16),
+        50 => Ok(CheckedTy::U128),
+        51 => Ok(CheckedTy::F32),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedTy",
             tag,
@@ -963,6 +997,13 @@ fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
         ScalarTy::F64 => 8,
         ScalarTy::String => 9,
         ScalarTy::Str => 10,
+        ScalarTy::I8 => 11,
+        ScalarTy::I16 => 12,
+        ScalarTy::I128 => 13,
+        ScalarTy::Isize => 14,
+        ScalarTy::U16 => 15,
+        ScalarTy::U128 => 16,
+        ScalarTy::F32 => 17,
     };
     e.u8(tag);
 }
@@ -980,6 +1021,13 @@ fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, CodecError> {
         8 => Ok(ScalarTy::F64),
         9 => Ok(ScalarTy::String),
         10 => Ok(ScalarTy::Str),
+        11 => Ok(ScalarTy::I8),
+        12 => Ok(ScalarTy::I16),
+        13 => Ok(ScalarTy::I128),
+        14 => Ok(ScalarTy::Isize),
+        15 => Ok(ScalarTy::U16),
+        16 => Ok(ScalarTy::U128),
+        17 => Ok(ScalarTy::F32),
         tag => Err(CodecError::InvalidTag {
             kind: "ScalarTy",
             tag,
@@ -1386,6 +1434,14 @@ fn encode_lit(e: &mut Encoder, lit: &CheckedLit) {
             e.u8(6);
             e.bytes(bs);
         }
+        CheckedLit::UInt(v) => {
+            e.u8(7);
+            e.u128(*v);
+        }
+        CheckedLit::Float32(v) => {
+            e.u8(8);
+            e.f32(*v);
+        }
     }
 }
 
@@ -1401,6 +1457,8 @@ fn decode_lit(d: &mut Decoder<'_>) -> Result<CheckedLit, CodecError> {
         4 => Ok(CheckedLit::Str(d.string()?)),
         5 => Ok(CheckedLit::Byte(d.u8()?)),
         6 => Ok(CheckedLit::ByteStr(d.bytes_vec()?)),
+        7 => Ok(CheckedLit::UInt(d.u128()?)),
+        8 => Ok(CheckedLit::Float32(d.f32()?)),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedLit",
             tag,
@@ -2021,6 +2079,16 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             e.u16(*dst_opt);
             e.u16(*iter);
         }
+        Op::LoadU128 { dst, val } => {
+            e.u8(72);
+            e.u16(*dst);
+            e.u128(*val);
+        }
+        Op::LoadF32 { dst, bits } => {
+            e.u8(73);
+            e.u16(*dst);
+            e.u32(*bits);
+        }
     }
 }
 
@@ -2384,6 +2452,14 @@ fn decode_op(d: &mut Decoder<'_>) -> Result<Op, CodecError> {
         71 => Ok(Op::IterNext {
             dst_opt: d.u16()?,
             iter: d.u16()?,
+        }),
+        72 => Ok(Op::LoadU128 {
+            dst: d.u16()?,
+            val: d.u128()?,
+        }),
+        73 => Ok(Op::LoadF32 {
+            dst: d.u16()?,
+            bits: d.u32()?,
         }),
         tag => Err(CodecError::InvalidTag { kind: "Op", tag }),
     }

@@ -240,12 +240,19 @@ pub enum IterKind {
 pub enum CheckedTy {
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     Unit,
     Never,
@@ -373,16 +380,30 @@ impl CheckedTy {
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::Usize
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
         )
     }
 
     pub fn is_signed_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64)
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize
+        )
     }
 
     pub fn is_numeric(&self) -> bool {
-        self.is_integer() || matches!(self, Self::F64)
+        self.is_integer() || matches!(self, Self::F32 | Self::F64)
     }
 }
 
@@ -583,7 +604,9 @@ pub enum CheckedLit {
     Bool(bool),
     Char(char),
     Int { val: i128, ty: CheckedTy },
+    UInt(u128),
     Float(f64),
+    Float32(f32),
     Str(String),
     Byte(u8),
     ByteStr(Vec<u8>),

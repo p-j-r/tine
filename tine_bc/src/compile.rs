@@ -1285,9 +1285,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
             }
+            CheckedLit::UInt(val) => {
+                self.emit(Op::LoadU128 { dst, val: *val }, span);
+            }
             CheckedLit::Float(val) => {
                 self.emit(
                     Op::LoadFloat {
+                        dst,
+                        bits: val.to_bits(),
+                    },
+                    span,
+                );
+            }
+            CheckedLit::Float32(val) => {
+                self.emit(
+                    Op::LoadF32 {
                         dst,
                         bits: val.to_bits(),
                     },
@@ -2188,9 +2200,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedTy::Char => {
                 self.emit(Op::LoadChar { dst, val: '\0' }, span);
             }
-            CheckedTy::I32
+            CheckedTy::I8
+            | CheckedTy::I16
+            | CheckedTy::I32
             | CheckedTy::I64
+            | CheckedTy::I128
+            | CheckedTy::Isize
             | CheckedTy::U8
+            | CheckedTy::U16
             | CheckedTy::U32
             | CheckedTy::U64
             | CheckedTy::Usize => {
@@ -2200,6 +2217,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         dst,
                         val: 0,
                         ty: sty,
+                    },
+                    span,
+                );
+            }
+            CheckedTy::U128 => {
+                self.emit(Op::LoadU128 { dst, val: 0 }, span);
+            }
+            CheckedTy::F32 => {
+                self.emit(
+                    Op::LoadF32 {
+                        dst,
+                        bits: 0.0f32.to_bits(),
                     },
                     span,
                 );
@@ -6933,12 +6962,19 @@ fn is_checked_ty_copy(ty: &CheckedTy, structs: &[CheckedStruct], enums: &[Checke
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::Never

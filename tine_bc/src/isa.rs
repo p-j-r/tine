@@ -16,12 +16,19 @@ pub type FnIdx = u32;
 pub enum ScalarTy {
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     String,
     Str,
@@ -34,12 +41,19 @@ impl ScalarTy {
         match ty {
             CheckedTy::Bool => Some(Self::Bool),
             CheckedTy::Char => Some(Self::Char),
+            CheckedTy::I8 => Some(Self::I8),
+            CheckedTy::I16 => Some(Self::I16),
             CheckedTy::I32 => Some(Self::I32),
             CheckedTy::I64 => Some(Self::I64),
+            CheckedTy::I128 => Some(Self::I128),
+            CheckedTy::Isize => Some(Self::Isize),
             CheckedTy::U8 => Some(Self::U8),
+            CheckedTy::U16 => Some(Self::U16),
             CheckedTy::U32 => Some(Self::U32),
             CheckedTy::U64 => Some(Self::U64),
+            CheckedTy::U128 => Some(Self::U128),
             CheckedTy::Usize => Some(Self::Usize),
+            CheckedTy::F32 => Some(Self::F32),
             CheckedTy::F64 => Some(Self::F64),
             CheckedTy::String => Some(Self::String),
             CheckedTy::Str => Some(Self::Str),
@@ -50,17 +64,28 @@ impl ScalarTy {
         }
     }
 
-    /// Returns `true` for integer scalar types (`I32`, `I64`, `U8`, `U32`, `U64`, `Usize`).
+    /// Returns `true` for integer scalar types.
     pub fn is_integer(self) -> bool {
         matches!(
             self,
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::Usize
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
         )
     }
 
-    /// Returns `true` for numeric scalar types (all integer variants plus `F64`).
+    /// Returns `true` for numeric scalar types (all integer variants plus `F32` / `F64`).
     pub fn is_numeric(self) -> bool {
-        self.is_integer() || matches!(self, Self::F64)
+        self.is_integer() || matches!(self, Self::F32 | Self::F64)
     }
 }
 
@@ -100,9 +125,17 @@ pub enum Op {
         val: i128,
         ty: ScalarTy,
     },
+    LoadU128 {
+        dst: Reg,
+        val: u128,
+    },
     LoadFloat {
         dst: Reg,
         bits: u64,
+    },
+    LoadF32 {
+        dst: Reg,
+        bits: u32,
     },
     LoadStr {
         dst: Reg,

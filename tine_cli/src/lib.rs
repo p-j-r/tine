@@ -196,11 +196,11 @@ pub struct SnapInspectArgs {
 
 #[derive(Debug, Args)]
 pub struct SnapMigrateArgs {
-    /// Input snapshot binary file path.
+    /// Input snapshot binary file path (V1, V2, or V3).
     pub input: PathBuf,
-    /// Output migrated snapshot binary file path.
+    /// Output migrated V3 snapshot binary file path.
     pub output: PathBuf,
-    /// Function count in the target `BcModule` (synthesizes `PathTable::all_vm(fn_count)` for V1).
+    /// Function count in the target `BcModule` (synthesizes `PathTable::all_vm(fn_count)` when upgrading from V1).
     #[arg(long)]
     pub fn_count: usize,
 }

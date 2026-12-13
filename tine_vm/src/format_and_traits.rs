@@ -1359,12 +1359,19 @@ pub fn val_eq(
         (Value::Unit, Value::Unit) => Ok(true),
         (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
         (Value::Char(a), Value::Char(b)) => Ok(a == b),
+        (Value::I8(a), Value::I8(b)) => Ok(a == b),
+        (Value::I16(a), Value::I16(b)) => Ok(a == b),
         (Value::I32(a), Value::I32(b)) => Ok(a == b),
         (Value::I64(a), Value::I64(b)) => Ok(a == b),
+        (Value::I128(a), Value::I128(b)) => Ok(a == b),
+        (Value::Isize(a), Value::Isize(b)) => Ok(a == b),
         (Value::U8(a), Value::U8(b)) => Ok(a == b),
+        (Value::U16(a), Value::U16(b)) => Ok(a == b),
         (Value::U32(a), Value::U32(b)) => Ok(a == b),
         (Value::U64(a), Value::U64(b)) => Ok(a == b),
+        (Value::U128(a), Value::U128(b)) => Ok(a == b),
         (Value::Usize(a), Value::Usize(b)) => Ok(a == b),
+        (Value::F32(a), Value::F32(b)) => Ok(a == b),
         (Value::F64(a), Value::F64(b)) => Ok(a == b),
         (Value::Ordering(a), Value::Ordering(b)) => Ok(a == b),
         (Value::DiffTag(a), Value::DiffTag(b)) => Ok(a == b),
@@ -1677,12 +1684,19 @@ pub fn val_partial_cmp(
         (Value::Unit, Value::Unit) => Ok(Some(Ordering::Equal)),
         (Value::Bool(a), Value::Bool(b)) => Ok(a.partial_cmp(b)),
         (Value::Char(a), Value::Char(b)) => Ok(a.partial_cmp(b)),
+        (Value::I8(a), Value::I8(b)) => Ok(a.partial_cmp(b)),
+        (Value::I16(a), Value::I16(b)) => Ok(a.partial_cmp(b)),
         (Value::I32(a), Value::I32(b)) => Ok(a.partial_cmp(b)),
         (Value::I64(a), Value::I64(b)) => Ok(a.partial_cmp(b)),
+        (Value::I128(a), Value::I128(b)) => Ok(a.partial_cmp(b)),
+        (Value::Isize(a), Value::Isize(b)) => Ok(a.partial_cmp(b)),
         (Value::U8(a), Value::U8(b)) => Ok(a.partial_cmp(b)),
+        (Value::U16(a), Value::U16(b)) => Ok(a.partial_cmp(b)),
         (Value::U32(a), Value::U32(b)) => Ok(a.partial_cmp(b)),
         (Value::U64(a), Value::U64(b)) => Ok(a.partial_cmp(b)),
+        (Value::U128(a), Value::U128(b)) => Ok(a.partial_cmp(b)),
         (Value::Usize(a), Value::Usize(b)) => Ok(a.partial_cmp(b)),
+        (Value::F32(a), Value::F32(b)) => Ok(a.partial_cmp(b)),
         (Value::F64(a), Value::F64(b)) => Ok(a.partial_cmp(b)),
         (Value::Ordering(a), Value::Ordering(b)) => Ok(a.partial_cmp(b)),
         (Value::DiffTag(a), Value::DiffTag(b)) => Ok(a.partial_cmp(b)),
@@ -2010,13 +2024,22 @@ pub fn format_value_with_spec(
 
     // Numeric / integer / float / str spec formatting
     match &peeled {
-        Value::I32(_)
+        Value::I8(_)
+        | Value::I16(_)
+        | Value::I32(_)
         | Value::I64(_)
+        | Value::I128(_)
+        | Value::Isize(_)
         | Value::U8(_)
+        | Value::U16(_)
         | Value::U32(_)
         | Value::U64(_)
+        | Value::U128(_)
         | Value::Usize(_) => {
             return Ok(format_int_with_spec(&peeled, spec.mode, &parsed));
+        }
+        Value::F32(f) => {
+            return Ok(format_f32_with_spec(*f, spec.mode, &parsed));
         }
         Value::F64(f) => {
             return Ok(format_float_with_spec(*f, spec.mode, &parsed));
@@ -2053,15 +2076,19 @@ pub fn format_value_with_spec(
 fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> String {
     match mode {
         FormatMode::LowerHex | FormatMode::UpperHex | FormatMode::Binary | FormatMode::Octal => {
-            let (bits, is_u8, is_32) = match val {
-                Value::I32(v) => (*v as u32 as u64, false, true),
-                Value::I64(v) => (*v as u64, false, false),
-                Value::U8(v) => (*v as u64, true, false),
-                Value::U32(v) => (*v as u64, false, true),
-                Value::U64(v) | Value::Usize(v) => (*v, false, false),
-                _ => (0, false, false),
+            let bits: u128 = match val {
+                Value::I8(v) => *v as u8 as u128,
+                Value::I16(v) => *v as u16 as u128,
+                Value::I32(v) => *v as u32 as u128,
+                Value::I64(v) | Value::Isize(v) => *v as u64 as u128,
+                Value::I128(v) => *v as u128,
+                Value::U8(v) => *v as u128,
+                Value::U16(v) => *v as u128,
+                Value::U32(v) => *v as u128,
+                Value::U64(v) | Value::Usize(v) => *v as u128,
+                Value::U128(v) => *v,
+                _ => 0,
             };
-            let _ = (is_u8, is_32);
             let (prefix, digits) = match mode {
                 FormatMode::LowerHex => (if spec.alt { "0x" } else { "" }, format!("{bits:x}")),
                 FormatMode::UpperHex => (if spec.alt { "0X" } else { "" }, format!("{bits:X}")),
@@ -2072,10 +2099,18 @@ fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> Str
             apply_numeric_pad(prefix, &digits, spec)
         }
         _ => {
+            if let Value::U128(u) = val {
+                let prefix = if spec.sign_plus { "+" } else { "" };
+                return apply_numeric_pad(prefix, &u.to_string(), spec);
+            }
             let s = match val {
+                Value::I8(v) => *v as i128,
+                Value::I16(v) => *v as i128,
                 Value::I32(v) => *v as i128,
-                Value::I64(v) => *v as i128,
+                Value::I64(v) | Value::Isize(v) => *v as i128,
+                Value::I128(v) => *v,
                 Value::U8(v) => *v as i128,
+                Value::U16(v) => *v as i128,
                 Value::U32(v) => *v as i128,
                 Value::U64(v) | Value::Usize(v) => *v as i128,
                 _ => 0,
@@ -2092,32 +2127,39 @@ fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> Str
     }
 }
 
-fn format_float_with_spec(f: f64, mode: FormatMode, spec: &ParsedSpec) -> String {
-    let mut rendered = match (mode, spec.precision) {
-        (FormatMode::LowerExp, Some(p)) => format!("{f:.p$e}"),
-        (FormatMode::LowerExp, None) => format!("{f:e}"),
-        (FormatMode::UpperExp, Some(p)) => format!("{f:.p$E}"),
-        (FormatMode::UpperExp, None) => format!("{f:E}"),
-        (FormatMode::Debug | FormatMode::DebugPretty, Some(p)) => format!("{f:.p$?}"),
-        (FormatMode::Debug | FormatMode::DebugPretty, None) => format!("{f:?}"),
-        (_, Some(p)) => format!("{f:.p$}"),
-        (_, None) => format!("{f}"),
+macro_rules! impl_format_float {
+    ($fn_name:ident, $fty:ty) => {
+        fn $fn_name(f: $fty, mode: FormatMode, spec: &ParsedSpec) -> String {
+            let mut rendered = match (mode, spec.precision) {
+                (FormatMode::LowerExp, Some(p)) => format!("{f:.p$e}"),
+                (FormatMode::LowerExp, None) => format!("{f:e}"),
+                (FormatMode::UpperExp, Some(p)) => format!("{f:.p$E}"),
+                (FormatMode::UpperExp, None) => format!("{f:E}"),
+                (FormatMode::Debug | FormatMode::DebugPretty, Some(p)) => format!("{f:.p$?}"),
+                (FormatMode::Debug | FormatMode::DebugPretty, None) => format!("{f:?}"),
+                (_, Some(p)) => format!("{f:.p$}"),
+                (_, None) => format!("{f}"),
+            };
+            if spec.sign_plus && !rendered.starts_with('-') && !f.is_nan() {
+                rendered.insert(0, '+');
+            }
+            if spec.zero_pad && spec.align.is_none() && !f.is_nan() && !f.is_infinite() {
+                let (prefix, rest) = if let Some(r) = rendered.strip_prefix('-') {
+                    ("-", r)
+                } else if let Some(r) = rendered.strip_prefix('+') {
+                    ("+", r)
+                } else {
+                    ("", rendered.as_str())
+                };
+                return apply_numeric_pad(prefix, rest, spec);
+            }
+            apply_alignment(&rendered, spec, '>')
+        }
     };
-    if spec.sign_plus && !rendered.starts_with('-') && !f.is_nan() {
-        rendered.insert(0, '+');
-    }
-    if spec.zero_pad && spec.align.is_none() && !f.is_nan() && !f.is_infinite() {
-        let (prefix, rest) = if let Some(r) = rendered.strip_prefix('-') {
-            ("-", r)
-        } else if let Some(r) = rendered.strip_prefix('+') {
-            ("+", r)
-        } else {
-            ("", rendered.as_str())
-        };
-        return apply_numeric_pad(prefix, rest, spec);
-    }
-    apply_alignment(&rendered, spec, '>')
 }
+
+impl_format_float!(format_f32_with_spec, f32);
+impl_format_float!(format_float_with_spec, f64);
 
 pub fn format_display(
     module: &BcModule,
@@ -2155,11 +2197,17 @@ fn format_display_inner(
     match val {
         Value::Bool(b) => Ok(b.to_string()),
         Value::Char(c) => Ok(c.to_string()),
+        Value::I8(v) => Ok(v.to_string()),
+        Value::I16(v) => Ok(v.to_string()),
         Value::I32(v) => Ok(v.to_string()),
-        Value::I64(v) => Ok(v.to_string()),
+        Value::I64(v) | Value::Isize(v) => Ok(v.to_string()),
+        Value::I128(v) => Ok(v.to_string()),
         Value::U8(v) => Ok(v.to_string()),
+        Value::U16(v) => Ok(v.to_string()),
         Value::U32(v) => Ok(v.to_string()),
         Value::U64(v) | Value::Usize(v) => Ok(v.to_string()),
+        Value::U128(v) => Ok(v.to_string()),
+        Value::F32(f) => Ok(f.to_string()),
         Value::F64(f) => Ok(f.to_string()),
         Value::Heap(hid) => match heap.get(*hid)? {
             HeapObj::String(s) => Ok(s.clone()),
@@ -2262,11 +2310,17 @@ fn format_debug_inner(
         Value::Unit => Ok("()".to_string()),
         Value::Bool(b) => Ok(format!("{b:?}")),
         Value::Char(c) => Ok(format!("{c:?}")),
+        Value::I8(v) => Ok(format!("{v:?}")),
+        Value::I16(v) => Ok(format!("{v:?}")),
         Value::I32(v) => Ok(format!("{v:?}")),
-        Value::I64(v) => Ok(format!("{v:?}")),
+        Value::I64(v) | Value::Isize(v) => Ok(format!("{v:?}")),
+        Value::I128(v) => Ok(format!("{v:?}")),
         Value::U8(v) => Ok(format!("{v:?}")),
+        Value::U16(v) => Ok(format!("{v:?}")),
         Value::U32(v) => Ok(format!("{v:?}")),
         Value::U64(v) | Value::Usize(v) => Ok(format!("{v:?}")),
+        Value::U128(v) => Ok(format!("{v:?}")),
+        Value::F32(f) => Ok(format!("{f:?}")),
         Value::F64(f) => Ok(format!("{f:?}")),
         Value::Ordering(o) => Ok(format!("{o:?}")),
         Value::DiffTag(t) => Ok(format!("{t:?}")),
@@ -2780,6 +2834,14 @@ fn tine_json_encode_std(
         }
         CheckedTy::Unit => Ok(JsonValue::Null),
         CheckedTy::Bool => Ok(JsonValue::Bool(peeled.as_bool().unwrap_or(false))),
+        CheckedTy::I8 => match peeled {
+            Value::I8(i) => Ok(JsonValue::Int(i as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i8".into())),
+        },
+        CheckedTy::I16 => match peeled {
+            Value::I16(i) => Ok(JsonValue::Int(i as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i16".into())),
+        },
         CheckedTy::I32 => match peeled {
             Value::I32(i) => Ok(JsonValue::Int(i as i64)),
             _ => Err(VmError::InvalidBytecode("TineJson expected i32".into())),
@@ -2788,9 +2850,25 @@ fn tine_json_encode_std(
             Value::I64(i) => Ok(JsonValue::Int(i)),
             _ => Err(VmError::InvalidBytecode("TineJson expected i64".into())),
         },
+        CheckedTy::I128 => match peeled {
+            Value::I128(i) => Ok(if let Ok(v) = i64::try_from(i) {
+                JsonValue::Int(v)
+            } else {
+                JsonValue::String(i.to_string())
+            }),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i128".into())),
+        },
+        CheckedTy::Isize => match peeled {
+            Value::Isize(i) => Ok(JsonValue::Int(i)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected isize".into())),
+        },
         CheckedTy::U8 => match peeled {
             Value::U8(u) => Ok(JsonValue::Int(u as i64)),
             _ => Err(VmError::InvalidBytecode("TineJson expected u8".into())),
+        },
+        CheckedTy::U16 => match peeled {
+            Value::U16(u) => Ok(JsonValue::Int(u as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected u16".into())),
         },
         CheckedTy::U32 => match peeled {
             Value::U32(u) => Ok(JsonValue::Int(u as i64)),
@@ -2804,6 +2882,14 @@ fn tine_json_encode_std(
             }),
             _ => Err(VmError::InvalidBytecode("TineJson expected u64".into())),
         },
+        CheckedTy::U128 => match peeled {
+            Value::U128(u) => Ok(if let Ok(i) = i64::try_from(u) {
+                JsonValue::Int(i)
+            } else {
+                JsonValue::String(u.to_string())
+            }),
+            _ => Err(VmError::InvalidBytecode("TineJson expected u128".into())),
+        },
         CheckedTy::Usize => match peeled {
             Value::Usize(u) => Ok(if let Ok(i) = i64::try_from(u) {
                 JsonValue::Int(i)
@@ -2811,6 +2897,10 @@ fn tine_json_encode_std(
                 JsonValue::Float(u as f64)
             }),
             _ => Err(VmError::InvalidBytecode("TineJson expected usize".into())),
+        },
+        CheckedTy::F32 => match peeled {
+            Value::F32(f) => Ok(JsonValue::Float(f as f64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected f32".into())),
         },
         CheckedTy::F64 => match peeled {
             Value::F64(f) => Ok(JsonValue::Float(f)),
@@ -2956,6 +3046,22 @@ pub fn tine_json_decode_std(
             .as_bool()
             .map(Value::Bool)
             .ok_or_else(|| TineError::Json("expected bool".into()))),
+        CheckedTy::I8 => {
+            let Some(i) = v.as_i64() else {
+                return Ok(Err(TineError::Json("expected integer".into())));
+            };
+            Ok(i8::try_from(i)
+                .map(Value::I8)
+                .map_err(|_| TineError::Json("i8 overflow".into())))
+        }
+        CheckedTy::I16 => {
+            let Some(i) = v.as_i64() else {
+                return Ok(Err(TineError::Json("expected integer".into())));
+            };
+            Ok(i16::try_from(i)
+                .map(Value::I16)
+                .map_err(|_| TineError::Json("i16 overflow".into())))
+        }
         CheckedTy::I32 => {
             let Some(i) = v.as_i64() else {
                 return Ok(Err(TineError::Json("expected integer".into())));
@@ -2968,6 +3074,21 @@ pub fn tine_json_decode_std(
             .as_i64()
             .map(Value::I64)
             .ok_or_else(|| TineError::Json("expected i64".into()))),
+        CheckedTy::I128 => {
+            if let Some(i) = v.as_i64() {
+                Ok(Ok(Value::I128(i as i128)))
+            } else if let Some(s) = v.as_str() {
+                Ok(s.parse::<i128>()
+                    .map(Value::I128)
+                    .map_err(|_| TineError::Json("expected i128".into())))
+            } else {
+                Ok(Err(TineError::Json("expected i128".into())))
+            }
+        }
+        CheckedTy::Isize => Ok(v
+            .as_i64()
+            .map(Value::Isize)
+            .ok_or_else(|| TineError::Json("expected isize".into()))),
         CheckedTy::U8 => {
             let Some(u) = v.as_u64() else {
                 return Ok(Err(TineError::Json("expected unsigned integer".into())));
@@ -2975,6 +3096,14 @@ pub fn tine_json_decode_std(
             Ok(u8::try_from(u)
                 .map(Value::U8)
                 .map_err(|_| TineError::Json("u8 overflow".into())))
+        }
+        CheckedTy::U16 => {
+            let Some(u) = v.as_u64() else {
+                return Ok(Err(TineError::Json("expected u16".into())));
+            };
+            Ok(u16::try_from(u)
+                .map(Value::U16)
+                .map_err(|_| TineError::Json("u16 overflow".into())))
         }
         CheckedTy::U32 => {
             let Some(u) = v.as_u64() else {
@@ -2988,6 +3117,17 @@ pub fn tine_json_decode_std(
             .as_u64()
             .map(Value::U64)
             .ok_or_else(|| TineError::Json("expected u64".into()))),
+        CheckedTy::U128 => {
+            if let Some(u) = v.as_u64() {
+                Ok(Ok(Value::U128(u as u128)))
+            } else if let Some(s) = v.as_str() {
+                Ok(s.parse::<u128>()
+                    .map(Value::U128)
+                    .map_err(|_| TineError::Json("expected u128".into())))
+            } else {
+                Ok(Err(TineError::Json("expected u128".into())))
+            }
+        }
         CheckedTy::Usize => {
             let Some(u) = v.as_u64() else {
                 return Ok(Err(TineError::Json("expected usize".into())));
@@ -2996,6 +3136,10 @@ pub fn tine_json_decode_std(
                 .map(|x| Value::Usize(x as u64))
                 .map_err(|_| TineError::Json("usize overflow".into())))
         }
+        CheckedTy::F32 => Ok(v
+            .as_f64()
+            .map(|f| Value::F32(f as f32))
+            .ok_or_else(|| TineError::Json("expected f32".into()))),
         CheckedTy::F64 => Ok(v
             .as_f64()
             .map(Value::F64)
