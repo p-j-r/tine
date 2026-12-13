@@ -1,0 +1,35 @@
+{
+  "id": "task_41_transcript_consensus_loop",
+  "category": "coordination",
+  "prompt": "Read `cx.transcript.read()`, parse the JSON state, merge worker votes from `votes/*.json`, stamp `updated_at` with `cx.clock.now()`, propose the updated JSON transcript via `cx.transcript.propose`, re-read `cx.transcript.read()`, ask `cx.judge.ask` if quorum was reached, write `consensus_state.json` in `cx.work`, and print `accepted=<bool> round=<r> leader=<l>`.",
+  "clock_seed": 1700000010000,
+  "rand_seed": 141,
+  "allow_exec": false,
+  "transcript_initial": "{\"leader\":\"none\",\"round\":1}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [
+    {
+      "state_contains": "\"round\":2",
+      "question_contains": "quorum reached",
+      "answer": true,
+      "reason": "majority voted node-b"
+    }
+  ],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "accepted=true round=2 leader=node-b"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "consensus_state.json"
+    ],
+    "work_file_contains": {
+      "consensus_state.json": "\"quorum\":true"
+    }
+  }
+}

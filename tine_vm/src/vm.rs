@@ -1,0 +1,7842 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use tine_bc::{BcModule, CapStructKind, FnIdx, Op, Reg, ScalarTy, UnsizeRefKind};
+use tine_check::hir::{
+    BuiltinVariantKind, CapTyKind, CaptureMode, CheckedLit, CheckedTy, FormatSpec, IndexKind,
+    MethodReceiverKind, PanicKind,
+};
+use tine_std::TineError;
+use tine_std::host::HostBackend;
+use tine_std::json::Value as JsonValue;
+use tine_syntax::ast::{BinOp, UnaryOp};
+
+use crate::builtins::{
+    MethodAction, alloc_report_value, eval_builtin, eval_method, lookup_value_to_key,
+    make_adapt_iter, make_source_iter, value_to_grant,
+};
+use crate::caps::{
+    CapEntry, CapTable, PendingHostCall, PendingHostCallKind, decode_host_bytes, decode_host_u64,
+};
+use crate::error::{
+    FnFuelStats, HostCallReply, HostCallRequest, LimitKind, VmError, VmLimits, VmOutcome, VmPanic,
+};
+use crate::fastpath::{
+    FastPathError, FastPathHandler, FnExecMode, PathTable, json_to_typed_value, value_to_json,
+};
+use crate::format_and_traits::{
+    LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err, alloc_result_ok,
+    append_place_proj, borrow_resolved_str, format_debug, format_template, read_place_value,
+    read_slice_elem_at, read_str, resolve_mut_slice, resolve_slice, resolve_str, val_eq,
+    val_partial_cmp, write_place_value,
+};
+use crate::heap::{
+    ClosureCapture, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
+};
+use crate::iter::{
+    IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, StrPat, StrSliceRef,
+    int_value_for_scalar, step_lines_back, step_lines_front,
+};
+use crate::value::{CapId, DiffTagVal, HeapId, OrderingVal, Place, PlaceRoot, Projection, Value, ValueKey};
+
+/// Continuation specifying how a caller frame consumes the return value of a callee frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ReturnTarget {
+    TopLevel,
+    WriteReg { dst: Reg },
+    WriteConst { const_idx: u32, dst: Reg },
+    IterAdvance { iter_id: HeapId },
+    SortByCmp,
+    SortByKeyEval,
+    MapEntryAndModify { dst: Reg, self_val: Value },
+    MapEntryOrInsert {
+        dst: Reg,
+        map_hid: HeapId,
+        key_val: Value,
+        key: ValueKey,
+        is_btree: bool,
+    },
+}
+
+/// Phase of non-recursive bottom-up iterative merge sort for `Slice::sort_by`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortByPhase {
+    InitRun,
+    WaitCmp,
+}
+
+/// Explicit state machine for `Slice::sort_by` driven via guest comparator frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortByState {
+    pub dst: Reg,
+    pub target: MutSliceTarget,
+    pub closure: Value,
+    pub items_hid: HeapId,
+    pub len: usize,
+    pub indices: Vec<usize>,
+    pub scratch: Vec<usize>,
+    pub width: usize,
+    pub start: usize,
+    pub mid: usize,
+    pub end: usize,
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub phase: SortByPhase,
+    pub last_cmp: Option<OrderingVal>,
+}
+
+/// Explicit state machine for `Slice::sort_by_key` driven via guest key-extraction frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortKeyState {
+    pub dst: Reg,
+    pub target: MutSliceTarget,
+    pub closure: Value,
+    pub items_hid: HeapId,
+    pub len: usize,
+    pub next_idx: usize,
+    pub keys: Vec<Value>,
+}
+
+/// Heap-allocated VM activation record (zero Rust call-stack recursion).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallFrame {
+    pub fn_idx: FnIdx,
+    pub pc: usize,
+    pub regs: Vec<Value>,
+    pub capture_aliases: Vec<Option<Place>>,
+    pub return_target: ReturnTarget,
+    pub fn_fuel: u64,
+    pub active_iter: Option<IterEvalState>,
+    pub active_sort_by: Option<SortByState>,
+    pub active_sort_key: Option<SortKeyState>,
+}
+
+struct ReadonlyLocals<'a> {
+    frames: &'a [CallFrame],
+}
+
+fn get_local_from_frames(frames: &[CallFrame], frame_idx: usize, reg: Reg) -> Result<&Value, VmError> {
+    let mut cur_frame = frame_idx;
+    let mut cur_reg = reg;
+    for _ in 0..32 {
+        let f = frames.get(cur_frame).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("invalid frame_idx {cur_frame}"))
+        })?;
+        if let Some(Some(alias)) = f.capture_aliases.get(cur_reg as usize) {
+            if alias.proj.is_empty()
+                && let PlaceRoot::Local {
+                    frame_idx: nf,
+                    reg: nr,
+                } = alias.root
+            {
+                cur_frame = nf;
+                cur_reg = nr;
+                continue;
+            }
+            return Err(VmError::InvalidBytecode(
+                "unexpected LocalReader access on projected capture alias".into(),
+            ));
+        }
+        return f.regs.get(cur_reg as usize).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("register r{cur_reg} out of bounds"))
+        });
+    }
+    Err(VmError::Limit(LimitKind::RecursionDepth))
+}
+
+impl<'a> LocalReader for ReadonlyLocals<'a> {
+    fn get_local(&self, frame_idx: usize, reg: Reg) -> Result<&Value, VmError> {
+        get_local_from_frames(self.frames, frame_idx, reg)
+    }
+}
+
+struct MutLocals<'a> {
+    frames: &'a mut [CallFrame],
+}
+
+impl<'a> LocalReader for MutLocals<'a> {
+    fn get_local(&self, frame_idx: usize, reg: Reg) -> Result<&Value, VmError> {
+        get_local_from_frames(self.frames, frame_idx, reg)
+    }
+}
+
+impl<'a> LocalWriter for MutLocals<'a> {
+    fn set_local(&mut self, frame_idx: usize, reg: Reg, val: Value) -> Result<(), VmError> {
+        let mut cur_frame = frame_idx;
+        let mut cur_reg = reg;
+        for _ in 0..32 {
+            let alias = self
+                .frames
+                .get(cur_frame)
+                .ok_or_else(|| {
+                    VmError::InvalidBytecode(format!("invalid frame_idx {cur_frame}"))
+                })?
+                .capture_aliases
+                .get(cur_reg as usize)
+                .cloned()
+                .flatten();
+            if let Some(al) = alias {
+                if al.proj.is_empty()
+                    && let PlaceRoot::Local {
+                        frame_idx: nf,
+                        reg: nr,
+                    } = al.root
+                {
+                    cur_frame = nf;
+                    cur_reg = nr;
+                    continue;
+                }
+                return Err(VmError::InvalidBytecode(
+                    "unexpected LocalWriter access on projected capture alias".into(),
+                ));
+            }
+            let f = self.frames.get_mut(cur_frame).ok_or_else(|| {
+                VmError::InvalidBytecode(format!("invalid frame_idx {cur_frame}"))
+            })?;
+            let slot = f.regs.get_mut(cur_reg as usize).ok_or_else(|| {
+                VmError::InvalidBytecode(format!("register r{cur_reg} out of bounds"))
+            })?;
+            *slot = val;
+            return Ok(());
+        }
+        Err(VmError::Limit(LimitKind::RecursionDepth))
+    }
+}
+
+fn resolve_reg_raw(frames: &[CallFrame], frame_idx: usize, reg: Reg) -> Result<Value, VmError> {
+    let mut cur_frame = frame_idx;
+    let mut cur_reg = reg;
+    for _ in 0..32 {
+        let f = frames.get(cur_frame).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("invalid frame_idx {cur_frame}"))
+        })?;
+        if let Some(Some(alias)) = f.capture_aliases.get(cur_reg as usize) {
+            if alias.proj.is_empty()
+                && let PlaceRoot::Local {
+                    frame_idx: nf,
+                    reg: nr,
+                } = alias.root
+            {
+                cur_frame = nf;
+                cur_reg = nr;
+                continue;
+            }
+            break;
+        }
+        return f.regs.get(cur_reg as usize).cloned().ok_or_else(|| {
+            VmError::InvalidBytecode(format!(
+                "register r{cur_reg} out of bounds in frame {cur_frame}"
+            ))
+        });
+    }
+    Err(VmError::Limit(LimitKind::RecursionDepth))
+}
+
+fn vm_panic(msg: impl Into<String>) -> VmError {
+    VmError::Panic(VmPanic {
+        message: msg.into(),
+        fn_idx: None,
+        pc: None,
+    })
+}
+
+/// Deterministic, non-recursive Tine bytecode VM with metered heap, capabilities, fuel profiling, and T7 fastpath hook.
+pub struct Vm<'h> {
+    pub module: BcModule,
+    pub path_table: PathTable,
+    pub limits: VmLimits,
+    pub allow_exec: bool,
+    pub fuel_used: u64,
+    pub host_calls_used: u64,
+    pub output_bytes_used: usize,
+    pub caps: CapTable,
+    pub heap: MeteredHeap,
+    pub frames: Vec<CallFrame>,
+    pub const_vals: Vec<Option<Value>>,
+    pub pending_host_call: Option<PendingHostCall>,
+    pub stdout: String,
+    pub stderr: String,
+    pub fn_fuel_stats: Vec<FnFuelStats>,
+    pub finished: bool,
+    pub(crate) fastpath_handler: Option<&'h mut dyn FastPathHandler>,
+}
+
+impl<'h> Vm<'h> {
+    /// Creates a VM initialized at `module.entry_fn`.
+    pub fn new(module: BcModule, allow_exec: bool, limits: VmLimits) -> Result<Self, VmError> {
+        let entry = module
+            .entry_fn
+            .ok_or_else(|| VmError::InvalidBytecode("module has no entry_fn".into()))?;
+        Self::new_at_fn(module, entry, Vec::new(), allow_exec, limits, true)
+    }
+
+    /// Creates a VM initialized at an explicit function index and argument list.
+    pub fn new_at_fn(
+        module: BcModule,
+        fn_idx: FnIdx,
+        mut args: Vec<Value>,
+        allow_exec: bool,
+        limits: VmLimits,
+        pass_cx_if_needed: bool,
+    ) -> Result<Self, VmError> {
+        let fn_count = module.functions.len();
+        let path_table = PathTable::all_vm(fn_count);
+        let caps = CapTable::new(allow_exec, &limits);
+        let heap = MeteredHeap::new(limits.max_memory_bytes);
+        let mut fn_fuel_stats: Vec<FnFuelStats> = module
+            .functions
+            .iter()
+            .map(|f| FnFuelStats {
+                fn_idx: f.id,
+                name: f.name.clone(),
+                calls: 0,
+                total_fuel: 0,
+                max_single_call_fuel: 0,
+                is_pure_fastpath_eligible: f.is_pure_fastpath_eligible,
+            })
+            .collect();
+        let const_vals = vec![None; module.consts.len()];
+
+        let fdesc = module.functions.get(fn_idx as usize).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("invalid entry fn_idx {fn_idx}"))
+        })?;
+        if pass_cx_if_needed && args.is_empty() && fdesc.param_count == 1 {
+            args.push(Value::Cap(caps.root_cx));
+        }
+
+        let mut regs = vec![Value::Unit; fdesc.reg_count as usize];
+        for (i, a) in args.into_iter().enumerate() {
+            if let Some(slot) = regs.get_mut(i) {
+                *slot = a;
+            }
+        }
+        if let Some(s) = fn_fuel_stats.get_mut(fn_idx as usize) {
+            s.calls = 1;
+        }
+        let entry_frame = CallFrame {
+            fn_idx,
+            pc: 0,
+            regs,
+            capture_aliases: vec![None; fdesc.reg_count as usize],
+            return_target: ReturnTarget::TopLevel,
+            fn_fuel: 0,
+            active_iter: None,
+            active_sort_by: None,
+            active_sort_key: None,
+        };
+
+        Ok(Self {
+            module,
+            path_table,
+            limits,
+            allow_exec,
+            fuel_used: 0,
+            host_calls_used: 0,
+            output_bytes_used: 0,
+            caps,
+            heap,
+            frames: vec![entry_frame],
+            const_vals,
+            pending_host_call: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            fn_fuel_stats,
+            finished: false,
+            fastpath_handler: None,
+        })
+    }
+
+    pub fn set_path_table(&mut self, path_table: PathTable) {
+        self.path_table = path_table;
+    }
+
+    pub fn set_fastpath_handler(&mut self, handler: &'h mut dyn FastPathHandler) {
+        self.fastpath_handler = Some(handler);
+    }
+
+    /// Runs the VM until completion, panic, resource limit, or next host call suspension.
+    pub fn run(&mut self) -> VmOutcome {
+        match self.run_inner() {
+            Ok(outcome) => outcome,
+            Err(VmError::Panic(p)) => {
+                self.finished = true;
+                VmOutcome::Panic(p)
+            }
+            Err(VmError::Limit(k)) => {
+                self.finished = true;
+                VmOutcome::LimitExceeded(k)
+            }
+            Err(e) => {
+                self.finished = true;
+                VmOutcome::Error(e)
+            }
+        }
+    }
+
+    /// Runs to completion using a synchronous [`HostBackend`], driving any suspended host calls.
+    pub fn run_with_backend(&mut self, backend: &dyn HostBackend) -> VmOutcome {
+        loop {
+            match self.run() {
+                VmOutcome::HostCall(req) => {
+                    let reply = backend.call(req.to_host_request());
+                    if let Err(err) = self.resume_inner(reply) {
+                        self.finished = true;
+                        return match err {
+                            VmError::Panic(p) => VmOutcome::Panic(p),
+                            VmError::Limit(k) => VmOutcome::LimitExceeded(k),
+                            other => VmOutcome::Error(other),
+                        };
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Supplies the host's reply for a suspended `HostCall`, then continues execution.
+    pub fn resume(&mut self, reply: HostCallReply) -> VmOutcome {
+        if let Err(err) = self.resume_inner(reply) {
+            self.finished = true;
+            return match err {
+                VmError::Panic(p) => VmOutcome::Panic(p),
+                VmError::Limit(k) => VmOutcome::LimitExceeded(k),
+                other => VmOutcome::Error(other),
+            };
+        }
+        if let Some(ref p) = self.pending_host_call {
+            return VmOutcome::HostCall(p.request.clone());
+        }
+        self.run()
+    }
+
+    fn resume_inner(&mut self, reply: HostCallReply) -> Result<(), VmError> {
+        let Some(pending) = self.pending_host_call.take() else {
+            return Err(VmError::NotSuspended);
+        };
+        if self.finished {
+            return Err(VmError::AlreadyFinished);
+        }
+
+        if let PendingHostCallKind::RandShuffle {
+            rand_cap_id,
+            slice_place,
+            i,
+            len,
+        } = pending.kind
+        {
+            match reply {
+                Err(e) => {
+                    let res = alloc_result_err(&mut self.heap, &e)?;
+                    self.write_current_reg(pending.dst, res)?;
+                    return Ok(());
+                }
+                Ok(val) => {
+                    let j = match decode_host_u64(&val) {
+                        Ok(u) if (u as usize) < (i + 1) => u as usize,
+                        Ok(u) => {
+                            let res = alloc_result_err(
+                                &mut self.heap,
+                                &TineError::Host(format!(
+                                    "rand.range returned {u} out of [0, {})",
+                                    i + 1
+                                )),
+                            )?;
+                            self.write_current_reg(pending.dst, res)?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let res = alloc_result_err(&mut self.heap, &e)?;
+                            self.write_current_reg(pending.dst, res)?;
+                            return Ok(());
+                        }
+                    };
+                    let slice_val = Value::Ref(slice_place.clone());
+                    let target = {
+                        let locals = ReadonlyLocals {
+                            frames: &self.frames,
+                        };
+                        resolve_mut_slice(&self.module, &self.heap, &locals, &slice_val)?
+                    };
+                    if i >= len || j >= len {
+                        return Err(VmError::InvalidBytecode(
+                            "RandShuffle index out of bounds".into(),
+                        ));
+                    }
+                    match self.heap.get_mut(target.hid)? {
+                        HeapObj::Vec(v) | HeapObj::Array(v) => {
+                            v.swap(target.start + i, target.start + j);
+                        }
+                        _ => {
+                            return Err(VmError::InvalidBytecode(
+                                "RandShuffle target not slice".into(),
+                            ));
+                        }
+                    }
+                    if i > 1 {
+                        let next_i = i - 1;
+                        self.charge_global_host_call(Some(rand_cap_id), "rand")?;
+                        let mut args = BTreeMap::new();
+                        args.insert("low".to_string(), JsonValue::String("0".to_string()));
+                        args.insert(
+                            "high".to_string(),
+                            JsonValue::String((next_i + 1).to_string()),
+                        );
+                        self.pending_host_call = Some(PendingHostCall {
+                            dst: pending.dst,
+                            request: HostCallRequest {
+                                capability: "rand".to_string(),
+                                method: "range".to_string(),
+                                args: JsonValue::Object(args),
+                            },
+                            cap_id: Some(rand_cap_id),
+                            kind: PendingHostCallKind::RandShuffle {
+                                rand_cap_id,
+                                slice_place,
+                                i: next_i,
+                                len,
+                            },
+                        });
+                        return Ok(());
+                    }
+                    let res = alloc_result_ok(&mut self.heap, Value::Unit)?;
+                    self.write_current_reg(pending.dst, res)?;
+                    return Ok(());
+                }
+            }
+        }
+
+        let result_val = self.decode_pending_reply(&pending.kind, reply)?;
+        self.write_current_reg(pending.dst, result_val)?;
+        Ok(())
+    }
+
+    fn decode_pending_reply(
+        &mut self,
+        kind: &PendingHostCallKind,
+        reply: HostCallReply,
+    ) -> Result<Value, VmError> {
+        if let PendingHostCallKind::AgentsJoinAll { count } = kind {
+            let items = match reply {
+                Ok(val) => {
+                    if let Some(arr) = val.as_array() {
+                        let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let r = if item["ok"].as_bool() == Some(false) {
+                                let msg = item["error"]
+                                    .as_str()
+                                    .unwrap_or("child agent failed")
+                                    .to_string();
+                                alloc_result_err(&mut self.heap, &TineError::Host(msg))?
+                            } else {
+                                let rep_json = if !item["report"].is_null() {
+                                    &item["report"]
+                                } else {
+                                    item
+                                };
+                                match tine_std::cx::Report::from_json_value(rep_json) {
+                                    Ok(rep) => {
+                                        let rv = alloc_report_value(&mut self.heap, &rep)?;
+                                        alloc_result_ok(&mut self.heap, rv)?
+                                    }
+                                    Err(e) => alloc_result_err(&mut self.heap, &e)?,
+                                }
+                            };
+                            out.push(r);
+                        }
+                        out
+                    } else {
+                        vec![alloc_result_err(
+                            &mut self.heap,
+                            &TineError::Host("expected array from join_all".into()),
+                        )?]
+                    }
+                }
+                Err(e) => {
+                    let mut out = Vec::with_capacity(*count);
+                    for _ in 0..*count {
+                        out.push(alloc_result_err(&mut self.heap, &e)?);
+                    }
+                    out
+                }
+            };
+            let vhid = self.heap.alloc(HeapObj::Vec(items))?;
+            return Ok(Value::Heap(vhid));
+        }
+
+        let jval = match reply {
+            Ok(v) => v,
+            Err(e) => return alloc_result_err(&mut self.heap, &e),
+        };
+
+        let ok_res: Result<Value, TineError> = match kind {
+            PendingHostCallKind::DirGlob => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
+                    let mut items = Vec::with_capacity(arr.len());
+                    let mut err = None;
+                    for entry in arr {
+                        if let Some(s) = entry.as_str() {
+                            let shid = self.heap.alloc_string(s.to_string())?;
+                            items.push(Value::Heap(shid));
+                        } else {
+                            err = Some(TineError::Host("expected string entry in glob".into()));
+                            break;
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(items))?)),
+                    }
+                }
+                None => Err(TineError::Host("expected array from glob".into())),
+            },
+            PendingHostCallKind::DirReadToString
+            | PendingHostCallKind::FileReadToString
+            | PendingHostCallKind::TranscriptRead => match jval.as_str() {
+                Some(s) => Ok(Value::Heap(self.heap.alloc_string(s.to_string())?)),
+                None => Err(TineError::Host("expected string reply from host".into())),
+            },
+            PendingHostCallKind::DirRead | PendingHostCallKind::FileRead => {
+                match decode_host_bytes(&jval) {
+                    Ok(bytes) => {
+                        let _ = self.heap.precheck_array_bytes(bytes.len(), SLOT_BYTES)?;
+                        let vals: Vec<Value> = bytes.into_iter().map(Value::U8).collect();
+                        Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(vals))?))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            PendingHostCallKind::DirMetadata => {
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "is_file".to_string(),
+                    Value::Bool(jval["is_file"].as_bool().unwrap_or(false)),
+                );
+                fields.insert(
+                    "is_dir".to_string(),
+                    Value::Bool(jval["is_dir"].as_bool().unwrap_or(false)),
+                );
+                fields.insert(
+                    "len".to_string(),
+                    Value::U64(jval["len"].as_u64().unwrap_or(0)),
+                );
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::Metadata,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::DirExists | PendingHostCallKind::TranscriptPropose => {
+                match jval.as_bool() {
+                    Some(b) => Ok(Value::Bool(b)),
+                    None => Err(TineError::Host("expected bool reply from host".into())),
+                }
+            }
+            PendingHostCallKind::DirReadDir => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let name_hid = self
+                            .heap
+                            .alloc_string(item["name"].as_str().unwrap_or("").to_string())?;
+                        let path_hid = self
+                            .heap
+                            .alloc_string(item["path"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("name".to_string(), Value::Heap(name_hid));
+                        fields.insert("path".to_string(), Value::Heap(path_hid));
+                        fields.insert(
+                            "is_file".to_string(),
+                            Value::Bool(item["is_file"].as_bool().unwrap_or(false)),
+                        );
+                        fields.insert(
+                            "is_dir".to_string(),
+                            Value::Bool(item["is_dir"].as_bool().unwrap_or(false)),
+                        );
+                        let ehid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::DirEntry,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(ehid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from read_dir".into())),
+            },
+            PendingHostCallKind::DirFile {
+                capability,
+                root,
+                path,
+                writable,
+                max_host_calls,
+            } => {
+                let cid = self.caps.alloc(CapEntry::FileCap {
+                    capability: capability.clone(),
+                    root: root.clone(),
+                    path: path.clone(),
+                    writable: *writable,
+                    max_host_calls: *max_host_calls,
+                    host_calls_used: 0,
+                });
+                Ok(Value::Cap(cid))
+            }
+            PendingHostCallKind::DirSubdir {
+                capability,
+                root,
+                writable,
+                max_host_calls,
+            } => {
+                let cid = self.caps.alloc(CapEntry::Dir {
+                    capability: capability.clone(),
+                    root: root.clone(),
+                    writable: *writable,
+                    max_host_calls: *max_host_calls,
+                    host_calls_used: 0,
+                });
+                Ok(Value::Cap(cid))
+            }
+            PendingHostCallKind::Unit => Ok(Value::Unit),
+            PendingHostCallKind::AgentsSpawn => match jval["id"].as_str() {
+                Some(id) => {
+                    let cid = self.caps.alloc(CapEntry::AgentHandle { id: id.to_string() });
+                    Ok(Value::Cap(cid))
+                }
+                None => Err(TineError::Host("missing agent id in spawn reply".into())),
+            },
+            PendingHostCallKind::AgentsWait => match tine_std::cx::Report::from_json_value(&jval) {
+                Ok(rep) => Ok(alloc_report_value(&mut self.heap, &rep)?),
+                Err(e) => Err(e),
+            },
+            PendingHostCallKind::AgentsJoinAny { remaining_handles } => match jval["index"].as_u64() {
+                Some(idx_u) => {
+                    let idx = idx_u as usize;
+                    if idx >= remaining_handles.len() {
+                        Err(TineError::Host("join_any index out of bounds".into()))
+                    } else {
+                        match tine_std::cx::Report::from_json_value(&jval["report"]) {
+                            Ok(rep) => {
+                                let rep_val = alloc_report_value(&mut self.heap, &rep)?;
+                                let mut rem = remaining_handles.clone();
+                                rem.remove(idx);
+                                let rem_vals: Vec<Value> = rem.into_iter().map(Value::Cap).collect();
+                                let rvhid = self.heap.alloc(HeapObj::Vec(rem_vals))?;
+                                let thid = self.heap.alloc(HeapObj::Tuple(vec![
+                                    Value::Usize(idx as u64),
+                                    rep_val,
+                                    Value::Heap(rvhid),
+                                ]))?;
+                                Ok(Value::Heap(thid))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                None => Err(TineError::Host("missing index in join_any reply".into())),
+            },
+            PendingHostCallKind::JudgeAsk => match jval["verdicts"].as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut vs = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let qhid = self
+                            .heap
+                            .alloc_string(v["question"].as_str().unwrap_or("").to_string())?;
+                        let rhid = self
+                            .heap
+                            .alloc_string(v["reason"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("question".to_string(), Value::Heap(qhid));
+                        fields.insert(
+                            "answer".to_string(),
+                            Value::Bool(v["answer"].as_bool().unwrap_or(false)),
+                        );
+                        fields.insert("reason".to_string(), Value::Heap(rhid));
+                        let vhid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::Verdict,
+                            fields,
+                        })?;
+                        vs.push(Value::Heap(vhid));
+                    }
+                    let vec_hid = self.heap.alloc(HeapObj::Vec(vs))?;
+                    let mut fields = BTreeMap::new();
+                    fields.insert("verdicts".to_string(), Value::Heap(vec_hid));
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                        kind: CapTyKind::Verdicts,
+                        fields,
+                    })?))
+                }
+                None => Err(TineError::Host("expected verdicts array from judge.ask".into())),
+            },
+            PendingHostCallKind::ExecRun => {
+                let exit_code = jval["exit_code"].as_i64().unwrap_or(-1) as i32;
+                let out_hid = self
+                    .heap
+                    .alloc_string(jval["stdout"].as_str().unwrap_or("").to_string())?;
+                let err_hid = self
+                    .heap
+                    .alloc_string(jval["stderr"].as_str().unwrap_or("").to_string())?;
+                let mut fields = BTreeMap::new();
+                fields.insert("exit_code".to_string(), Value::I32(exit_code));
+                fields.insert("stdout".to_string(), Value::Heap(out_hid));
+                fields.insert("stderr".to_string(), Value::Heap(err_hid));
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::ExecResult,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::ClockNow => match jval.as_u64() {
+                Some(t) => Ok(Value::U64(t)),
+                None => Err(TineError::Host("expected u64 from clock.now".into())),
+            },
+            PendingHostCallKind::RandU64 | PendingHostCallKind::RandRange => {
+                match decode_host_u64(&jval) {
+                    Ok(u) => Ok(Value::U64(u)),
+                    Err(e) => Err(e),
+                }
+            }
+            PendingHostCallKind::AgentsJoinAll { .. } | PendingHostCallKind::RandShuffle { .. } => {
+                unreachable!()
+            }
+            PendingHostCallKind::VcRepo {
+                repo,
+                max_host_calls,
+            } => {
+                let writable = jval["writable"].as_bool().unwrap_or(true);
+                let cid = self.caps.alloc(CapEntry::VcRepo {
+                    repo: repo.clone(),
+                    writable,
+                    max_host_calls: *max_host_calls,
+                    host_calls_used: 0,
+                });
+                Ok(Value::Cap(cid))
+            }
+            PendingHostCallKind::VcAt {
+                repo,
+                rev,
+                writable,
+                max_host_calls,
+            } => {
+                let resolved_rev = jval["rev"].as_str().unwrap_or(rev).to_string();
+                let eff_writable = *writable && jval["writable"].as_bool().unwrap_or(true);
+                let cid = self.caps.alloc(CapEntry::VcTree {
+                    repo: repo.clone(),
+                    rev: resolved_rev,
+                    root: ".".to_string(),
+                    writable: eff_writable,
+                    max_host_calls: *max_host_calls,
+                    host_calls_used: 0,
+                });
+                Ok(Value::Cap(cid))
+            }
+            PendingHostCallKind::VcSubdir {
+                repo,
+                rev,
+                root,
+                writable,
+                max_host_calls,
+            } => {
+                let eff_writable = *writable && jval["writable"].as_bool().unwrap_or(true);
+                let cid = self.caps.alloc(CapEntry::VcTree {
+                    repo: repo.clone(),
+                    rev: rev.clone(),
+                    root: root.clone(),
+                    writable: eff_writable,
+                    max_host_calls: *max_host_calls,
+                    host_calls_used: 0,
+                });
+                Ok(Value::Cap(cid))
+            }
+            PendingHostCallKind::VcRead => {
+                let bytes_val = if jval.is_object() && !jval["bytes"].is_null() {
+                    &jval["bytes"]
+                } else {
+                    &jval
+                };
+                if let Some(arr) = bytes_val.as_array() {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
+                }
+                match decode_host_bytes(bytes_val) {
+                    Ok(bytes) => {
+                        let _ = self.heap.precheck_array_bytes(bytes.len(), SLOT_BYTES)?;
+                        let vals: Vec<Value> = bytes.into_iter().map(Value::U8).collect();
+                        Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(vals))?))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            PendingHostCallKind::VcList => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let name_hid = self
+                            .heap
+                            .alloc_string(item["name"].as_str().unwrap_or("").to_string())?;
+                        let kind_hid = self
+                            .heap
+                            .alloc_string(item["kind"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("name".to_string(), Value::Heap(name_hid));
+                        fields.insert("kind".to_string(), Value::Heap(kind_hid));
+                        fields.insert(
+                            "size".to_string(),
+                            Value::U64(item["size"].as_u64().unwrap_or(0)),
+                        );
+                        let ehid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::VcDirEntry,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(ehid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from vc.list".into())),
+            },
+            PendingHostCallKind::VcStat => {
+                let kind_hid = self
+                    .heap
+                    .alloc_string(jval["kind"].as_str().unwrap_or("").to_string())?;
+                let mut fields = BTreeMap::new();
+                fields.insert("kind".to_string(), Value::Heap(kind_hid));
+                fields.insert(
+                    "size".to_string(),
+                    Value::U64(jval["size"].as_u64().unwrap_or(0)),
+                );
+                fields.insert(
+                    "executable".to_string(),
+                    Value::Bool(jval["executable"].as_bool().unwrap_or(false)),
+                );
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::VcMetadata,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::VcDiff => match jval.as_str() {
+                Some(s) => Ok(Value::Heap(self.heap.alloc_string(s.to_string())?)),
+                None => Err(TineError::Host("expected string from vc.diff".into())),
+            },
+            PendingHostCallKind::VcSearch => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let path_hid = self
+                            .heap
+                            .alloc_string(item["path"].as_str().unwrap_or("").to_string())?;
+                        let text_hid = self
+                            .heap
+                            .alloc_string(item["text"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("path".to_string(), Value::Heap(path_hid));
+                        fields.insert(
+                            "line_no".to_string(),
+                            Value::U32(item["line_no"].as_u64().unwrap_or(0) as u32),
+                        );
+                        fields.insert("text".to_string(), Value::Heap(text_hid));
+                        let hhid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::SearchHit,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(hhid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from vc.search".into())),
+            },
+            PendingHostCallKind::VcLog => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let rev_hid = self
+                            .heap
+                            .alloc_string(item["rev"].as_str().unwrap_or("").to_string())?;
+                        let by_hid = self
+                            .heap
+                            .alloc_string(item["by"].as_str().unwrap_or("").to_string())?;
+                        let desc_hid = self
+                            .heap
+                            .alloc_string(item["desc"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("seq".to_string(), Value::U64(item["seq"].as_u64().unwrap_or(0)));
+                        fields.insert("rev".to_string(), Value::Heap(rev_hid));
+                        fields.insert("by".to_string(), Value::Heap(by_hid));
+                        fields.insert("desc".to_string(), Value::Heap(desc_hid));
+                        fields.insert("ts".to_string(), Value::U64(item["ts"].as_u64().unwrap_or(0)));
+                        let lhid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::LogEntry,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(lhid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from vc.log".into())),
+            },
+            PendingHostCallKind::VcBlame => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let rev_hid = self
+                            .heap
+                            .alloc_string(item["rev"].as_str().unwrap_or("").to_string())?;
+                        let by_hid = self
+                            .heap
+                            .alloc_string(item["by"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert(
+                            "line_no".to_string(),
+                            Value::U32(item["line_no"].as_u64().unwrap_or(0) as u32),
+                        );
+                        fields.insert(
+                            "main_seq".to_string(),
+                            Value::U64(item["main_seq"].as_u64().unwrap_or(0)),
+                        );
+                        fields.insert("rev".to_string(), Value::Heap(rev_hid));
+                        fields.insert("by".to_string(), Value::Heap(by_hid));
+                        let bhid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::BlameLine,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(bhid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from vc.blame".into())),
+            },
+            PendingHostCallKind::VcFindings => match jval.as_array() {
+                Some(arr) => {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), 64)?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let path_hid = self
+                            .heap
+                            .alloc_string(item["path"].as_str().unwrap_or("").to_string())?;
+                        let sev_hid = self
+                            .heap
+                            .alloc_string(item["severity"].as_str().unwrap_or("").to_string())?;
+                        let rule_hid = self
+                            .heap
+                            .alloc_string(item["rule_id"].as_str().unwrap_or("").to_string())?;
+                        let msg_hid = self
+                            .heap
+                            .alloc_string(item["message"].as_str().unwrap_or("").to_string())?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("path".to_string(), Value::Heap(path_hid));
+                        fields.insert(
+                            "start_line".to_string(),
+                            Value::U32(item["start_line"].as_u64().unwrap_or(0) as u32),
+                        );
+                        fields.insert(
+                            "end_line".to_string(),
+                            Value::U32(item["end_line"].as_u64().unwrap_or(0) as u32),
+                        );
+                        fields.insert("severity".to_string(), Value::Heap(sev_hid));
+                        fields.insert("rule_id".to_string(), Value::Heap(rule_hid));
+                        fields.insert("message".to_string(), Value::Heap(msg_hid));
+                        let dhid = self.heap.alloc(HeapObj::CapStruct {
+                            kind: CapTyKind::Diagnostic,
+                            fields,
+                        })?;
+                        out.push(Value::Heap(dhid));
+                    }
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(out))?))
+                }
+                None => Err(TineError::Host("expected array from vc.findings".into())),
+            },
+            PendingHostCallKind::VcStatus => {
+                let status_hid = self
+                    .heap
+                    .alloc_string(jval["status"].as_str().unwrap_or("").to_string())?;
+                let rev_hid = self
+                    .heap
+                    .alloc_string(jval["rev_id"].as_str().unwrap_or("").to_string())?;
+                let mut conflicts_vals = Vec::new();
+                if let Some(arr) = jval["conflicts"].as_array() {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
+                    for item in arr {
+                        let shid = self
+                            .heap
+                            .alloc_string(item.as_str().unwrap_or("").to_string())?;
+                        conflicts_vals.push(Value::Heap(shid));
+                    }
+                }
+                let conflicts_hid = self.heap.alloc(HeapObj::Vec(conflicts_vals))?;
+                let mut fields = BTreeMap::new();
+                fields.insert("status".to_string(), Value::Heap(status_hid));
+                fields.insert("rev_id".to_string(), Value::Heap(rev_hid));
+                fields.insert("conflicts".to_string(), Value::Heap(conflicts_hid));
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::ChangeStatus,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::VcCommit => {
+                let cid_hid = self
+                    .heap
+                    .alloc_string(jval["change_id"].as_str().unwrap_or("").to_string())?;
+                let rev_hid = self
+                    .heap
+                    .alloc_string(jval["rev_id"].as_str().unwrap_or("").to_string())?;
+                let mut fields = BTreeMap::new();
+                fields.insert("change_id".to_string(), Value::Heap(cid_hid));
+                fields.insert("rev_id".to_string(), Value::Heap(rev_hid));
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::RevisionRef,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::VcCheck => {
+                let passed = jval["passed"].as_bool().unwrap_or(false);
+                let mut ids_vals = Vec::new();
+                if let Some(arr) = jval["action_result_ids"].as_array() {
+                    let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
+                    for item in arr {
+                        let shid = self
+                            .heap
+                            .alloc_string(item.as_str().unwrap_or("").to_string())?;
+                        ids_vals.push(Value::Heap(shid));
+                    }
+                }
+                let ids_hid = self.heap.alloc(HeapObj::Vec(ids_vals))?;
+                let mut fields = BTreeMap::new();
+                fields.insert("passed".to_string(), Value::Bool(passed));
+                fields.insert("action_result_ids".to_string(), Value::Heap(ids_hid));
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::CheckRun,
+                    fields,
+                })?))
+            }
+            PendingHostCallKind::VcSubmit => {
+                let state_hid = self
+                    .heap
+                    .alloc_string(jval["state"].as_str().unwrap_or("").to_string())?;
+                let seq_opt = jval["main_seq"].as_u64().map(Value::U64);
+                let seq_hid = self.heap.alloc(HeapObj::Option(seq_opt))?;
+                let mut fields = BTreeMap::new();
+                fields.insert("state".to_string(), Value::Heap(state_hid));
+                fields.insert("main_seq".to_string(), Value::Heap(seq_hid));
+                Ok(Value::Heap(self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::SubmitStatus,
+                    fields,
+                })?))
+            }
+        };
+
+        match ok_res {
+            Ok(v) => alloc_result_ok(&mut self.heap, v),
+            Err(e) => alloc_result_err(&mut self.heap, &e),
+        }
+    }
+
+    fn run_inner(&mut self) -> Result<VmOutcome, VmError> {
+        if self.finished {
+            return Err(VmError::AlreadyFinished);
+        }
+        if let Some(ref p) = self.pending_host_call {
+            return Ok(VmOutcome::HostCall(p.request.clone()));
+        }
+
+        loop {
+            if let Some(ref p) = self.pending_host_call {
+                return Ok(VmOutcome::HostCall(p.request.clone()));
+            }
+            if self.frames.is_empty() {
+                self.finished = true;
+                return Ok(VmOutcome::Finished(Value::Unit));
+            }
+
+            let top_idx = self.frames.len() - 1;
+            if self.frames[top_idx].active_iter.is_some() {
+                self.drive_active_iter()?;
+                continue;
+            }
+            if self.frames[top_idx].active_sort_by.is_some() {
+                self.drive_active_sort_by()?;
+                continue;
+            }
+            if self.frames[top_idx].active_sort_key.is_some() {
+                self.drive_active_sort_key()?;
+                continue;
+            }
+
+            let fn_idx = self.frames[top_idx].fn_idx;
+            let pc = self.frames[top_idx].pc;
+            let op = self
+                .module
+                .functions
+                .get(fn_idx as usize)
+                .and_then(|f| f.code.get(pc))
+                .cloned()
+                .ok_or_else(|| {
+                    VmError::InvalidBytecode(format!("pc {pc} out of bounds in function {fn_idx}"))
+                })?;
+
+            self.frames[top_idx].pc += 1;
+            self.charge_fuel(1)?;
+
+            match self.exec_op(fn_idx, pc as u32, op) {
+                Ok(Some(ret_val)) => {
+                    self.finished = true;
+                    return Ok(VmOutcome::Finished(ret_val));
+                }
+                Ok(None) => {}
+                Err(VmError::Panic(mut p)) => {
+                    if p.fn_idx.is_none() {
+                        p.fn_idx = Some(fn_idx);
+                    }
+                    if p.pc.is_none() {
+                        p.pc = Some(pc as u32);
+                    }
+                    return Err(VmError::Panic(p));
+                }
+                Err(e) => {
+                    if let VmError::InvalidBytecode(msg) = e {
+                        let func = &self.module.functions[fn_idx as usize];
+                        let op_ref = &func.code[pc];
+                        return Err(VmError::InvalidBytecode(format!(
+                            "{msg} [in {}@{pc}: {op_ref:?}]",
+                            func.name
+                        )));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn charge_fuel(&mut self, amount: u64) -> Result<(), VmError> {
+        let next = self
+            .fuel_used
+            .checked_add(amount)
+            .ok_or(VmError::Limit(LimitKind::Fuel))?;
+        if next > self.limits.max_fuel {
+            return Err(VmError::Limit(LimitKind::Fuel));
+        }
+        self.fuel_used = next;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.fn_fuel = frame.fn_fuel.saturating_add(amount);
+            if let Some(stats) = self.fn_fuel_stats.get_mut(frame.fn_idx as usize) {
+                stats.total_fuel = stats.total_fuel.saturating_add(amount);
+                if frame.fn_fuel > stats.max_single_call_fuel {
+                    stats.max_single_call_fuel = frame.fn_fuel;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_global_host_call(
+        &mut self,
+        cap_id: Option<CapId>,
+        cap_name: &str,
+    ) -> Result<(), VmError> {
+        if self.host_calls_used >= self.limits.default_max_host_calls {
+            return Err(VmError::Limit(LimitKind::HostCalls));
+        }
+        self.caps.charge_host_call(cap_id, cap_name, &self.limits)?;
+        self.host_calls_used += 1;
+        Ok(())
+    }
+
+    fn read_current_reg(&self, reg: Reg) -> Result<Value, VmError> {
+        let top_idx = self.frames.len() - 1;
+        let alias = self.frames[top_idx]
+            .capture_aliases
+            .get(reg as usize)
+            .cloned()
+            .flatten();
+        if let Some(al) = alias {
+            let locals = ReadonlyLocals {
+                frames: &self.frames,
+            };
+            return read_place_value(&self.module, &self.heap, &locals, &al);
+        }
+        resolve_reg_raw(&self.frames, top_idx, reg)
+    }
+
+    fn write_current_reg(&mut self, reg: Reg, val: Value) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        let alias = self.frames[top_idx]
+            .capture_aliases
+            .get(reg as usize)
+            .cloned()
+            .flatten();
+        if let Some(al) = alias {
+            let mut locals = MutLocals {
+                frames: &mut self.frames,
+            };
+            return write_place_value(&self.module, &mut self.heap, &mut locals, &al, val);
+        }
+        let slot = self.frames[top_idx]
+            .regs
+            .get_mut(reg as usize)
+            .ok_or_else(|| VmError::InvalidBytecode(format!("register r{reg} out of bounds")))?;
+        *slot = val;
+        Ok(())
+    }
+
+    fn make_reg_place(&self, frame_idx: usize, reg: Reg, is_mut: bool) -> Place {
+        if let Some(Some(al)) = self.frames[frame_idx].capture_aliases.get(reg as usize) {
+            let mut p = al.clone();
+            p.is_mut = is_mut;
+            return p;
+        }
+        Place::local(frame_idx, reg, is_mut)
+    }
+
+    fn push_call_frame(
+        &mut self,
+        fn_idx: FnIdx,
+        args: Vec<Value>,
+        capture_aliases: Vec<Option<Place>>,
+        return_target: ReturnTarget,
+    ) -> Result<(), VmError> {
+        if self.frames.len() >= self.limits.max_recursion_depth {
+            return Err(VmError::Limit(LimitKind::RecursionDepth));
+        }
+        let fdesc = self.module.functions.get(fn_idx as usize).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("invalid fn_idx {fn_idx}"))
+        })?;
+        let mut regs = vec![Value::Unit; fdesc.reg_count as usize];
+        let mut aliases = vec![None; fdesc.reg_count as usize];
+        let cap_cnt = fdesc.capture_count as usize;
+        for (i, al) in capture_aliases.into_iter().enumerate() {
+            if i < cap_cnt && i < aliases.len() {
+                aliases[i] = al;
+            }
+        }
+        for (i, arg) in args.into_iter().enumerate() {
+            let reg_idx = if fdesc.is_closure { cap_cnt + i } else { i };
+            if let Some(slot) = regs.get_mut(reg_idx) {
+                *slot = arg;
+            }
+        }
+        if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
+            stats.calls += 1;
+        }
+        self.frames.push(CallFrame {
+            fn_idx,
+            pc: 0,
+            regs,
+            capture_aliases: aliases,
+            return_target,
+            fn_fuel: 0,
+            active_iter: None,
+            active_sort_by: None,
+            active_sort_key: None,
+        });
+        Ok(())
+    }
+
+    fn invoke_fn(
+        &mut self,
+        dst: Reg,
+        fn_idx: FnIdx,
+        args: Vec<Value>,
+        return_target: ReturnTarget,
+    ) -> Result<(), VmError> {
+        if self.path_table.mode(fn_idx) == FnExecMode::Compiled {
+            let fdesc = self.module.functions.get(fn_idx as usize).ok_or_else(|| {
+                VmError::InvalidBytecode(format!("invalid fn_idx {fn_idx}"))
+            })?;
+            let param_tys = fdesc.param_tys.clone();
+            let ret_ty = fdesc.ret_ty.clone();
+            let mut jargs = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                jargs.push(value_to_json(
+                    &self.module,
+                    &self.heap,
+                    param_tys.get(i),
+                    a,
+                    0,
+                )?);
+            }
+            let Some(handler) = self.fastpath_handler.as_deref_mut() else {
+                return Err(VmError::FastPath(format!(
+                    "function {fn_idx} configured as Compiled without FastPathHandler"
+                )));
+            };
+            let ret_json = match handler.call_compiled(fn_idx, &jargs) {
+                Ok(jv) => jv,
+                Err(FastPathError::Panic(msg)) => return Err(vm_panic(msg)),
+                Err(FastPathError::Limit(k)) => return Err(VmError::Limit(k)),
+                Err(FastPathError::Runtime(msg)) => return Err(VmError::FastPath(msg)),
+            };
+            let ret_val = json_to_typed_value(&self.module, &mut self.heap, &ret_ty, &ret_json, 0)?;
+            if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
+                stats.calls += 1;
+                stats.total_fuel = stats.total_fuel.saturating_add(1);
+                if stats.max_single_call_fuel == 0 {
+                    stats.max_single_call_fuel = 1;
+                }
+            }
+            return self.deliver_inline_return(dst, return_target, ret_val);
+        }
+        self.push_call_frame(fn_idx, args, Vec::new(), return_target)
+    }
+
+    fn invoke_closure_val(
+        &mut self,
+        closure_val: Value,
+        args: Vec<Value>,
+        return_target: ReturnTarget,
+    ) -> Result<(), VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &closure_val)?;
+        let Value::Heap(chid) = peeled else {
+            return Err(VmError::InvalidBytecode(format!(
+                "CallClosure on non-closure {peeled:?}"
+            )));
+        };
+        let (fn_idx, captures) = match self.heap.get(chid)? {
+            HeapObj::Closure { fn_idx, captures } => (*fn_idx, captures.clone()),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "CallClosure on {other:?}"
+                )));
+            }
+        };
+        let mut aliases = Vec::with_capacity(captures.len());
+        for (i, cap) in captures.iter().enumerate() {
+            match cap {
+                ClosureCapture::Owned(_) => aliases.push(Some(Place {
+                    root: PlaceRoot::Heap(chid),
+                    proj: vec![Projection::ClosureCapture(i)],
+                    is_mut: true,
+                })),
+                ClosureCapture::Ref(p) => aliases.push(Some(p.clone())),
+            }
+        }
+        self.push_call_frame(fn_idx, args, aliases, return_target)
+    }
+
+    fn deliver_inline_return(
+        &mut self,
+        _dst: Reg,
+        target: ReturnTarget,
+        ret_val: Value,
+    ) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        match target {
+            ReturnTarget::WriteReg { dst } => self.write_current_reg(dst, ret_val),
+            ReturnTarget::WriteConst { const_idx, dst } => {
+                if let Some(slot) = self.const_vals.get_mut(const_idx as usize) {
+                    *slot = Some(ret_val.clone());
+                }
+                self.write_current_reg(dst, ret_val)
+            }
+            ReturnTarget::IterAdvance { .. } => {
+                if let Some(ref mut iter_state) = self.frames[top_idx].active_iter {
+                    iter_state.pending_value = Some(Some(ret_val));
+                }
+                Ok(())
+            }
+            ReturnTarget::SortByCmp => {
+                let ord = match ret_val {
+                    Value::Ordering(o) => o,
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "sort_by comparator returned {other:?}"
+                        )));
+                    }
+                };
+                if let Some(ref mut sb) = self.frames[top_idx].active_sort_by {
+                    sb.last_cmp = Some(ord);
+                }
+                Ok(())
+            }
+            ReturnTarget::SortByKeyEval => {
+                if let Some(ref mut sk) = self.frames[top_idx].active_sort_key {
+                    sk.keys.push(ret_val);
+                }
+                Ok(())
+            }
+            ReturnTarget::MapEntryAndModify { dst, self_val } => self.write_current_reg(dst, self_val),
+            ReturnTarget::MapEntryOrInsert {
+                dst,
+                map_hid,
+                key_val,
+                key,
+                ..
+            } => {
+                self.heap.ensure_growth(map_hid, MAP_ENTRY_BYTES)?;
+                match self.heap.get_mut(map_hid)? {
+                    HeapObj::BTreeMap(m) => {
+                        m.insert(key.clone(), (key_val, ret_val));
+                    }
+                    HeapObj::HashMap(m) => {
+                        m.insert(key.clone(), (key_val, ret_val));
+                    }
+                    _ => {
+                        return Err(VmError::InvalidBytecode(
+                            "MapEntryOrInsert on non-map".into(),
+                        ));
+                    }
+                }
+                self.heap.sync_slot_cost(map_hid)?;
+                self.write_current_reg(
+                    dst,
+                    Value::Ref(Place {
+                        root: PlaceRoot::Heap(map_hid),
+                        proj: vec![Projection::MapKey(key)],
+                        is_mut: true,
+                    }),
+                )
+            }
+            ReturnTarget::TopLevel => Err(VmError::InvalidBytecode(
+                "unexpected inline TopLevel return".into(),
+            )),
+        }
+    }
+
+    fn exec_op(&mut self, _fn_idx: FnIdx, _pc: u32, op: Op) -> Result<Option<Value>, VmError> {
+        let top_idx = self.frames.len() - 1;
+        match op {
+            Op::LoadUnit { dst } => self.write_current_reg(dst, Value::Unit)?,
+            Op::LoadBool { dst, val } => self.write_current_reg(dst, Value::Bool(val))?,
+            Op::LoadChar { dst, val } => self.write_current_reg(dst, Value::Char(val))?,
+            Op::LoadInt { dst, val, ty } => {
+                let v = match ty {
+                    ScalarTy::I32 => Value::I32(val as i32),
+                    ScalarTy::I64 => Value::I64(val as i64),
+                    ScalarTy::U8 => Value::U8(val as u8),
+                    ScalarTy::U32 => Value::U32(val as u32),
+                    ScalarTy::U64 => Value::U64(val as u64),
+                    ScalarTy::Usize => Value::Usize(val as u64),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "LoadInt non-int type {other:?}"
+                        )));
+                    }
+                };
+                self.write_current_reg(dst, v)?;
+            }
+            Op::LoadFloat { dst, bits } => {
+                self.write_current_reg(dst, Value::F64(f64::from_bits(bits)))?;
+            }
+            Op::LoadStr { dst, pool_idx } => {
+                self.write_current_reg(dst, Value::Ref(Place::static_str(pool_idx)))?;
+            }
+            Op::LoadBytes { dst, pool_idx } => {
+                self.write_current_reg(dst, Value::Ref(Place::static_bytes(pool_idx)))?;
+            }
+            Op::LoadFn { dst, fn_idx } => {
+                let hid = self.heap.alloc(HeapObj::Closure {
+                    fn_idx,
+                    captures: Vec::new(),
+                })?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::LoadConst { dst, const_idx } => {
+                if let Some(Some(cached)) = self.const_vals.get(const_idx as usize).cloned() {
+                    let v = self.heap.copy_if_copy_aggregate(&self.module, &cached)?;
+                    self.write_current_reg(dst, v)?;
+                } else {
+                    let init_fn = self
+                        .module
+                        .consts
+                        .get(const_idx as usize)
+                        .ok_or_else(|| {
+                            VmError::InvalidBytecode(format!("invalid const_idx {const_idx}"))
+                        })?
+                        .init_fn;
+                    self.push_call_frame(
+                        init_fn,
+                        Vec::new(),
+                        Vec::new(),
+                        ReturnTarget::WriteConst { const_idx, dst },
+                    )?;
+                }
+            }
+            Op::Move { dst, src } => {
+                let v = self.read_current_reg(src)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::Copy { dst, src } => {
+                let v = self.read_current_reg(src)?;
+                let copied = self.heap.copy_if_copy_aggregate(&self.module, &v)?;
+                self.write_current_reg(dst, copied)?;
+            }
+            Op::CloneVal { dst, src } => {
+                let v = self.read_current_reg(src)?;
+                let cloned = self.heap.deep_clone_value(&v)?;
+                self.charge_fuel(3)?;
+                self.write_current_reg(dst, cloned)?;
+            }
+            Op::MakeTuple { dst, elems } => {
+                let mut vs = Vec::with_capacity(elems.len());
+                for r in elems {
+                    vs.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Tuple(vs))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeArray { dst, elems } => {
+                let mut vs = Vec::with_capacity(elems.len());
+                for r in elems {
+                    vs.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Array(vs))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeArrayRepeat { dst, val, count } => {
+                let _ = self.heap.precheck_array_bytes(count, SLOT_BYTES)?;
+                let elem = self.read_current_reg(val)?;
+                let mut vs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    vs.push(self.heap.deep_clone_value(&elem)?);
+                }
+                self.charge_fuel((count as u64) / 4)?;
+                let hid = self.heap.alloc(HeapObj::Array(vs))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeVec { dst, elems } => {
+                let mut vs = Vec::with_capacity(elems.len());
+                for r in elems {
+                    vs.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Vec(vs))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeVecRepeat { dst, val, count } => {
+                let cval = self.read_current_reg(count)?;
+                let cnt = as_usize_vm(&cval, "vec![x; n]")?;
+                let _ = self.heap.precheck_array_bytes(cnt, SLOT_BYTES)?;
+                let elem = self.read_current_reg(val)?;
+                let mut vs = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    vs.push(self.heap.deep_clone_value(&elem)?);
+                }
+                self.charge_fuel((cnt as u64) / 4)?;
+                let hid = self.heap.alloc(HeapObj::Vec(vs))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeStruct {
+                dst,
+                struct_id,
+                fields,
+            } => {
+                let mut fs = Vec::with_capacity(fields.len());
+                for r in fields {
+                    fs.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Struct {
+                    struct_id,
+                    fields: fs,
+                })?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeCapStruct { dst, kind, fields } => {
+                self.exec_make_cap_struct(dst, kind, &fields)?;
+            }
+            Op::MakeEnum {
+                dst,
+                enum_id,
+                variant_idx,
+                fields,
+            } => {
+                let mut fs = Vec::with_capacity(fields.len());
+                for r in fields {
+                    fs.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Enum {
+                    enum_id,
+                    variant_idx,
+                    fields: fs,
+                })?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeBuiltinVariant { dst, kind, fields } => {
+                self.exec_make_builtin_variant(dst, &kind, &fields)?;
+            }
+            Op::MakeRange {
+                dst,
+                start,
+                end,
+                inclusive,
+            } => {
+                let s = start.map(|r| self.read_current_reg(r)).transpose()?;
+                let e = end.map(|r| self.read_current_reg(r)).transpose()?;
+                let hid = self.heap.alloc(HeapObj::Range {
+                    start: s,
+                    end: e,
+                    inclusive,
+                })?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeClosure {
+                dst,
+                fn_idx,
+                captures,
+            } => {
+                let mut cap_vals = Vec::with_capacity(captures.len());
+                for (reg, mode) in captures {
+                    match mode {
+                        CaptureMode::ByValue => {
+                            let v = self.read_current_reg(reg)?;
+                            let copied = self.heap.copy_if_copy_aggregate(&self.module, &v)?;
+                            cap_vals.push(ClosureCapture::Owned(copied));
+                        }
+                        CaptureMode::ByRef => {
+                            let p = self.make_reg_place(top_idx, reg, false);
+                            cap_vals.push(ClosureCapture::Ref(p));
+                        }
+                        CaptureMode::ByRefMut => {
+                            let p = self.make_reg_place(top_idx, reg, true);
+                            cap_vals.push(ClosureCapture::Ref(p));
+                        }
+                    }
+                }
+                let hid = self.heap.alloc(HeapObj::Closure {
+                    fn_idx,
+                    captures: cap_vals,
+                })?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::BoxNew { dst, val } => {
+                let v = self.read_current_reg(val)?;
+                let hid = self.heap.alloc(HeapObj::Box(v))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::BoxToDyn {
+                dst,
+                boxed_val,
+                vtable_id,
+            } => {
+                let mut cur = self.read_current_reg(boxed_val)?;
+                let box_hid = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let mut steps = 0usize;
+                    while let Value::Ref(p) = &cur {
+                        steps += 1;
+                        if steps > 16 {
+                            return Err(VmError::Limit(LimitKind::RecursionDepth));
+                        }
+                        cur = read_place_value(&self.module, &self.heap, &locals, p)?;
+                    }
+                    match cur {
+                        Value::Heap(hid) if matches!(self.heap.get(hid)?, HeapObj::Box(_)) => hid,
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "BoxToDyn on non-Box {other:?}"
+                            )));
+                        }
+                    }
+                };
+                let dhid = self.heap.alloc(HeapObj::DynTrait { vtable_id, box_hid })?;
+                self.write_current_reg(dst, Value::Heap(dhid))?;
+            }
+            Op::UnsizeRef { dst, src, kind } => {
+                let sv = self.read_current_reg(src)?;
+                let res = self.exec_unsize_ref(&sv, kind)?;
+                self.write_current_reg(dst, res)?;
+            }
+            Op::RefLocal { dst, src, is_mut } => {
+                let p = self.make_reg_place(top_idx, src, is_mut);
+                self.write_current_reg(dst, Value::Ref(p))?;
+            }
+            Op::RefField {
+                dst,
+                base,
+                field_idx,
+                field_name,
+                is_mut,
+            } => {
+                let base_val = self.read_current_reg(base)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+                if let Value::Cap(cid) = peeled {
+                    let child = self.caps.get_cx_field(cid, &field_name)?;
+                    let bhid = self.heap.alloc(HeapObj::Box(child))?;
+                    self.write_current_reg(
+                        dst,
+                        Value::Ref(Place {
+                            root: PlaceRoot::Heap(bhid),
+                            proj: vec![Projection::Deref],
+                            is_mut,
+                        }),
+                    )?;
+                } else {
+                    let p = self.build_field_place(top_idx, base, field_idx, &field_name, is_mut)?;
+                    self.write_current_reg(dst, Value::Ref(p))?;
+                }
+            }
+            Op::RefIndex {
+                dst,
+                base,
+                idx,
+                kind,
+                is_mut,
+            } => {
+                let r = self.exec_ref_or_read_index(top_idx, base, idx, kind, Some(is_mut))?;
+                self.write_current_reg(dst, r)?;
+            }
+            Op::RefVariantField {
+                dst,
+                src,
+                field_idx,
+                is_mut,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let p = match sv {
+                    Value::Ref(base_p) => append_place_proj(base_p, Projection::Field(field_idx), is_mut),
+                    Value::Heap(hid) => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Field(field_idx)],
+                        is_mut,
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "RefVariantField on {other:?}"
+                        )));
+                    }
+                };
+                self.write_current_reg(dst, Value::Ref(p))?;
+            }
+            Op::RefBuiltinField {
+                dst,
+                src,
+                field_idx,
+                field_name,
+                is_mut,
+            } => {
+                let v = self.exec_builtin_field_access(
+                    src,
+                    field_idx,
+                    field_name.as_deref(),
+                    Some(is_mut),
+                )?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::RefDeref {
+                dst,
+                ptr_reg,
+                is_mut,
+            } => {
+                let pv = self.read_current_reg(ptr_reg)?;
+                let res = match pv {
+                    Value::Ref(mut p) => {
+                        p.is_mut = is_mut;
+                        Value::Ref(p)
+                    }
+                    Value::Heap(hid) => match self.heap.get(hid)? {
+                        HeapObj::DynTrait { .. } => Value::Ref(Place::heap(hid, is_mut)),
+                        _ => Value::Ref(Place {
+                            root: PlaceRoot::Heap(hid),
+                            proj: vec![Projection::Deref],
+                            is_mut,
+                        }),
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "RefDeref on non-pointer {other:?}"
+                        )));
+                    }
+                };
+                self.write_current_reg(dst, res)?;
+            }
+            Op::DerefRead { dst, ptr_reg } => {
+                let pv = self.read_current_reg(ptr_reg)?;
+                let inner = self.deref_read_val(&pv)?;
+                let copied = self.heap.copy_if_copy_aggregate(&self.module, &inner)?;
+                self.write_current_reg(dst, copied)?;
+            }
+            Op::DerefWrite { ptr_reg, val } => {
+                let pv = self.read_current_reg(ptr_reg)?;
+                let new_val = self.read_current_reg(val)?;
+                let target_place = match pv {
+                    Value::Ref(p) => p,
+                    Value::Heap(hid) => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Deref],
+                        is_mut: true,
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "DerefWrite on non-pointer {other:?}"
+                        )));
+                    }
+                };
+                let mut locals = MutLocals {
+                    frames: &mut self.frames,
+                };
+                write_place_value(&self.module, &mut self.heap, &mut locals, &target_place, new_val)?;
+            }
+            Op::ReadField {
+                dst,
+                base,
+                field_idx,
+                field_name,
+            } => {
+                let base_val = self.read_current_reg(base)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+                if let Value::Cap(cid) = peeled {
+                    let v = self.caps.get_cx_field(cid, &field_name)?;
+                    self.write_current_reg(dst, v)?;
+                } else {
+                    let p = self.build_field_place(top_idx, base, field_idx, &field_name, false)?;
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let raw = read_place_value(&self.module, &self.heap, &locals, &p)?;
+                    let v = self.heap.copy_if_copy_aggregate(&self.module, &raw)?;
+                    self.write_current_reg(dst, v)?;
+                }
+            }
+            Op::WriteField {
+                base,
+                field_idx,
+                field_name,
+                val,
+            } => {
+                let new_val = self.read_current_reg(val)?;
+                let p = self.build_field_place(top_idx, base, field_idx, &field_name, true)?;
+                let mut locals = MutLocals {
+                    frames: &mut self.frames,
+                };
+                write_place_value(&self.module, &mut self.heap, &mut locals, &p, new_val)?;
+            }
+            Op::ReadIndex {
+                dst,
+                base,
+                idx,
+                kind,
+            } => {
+                let r = self.exec_ref_or_read_index(top_idx, base, idx, kind, None)?;
+                self.write_current_reg(dst, r)?;
+            }
+            Op::WriteIndex {
+                base,
+                idx,
+                kind,
+                val,
+            } => {
+                let new_val = self.read_current_reg(val)?;
+                let p_val = self.exec_ref_or_read_index(top_idx, base, idx, kind, Some(true))?;
+                let Value::Ref(p) = p_val else {
+                    return Err(VmError::InvalidBytecode(
+                        "WriteIndex target resolved to non-Place".into(),
+                    ));
+                };
+                let mut locals = MutLocals {
+                    frames: &mut self.frames,
+                };
+                write_place_value(&self.module, &mut self.heap, &mut locals, &p, new_val)?;
+            }
+            Op::Assign { dst, src } => {
+                let v = self.read_current_reg(src)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::Unary { dst, op, src, ty } => {
+                let sv = self.read_current_reg(src)?;
+                let res = eval_unary_op(op, ty, &sv)?;
+                self.write_current_reg(dst, res)?;
+            }
+            Op::Binary {
+                dst,
+                op,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let lv = self.read_current_reg(lhs)?;
+                let rv = self.read_current_reg(rhs)?;
+                let res = if matches!(ty, ScalarTy::Str | ScalarTy::String) {
+                    if op == BinOp::Add {
+                        let joined = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            let a = read_str(&self.module, &self.heap, &locals, &lv)?;
+                            let b = read_str(&self.module, &self.heap, &locals, &rv)?;
+                            self.heap
+                                .precheck_bytes((a.len() as u64).saturating_add(b.len() as u64).saturating_add(24))?;
+                            format!("{a}{b}")
+                        };
+                        self.charge_fuel(2 + (joined.len() as u64) / 16)?;
+                        Value::Heap(self.heap.alloc_string(joined)?)
+                    } else {
+                        let locals = ReadonlyLocals {
+                            frames: &self.frames,
+                        };
+                        let b = eval_cmp_op(op, &self.module, &self.heap, &locals, &lv, &rv)?;
+                        Value::Bool(b)
+                    }
+                } else {
+                    eval_binary_op(op, ty, &lv, &rv)?
+                };
+                self.write_current_reg(dst, res)?;
+            }
+            Op::CmpVal { dst, op, lhs, rhs } => {
+                let lv = self.read_current_reg(lhs)?;
+                let rv = self.read_current_reg(rhs)?;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let b = eval_cmp_op(op, &self.module, &self.heap, &locals, &lv, &rv)?;
+                self.write_current_reg(dst, Value::Bool(b))?;
+            }
+            Op::Cast { dst, src, from, to } => {
+                let sv = self.read_current_reg(src)?;
+                let res = eval_cast(from, to, &sv)?;
+                self.write_current_reg(dst, res)?;
+            }
+            Op::EnumDiscriminant { dst, src } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let disc = match peeled {
+                    Value::Ordering(o) => o.discriminant(),
+                    Value::DiffTag(t) => t.discriminant(),
+                    Value::Heap(hid) => match self.heap.get(hid)? {
+                        HeapObj::Enum {
+                            enum_id,
+                            variant_idx,
+                            ..
+                        } => {
+                            let edesc = self.module.enums.get(*enum_id as usize).ok_or_else(|| {
+                                VmError::InvalidBytecode(format!("invalid enum_id {enum_id}"))
+                            })?;
+                            let vdesc = edesc.variants.get(*variant_idx).ok_or_else(|| {
+                                VmError::InvalidBytecode("invalid variant_idx".into())
+                            })?;
+                            vdesc.discriminant.unwrap_or(*variant_idx as i64)
+                        }
+                        HeapObj::Option(o) => i64::from(o.is_some()),
+                        HeapObj::Result(r) => i64::from(r.is_err()),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "EnumDiscriminant on {other:?}"
+                            )));
+                        }
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "EnumDiscriminant on {other:?}"
+                        )));
+                    }
+                };
+                self.write_current_reg(dst, Value::I64(disc))?;
+            }
+            Op::Jump(target) => {
+                self.frames[top_idx].pc = target as usize;
+            }
+            Op::JumpIfFalse { cond, target } => {
+                let cv = self.read_current_reg(cond)?;
+                if cv.as_bool() == Some(false) {
+                    self.frames[top_idx].pc = target as usize;
+                }
+            }
+            Op::JumpIfTrue { cond, target } => {
+                let cv = self.read_current_reg(cond)?;
+                if cv.as_bool() == Some(true) {
+                    self.frames[top_idx].pc = target as usize;
+                }
+            }
+            Op::Return(reg) => {
+                let ret_val = self.read_current_reg(reg)?;
+                let popped = self.frames.pop().expect("top frame exists");
+                match popped.return_target {
+                    ReturnTarget::TopLevel => return Ok(Some(ret_val)),
+                    other => {
+                        self.deliver_inline_return(0, other, ret_val)?;
+                    }
+                }
+            }
+            Op::TestBuiltinVariant {
+                dst_bool,
+                src,
+                kind,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let b = self.test_builtin_variant(&sv, &kind)?;
+                self.write_current_reg(dst_bool, Value::Bool(b))?;
+            }
+            Op::GetBuiltinField {
+                dst,
+                src,
+                field_idx,
+                field_name,
+            } => {
+                let v = self.exec_builtin_field_access(
+                    src,
+                    field_idx,
+                    field_name.as_deref(),
+                    None,
+                )?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::TestEnumVariant {
+                dst_bool,
+                src,
+                enum_id,
+                variant_idx,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let b = match peeled {
+                    Value::Heap(hid) => matches!(
+                        self.heap.get(hid)?,
+                        HeapObj::Enum {
+                            enum_id: eid,
+                            variant_idx: vid,
+                            ..
+                        } if *eid == enum_id && *vid == variant_idx
+                    ),
+                    _ => false,
+                };
+                self.write_current_reg(dst_bool, Value::Bool(b))?;
+            }
+            Op::GetVariantField {
+                dst,
+                src,
+                field_idx,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let Value::Heap(hid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "GetVariantField on non-heap".into(),
+                    ));
+                };
+                let raw = match self.heap.get(hid)? {
+                    HeapObj::Enum { fields, .. } => fields.get(field_idx).cloned().ok_or_else(|| {
+                        VmError::InvalidBytecode(format!("variant field {field_idx} out of bounds"))
+                    })?,
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "GetVariantField on {other:?}"
+                        )));
+                    }
+                };
+                let v = self.heap.copy_if_copy_aggregate(&self.module, &raw)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::GetTupleField { dst, src, idx } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let Value::Heap(hid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "GetTupleField on non-heap".into(),
+                    ));
+                };
+                let raw = match self.heap.get(hid)? {
+                    HeapObj::Tuple(fs) => fs.get(idx).cloned().ok_or_else(|| {
+                        VmError::InvalidBytecode(format!("tuple field {idx} out of bounds"))
+                    })?,
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "GetTupleField on {other:?}"
+                        )));
+                    }
+                };
+                let v = self.heap.copy_if_copy_aggregate(&self.module, &raw)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::GetStructField {
+                dst,
+                src,
+                field_idx,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let Value::Heap(hid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "GetStructField on non-heap".into(),
+                    ));
+                };
+                let raw = match self.heap.get(hid)? {
+                    HeapObj::Struct { fields, .. } => {
+                        fields.get(field_idx).cloned().ok_or_else(|| {
+                            VmError::InvalidBytecode(format!("struct field {field_idx} out of bounds"))
+                        })?
+                    }
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "GetStructField on {other:?}"
+                        )));
+                    }
+                };
+                let v = self.heap.copy_if_copy_aggregate(&self.module, &raw)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::GetCapField {
+                dst,
+                src,
+                field_name,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+                let v = match peeled {
+                    Value::Cap(cid) => self.caps.get_cx_field(cid, &field_name)?,
+                    Value::Heap(hid) => self.read_cap_struct_field(hid, &field_name)?,
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "GetCapField({field_name}) on {other:?}"
+                        )));
+                    }
+                };
+                self.write_current_reg(dst, v)?;
+            }
+            Op::SliceLen { dst_usize, src } => {
+                let sv = self.read_current_reg(src)?;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let rs = resolve_slice(&self.module, &self.heap, &locals, &sv)?;
+                self.write_current_reg(dst_usize, Value::Usize(rs.len() as u64))?;
+            }
+            Op::SliceGet { dst, src, idx } => {
+                let sv = self.read_current_reg(src)?;
+                let raw = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let rs = resolve_slice(&self.module, &self.heap, &locals, &sv)?;
+                    read_slice_elem_at(&self.module, &self.heap, &rs, idx)?
+                };
+                let v = self.heap.copy_if_copy_aggregate(&self.module, &raw)?;
+                self.write_current_reg(dst, v)?;
+            }
+            Op::EqConst {
+                dst_bool,
+                src,
+                lit,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let b = self.eval_eq_const(&sv, &lit)?;
+                self.write_current_reg(dst_bool, Value::Bool(b))?;
+            }
+            Op::RangeContains {
+                dst_bool,
+                start,
+                end,
+                inclusive,
+                val,
+            } => {
+                let vv = self.read_current_reg(val)?;
+                let sv = start.map(|r| self.read_current_reg(r)).transpose()?;
+                let ev = end.map(|r| self.read_current_reg(r)).transpose()?;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let ge_start = match sv {
+                    None => true,
+                    Some(ref s) => val_partial_cmp(&self.module, &self.heap, &locals, &vv, s, 0)?
+                        .is_some_and(|o| o != Ordering::Less),
+                };
+                let le_end = match ev {
+                    None => true,
+                    Some(ref e) => val_partial_cmp(&self.module, &self.heap, &locals, &vv, e, 0)?
+                        .is_some_and(|o| {
+                            if inclusive {
+                                o != Ordering::Greater
+                            } else {
+                                o == Ordering::Less
+                            }
+                        }),
+                };
+                self.write_current_reg(dst_bool, Value::Bool(ge_start && le_end))?;
+            }
+            Op::Call { dst, fn_idx, args } => {
+                let mut avals = Vec::with_capacity(args.len());
+                for r in args {
+                    avals.push(self.read_current_reg(r)?);
+                }
+                self.invoke_fn(dst, fn_idx, avals, ReturnTarget::WriteReg { dst })?;
+            }
+            Op::CallClosure { dst, closure, args } => {
+                let cval = self.read_current_reg(closure)?;
+                let mut avals = Vec::with_capacity(args.len());
+                for r in args {
+                    avals.push(self.read_current_reg(r)?);
+                }
+                self.invoke_closure_val(cval, avals, ReturnTarget::WriteReg { dst })?;
+            }
+            Op::CallDyn {
+                dst,
+                dyn_obj,
+                method_idx,
+                args,
+            } => {
+                let dv = self.read_current_reg(dyn_obj)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &dv)?;
+                let Value::Heap(dhid) = peeled else {
+                    return Err(VmError::InvalidBytecode("CallDyn on non-heap".into()));
+                };
+                let (vtable_id, box_hid) = match self.heap.get(dhid)? {
+                    HeapObj::DynTrait { vtable_id, box_hid } => (*vtable_id, *box_hid),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "CallDyn on {other:?}"
+                        )));
+                    }
+                };
+                let vt = self.module.vtables.get(vtable_id as usize).ok_or_else(|| {
+                    VmError::InvalidBytecode(format!("invalid vtable_id {vtable_id}"))
+                })?;
+                let target_fn = *vt.methods.get(method_idx).ok_or_else(|| {
+                    VmError::InvalidBytecode(format!("invalid dyn method_idx {method_idx}"))
+                })?;
+                let tr = self.module.traits.get(vt.trait_id as usize).ok_or_else(|| {
+                    VmError::InvalidBytecode("invalid trait_id".into())
+                })?;
+                let receiver_kind = tr
+                    .methods
+                    .get(method_idx)
+                    .map_or(MethodReceiverKind::Ref, |m| m.receiver);
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                match receiver_kind {
+                    MethodReceiverKind::Ref => {
+                        call_args.push(Value::Ref(Place {
+                            root: PlaceRoot::Heap(box_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut: false,
+                        }));
+                    }
+                    MethodReceiverKind::RefMut => {
+                        call_args.push(Value::Ref(Place {
+                            root: PlaceRoot::Heap(box_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut: true,
+                        }));
+                    }
+                    MethodReceiverKind::Value => {
+                        let inner = match self.heap.get(box_hid)? {
+                            HeapObj::Box(inner) => inner.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "DynTrait box_hid not Box: {other:?}"
+                                )));
+                            }
+                        };
+                        call_args.push(inner);
+                    }
+                    MethodReceiverKind::None => {}
+                }
+                for r in args {
+                    call_args.push(self.read_current_reg(r)?);
+                }
+                self.invoke_fn(dst, target_fn, call_args, ReturnTarget::WriteReg { dst })?;
+            }
+            Op::CallBuiltin {
+                dst,
+                path,
+                type_args,
+                args,
+            } => {
+                let mut avals = Vec::with_capacity(args.len());
+                for r in args {
+                    avals.push(self.read_current_reg(r)?);
+                }
+                let (val, extra_fuel) = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    eval_builtin(
+                        &self.module,
+                        &mut self.heap,
+                        &locals,
+                        &self.caps,
+                        &path,
+                        &type_args,
+                        &avals,
+                    )?
+                };
+                self.charge_fuel(extra_fuel)?;
+                self.write_current_reg(dst, val)?;
+            }
+            Op::CallMethod {
+                dst,
+                receiver,
+                receiver_kind: _,
+                owner,
+                method,
+                type_args,
+                args,
+            } => {
+                if owner == "Iterator" && method == "peek" {
+                    let recv = self.read_current_reg(receiver)?;
+                    self.start_iterator_peek(dst, &recv)?;
+                    return Ok(None);
+                }
+                let eff_type_args = if matches!(owner.as_str(), "str" | "String")
+                    && method == "parse"
+                    && type_args.is_empty()
+                {
+                    let cur_fn = self.frames[top_idx].fn_idx;
+                    let cur_pc = self.frames[top_idx].pc;
+                    if let Some(inferred) =
+                        infer_str_parse_target(&self.module, cur_fn, cur_pc, dst)
+                    {
+                        vec![inferred]
+                    } else {
+                        type_args
+                    }
+                } else {
+                    type_args
+                };
+                let recv = self.read_current_reg(receiver)?;
+                let mut avals = Vec::with_capacity(args.len());
+                for r in args {
+                    avals.push(self.read_current_reg(r)?);
+                }
+                let action = {
+                    let mut locals = MutLocals {
+                        frames: &mut self.frames,
+                    };
+                    eval_method(
+                        &self.module,
+                        &mut self.heap,
+                        &mut locals,
+                        &self.caps,
+                        &owner,
+                        &method,
+                        &eff_type_args,
+                        &recv,
+                        &avals,
+                    )?
+                };
+                match action {
+                    MethodAction::Done { val, fuel } => {
+                        self.charge_fuel(fuel)?;
+                        self.write_current_reg(dst, val)?;
+                    }
+                    MethodAction::CallClosureThenReturnSelf {
+                        closure_val,
+                        args,
+                        self_val,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.invoke_closure_val(
+                            closure_val,
+                            args,
+                            ReturnTarget::MapEntryAndModify { dst, self_val },
+                        )?;
+                    }
+                    MethodAction::CallClosureMapEntryInsert {
+                        closure_val,
+                        args,
+                        map_hid,
+                        key_val,
+                        key,
+                        is_btree,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.invoke_closure_val(
+                            closure_val,
+                            args,
+                            ReturnTarget::MapEntryOrInsert {
+                                dst,
+                                map_hid,
+                                key_val,
+                                key,
+                                is_btree,
+                            },
+                        )?;
+                    }
+                    MethodAction::StartSortBy {
+                        target,
+                        closure,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.init_sort_by(dst, target, closure)?;
+                    }
+                    MethodAction::StartSortByKey {
+                        target,
+                        closure,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.init_sort_by_key(dst, target, closure)?;
+                    }
+                }
+            }
+            Op::CapCall {
+                dst,
+                receiver,
+                cap_type,
+                method,
+                host_method,
+                is_async,
+                args,
+            } => {
+                let recv = receiver.map(|r| self.read_current_reg(r)).transpose()?;
+                let mut avals = Vec::with_capacity(args.len());
+                for r in args {
+                    avals.push(self.read_current_reg(r)?);
+                }
+                self.exec_cap_call(
+                    dst,
+                    recv.as_ref(),
+                    &cap_type,
+                    &method,
+                    host_method.as_deref(),
+                    is_async,
+                    &avals,
+                )?;
+            }
+            Op::Format {
+                dst,
+                template,
+                args,
+            } => {
+                let mut pairs: Vec<(Value, FormatSpec)> = Vec::with_capacity(args.len());
+                for (r, spec) in args {
+                    pairs.push((self.read_current_reg(r)?, spec));
+                }
+                let formatted = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    format_template(
+                        &self.module,
+                        &self.heap,
+                        &locals,
+                        &template.segments,
+                        &pairs,
+                    )?
+                };
+                self.charge_fuel(4 + (formatted.len() as u64) / 16)?;
+                let shid = self.heap.alloc_string(formatted)?;
+                self.write_current_reg(dst, Value::Heap(shid))?;
+            }
+            Op::Output { is_err, text } => {
+                let tv = self.read_current_reg(text)?;
+                let s = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &tv)?.to_string()
+                };
+                let next_out = self
+                    .output_bytes_used
+                    .checked_add(s.len())
+                    .ok_or(VmError::Limit(LimitKind::Output))?;
+                if next_out > self.limits.max_output_bytes {
+                    return Err(VmError::Limit(LimitKind::Output));
+                }
+                self.output_bytes_used = next_out;
+                if is_err {
+                    self.stderr.push_str(&s);
+                } else {
+                    self.stdout.push_str(&s);
+                }
+                self.charge_fuel(1 + (s.len() as u64) / 32)?;
+            }
+            Op::AssertEqFail {
+                negate,
+                left,
+                right,
+                custom_msg,
+            } => {
+                let lv = self.read_current_reg(left)?;
+                let rv = self.read_current_reg(right)?;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let ldbg = format_debug(&self.module, &self.heap, &locals, &lv)?;
+                let rdbg = format_debug(&self.module, &self.heap, &locals, &rv)?;
+                let cmp_sym = if negate { "!=" } else { "==" };
+                let mut msg = format!(
+                    "assertion `left {cmp_sym} right` failed\n  left: {ldbg}\n right: {rdbg}"
+                );
+                if let Some(mr) = custom_msg {
+                    let mv = self.read_current_reg(mr)?;
+                    let extra = read_str(&self.module, &self.heap, &locals, &mv)?;
+                    if !extra.is_empty() {
+                        msg.push_str(": ");
+                        msg.push_str(extra);
+                    }
+                }
+                return Err(vm_panic(msg));
+            }
+            Op::Panic { kind, msg } => {
+                let text = if let Some(mr) = msg {
+                    let mv = self.read_current_reg(mr)?;
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    Some(read_str(&self.module, &self.heap, &locals, &mv)?.to_string())
+                } else {
+                    None
+                };
+                let final_msg = match kind {
+                    PanicKind::Panic => text.unwrap_or_else(|| "explicit panic".to_string()),
+                    PanicKind::Unreachable => match text {
+                        Some(t) if !t.is_empty() => {
+                            format!("internal error: entered unreachable code: {t}")
+                        }
+                        _ => "internal error: entered unreachable code".to_string(),
+                    },
+                    PanicKind::Todo => match text {
+                        Some(t) if !t.is_empty() => format!("not yet implemented: {t}"),
+                        _ => "not yet implemented".to_string(),
+                    },
+                };
+                return Err(vm_panic(final_msg));
+            }
+            Op::IterMake {
+                dst,
+                src,
+                kind,
+                extra,
+            } => {
+                let sv = self.read_current_reg(src)?;
+                let ev = extra.map(|r| self.read_current_reg(r)).transpose()?;
+                let (iter_val, fuel) = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    make_source_iter(
+                        &self.module,
+                        &mut self.heap,
+                        &locals,
+                        &kind,
+                        &sv,
+                        ev.as_ref(),
+                    )?
+                };
+                self.charge_fuel(fuel)?;
+                self.write_current_reg(dst, iter_val)?;
+            }
+            Op::IterAdapt {
+                dst,
+                iter,
+                kind,
+                arg,
+            } => {
+                let iv = self.read_current_reg(iter)?;
+                let av = arg.map(|r| self.read_current_reg(r)).transpose()?;
+                let (iter_val, fuel) = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    make_adapt_iter(
+                        &self.module,
+                        &mut self.heap,
+                        &locals,
+                        &kind,
+                        &iv,
+                        av.as_ref(),
+                    )?
+                };
+                self.charge_fuel(fuel)?;
+                self.write_current_reg(dst, iter_val)?;
+            }
+            Op::IterNext { dst_opt, iter } => {
+                let iv = self.read_current_reg(iter)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &iv)?;
+                let Value::Heap(iter_id) = peeled else {
+                    return Err(VmError::InvalidBytecode("IterNext on non-Iter".into()));
+                };
+                self.frames[top_idx].active_iter = Some(IterEvalState::for_next(iter_id, dst_opt));
+            }
+        }
+        Ok(None)
+    }
+
+    fn deref_read_val(&self, val: &Value) -> Result<Value, VmError> {
+        let locals = ReadonlyLocals {
+            frames: &self.frames,
+        };
+        match val {
+            Value::Ref(p) => read_place_value(&self.module, &self.heap, &locals, p),
+            Value::Heap(hid) => match self.heap.get(*hid)? {
+                HeapObj::Box(inner) => Ok(inner.clone()),
+                _ => Err(VmError::InvalidBytecode(
+                    "DerefRead on non-pointer Heap object".into(),
+                )),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "DerefRead on non-pointer {other:?}"
+            ))),
+        }
+    }
+
+    fn exec_unsize_ref(&mut self, sv: &Value, kind: UnsizeRefKind) -> Result<Value, VmError> {
+        match kind {
+            UnsizeRefKind::ArrayToSlice
+            | UnsizeRefKind::DerefSlice
+            | UnsizeRefKind::DerefStr => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, sv)?;
+                match peeled {
+                    Value::Heap(hid) => Ok(Value::Ref(Place::heap(hid, false))),
+                    Value::Ref(mut p) => {
+                        p.is_mut = false;
+                        Ok(Value::Ref(p))
+                    }
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "UnsizeRef({kind:?}) on {other:?}"
+                    ))),
+                }
+            }
+            UnsizeRefKind::RefMutToRef => match sv {
+                Value::Ref(p) => {
+                    let mut out = p.clone();
+                    out.is_mut = false;
+                    Ok(Value::Ref(out))
+                }
+                other => Ok(other.clone()),
+            },
+        }
+    }
+
+    fn build_field_place(
+        &self,
+        frame_idx: usize,
+        base_reg: Reg,
+        field_idx: Option<usize>,
+        field_name: &str,
+        is_mut: bool,
+    ) -> Result<Place, VmError> {
+        let base_val = self.read_current_reg(base_reg)?;
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+        let proj = match peeled {
+            Value::Heap(hid) => match self.heap.get(hid)? {
+                HeapObj::Struct { struct_id, .. } => {
+                    let idx = match field_idx {
+                        Some(i) => i,
+                        None => {
+                            let sdesc = self.module.structs.get(*struct_id as usize).ok_or_else(|| {
+                                VmError::InvalidBytecode("invalid struct_id".into())
+                            })?;
+                            sdesc
+                                .field_names
+                                .iter()
+                                .position(|n| n == field_name)
+                                .ok_or_else(|| {
+                                    VmError::InvalidBytecode(format!(
+                                        "unknown struct field `{field_name}`"
+                                    ))
+                                })?
+                        }
+                    };
+                    Projection::Field(idx)
+                }
+                HeapObj::Tuple(_) => Projection::Field(field_idx.unwrap_or(0)),
+                HeapObj::CapStruct { .. }
+                | HeapObj::RegexMatch { .. }
+                | HeapObj::DiffLine { .. } => Projection::CapField(field_name.to_string()),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "field access `{field_name}` on {other:?}"
+                    )));
+                }
+            },
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "field access `{field_name}` on non-heap {other:?}"
+                )));
+            }
+        };
+        let base_place = match base_val {
+            Value::Ref(p) => append_place_proj(p, proj, is_mut),
+            Value::Heap(_) => {
+                let mut bp = self.make_reg_place(frame_idx, base_reg, is_mut);
+                bp.proj.push(proj);
+                bp
+            }
+            _ => unreachable!(),
+        };
+        Ok(base_place)
+    }
+
+    fn exec_ref_or_read_index(
+        &mut self,
+        frame_idx: usize,
+        base_reg: Reg,
+        idx_reg: Reg,
+        kind: IndexKind,
+        as_ref_mut: Option<bool>,
+    ) -> Result<Value, VmError> {
+        let base_val = self.read_current_reg(base_reg)?;
+        let idx_val = self.read_current_reg(idx_reg)?;
+
+        match kind {
+            IndexKind::Vec | IndexKind::Slice | IndexKind::Array => {
+                let i = as_usize_vm(&idx_val, "index")?;
+                let rs = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    resolve_slice(&self.module, &self.heap, &locals, &base_val)?
+                };
+                let len = rs.len();
+                if i >= len {
+                    return Err(vm_panic(format!(
+                        "index out of bounds: the len is {len} but the index is {i}"
+                    )));
+                }
+                if let Some(is_mut) = as_ref_mut {
+                    let p = match rs {
+                        ResolvedSlice::HeapVec { hid, start, .. }
+                        | ResolvedSlice::HeapArray { hid, start, .. } => Place {
+                            root: PlaceRoot::Heap(hid),
+                            proj: vec![Projection::Index(start + i)],
+                            is_mut,
+                        },
+                        ResolvedSlice::StaticBytes {
+                            pool_idx, start, ..
+                        } => Place {
+                            root: PlaceRoot::StaticBytes(pool_idx),
+                            proj: vec![Projection::Index(start + i)],
+                            is_mut: false,
+                        },
+                        ResolvedSlice::HeapStrBytes { hid, start, .. } => Place {
+                            root: PlaceRoot::Heap(hid),
+                            proj: vec![Projection::AsBytes, Projection::Index(start + i)],
+                            is_mut: false,
+                        },
+                        ResolvedSlice::StaticStrBytes {
+                            pool_idx, start, ..
+                        } => Place {
+                            root: PlaceRoot::StaticStr(pool_idx),
+                            proj: vec![Projection::AsBytes, Projection::Index(start + i)],
+                            is_mut: false,
+                        },
+                    };
+                    Ok(Value::Ref(p))
+                } else {
+                    let elem = read_slice_elem_at(&self.module, &self.heap, &rs, i)?;
+                    self.heap.copy_if_copy_aggregate(&self.module, &elem)
+                }
+            }
+            IndexKind::SliceRange => {
+                let (start_opt, end_opt, inclusive) = self.read_range_bounds(&idx_val)?;
+                let rs = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    resolve_slice(&self.module, &self.heap, &locals, &base_val)?
+                };
+                let len = rs.len();
+                let (s, e) = resolve_concrete_range_bounds(start_opt, end_opt, inclusive, len)?;
+                let p = match rs {
+                    ResolvedSlice::HeapVec { hid, start, .. }
+                    | ResolvedSlice::HeapArray { hid, start, .. } => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::SliceRange {
+                            start: start + s,
+                            end: start + e,
+                        }],
+                        is_mut: as_ref_mut.unwrap_or(false),
+                    },
+                    ResolvedSlice::StaticBytes {
+                        pool_idx, start, ..
+                    } => Place {
+                        root: PlaceRoot::StaticBytes(pool_idx),
+                        proj: vec![Projection::SliceRange {
+                            start: start + s,
+                            end: start + e,
+                        }],
+                        is_mut: false,
+                    },
+                    ResolvedSlice::HeapStrBytes { hid, start, .. } => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![
+                            Projection::AsBytes,
+                            Projection::SliceRange {
+                                start: start + s,
+                                end: start + e,
+                            },
+                        ],
+                        is_mut: false,
+                    },
+                    ResolvedSlice::StaticStrBytes {
+                        pool_idx, start, ..
+                    } => Place {
+                        root: PlaceRoot::StaticStr(pool_idx),
+                        proj: vec![
+                            Projection::AsBytes,
+                            Projection::SliceRange {
+                                start: start + s,
+                                end: start + e,
+                            },
+                        ],
+                        is_mut: false,
+                    },
+                };
+                Ok(Value::Ref(p))
+            }
+            IndexKind::StrRange => {
+                let (start_opt, end_opt, inclusive) = self.read_range_bounds(&idx_val)?;
+                let rs = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    resolve_str(&self.module, &self.heap, &locals, &base_val)?
+                };
+                let (s, e) = {
+                    let full = borrow_resolved_str(&self.module, &self.heap, &rs)?;
+                    let len = full.len();
+                    let (s, e) =
+                        resolve_concrete_range_bounds(start_opt, end_opt, inclusive, len)?;
+                    if !full.is_char_boundary(s) {
+                        return Err(vm_panic(format!(
+                            "byte index {s} is not a char boundary; it is inside a multi-byte UTF-8 character"
+                        )));
+                    }
+                    if !full.is_char_boundary(e) {
+                        return Err(vm_panic(format!(
+                            "byte index {e} is not a char boundary; it is inside a multi-byte UTF-8 character"
+                        )));
+                    }
+                    (s, e)
+                };
+                Ok(Value::Ref(Place {
+                    root: rs.root,
+                    proj: vec![Projection::SliceRange {
+                        start: rs.start + s,
+                        end: rs.start + e,
+                    }],
+                    is_mut: as_ref_mut.unwrap_or(false),
+                }))
+            }
+            IndexKind::MapKey => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+                let Value::Heap(map_hid) = peeled else {
+                    return Err(VmError::InvalidBytecode("MapKey index on non-heap".into()));
+                };
+                let vk = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    lookup_value_to_key(&self.module, &self.heap, &locals, &idx_val)?
+                };
+                let found_val = match self.heap.get(map_hid)? {
+                    HeapObj::BTreeMap(m) => m.get(&vk).map(|(_, v)| v.clone()),
+                    HeapObj::HashMap(m) => m.get(&vk).map(|(_, v)| v.clone()),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "MapKey index on {other:?}"
+                        )));
+                    }
+                };
+                let Some(val) = found_val else {
+                    return Err(vm_panic("no entry found for key"));
+                };
+                if let Some(is_mut) = as_ref_mut {
+                    Ok(Value::Ref(Place {
+                        root: PlaceRoot::Heap(map_hid),
+                        proj: vec![Projection::MapKey(vk)],
+                        is_mut,
+                    }))
+                } else {
+                    self.heap.copy_if_copy_aggregate(&self.module, &val)
+                }
+            }
+            IndexKind::JsonKey => {
+                let _ = frame_idx;
+                let key = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &idx_val)?.to_string()
+                };
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+                let obj_hid = match peeled {
+                    Value::Heap(hid) => match self.heap.get(hid)? {
+                        HeapObj::Json(JsonRepr::Object(ohid)) => Some(*ohid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(ohid) = obj_hid {
+                    let vk = ValueKey::String(key);
+                    if let HeapObj::BTreeMap(m) = self.heap.get(ohid)?
+                        && let Some((_, v)) = m.get(&vk)
+                    {
+                        let val = v.clone();
+                        return if let Some(is_mut) = as_ref_mut {
+                            Ok(Value::Ref(Place {
+                                root: PlaceRoot::Heap(ohid),
+                                proj: vec![Projection::MapKey(vk)],
+                                is_mut,
+                            }))
+                        } else {
+                            Ok(val)
+                        };
+                    }
+                }
+                if as_ref_mut.is_some() {
+                    Ok(Value::Ref(Place {
+                        root: PlaceRoot::StaticJsonNull,
+                        proj: Vec::new(),
+                        is_mut: false,
+                    }))
+                } else {
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Null))?))
+                }
+            }
+            IndexKind::JsonIndex => {
+                let i = as_usize_vm(&idx_val, "JsonIndex")?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &base_val)?;
+                let arr_hid = match peeled {
+                    Value::Heap(hid) => match self.heap.get(hid)? {
+                        HeapObj::Json(JsonRepr::Array(ahid)) => Some(*ahid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(ahid) = arr_hid
+                    && let HeapObj::Vec(v) = self.heap.get(ahid)?
+                    && let Some(item) = v.get(i)
+                {
+                    let val = item.clone();
+                    return if let Some(is_mut) = as_ref_mut {
+                        Ok(Value::Ref(Place {
+                            root: PlaceRoot::Heap(ahid),
+                            proj: vec![Projection::Index(i)],
+                            is_mut,
+                        }))
+                    } else {
+                        Ok(val)
+                    };
+                }
+                if as_ref_mut.is_some() {
+                    Ok(Value::Ref(Place {
+                        root: PlaceRoot::StaticJsonNull,
+                        proj: Vec::new(),
+                        is_mut: false,
+                    }))
+                } else {
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Null))?))
+                }
+            }
+        }
+    }
+
+    fn read_range_bounds(
+        &self,
+        val: &Value,
+    ) -> Result<(Option<usize>, Option<usize>, bool), VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, val)?;
+        let Value::Heap(hid) = peeled else {
+            return Err(VmError::InvalidBytecode("expected Range value".into()));
+        };
+        let HeapObj::Range {
+            start,
+            end,
+            inclusive,
+        } = self.heap.get(hid)?
+        else {
+            return Err(VmError::InvalidBytecode("expected Range heap object".into()));
+        };
+        let s = start.as_ref().map(|v| as_usize_vm(v, "range start")).transpose()?;
+        let e = end.as_ref().map(|v| as_usize_vm(v, "range end")).transpose()?;
+        Ok((s, e, *inclusive))
+    }
+
+    fn exec_make_cap_struct(
+        &mut self,
+        dst: Reg,
+        kind: CapStructKind,
+        fields: &[(String, Reg)],
+    ) -> Result<(), VmError> {
+        let mut map = BTreeMap::new();
+        for (name, r) in fields {
+            map.insert(name.clone(), self.read_current_reg(*r)?);
+        }
+        let hid = match kind {
+            CapStructKind::Cap(CapTyKind::Grant) => {
+                // Fallback if constructed via CapStructKind
+                self.heap.alloc(HeapObj::CapStruct {
+                    kind: CapTyKind::Grant,
+                    fields: map,
+                })?
+            }
+            CapStructKind::Cap(ctk) => self.heap.alloc(HeapObj::CapStruct {
+                kind: ctk,
+                fields: map,
+            })?,
+            CapStructKind::RegexMatch => {
+                let start = match map.get("start") {
+                    Some(Value::U64(u)) => *u,
+                    Some(Value::Usize(u)) => *u,
+                    _ => 0,
+                };
+                let end = match map.get("end") {
+                    Some(Value::U64(u)) => *u,
+                    Some(Value::Usize(u)) => *u,
+                    _ => 0,
+                };
+                let txt = map.get("text").cloned().unwrap_or(Value::Unit);
+                let s = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &txt)?.to_string()
+                };
+                let thid = self.heap.alloc_string(s)?;
+                self.heap.alloc(HeapObj::RegexMatch {
+                    start,
+                    end,
+                    text: thid,
+                })?
+            }
+        };
+        self.write_current_reg(dst, Value::Heap(hid))
+    }
+
+    fn exec_make_builtin_variant(
+        &mut self,
+        dst: Reg,
+        kind: &BuiltinVariantKind,
+        fields: &[(Option<String>, Reg)],
+    ) -> Result<(), VmError> {
+        let mut vals = Vec::with_capacity(fields.len());
+        for (n, r) in fields {
+            vals.push((n.clone(), self.read_current_reg(*r)?));
+        }
+        let val = match kind {
+            BuiltinVariantKind::OptionNone => Value::Heap(self.heap.alloc(HeapObj::Option(None))?),
+            BuiltinVariantKind::OptionSome => {
+                let v = vals.into_iter().next().map(|(_, v)| v).unwrap_or(Value::Unit);
+                Value::Heap(self.heap.alloc(HeapObj::Option(Some(v)))?)
+            }
+            BuiltinVariantKind::ResultOk => {
+                let v = vals.into_iter().next().map(|(_, v)| v).unwrap_or(Value::Unit);
+                Value::Heap(self.heap.alloc(HeapObj::Result(Ok(v)))?)
+            }
+            BuiltinVariantKind::ResultErr => {
+                let v = vals.into_iter().next().map(|(_, v)| v).unwrap_or(Value::Unit);
+                Value::Heap(self.heap.alloc(HeapObj::Result(Err(v)))?)
+            }
+            BuiltinVariantKind::JsonNull => {
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Null))?)
+            }
+            BuiltinVariantKind::JsonBool => {
+                let b = vals.first().and_then(|(_, v)| v.as_bool()).unwrap_or(false);
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Bool(b)))?)
+            }
+            BuiltinVariantKind::JsonInt => {
+                let i = match vals.first().map(|(_, v)| v) {
+                    Some(Value::I64(i)) => *i,
+                    Some(Value::I32(i)) => *i as i64,
+                    _ => 0,
+                };
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Int(i)))?)
+            }
+            BuiltinVariantKind::JsonFloat => {
+                let f = match vals.first().map(|(_, v)| v) {
+                    Some(Value::F64(f)) => *f,
+                    _ => 0.0,
+                };
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Float(f)))?)
+            }
+            BuiltinVariantKind::JsonString => {
+                let v = &vals[0].1;
+                let s = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, v)?.to_string()
+                };
+                let shid = self.heap.alloc_string(s)?;
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::String(shid)))?)
+            }
+            BuiltinVariantKind::JsonArray => {
+                let v = peel_val_ref(&self.module, &self.heap, &self.frames, &vals[0].1)?;
+                let Value::Heap(ah) = v else {
+                    return Err(VmError::InvalidBytecode("JsonArray expects Vec".into()));
+                };
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Array(ah)))?)
+            }
+            BuiltinVariantKind::JsonObject => {
+                let v = peel_val_ref(&self.module, &self.heap, &self.frames, &vals[0].1)?;
+                let Value::Heap(oh) = v else {
+                    return Err(VmError::InvalidBytecode("JsonObject expects BTreeMap".into()));
+                };
+                Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Object(oh)))?)
+            }
+            BuiltinVariantKind::GrantDir => {
+                let mut cap = String::new();
+                let mut root = String::new();
+                let mut writable = false;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                for (name, v) in &vals {
+                    match name.as_deref() {
+                        Some("capability") => {
+                            cap = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("root") => {
+                            root = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("writable") => writable = v.as_bool().unwrap_or(false),
+                        _ => {}
+                    }
+                }
+                Value::Heap(self.heap.alloc(HeapObj::Grant(GrantVal::Dir {
+                    capability: cap,
+                    root,
+                    writable,
+                }))?)
+            }
+            BuiltinVariantKind::GrantFile => {
+                let mut cap = String::new();
+                let mut path = String::new();
+                let mut writable = false;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                for (name, v) in &vals {
+                    match name.as_deref() {
+                        Some("capability") => {
+                            cap = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("path") => {
+                            path = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("writable") => writable = v.as_bool().unwrap_or(false),
+                        _ => {}
+                    }
+                }
+                Value::Heap(self.heap.alloc(HeapObj::Grant(GrantVal::File {
+                    capability: cap,
+                    path,
+                    writable,
+                }))?)
+            }
+            BuiltinVariantKind::GrantVc => {
+                let mut repo = String::new();
+                let mut rev: Option<String> = None;
+                let mut root = ".".to_string();
+                let mut writable = false;
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                for (name, v) in &vals {
+                    match name.as_deref() {
+                        Some("repo") => {
+                            repo = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("rev") => {
+                            let pv = peel_val_ref(&self.module, &self.heap, &self.frames, v)?;
+                            if let Value::Heap(ohid) = pv
+                                && let HeapObj::Option(opt) = self.heap.get(ohid)?
+                            {
+                                rev = match opt {
+                                    Some(sv) => Some(read_str(&self.module, &self.heap, &locals, sv)?.to_string()),
+                                    None => None,
+                                };
+                            }
+                        }
+                        Some("root") => {
+                            root = read_str(&self.module, &self.heap, &locals, v)?.to_string();
+                        }
+                        Some("writable") => writable = v.as_bool().unwrap_or(false),
+                        _ => {}
+                    }
+                }
+                Value::Heap(self.heap.alloc(HeapObj::Grant(GrantVal::Vc {
+                    repo,
+                    rev,
+                    root,
+                    writable,
+                }))?)
+            }
+            BuiltinVariantKind::DiffTagEqual => Value::DiffTag(DiffTagVal::Equal),
+            BuiltinVariantKind::DiffTagDelete => Value::DiffTag(DiffTagVal::Delete),
+            BuiltinVariantKind::DiffTagInsert => Value::DiffTag(DiffTagVal::Insert),
+            BuiltinVariantKind::OrderingLess => Value::Ordering(OrderingVal::Less),
+            BuiltinVariantKind::OrderingEqual => Value::Ordering(OrderingVal::Equal),
+            BuiltinVariantKind::OrderingGreater => Value::Ordering(OrderingVal::Greater),
+            BuiltinVariantKind::TineError(variant) => {
+                let msg = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let v = vals.first().map(|(_, v)| v).unwrap_or(&Value::Unit);
+                    read_str(&self.module, &self.heap, &locals, v)?.to_string()
+                };
+                let mhid = self.heap.alloc_string(msg)?;
+                Value::Heap(self.heap.alloc(HeapObj::TineError {
+                    variant: variant.clone(),
+                    message: mhid,
+                })?)
+            }
+        };
+        self.write_current_reg(dst, val)
+    }
+
+    fn test_builtin_variant(
+        &self,
+        sv: &Value,
+        kind: &BuiltinVariantKind,
+    ) -> Result<bool, VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, sv)?;
+        match (&peeled, kind) {
+            (Value::Ordering(o), BuiltinVariantKind::OrderingLess) => Ok(*o == OrderingVal::Less),
+            (Value::Ordering(o), BuiltinVariantKind::OrderingEqual) => Ok(*o == OrderingVal::Equal),
+            (Value::Ordering(o), BuiltinVariantKind::OrderingGreater) => {
+                Ok(*o == OrderingVal::Greater)
+            }
+            (Value::DiffTag(t), BuiltinVariantKind::DiffTagEqual) => Ok(*t == DiffTagVal::Equal),
+            (Value::DiffTag(t), BuiltinVariantKind::DiffTagDelete) => Ok(*t == DiffTagVal::Delete),
+            (Value::DiffTag(t), BuiltinVariantKind::DiffTagInsert) => Ok(*t == DiffTagVal::Insert),
+            (Value::Ref(p), BuiltinVariantKind::JsonNull)
+                if matches!(p.root, PlaceRoot::StaticJsonNull) =>
+            {
+                Ok(true)
+            }
+            (Value::Heap(hid), _) => match self.heap.get(*hid)? {
+                HeapObj::Option(o) => Ok(match kind {
+                    BuiltinVariantKind::OptionSome => o.is_some(),
+                    BuiltinVariantKind::OptionNone => o.is_none(),
+                    _ => false,
+                }),
+                HeapObj::Result(r) => Ok(match kind {
+                    BuiltinVariantKind::ResultOk => r.is_ok(),
+                    BuiltinVariantKind::ResultErr => r.is_err(),
+                    _ => false,
+                }),
+                HeapObj::Json(jr) => Ok(matches!(
+                    (jr, kind),
+                    (JsonRepr::Null, BuiltinVariantKind::JsonNull)
+                        | (JsonRepr::Bool(_), BuiltinVariantKind::JsonBool)
+                        | (JsonRepr::Int(_), BuiltinVariantKind::JsonInt)
+                        | (JsonRepr::Float(_), BuiltinVariantKind::JsonFloat)
+                        | (JsonRepr::String(_), BuiltinVariantKind::JsonString)
+                        | (JsonRepr::Array(_), BuiltinVariantKind::JsonArray)
+                        | (JsonRepr::Object(_), BuiltinVariantKind::JsonObject)
+                )),
+                HeapObj::Grant(g) => Ok(matches!(
+                    (g, kind),
+                    (GrantVal::Dir { .. }, BuiltinVariantKind::GrantDir)
+                        | (GrantVal::File { .. }, BuiltinVariantKind::GrantFile)
+                        | (GrantVal::Vc { .. }, BuiltinVariantKind::GrantVc)
+                )),
+                HeapObj::TineError { variant, .. } => Ok(matches!(
+                    kind,
+                    BuiltinVariantKind::TineError(kvar) if kvar == variant
+                )),
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn exec_builtin_field_access(
+        &mut self,
+        src_reg: Reg,
+        field_idx: usize,
+        field_name: Option<&str>,
+        as_ref_mut: Option<bool>,
+    ) -> Result<Value, VmError> {
+        let sv = self.read_current_reg(src_reg)?;
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &sv)?;
+        let Value::Heap(hid) = peeled else {
+            return Err(VmError::InvalidBytecode(format!(
+                "Get/RefBuiltinField on non-heap {peeled:?}"
+            )));
+        };
+        if let Some(is_mut) = as_ref_mut {
+            let obj = self.heap.get(hid)?.clone();
+            match obj {
+                HeapObj::Option(_) | HeapObj::Result(_) => Ok(Value::Ref(Place {
+                    root: PlaceRoot::Heap(hid),
+                    proj: vec![Projection::Field(field_idx)],
+                    is_mut,
+                })),
+                HeapObj::Json(JsonRepr::String(sh) | JsonRepr::Array(sh) | JsonRepr::Object(sh)) => {
+                    Ok(Value::Ref(Place::heap(sh, is_mut)))
+                }
+                HeapObj::Json(_) => Ok(Value::Ref(Place {
+                    root: PlaceRoot::Heap(hid),
+                    proj: vec![Projection::Field(0)],
+                    is_mut,
+                })),
+                HeapObj::TineError { message, .. } => Ok(Value::Ref(Place::heap(message, false))),
+                HeapObj::Grant(GrantVal::Dir {
+                    capability,
+                    root,
+                    writable,
+                }) => match field_name {
+                    Some("capability") => Ok(Value::Ref(Place::heap(
+                        self.heap.alloc_string(capability)?,
+                        false,
+                    ))),
+                    Some("root") => {
+                        Ok(Value::Ref(Place::heap(self.heap.alloc_string(root)?, false)))
+                    }
+                    Some("writable") => {
+                        let bhid = self.heap.alloc(HeapObj::Box(Value::Bool(writable)))?;
+                        Ok(Value::Ref(Place {
+                            root: PlaceRoot::Heap(bhid),
+                            proj: vec![Projection::Deref],
+                            is_mut: false,
+                        }))
+                    }
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "unknown Grant::Dir field {other:?}"
+                    ))),
+                },
+                HeapObj::Grant(GrantVal::File {
+                    capability,
+                    path,
+                    writable,
+                }) => match field_name {
+                    Some("capability") => Ok(Value::Ref(Place::heap(
+                        self.heap.alloc_string(capability)?,
+                        false,
+                    ))),
+                    Some("path") => {
+                        Ok(Value::Ref(Place::heap(self.heap.alloc_string(path)?, false)))
+                    }
+                    Some("writable") => {
+                        let bhid = self.heap.alloc(HeapObj::Box(Value::Bool(writable)))?;
+                        Ok(Value::Ref(Place {
+                            root: PlaceRoot::Heap(bhid),
+                            proj: vec![Projection::Deref],
+                            is_mut: false,
+                        }))
+                    }
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "unknown Grant::File field {other:?}"
+                    ))),
+                },
+                HeapObj::Grant(GrantVal::Vc {
+                    repo,
+                    rev,
+                    root,
+                    writable,
+                }) => match field_name {
+                    Some("repo") => Ok(Value::Ref(Place::heap(
+                        self.heap.alloc_string(repo)?,
+                        false,
+                    ))),
+                    Some("rev") => {
+                        let rev_opt = match rev {
+                            Some(s) => Some(Value::Heap(self.heap.alloc_string(s)?)),
+                            None => None,
+                        };
+                        let ohid = self.heap.alloc(HeapObj::Option(rev_opt))?;
+                        Ok(Value::Ref(Place::heap(ohid, false)))
+                    }
+                    Some("root") => {
+                        Ok(Value::Ref(Place::heap(self.heap.alloc_string(root)?, false)))
+                    }
+                    Some("writable") => {
+                        let bhid = self.heap.alloc(HeapObj::Box(Value::Bool(writable)))?;
+                        Ok(Value::Ref(Place {
+                            root: PlaceRoot::Heap(bhid),
+                            proj: vec![Projection::Deref],
+                            is_mut: false,
+                        }))
+                    }
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "unknown Grant::Vc field {other:?}"
+                    ))),
+                },
+                HeapObj::CapStruct { .. }
+                | HeapObj::RegexMatch { .. }
+                | HeapObj::DiffLine { .. } => {
+                    let fname = field_name.unwrap_or("").to_string();
+                    Ok(Value::Ref(Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::CapField(fname)],
+                        is_mut,
+                    }))
+                }
+                other => Err(VmError::InvalidBytecode(format!(
+                    "RefBuiltinField on {other:?}"
+                ))),
+            }
+        } else {
+            let obj = self.heap.get(hid)?.clone();
+            let raw = match obj {
+                HeapObj::Option(Some(v)) => v,
+                HeapObj::Result(Ok(v) | Err(v)) => v,
+                HeapObj::Json(JsonRepr::Bool(b)) => Value::Bool(b),
+                HeapObj::Json(JsonRepr::Int(i)) => Value::I64(i),
+                HeapObj::Json(JsonRepr::Float(f)) => Value::F64(f),
+                HeapObj::Json(JsonRepr::String(sh) | JsonRepr::Array(sh) | JsonRepr::Object(sh)) => {
+                    Value::Heap(sh)
+                }
+                HeapObj::TineError { message, .. } => Value::Heap(message),
+                HeapObj::Grant(GrantVal::Dir {
+                    capability,
+                    root,
+                    writable,
+                }) => match field_name {
+                    Some("capability") => Value::Heap(self.heap.alloc_string(capability)?),
+                    Some("root") => Value::Heap(self.heap.alloc_string(root)?),
+                    Some("writable") => Value::Bool(writable),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "unknown Grant::Dir field {other:?}"
+                        )));
+                    }
+                },
+                HeapObj::Grant(GrantVal::File {
+                    capability,
+                    path,
+                    writable,
+                }) => match field_name {
+                    Some("capability") => Value::Heap(self.heap.alloc_string(capability)?),
+                    Some("path") => Value::Heap(self.heap.alloc_string(path)?),
+                    Some("writable") => Value::Bool(writable),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "unknown Grant::File field {other:?}"
+                        )));
+                    }
+                },
+                HeapObj::Grant(GrantVal::Vc {
+                    repo,
+                    rev,
+                    root,
+                    writable,
+                }) => match field_name {
+                    Some("repo") => Value::Heap(self.heap.alloc_string(repo)?),
+                    Some("rev") => {
+                        let rev_opt = match rev {
+                            Some(s) => Some(Value::Heap(self.heap.alloc_string(s)?)),
+                            None => None,
+                        };
+                        Value::Heap(self.heap.alloc(HeapObj::Option(rev_opt))?)
+                    }
+                    Some("root") => Value::Heap(self.heap.alloc_string(root)?),
+                    Some("writable") => Value::Bool(writable),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "unknown Grant::Vc field {other:?}"
+                        )));
+                    }
+                },
+                HeapObj::CapStruct { .. }
+                | HeapObj::RegexMatch { .. }
+                | HeapObj::DiffLine { .. } => {
+                    self.read_cap_struct_field(hid, field_name.unwrap_or(""))?
+                }
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "GetBuiltinField on {other:?}"
+                    )));
+                }
+            };
+            self.heap.copy_if_copy_aggregate(&self.module, &raw)
+        }
+    }
+
+    fn read_cap_struct_field(&self, hid: HeapId, field_name: &str) -> Result<Value, VmError> {
+        match self.heap.get(hid)? {
+            HeapObj::CapStruct { fields, .. } => fields
+                .get(field_name)
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode(format!("unknown CapStruct field `{field_name}`"))),
+            HeapObj::RegexMatch { start, end, text } => match field_name {
+                "start" => Ok(Value::Usize(*start)),
+                "end" => Ok(Value::Usize(*end)),
+                "text" => Ok(Value::Heap(*text)),
+                _ => Err(VmError::InvalidBytecode(format!(
+                    "unknown Match field `{field_name}`"
+                ))),
+            },
+            HeapObj::DiffLine { tag, value } => match field_name {
+                "tag" => Ok(Value::DiffTag(*tag)),
+                "value" => Ok(Value::Heap(*value)),
+                _ => Err(VmError::InvalidBytecode(format!(
+                    "unknown DiffLine field `{field_name}`"
+                ))),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "read_cap_struct_field({field_name}) on {other:?}"
+            ))),
+        }
+    }
+
+    fn eval_eq_const(&self, sv: &Value, lit: &CheckedLit) -> Result<bool, VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, sv)?;
+        match lit {
+            CheckedLit::Bool(b) => Ok(peeled.as_bool() == Some(*b)),
+            CheckedLit::Char(c) => Ok(matches!(peeled, Value::Char(v) if v == *c)),
+            CheckedLit::Int { val, .. } => Ok(match peeled {
+                Value::I32(x) => (x as i128) == *val,
+                Value::I64(x) => (x as i128) == *val,
+                Value::U8(x) => (x as i128) == *val,
+                Value::U32(x) => (x as i128) == *val,
+                Value::U64(x) => (x as i128) == *val,
+                Value::Usize(x) => (x as i128) == *val,
+                _ => false,
+            }),
+            CheckedLit::Float(bits) => {
+                let target = *bits;
+                Ok(matches!(peeled, Value::F64(f) if f == target))
+            }
+            CheckedLit::Str(s) => {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                match read_str(&self.module, &self.heap, &locals, sv) {
+                    Ok(actual) => Ok(actual == s.as_str()),
+                    Err(_) => Ok(false),
+                }
+            }
+            CheckedLit::Byte(b) => Ok(peeled == Value::U8(*b)),
+            CheckedLit::ByteStr(bs) => {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let rs = resolve_slice(&self.module, &self.heap, &locals, sv)?;
+                if rs.len() != bs.len() {
+                    return Ok(false);
+                }
+                for (i, expected_b) in bs.iter().enumerate() {
+                    let elem = read_slice_elem_at(&self.module, &self.heap, &rs, i)?;
+                    if elem != Value::U8(*expected_b) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    // ── Capability Calls (`Op::CapCall`) ─────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cap_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        cap_type: &str,
+        method: &str,
+        host_method: Option<&str>,
+        is_async: bool,
+        args: &[Value],
+    ) -> Result<(), VmError> {
+        // Non-async capability / companion-struct methods execute immediately without host calls
+        if !is_async {
+            let res = self.exec_sync_cap_method(receiver, cap_type, method, args)?;
+            self.charge_fuel(2)?;
+            return self.write_current_reg(dst, res);
+        }
+
+        match (cap_type, method) {
+            ("Dir", _) => self.exec_dir_host_call(dst, receiver, method, host_method, args),
+            ("FileCap", _) => self.exec_file_host_call(dst, receiver, method, host_method, args),
+            ("Vc", "repo") => self.exec_vc_repo_host_call(dst, receiver, args),
+            ("VcRepo", "at") => self.exec_vc_at_host_call(dst, receiver, args),
+            ("VcTree", _) => self.exec_vc_tree_host_call(dst, receiver, method, args),
+            ("Agents", "spawn") => {
+                let task_val = peel_val_ref(&self.module, &self.heap, &self.frames, &args[0])?;
+                let task_json = task_val_to_json(&self.module, &self.heap, &self.frames, &task_val)?;
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "agents")?;
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "agents".to_string(),
+                        method: "spawn".to_string(),
+                        args: task_json,
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::AgentsSpawn,
+                });
+                Ok(())
+            }
+            ("Agents", "send") => {
+                let handle_id = extract_agent_handle_id(&self.module, &self.heap, &self.frames, &self.caps, &args[0])?;
+                let msg = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[1])?.to_string()
+                };
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "agents")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("id".to_string(), JsonValue::String(handle_id));
+                req_args.insert("message".to_string(), JsonValue::String(msg));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "agents".to_string(),
+                        method: "send".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::Unit,
+                });
+                Ok(())
+            }
+            ("Agents", "wait") => {
+                let handle_id = extract_agent_handle_id(&self.module, &self.heap, &self.frames, &self.caps, &args[0])?;
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "agents")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("id".to_string(), JsonValue::String(handle_id));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "agents".to_string(),
+                        method: "wait".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::AgentsWait,
+                });
+                Ok(())
+            }
+            ("Agents", "join_all") => {
+                let handle_cids = extract_agent_handles_vec(&self.module, &self.heap, &self.frames, &args[0])?;
+                if handle_cids.is_empty() {
+                    let empty = self.heap.alloc(HeapObj::Vec(Vec::new()))?;
+                    return self.write_current_reg(dst, Value::Heap(empty));
+                }
+                let ids: Vec<JsonValue> = handle_cids
+                    .iter()
+                    .map(|cid| {
+                        let CapEntry::AgentHandle { id } = self.caps.get(*cid)? else {
+                            return Err(VmError::InvalidBytecode("expected AgentHandle".into()));
+                        };
+                        Ok(JsonValue::String(id.clone()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.charge_global_host_call(None, "agents")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("ids".to_string(), JsonValue::Array(ids));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "agents".to_string(),
+                        method: "join_all".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: None,
+                    kind: PendingHostCallKind::AgentsJoinAll {
+                        count: handle_cids.len(),
+                    },
+                });
+                Ok(())
+            }
+            ("Agents", "join_any") => {
+                let handle_cids = extract_agent_handles_vec(&self.module, &self.heap, &self.frames, &args[0])?;
+                if handle_cids.is_empty() {
+                    let res = alloc_result_err(
+                        &mut self.heap,
+                        &TineError::InvalidInput("join_any requires at least one AgentHandle".into()),
+                    )?;
+                    return self.write_current_reg(dst, res);
+                }
+                let ids: Vec<JsonValue> = handle_cids
+                    .iter()
+                    .map(|cid| {
+                        let CapEntry::AgentHandle { id } = self.caps.get(*cid)? else {
+                            return Err(VmError::InvalidBytecode("expected AgentHandle".into()));
+                        };
+                        Ok(JsonValue::String(id.clone()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.charge_global_host_call(None, "agents")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("ids".to_string(), JsonValue::Array(ids));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "agents".to_string(),
+                        method: "join_any".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: None,
+                    kind: PendingHostCallKind::AgentsJoinAny {
+                        remaining_handles: handle_cids,
+                    },
+                });
+                Ok(())
+            }
+            ("Judge", "ask") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let (state, questions) = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let state = read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
+                    let qrs = resolve_slice(&self.module, &self.heap, &locals, &args[1])?;
+                    let mut qs = Vec::with_capacity(qrs.len());
+                    for i in 0..qrs.len() {
+                        let ev = read_slice_elem_at(&self.module, &self.heap, &qrs, i)?;
+                        let qs_item = read_str(&self.module, &self.heap, &locals, &ev)?.to_string();
+                        qs.push(JsonValue::String(qs_item));
+                    }
+                    (state, qs)
+                };
+                self.charge_global_host_call(Some(cap_id), "judge")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("state".to_string(), JsonValue::String(state));
+                req_args.insert("questions".to_string(), JsonValue::Array(questions));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "judge".to_string(),
+                        method: "ask".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::JudgeAsk,
+                });
+                Ok(())
+            }
+            ("Exec", "run") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let CapEntry::Exec { allowed, .. } = self.caps.get(cap_id)? else {
+                    return Err(VmError::InvalidBytecode("expected Exec capability".into()));
+                };
+                if !allowed {
+                    let res = alloc_result_err(
+                        &mut self.heap,
+                        &TineError::PermissionDenied("cx.exec is not granted at Tier 0".into()),
+                    )?;
+                    return self.write_current_reg(dst, res);
+                }
+                let cmd = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                let timeout_s = as_usize_vm(&args[1], "Exec::run timeout_s")? as u64;
+                self.charge_global_host_call(Some(cap_id), "exec")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("cmd".to_string(), JsonValue::String(cmd));
+                req_args.insert("timeout_s".to_string(), JsonValue::Int(timeout_s as i64));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "exec".to_string(),
+                        method: "run".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::ExecRun,
+                });
+                Ok(())
+            }
+            ("Transcript", "read") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "transcript")?;
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "transcript".to_string(),
+                        method: "read".to_string(),
+                        args: JsonValue::Object(BTreeMap::new()),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::TranscriptRead,
+                });
+                Ok(())
+            }
+            ("Transcript", "propose") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let new_json = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                self.charge_global_host_call(Some(cap_id), "transcript")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("new_json".to_string(), JsonValue::String(new_json));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "transcript".to_string(),
+                        method: "propose".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::TranscriptPropose,
+                });
+                Ok(())
+            }
+            ("Clock", "now") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "clock")?;
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "clock".to_string(),
+                        method: "now".to_string(),
+                        args: JsonValue::Object(BTreeMap::new()),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::ClockNow,
+                });
+                Ok(())
+            }
+            ("Rand", "u64") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "rand")?;
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "rand".to_string(),
+                        method: "u64".to_string(),
+                        args: JsonValue::Object(BTreeMap::new()),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::RandU64,
+                });
+                Ok(())
+            }
+            ("Rand", "range") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let low = as_u64_vm(&args[0], "rand.range low")?;
+                let high = as_u64_vm(&args[1], "rand.range high")?;
+                if low >= high {
+                    let res = alloc_result_err(
+                        &mut self.heap,
+                        &TineError::InvalidInput(format!(
+                            "rand.range requires low < high, got [{low}, {high})"
+                        )),
+                    )?;
+                    return self.write_current_reg(dst, res);
+                }
+                self.charge_global_host_call(Some(cap_id), "rand")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("low".to_string(), JsonValue::String(low.to_string()));
+                req_args.insert("high".to_string(), JsonValue::String(high.to_string()));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "rand".to_string(),
+                        method: "range".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::RandRange,
+                });
+                Ok(())
+            }
+            ("Rand", "shuffle") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let target = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    resolve_mut_slice(&self.module, &self.heap, &locals, &args[0])?
+                };
+                let len = target.end.saturating_sub(target.start);
+                if len <= 1 {
+                    let res = alloc_result_ok(&mut self.heap, Value::Unit)?;
+                    return self.write_current_reg(dst, res);
+                }
+                let slice_place = Place {
+                    root: PlaceRoot::Heap(target.hid),
+                    proj: vec![Projection::SliceRange {
+                        start: target.start,
+                        end: target.end,
+                    }],
+                    is_mut: true,
+                };
+                let first_i = len - 1;
+                self.charge_global_host_call(Some(cap_id), "rand")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("low".to_string(), JsonValue::String("0".to_string()));
+                req_args.insert("high".to_string(), JsonValue::String((first_i + 1).to_string()));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "rand".to_string(),
+                        method: "range".to_string(),
+                        args: JsonValue::Object(req_args),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::RandShuffle {
+                        rand_cap_id: cap_id,
+                        slice_place,
+                        i: first_i,
+                        len,
+                    },
+                });
+                Ok(())
+            }
+            _ => Err(VmError::InvalidBytecode(format!(
+                "unsupported async CapCall `{cap_type}::{method}`"
+            ))),
+        }
+    }
+
+    fn exec_dir_host_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        method: &str,
+        host_method: Option<&str>,
+        args: &[Value],
+    ) -> Result<(), VmError> {
+        let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+        let (capability, root, writable, max_host_calls) = match self.caps.get(cap_id)? {
+            CapEntry::Dir {
+                capability,
+                root,
+                writable,
+                max_host_calls,
+                ..
+            } => (
+                capability.clone(),
+                root.clone(),
+                *writable,
+                *max_host_calls,
+            ),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected Dir capability, got {other:?}"
+                )));
+            }
+        };
+
+        let requires_write = matches!(
+            method,
+            "write" | "write_bytes" | "create_dir_all" | "remove_file" | "rename"
+        );
+        if requires_write && !writable {
+            let msg = match method {
+                "create_dir_all" => "cannot create directories using a read-only directory capability",
+                "remove_file" => "cannot remove file using a read-only directory capability",
+                "rename" => "cannot rename using a read-only directory capability",
+                _ => "cannot write using a read-only directory capability",
+            };
+            let res = alloc_result_err(&mut self.heap, &TineError::PermissionDenied(msg.into()))?;
+            return self.write_current_reg(dst, res);
+        }
+
+        let locals = ReadonlyLocals {
+            frames: &self.frames,
+        };
+        let resolve_dir = |rel: &str| -> Result<String, TineError> {
+            tine_std::path::join(&root, rel)
+        };
+
+        let mut req_args = BTreeMap::new();
+        req_args.insert("root".to_string(), JsonValue::String(root.clone()));
+
+        let kind = match method {
+            "glob" => {
+                let pat = read_str(&self.module, &self.heap, &locals, &args[0])?;
+                let resolved = match resolve_dir(pat) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                req_args.insert("pattern".to_string(), JsonValue::String(resolved));
+                PendingHostCallKind::DirGlob
+            }
+            "read_to_string" | "read" | "metadata" | "exists" | "read_dir"
+            | "create_dir_all" | "remove_file" | "file" | "subdir" => {
+                let rel = read_str(&self.module, &self.heap, &locals, &args[0])?;
+                let resolved = match resolve_dir(rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                req_args.insert("path".to_string(), JsonValue::String(resolved.clone()));
+                if matches!(method, "file" | "subdir") {
+                    req_args.insert("writable".to_string(), JsonValue::Bool(writable));
+                }
+                match method {
+                    "read_to_string" => PendingHostCallKind::DirReadToString,
+                    "read" => PendingHostCallKind::DirRead,
+                    "metadata" => PendingHostCallKind::DirMetadata,
+                    "exists" => PendingHostCallKind::DirExists,
+                    "read_dir" => PendingHostCallKind::DirReadDir,
+                    "file" => PendingHostCallKind::DirFile {
+                        capability: capability.clone(),
+                        root: root.clone(),
+                        path: resolved,
+                        writable,
+                        max_host_calls,
+                    },
+                    "subdir" => PendingHostCallKind::DirSubdir {
+                        capability: capability.clone(),
+                        root: resolved,
+                        writable,
+                        max_host_calls,
+                    },
+                    _ => PendingHostCallKind::Unit,
+                }
+            }
+            "write" => {
+                let rel = read_str(&self.module, &self.heap, &locals, &args[0])?;
+                let resolved = match resolve_dir(rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                let contents = read_str(&self.module, &self.heap, &locals, &args[1])?.to_string();
+                req_args.insert("path".to_string(), JsonValue::String(resolved));
+                req_args.insert("contents".to_string(), JsonValue::String(contents));
+                PendingHostCallKind::Unit
+            }
+            "write_bytes" => {
+                let rel = read_str(&self.module, &self.heap, &locals, &args[0])?;
+                let resolved = match resolve_dir(rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                let rs = resolve_slice(&self.module, &self.heap, &locals, &args[1])?;
+                let mut enc = Vec::with_capacity(rs.len());
+                for i in 0..rs.len() {
+                    let elem = read_slice_elem_at(&self.module, &self.heap, &rs, i)?;
+                    match elem {
+                        Value::U8(b) => enc.push(JsonValue::Int(b as i64)),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "write_bytes element not u8: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                req_args.insert("path".to_string(), JsonValue::String(resolved));
+                req_args.insert("bytes".to_string(), JsonValue::Array(enc));
+                PendingHostCallKind::Unit
+            }
+            "rename" => {
+                let from_rel = read_str(&self.module, &self.heap, &locals, &args[0])?;
+                let resolved_from = match resolve_dir(from_rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                let to_rel = read_str(&self.module, &self.heap, &locals, &args[1])?;
+                let resolved_to = match resolve_dir(to_rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                req_args.insert("from".to_string(), JsonValue::String(resolved_from));
+                req_args.insert("to".to_string(), JsonValue::String(resolved_to));
+                PendingHostCallKind::Unit
+            }
+            _ => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unknown Dir method `{method}`"
+                )));
+            }
+        };
+
+        self.charge_global_host_call(Some(cap_id), &capability)?;
+        self.pending_host_call = Some(PendingHostCall {
+            dst,
+            request: HostCallRequest {
+                capability,
+                method: host_method.unwrap_or(method).to_string(),
+                args: JsonValue::Object(req_args),
+            },
+            cap_id: Some(cap_id),
+            kind,
+        });
+        Ok(())
+    }
+
+    fn exec_file_host_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        method: &str,
+        host_method: Option<&str>,
+        _args: &[Value],
+    ) -> Result<(), VmError> {
+        let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+        let (capability, root, path) = match self.caps.get(cap_id)? {
+            CapEntry::FileCap {
+                capability,
+                root,
+                path,
+                ..
+            } => (capability.clone(), root.clone(), path.clone()),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected FileCap capability, got {other:?}"
+                )));
+            }
+        };
+        let kind = match method {
+            "read_to_string" => PendingHostCallKind::FileReadToString,
+            "read" => PendingHostCallKind::FileRead,
+            _ => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unknown FileCap method `{method}`"
+                )));
+            }
+        };
+        self.charge_global_host_call(Some(cap_id), &capability)?;
+        let mut req_args = BTreeMap::new();
+        req_args.insert("root".to_string(), JsonValue::String(root));
+        req_args.insert("path".to_string(), JsonValue::String(path));
+        self.pending_host_call = Some(PendingHostCall {
+            dst,
+            request: HostCallRequest {
+                capability,
+                method: host_method.unwrap_or(method).to_string(),
+                args: JsonValue::Object(req_args),
+            },
+            cap_id: Some(cap_id),
+            kind,
+        });
+        Ok(())
+    }
+
+    fn exec_vc_repo_host_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<(), VmError> {
+        let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+        let max_host_calls = match self.caps.get(cap_id)? {
+            CapEntry::Vc { max_host_calls, .. } => *max_host_calls,
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected Vc capability, got {other:?}"
+                )));
+            }
+        };
+        let repo = {
+            let locals = ReadonlyLocals {
+                frames: &self.frames,
+            };
+            read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+        };
+        self.charge_global_host_call(Some(cap_id), "vc")?;
+        let mut req_args = BTreeMap::new();
+        req_args.insert("repo".to_string(), JsonValue::String(repo.clone()));
+        self.pending_host_call = Some(PendingHostCall {
+            dst,
+            request: HostCallRequest {
+                capability: "vc".to_string(),
+                method: "repo".to_string(),
+                args: JsonValue::Object(req_args),
+            },
+            cap_id: Some(cap_id),
+            kind: PendingHostCallKind::VcRepo {
+                repo,
+                max_host_calls,
+            },
+        });
+        Ok(())
+    }
+
+    fn exec_vc_at_host_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<(), VmError> {
+        let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+        let (repo, writable, max_host_calls) = match self.caps.get(cap_id)? {
+            CapEntry::VcRepo {
+                repo,
+                writable,
+                max_host_calls,
+                ..
+            } => (repo.clone(), *writable, *max_host_calls),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected VcRepo capability, got {other:?}"
+                )));
+            }
+        };
+        let rev = {
+            let locals = ReadonlyLocals {
+                frames: &self.frames,
+            };
+            read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+        };
+        self.charge_global_host_call(Some(cap_id), "vc")?;
+        let mut req_args = BTreeMap::new();
+        req_args.insert("repo".to_string(), JsonValue::String(repo.clone()));
+        req_args.insert("rev".to_string(), JsonValue::String(rev.clone()));
+        req_args.insert("writable".to_string(), JsonValue::Bool(writable));
+        self.pending_host_call = Some(PendingHostCall {
+            dst,
+            request: HostCallRequest {
+                capability: "vc".to_string(),
+                method: "at".to_string(),
+                args: JsonValue::Object(req_args),
+            },
+            cap_id: Some(cap_id),
+            kind: PendingHostCallKind::VcAt {
+                repo,
+                rev,
+                writable,
+                max_host_calls,
+            },
+        });
+        Ok(())
+    }
+
+    fn exec_vc_tree_host_call(
+        &mut self,
+        dst: Reg,
+        receiver: Option<&Value>,
+        method: &str,
+        args: &[Value],
+    ) -> Result<(), VmError> {
+        let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+        let (repo, rev, root, writable, max_host_calls) = match self.caps.get(cap_id)? {
+            CapEntry::VcTree {
+                repo,
+                rev,
+                root,
+                writable,
+                max_host_calls,
+                ..
+            } => (
+                repo.clone(),
+                rev.clone(),
+                root.clone(),
+                *writable,
+                *max_host_calls,
+            ),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected VcTree capability, got {other:?}"
+                )));
+            }
+        };
+
+        if matches!(method, "commit" | "submit") && !writable {
+            let msg = if method == "commit" {
+                "cannot commit using a read-only vc handle"
+            } else {
+                "cannot submit using a read-only vc handle"
+            };
+            let res = alloc_result_err(&mut self.heap, &TineError::PermissionDenied(msg.into()))?;
+            return self.write_current_reg(dst, res);
+        }
+
+        let mut req_args = BTreeMap::new();
+        req_args.insert("repo".to_string(), JsonValue::String(repo.clone()));
+        req_args.insert("rev".to_string(), JsonValue::String(rev.clone()));
+        req_args.insert("root".to_string(), JsonValue::String(root.clone()));
+        req_args.insert("writable".to_string(), JsonValue::Bool(writable));
+
+        let kind = match method {
+            "subdir" | "read" | "list" | "stat" | "blame" => {
+                let rel = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                let resolved = match tine_std::path::join(&root, &rel) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let res = alloc_result_err(&mut self.heap, &e)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                };
+                req_args.insert("path".to_string(), JsonValue::String(resolved.clone()));
+                match method {
+                    "subdir" => PendingHostCallKind::VcSubdir {
+                        repo,
+                        rev,
+                        root: resolved,
+                        writable,
+                        max_host_calls,
+                    },
+                    "read" => PendingHostCallKind::VcRead,
+                    "list" => PendingHostCallKind::VcList,
+                    "stat" => PendingHostCallKind::VcStat,
+                    "blame" => PendingHostCallKind::VcBlame,
+                    _ => unreachable!(),
+                }
+            }
+            "diff" => {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let a = read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
+                let b = read_str(&self.module, &self.heap, &locals, &args[1])?.to_string();
+                req_args.insert("a".to_string(), JsonValue::String(a));
+                req_args.insert("b".to_string(), JsonValue::String(b));
+                PendingHostCallKind::VcDiff
+            }
+            "search" => {
+                let regex_str = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                let paths_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &args[1])?;
+                let paths_json = match paths_peeled {
+                    Value::Heap(ohid) => match self.heap.get(ohid)? {
+                        HeapObj::Option(None) => JsonValue::Null,
+                        HeapObj::Option(Some(vec_v)) => {
+                            let vec_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, vec_v)?;
+                            let Value::Heap(vhid) = vec_peeled else {
+                                return Err(VmError::InvalidBytecode(
+                                    "expected Vec<String> in VcTree::search paths".into(),
+                                ));
+                            };
+                            let HeapObj::Vec(items) = self.heap.get(vhid)? else {
+                                return Err(VmError::InvalidBytecode(
+                                    "expected Vec<String> in VcTree::search paths".into(),
+                                ));
+                            };
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            let mut resolved_ps = Vec::with_capacity(items.len());
+                            for item in items {
+                                let raw = read_str(&self.module, &self.heap, &locals, item)?;
+                                match tine_std::path::join(&root, raw) {
+                                    Ok(r) => resolved_ps.push(JsonValue::String(r)),
+                                    Err(e) => {
+                                        let res = alloc_result_err(&mut self.heap, &e)?;
+                                        return self.write_current_reg(dst, res);
+                                    }
+                                }
+                            }
+                            JsonValue::Array(resolved_ps)
+                        }
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected Option<Vec<String>> in VcTree::search, got {other:?}"
+                            )));
+                        }
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "expected Option in VcTree::search, got {other:?}"
+                        )));
+                    }
+                };
+                req_args.insert("regex".to_string(), JsonValue::String(regex_str));
+                req_args.insert("paths".to_string(), paths_json);
+                PendingHostCallKind::VcSearch
+            }
+            "log" => {
+                let opt_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &args[0])?;
+                let path_json = match opt_peeled {
+                    Value::Heap(ohid) => match self.heap.get(ohid)? {
+                        HeapObj::Option(None) => JsonValue::Null,
+                        HeapObj::Option(Some(sv)) => {
+                            let raw = {
+                                let locals = ReadonlyLocals {
+                                    frames: &self.frames,
+                                };
+                                read_str(&self.module, &self.heap, &locals, sv)?.to_string()
+                            };
+                            match tine_std::path::join(&root, &raw) {
+                                Ok(r) => JsonValue::String(r),
+                                Err(e) => {
+                                    let res = alloc_result_err(&mut self.heap, &e)?;
+                                    return self.write_current_reg(dst, res);
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected Option<&str> in VcTree::log, got {other:?}"
+                            )));
+                        }
+                    },
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "expected Option in VcTree::log, got {other:?}"
+                        )));
+                    }
+                };
+                let limit = as_u64_vm(&args[1], "VcTree::log limit")? as u32;
+                req_args.insert("path".to_string(), path_json);
+                req_args.insert("limit".to_string(), JsonValue::Int(limit as i64));
+                PendingHostCallKind::VcLog
+            }
+            "findings" | "status" => {
+                let change_id = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                req_args.insert("change_id".to_string(), JsonValue::String(change_id));
+                if method == "findings" {
+                    PendingHostCallKind::VcFindings
+                } else {
+                    PendingHostCallKind::VcStatus
+                }
+            }
+            "commit" => {
+                let req_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &args[0])?;
+                let Value::Heap(req_hid) = req_peeled else {
+                    return Err(VmError::InvalidBytecode("expected CommitReq".into()));
+                };
+                let (base_rev, change_id, expected_change_rev, description, edits_hid) = {
+                    let HeapObj::CapStruct { fields, .. } = self.heap.get(req_hid)? else {
+                        return Err(VmError::InvalidBytecode("expected CommitReq CapStruct".into()));
+                    };
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let base_rev =
+                        read_str(&self.module, &self.heap, &locals, &fields["base_rev"])?
+                            .to_string();
+                    let change_id =
+                        read_str(&self.module, &self.heap, &locals, &fields["change_id"])?
+                            .to_string();
+                    let expected_change_rev = read_str(
+                        &self.module,
+                        &self.heap,
+                        &locals,
+                        &fields["expected_change_rev"],
+                    )?
+                    .to_string();
+                    let description =
+                        read_str(&self.module, &self.heap, &locals, &fields["description"])?
+                            .to_string();
+                    let Value::Heap(edits_hid) = fields["edits"] else {
+                        return Err(VmError::InvalidBytecode("CommitReq.edits not Vec".into()));
+                    };
+                    (
+                        base_rev,
+                        change_id,
+                        expected_change_rev,
+                        description,
+                        edits_hid,
+                    )
+                };
+                let mut edits_json = Vec::new();
+                let edit_vals = match self.heap.get(edits_hid)? {
+                    HeapObj::Vec(v) => v.clone(),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "CommitReq.edits expected Vec, got {other:?}"
+                        )));
+                    }
+                };
+                for ev in &edit_vals {
+                    let e_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, ev)?;
+                    let Value::Heap(ehid) = e_peeled else {
+                        return Err(VmError::InvalidBytecode("expected VcEdit".into()));
+                    };
+                    let (raw_path, content_val) = {
+                        let HeapObj::CapStruct { fields, .. } = self.heap.get(ehid)? else {
+                            return Err(VmError::InvalidBytecode("expected VcEdit CapStruct".into()));
+                        };
+                        let locals = ReadonlyLocals {
+                            frames: &self.frames,
+                        };
+                        let rp = read_str(&self.module, &self.heap, &locals, &fields["path"])?
+                            .to_string();
+                        (rp, fields["content"].clone())
+                    };
+                    let resolved = match tine_std::path::join(&root, &raw_path) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let res = alloc_result_err(&mut self.heap, &e)?;
+                            return self.write_current_reg(dst, res);
+                        }
+                    };
+                    if tine_std::path::is_protected_vc_path(&resolved) {
+                        let err = TineError::PermissionDenied(format!(
+                            "protected path `{resolved}` cannot be modified via cx.vc"
+                        ));
+                        let res = alloc_result_err(&mut self.heap, &err)?;
+                        return self.write_current_reg(dst, res);
+                    }
+                    let c_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &content_val)?;
+                    let content_json = match c_peeled {
+                        Value::Heap(ohid) => match self.heap.get(ohid)? {
+                            HeapObj::Option(None) => JsonValue::Null,
+                            HeapObj::Option(Some(bv)) => {
+                                let b_peeled =
+                                    peel_val_ref(&self.module, &self.heap, &self.frames, bv)?;
+                                let Value::Heap(bvhid) = b_peeled else {
+                                    return Err(VmError::InvalidBytecode(
+                                        "VcEdit.content expected Vec<u8>".into(),
+                                    ));
+                                };
+                                let HeapObj::Vec(bytes) = self.heap.get(bvhid)? else {
+                                    return Err(VmError::InvalidBytecode(
+                                        "VcEdit.content expected Vec<u8>".into(),
+                                    ));
+                                };
+                                let mut arr = Vec::with_capacity(bytes.len());
+                                for b in bytes {
+                                    let byte = match b {
+                                        Value::U8(u) => *u as i64,
+                                        other => {
+                                            return Err(VmError::InvalidBytecode(format!(
+                                                "expected u8 in VcEdit.content, got {other:?}"
+                                            )));
+                                        }
+                                    };
+                                    arr.push(JsonValue::Int(byte));
+                                }
+                                JsonValue::Array(arr)
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected Option in VcEdit.content, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected Option in VcEdit.content, got {other:?}"
+                            )));
+                        }
+                    };
+                    let mut em = BTreeMap::new();
+                    em.insert("path".to_string(), JsonValue::String(resolved));
+                    em.insert("content".to_string(), content_json);
+                    edits_json.push(JsonValue::Object(em));
+                }
+                req_args.insert("base_rev".to_string(), JsonValue::String(base_rev));
+                req_args.insert("change_id".to_string(), JsonValue::String(change_id));
+                req_args.insert(
+                    "expected_change_rev".to_string(),
+                    JsonValue::String(expected_change_rev),
+                );
+                req_args.insert("edits".to_string(), JsonValue::Array(edits_json));
+                req_args.insert("description".to_string(), JsonValue::String(description));
+                PendingHostCallKind::VcCommit
+            }
+            "check" => {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let change_id =
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
+                let affected = peel_val_ref(&self.module, &self.heap, &self.frames, &args[1])?
+                    .as_bool()
+                    .unwrap_or(false);
+                req_args.insert("change_id".to_string(), JsonValue::String(change_id));
+                req_args.insert("affected".to_string(), JsonValue::Bool(affected));
+                PendingHostCallKind::VcCheck
+            }
+            "submit" => {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let change_id =
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
+                let expected_rev =
+                    read_str(&self.module, &self.heap, &locals, &args[1])?.to_string();
+                let stack = peel_val_ref(&self.module, &self.heap, &self.frames, &args[2])?
+                    .as_bool()
+                    .unwrap_or(false);
+                req_args.insert("change_id".to_string(), JsonValue::String(change_id));
+                req_args.insert("expected_rev".to_string(), JsonValue::String(expected_rev));
+                req_args.insert("stack".to_string(), JsonValue::Bool(stack));
+                PendingHostCallKind::VcSubmit
+            }
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported VcTree method `{other}`"
+                )));
+            }
+        };
+
+        self.charge_global_host_call(Some(cap_id), "vc")?;
+        self.pending_host_call = Some(PendingHostCall {
+            dst,
+            request: HostCallRequest {
+                capability: "vc".to_string(),
+                method: method.to_string(),
+                args: JsonValue::Object(req_args),
+            },
+            cap_id: Some(cap_id),
+            kind,
+        });
+        Ok(())
+    }
+
+    fn exec_sync_cap_method(
+        &mut self,
+        receiver: Option<&Value>,
+        cap_type: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        let recv = receiver.ok_or_else(|| {
+            VmError::InvalidBytecode(format!("sync CapCall `{cap_type}::{method}` missing receiver"))
+        })?;
+        match cap_type {
+            "Dir" => {
+                let cid = extract_cap_id(&self.module, &self.heap, &self.frames, Some(recv))?;
+                let (capability, root, writable, max_host_calls, host_calls_used) =
+                    match self.caps.get(cid)? {
+                        CapEntry::Dir {
+                            capability,
+                            root,
+                            writable,
+                            max_host_calls,
+                            host_calls_used,
+                        } => (
+                            capability.clone(),
+                            root.clone(),
+                            *writable,
+                            *max_host_calls,
+                            *host_calls_used,
+                        ),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected Dir, got {other:?}"
+                            )));
+                        }
+                    };
+                match method {
+                    "is_writable" => Ok(Value::Bool(writable)),
+                    "root" => {
+                        let shid = self.heap.alloc_string(root)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "read_only" => {
+                        let new_cid = self.caps.alloc(CapEntry::Dir {
+                            capability,
+                            root,
+                            writable: false,
+                            max_host_calls,
+                            host_calls_used,
+                        });
+                        Ok(Value::Cap(new_cid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown sync Dir method `{method}`"
+                    ))),
+                }
+            }
+            "FileCap" => {
+                let cid = extract_cap_id(&self.module, &self.heap, &self.frames, Some(recv))?;
+                let (capability, root, path, writable, max_host_calls, host_calls_used) =
+                    match self.caps.get(cid)? {
+                        CapEntry::FileCap {
+                            capability,
+                            root,
+                            path,
+                            writable,
+                            max_host_calls,
+                            host_calls_used,
+                        } => (
+                            capability.clone(),
+                            root.clone(),
+                            path.clone(),
+                            *writable,
+                            *max_host_calls,
+                            *host_calls_used,
+                        ),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected FileCap, got {other:?}"
+                            )));
+                        }
+                    };
+                match method {
+                    "is_writable" => Ok(Value::Bool(writable)),
+                    "path" => {
+                        let shid = self.heap.alloc_string(path)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "read_only" => {
+                        let new_cid = self.caps.alloc(CapEntry::FileCap {
+                            capability,
+                            root,
+                            path,
+                            writable: false,
+                            max_host_calls,
+                            host_calls_used,
+                        });
+                        Ok(Value::Cap(new_cid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown sync FileCap method `{method}`"
+                    ))),
+                }
+            }
+            "AgentHandle" => {
+                let cid = extract_cap_id(&self.module, &self.heap, &self.frames, Some(recv))?;
+                let CapEntry::AgentHandle { id } = self.caps.get(cid)? else {
+                    return Err(VmError::InvalidBytecode("expected AgentHandle".into()));
+                };
+                match method {
+                    "id" => {
+                        let shid = self.heap.alloc_string(id.clone())?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown AgentHandle method `{method}`"
+                    ))),
+                }
+            }
+            "VcRepo" => {
+                let cid = extract_cap_id(&self.module, &self.heap, &self.frames, Some(recv))?;
+                let (repo, writable, max_host_calls, host_calls_used) =
+                    match self.caps.get(cid)? {
+                        CapEntry::VcRepo {
+                            repo,
+                            writable,
+                            max_host_calls,
+                            host_calls_used,
+                        } => (
+                            repo.clone(),
+                            *writable,
+                            *max_host_calls,
+                            *host_calls_used,
+                        ),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected VcRepo, got {other:?}"
+                            )));
+                        }
+                    };
+                match method {
+                    "repo" => {
+                        let shid = self.heap.alloc_string(repo)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "is_writable" => Ok(Value::Bool(writable)),
+                    "read_only" => {
+                        let new_cid = self.caps.alloc(CapEntry::VcRepo {
+                            repo,
+                            writable: false,
+                            max_host_calls,
+                            host_calls_used,
+                        });
+                        Ok(Value::Cap(new_cid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown sync VcRepo method `{method}`"
+                    ))),
+                }
+            }
+            "VcTree" => {
+                let cid = extract_cap_id(&self.module, &self.heap, &self.frames, Some(recv))?;
+                let (repo, rev, root, writable, max_host_calls, host_calls_used) =
+                    match self.caps.get(cid)? {
+                        CapEntry::VcTree {
+                            repo,
+                            rev,
+                            root,
+                            writable,
+                            max_host_calls,
+                            host_calls_used,
+                        } => (
+                            repo.clone(),
+                            rev.clone(),
+                            root.clone(),
+                            *writable,
+                            *max_host_calls,
+                            *host_calls_used,
+                        ),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected VcTree, got {other:?}"
+                            )));
+                        }
+                    };
+                match method {
+                    "repo" => {
+                        let shid = self.heap.alloc_string(repo)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "rev" => {
+                        let shid = self.heap.alloc_string(rev)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "root" => {
+                        let shid = self.heap.alloc_string(root)?;
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "is_writable" => Ok(Value::Bool(writable)),
+                    "read_only" => {
+                        let new_cid = self.caps.alloc(CapEntry::VcTree {
+                            repo,
+                            rev,
+                            root,
+                            writable: false,
+                            max_host_calls,
+                            host_calls_used,
+                        });
+                        Ok(Value::Cap(new_cid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown sync VcTree method `{method}`"
+                    ))),
+                }
+            }
+            "Task" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(thid) = peeled else {
+                    return Err(VmError::InvalidBytecode("Task method on non-heap".into()));
+                };
+                match method {
+                    "budget_microusd" => {
+                        let b = as_u64_vm(&args[0], "Task::budget_microusd")?;
+                        let ohid = self.heap.alloc(HeapObj::Option(Some(Value::U64(b))))?;
+                        match self.heap.get_mut(thid)? {
+                            HeapObj::CapStruct { fields, .. } => {
+                                fields.insert("budget_microusd".to_string(), Value::Heap(ohid));
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected Task CapStruct, got {other:?}"
+                                )));
+                            }
+                        }
+                        Ok(Value::Heap(thid))
+                    }
+                    "grant" => {
+                        let g = value_to_grant(&self.heap, &self.caps, &args[0])?;
+                        let ghid = self.heap.alloc(HeapObj::Grant(g))?;
+                        let grants_hid = match self.heap.get(thid)? {
+                            HeapObj::CapStruct { fields, .. } => match fields.get("grants") {
+                                Some(Value::Heap(vh)) => *vh,
+                                _ => {
+                                    return Err(VmError::InvalidBytecode(
+                                        "Task missing grants Vec".into(),
+                                    ));
+                                }
+                            },
+                            _ => return Err(VmError::InvalidBytecode("expected Task".into())),
+                        };
+                        self.heap.ensure_growth(grants_hid, SLOT_BYTES)?;
+                        match self.heap.get_mut(grants_hid)? {
+                            HeapObj::Vec(v) => v.push(Value::Heap(ghid)),
+                            _ => return Err(VmError::InvalidBytecode("Task grants not Vec".into())),
+                        }
+                        self.heap.sync_slot_cost(grants_hid)?;
+                        Ok(Value::Heap(thid))
+                    }
+                    "profile" => {
+                        let prof = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                        };
+                        let shid = self.heap.alloc_string(prof)?;
+                        let ohid = self.heap.alloc(HeapObj::Option(Some(Value::Heap(shid))))?;
+                        match self.heap.get_mut(thid)? {
+                            HeapObj::CapStruct { fields, .. } => {
+                                fields.insert("profile".to_string(), Value::Heap(ohid));
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected Task".into())),
+                        }
+                        Ok(Value::Heap(thid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown Task method `{method}`"
+                    ))),
+                }
+            }
+            "Report" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(rhid) = peeled else {
+                    return Err(VmError::InvalidBytecode("Report method on non-heap".into()));
+                };
+                match method {
+                    "found" | "ok" => self.read_cap_struct_field(rhid, method),
+                    "summary" | "text" | "status" => {
+                        let v = self.read_cap_struct_field(rhid, method)?;
+                        let Value::Heap(shid) = v else {
+                            return Err(VmError::InvalidBytecode("Report str field not heap".into()));
+                        };
+                        Ok(Value::Ref(Place::heap(shid, false)))
+                    }
+                    "data" => {
+                        let v = self.read_cap_struct_field(rhid, "data")?;
+                        match v {
+                            Value::Heap(dhid) => Ok(Value::Ref(Place::heap(dhid, false))),
+                            Value::Ref(p) => Ok(Value::Ref(p)),
+                            _ => Ok(Value::Ref(Place {
+                                root: PlaceRoot::StaticJsonNull,
+                                proj: Vec::new(),
+                                is_mut: false,
+                            })),
+                        }
+                    }
+                    "to_json_value" => {
+                        let fields = match self.heap.get(rhid)? {
+                            HeapObj::CapStruct { fields, .. } => fields.clone(),
+                            _ => return Err(VmError::InvalidBytecode("expected Report".into())),
+                        };
+                        let mut map = BTreeMap::new();
+                        for key in ["found", "summary", "text", "status", "ok", "data"] {
+                            let val = fields.get(key).cloned().unwrap_or(Value::Unit);
+                            let jval = match key {
+                                "found" | "ok" => {
+                                    let bhid = self.heap.alloc(HeapObj::Json(JsonRepr::Bool(
+                                        val.as_bool().unwrap_or(false),
+                                    )))?;
+                                    Value::Heap(bhid)
+                                }
+                                "summary" | "text" | "status" => {
+                                    let Value::Heap(sh) = val else {
+                                        return Err(VmError::InvalidBytecode(
+                                            "Report field not string".into(),
+                                        ));
+                                    };
+                                    Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::String(sh)))?)
+                                }
+                                "data" => match val {
+                                    Value::Heap(_) => val,
+                                    _ => Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Null))?),
+                                },
+                                _ => unreachable!(),
+                            };
+                            let khid = self.heap.alloc_string(key.to_string())?;
+                            map.insert(ValueKey::String(key.to_string()), (Value::Heap(khid), jval));
+                        }
+                        let mhid = self.heap.alloc(HeapObj::BTreeMap(map))?;
+                        Ok(Value::Heap(self.heap.alloc(HeapObj::Json(JsonRepr::Object(mhid)))?))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown Report method `{method}`"
+                    ))),
+                }
+            }
+            "Verdicts" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(vhid) = peeled else {
+                    return Err(VmError::InvalidBytecode("Verdicts method on non-heap".into()));
+                };
+                let vec_hid = match self.heap.get(vhid)? {
+                    HeapObj::CapStruct { fields, .. } => match fields.get("verdicts") {
+                        Some(Value::Heap(h)) => *h,
+                        _ => return Err(VmError::InvalidBytecode("Verdicts missing field".into())),
+                    },
+                    _ => return Err(VmError::InvalidBytecode("expected Verdicts".into())),
+                };
+                let items = match self.heap.get(vec_hid)? {
+                    HeapObj::Vec(v) => v.clone(),
+                    _ => return Err(VmError::InvalidBytecode("Verdicts.verdicts not Vec".into())),
+                };
+                match method {
+                    "len" => Ok(Value::Usize(items.len() as u64)),
+                    "is_empty" => Ok(Value::Bool(items.is_empty())),
+                    "items" => Ok(Value::Ref(Place::heap(vec_hid, false))),
+                    "get" => {
+                        let idx = as_usize_vm(&args[0], "Verdicts::get")?;
+                        let opt = if idx < items.len() {
+                            Some(Value::Ref(Place {
+                                root: PlaceRoot::Heap(vec_hid),
+                                proj: vec![Projection::Index(idx)],
+                                is_mut: false,
+                            }))
+                        } else {
+                            None
+                        };
+                        Ok(Value::Heap(self.heap.alloc(HeapObj::Option(opt))?))
+                    }
+                    "all_yes" | "any_yes" => {
+                        let mut answers = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Value::Heap(ih) = item else {
+                                return Err(VmError::InvalidBytecode("Verdict not heap".into()));
+                            };
+                            let ans = self
+                                .read_cap_struct_field(ih, "answer")?
+                                .as_bool()
+                                .unwrap_or(false);
+                            answers.push(ans);
+                        }
+                        let res = if method == "all_yes" {
+                            !answers.is_empty() && answers.into_iter().all(|b| b)
+                        } else {
+                            answers.into_iter().any(|b| b)
+                        };
+                        Ok(Value::Bool(res))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown Verdicts method `{method}`"
+                    ))),
+                }
+            }
+            "ExecResult" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(ehid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "ExecResult method on non-heap".into(),
+                    ));
+                };
+                match method {
+                    "success" => {
+                        let code = self.read_cap_struct_field(ehid, "exit_code")?;
+                        Ok(Value::Bool(matches!(code, Value::I32(0))))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown ExecResult method `{method}`"
+                    ))),
+                }
+            }
+            _ => Err(VmError::InvalidBytecode(format!(
+                "unknown sync CapCall `{cap_type}::{method}`"
+            ))),
+        }
+    }
+
+    // ── Non-Recursive Iterator Pipeline State Machine ────────────────────────
+
+    fn start_iterator_peek(&mut self, dst_opt: Reg, recv: &Value) -> Result<(), VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+        let Value::Heap(peekable_id) = peeled else {
+            return Err(VmError::InvalidBytecode("Iterator::peek on non-heap".into()));
+        };
+        let (inner_id, cached) = match self.heap.get(peekable_id)? {
+            HeapObj::Iter(IterNode::Peekable { inner, peeked }) => (*inner, peeked.clone()),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "Iterator::peek on non-Peekable {other:?}"
+                )));
+            }
+        };
+        if let Some(cached_opt) = cached {
+            let opt = if cached_opt.is_some() {
+                Some(Value::Ref(Place {
+                    root: PlaceRoot::Heap(peekable_id),
+                    proj: vec![Projection::IterPeekedItem],
+                    is_mut: false,
+                }))
+            } else {
+                None
+            };
+            let ohid = self.heap.alloc(HeapObj::Option(opt))?;
+            return self.write_current_reg(dst_opt, Value::Heap(ohid));
+        }
+        let top_idx = self.frames.len() - 1;
+        self.frames[top_idx].active_iter =
+            Some(IterEvalState::for_peek(peekable_id, inner_id, dst_opt));
+        Ok(())
+    }
+
+    fn drive_active_iter(&mut self) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        loop {
+            self.charge_fuel(1)?;
+            let Some(mut state) = self.frames[top_idx].active_iter.take() else {
+                return Ok(());
+            };
+            let Some(top_iter_frame) = state.stack.last().cloned() else {
+                let res_opt = state.pending_value.unwrap_or(None);
+                match state.target {
+                    IterFinishTarget::WriteIterNext { dst_opt } => {
+                        let ohid = self.heap.alloc(HeapObj::Option(res_opt))?;
+                        self.write_current_reg(dst_opt, Value::Heap(ohid))?;
+                    }
+                    IterFinishTarget::WritePeek {
+                        peekable_id,
+                        dst_opt,
+                    } => {
+                        let has_some = res_opt.is_some();
+                        match self.heap.get_mut(peekable_id)? {
+                            HeapObj::Iter(IterNode::Peekable { peeked, .. }) => {
+                                *peeked = Some(res_opt);
+                            }
+                            _ => {
+                                return Err(VmError::InvalidBytecode(
+                                    "WritePeek target not Peekable".into(),
+                                ));
+                            }
+                        }
+                        let opt = if has_some {
+                            Some(Value::Ref(Place {
+                                root: PlaceRoot::Heap(peekable_id),
+                                proj: vec![Projection::IterPeekedItem],
+                                is_mut: false,
+                            }))
+                        } else {
+                            None
+                        };
+                        let ohid = self.heap.alloc(HeapObj::Option(opt))?;
+                        self.write_current_reg(dst_opt, Value::Heap(ohid))?;
+                    }
+                }
+                return Ok(());
+            };
+
+            let iter_id = top_iter_frame.iter_id;
+            let reverse = top_iter_frame.reverse;
+
+            match top_iter_frame.phase {
+                IterFramePhase::Start => {
+                    let node_clone = match self.heap.get(iter_id)? {
+                        HeapObj::Iter(n) => n.clone(),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "expected Iter heap obj, got {other:?}"
+                            )));
+                        }
+                    };
+                    match node_clone {
+                        // Synchronous source iterators
+                        IterNode::SliceIter { .. }
+                        | IterNode::SliceWindows { .. }
+                        | IterNode::SliceChunks { .. }
+                        | IterNode::VecIntoIter { .. }
+                        | IterNode::StrChars { .. }
+                        | IterNode::StrBytes { .. }
+                        | IterNode::StrLines { .. }
+                        | IterNode::StrSplit { .. }
+                        | IterNode::StrRsplit { .. }
+                        | IterNode::StrSplitWhitespace { .. }
+                        | IterNode::MapIter { .. }
+                        | IterNode::MapIntoIter { .. }
+                        | IterNode::SetIter { .. }
+                        | IterNode::SetIntoIter { .. }
+                        | IterNode::OptionIter { .. }
+                        | IterNode::OptionIntoIter { .. }
+                        | IterNode::Range { .. } => {
+                            let v = self.step_source_iter(iter_id, reverse)?;
+                            state.stack.pop();
+                            state.pending_value = Some(v);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        // Non-closure adapters
+                        IterNode::Rev { inner } => {
+                            let last = state.stack.last_mut().unwrap();
+                            last.phase = IterFramePhase::ForwardResult;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse: !reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Peekable { inner, mut peeked } => {
+                            if let Some(cached) = peeked.take() {
+                                if let HeapObj::Iter(IterNode::Peekable {
+                                    peeked: slot,
+                                    ..
+                                }) = self.heap.get_mut(iter_id)?
+                                {
+                                    *slot = None;
+                                }
+                                state.stack.pop();
+                                state.pending_value = Some(cached);
+                                self.frames[top_idx].active_iter = Some(state);
+                            } else {
+                                let last = state.stack.last_mut().unwrap();
+                                last.phase = IterFramePhase::ForwardResult;
+                                state.stack.push(IterFrame {
+                                    iter_id: inner,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                                self.frames[top_idx].active_iter = Some(state);
+                            }
+                        }
+                        IterNode::Copied { inner } => {
+                            let last = state.stack.last_mut().unwrap();
+                            last.phase = IterFramePhase::CopiedWait;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Cloned { inner } => {
+                            let last = state.stack.last_mut().unwrap();
+                            last.phase = IterFramePhase::ClonedWait;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Enumerate { inner, .. } => {
+                            let last = state.stack.last_mut().unwrap();
+                            last.phase = IterFramePhase::EnumerateWait;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Take { inner, remaining } => {
+                            if remaining == 0 {
+                                state.stack.pop();
+                                state.pending_value = Some(None);
+                                self.frames[top_idx].active_iter = Some(state);
+                            } else {
+                                if let HeapObj::Iter(IterNode::Take {
+                                    remaining: rem_slot,
+                                    ..
+                                }) = self.heap.get_mut(iter_id)?
+                                {
+                                    *rem_slot -= 1;
+                                }
+                                let last = state.stack.last_mut().unwrap();
+                                last.phase = IterFramePhase::TakeWait;
+                                state.stack.push(IterFrame {
+                                    iter_id: inner,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                                self.frames[top_idx].active_iter = Some(state);
+                            }
+                        }
+                        IterNode::Skip { inner, .. } => {
+                            let last = state.stack.last_mut().unwrap();
+                            last.phase = IterFramePhase::SkipWait;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Chain {
+                            first,
+                            second,
+                            first_done,
+                            second_done,
+                        } => {
+                            if !reverse {
+                                if !first_done {
+                                    state.stack.last_mut().unwrap().phase =
+                                        IterFramePhase::ChainFirstWait;
+                                    state.stack.push(IterFrame {
+                                        iter_id: first,
+                                        reverse: false,
+                                        phase: IterFramePhase::Start,
+                                    });
+                                } else if !second_done {
+                                    state.stack.last_mut().unwrap().phase =
+                                        IterFramePhase::ChainSecondWait;
+                                    state.stack.push(IterFrame {
+                                        iter_id: second,
+                                        reverse: false,
+                                        phase: IterFramePhase::Start,
+                                    });
+                                } else {
+                                    state.stack.pop();
+                                    state.pending_value = Some(None);
+                                }
+                            } else if !second_done {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::ChainSecondWait;
+                                state.stack.push(IterFrame {
+                                    iter_id: second,
+                                    reverse: true,
+                                    phase: IterFramePhase::Start,
+                                });
+                            } else if !first_done {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::ChainFirstWait;
+                                state.stack.push(IterFrame {
+                                    iter_id: first,
+                                    reverse: true,
+                                    phase: IterFramePhase::Start,
+                                });
+                            } else {
+                                state.stack.pop();
+                                state.pending_value = Some(None);
+                            }
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Zip { left, .. } => {
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::ZipLeftWait;
+                            state.stack.push(IterFrame {
+                                iter_id: left,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        // Closure adapters
+                        IterNode::Map { inner, .. } => {
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::MapWaitInput;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Filter { inner, .. } => {
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::FilterWaitInput;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::FilterMap { inner, .. } => {
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::FilterMapWaitInput;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Inspect { inner, .. } => {
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::InspectWaitInput;
+                            state.stack.push(IterFrame {
+                                iter_id: inner,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::Flatten { inner, current_sub } => {
+                            if let Some(sub_id) = current_sub {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::FlattenWaitSub;
+                                state.stack.push(IterFrame {
+                                    iter_id: sub_id,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                            } else {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::FlattenWaitOuter;
+                                state.stack.push(IterFrame {
+                                    iter_id: inner,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                            }
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::FlatMap {
+                            inner, current_sub, ..
+                        } => {
+                            if let Some(sub_id) = current_sub {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::FlatMapWaitSub;
+                                state.stack.push(IterFrame {
+                                    iter_id: sub_id,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                            } else {
+                                state.stack.last_mut().unwrap().phase =
+                                    IterFramePhase::FlatMapWaitOuter;
+                                state.stack.push(IterFrame {
+                                    iter_id: inner,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                            }
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                    }
+                }
+                IterFramePhase::ForwardResult | IterFramePhase::TakeWait => {
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::CopiedWait | IterFramePhase::ClonedWait => {
+                    let child_res = state.pending_value.take().unwrap_or(None);
+                    let out = match child_res {
+                        None => None,
+                        Some(v) => {
+                            let peeled =
+                                peel_val_ref(&self.module, &self.heap, &self.frames, &v)?;
+                            Some(self.heap.deep_clone_value(&peeled)?)
+                        }
+                    };
+                    state.stack.pop();
+                    state.pending_value = Some(out);
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::EnumerateWait => {
+                    let child_res = state.pending_value.take().unwrap_or(None);
+                    let out = match child_res {
+                        None => None,
+                        Some(v) => {
+                            let idx = match self.heap.get_mut(iter_id)? {
+                                HeapObj::Iter(IterNode::Enumerate { count, .. }) => {
+                                    let cur = *count;
+                                    *count += 1;
+                                    cur
+                                }
+                                _ => {
+                                    return Err(VmError::InvalidBytecode(
+                                        "expected Enumerate".into(),
+                                    ));
+                                }
+                            };
+                            let thid = self
+                                .heap
+                                .alloc(HeapObj::Tuple(vec![Value::Usize(idx as u64), v]))?;
+                            Some(Value::Heap(thid))
+                        }
+                    };
+                    state.stack.pop();
+                    state.pending_value = Some(out);
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::SkipWait => {
+                    let child_res = state.pending_value.take().unwrap_or(None);
+                    match child_res {
+                        None => {
+                            if let HeapObj::Iter(IterNode::Skip { remaining, .. }) =
+                                self.heap.get_mut(iter_id)?
+                            {
+                                *remaining = 0;
+                            }
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(v) => {
+                            let (inner_id, rem_left) = match self.heap.get_mut(iter_id)? {
+                                HeapObj::Iter(IterNode::Skip {
+                                    inner, remaining, ..
+                                }) => {
+                                    if *remaining > 0 {
+                                        *remaining -= 1;
+                                        (*inner, true)
+                                    } else {
+                                        (*inner, false)
+                                    }
+                                }
+                                _ => {
+                                    return Err(VmError::InvalidBytecode("expected Skip".into()));
+                                }
+                            };
+                            if rem_left {
+                                state.stack.push(IterFrame {
+                                    iter_id: inner_id,
+                                    reverse,
+                                    phase: IterFramePhase::Start,
+                                });
+                            } else {
+                                state.stack.pop();
+                                state.pending_value = Some(Some(v));
+                            }
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                    }
+                }
+                IterFramePhase::ChainFirstWait => {
+                    let child_res = state.pending_value.take().unwrap_or(None);
+                    if child_res.is_some() {
+                        state.stack.pop();
+                        state.pending_value = Some(child_res);
+                        self.frames[top_idx].active_iter = Some(state);
+                    } else {
+                        let (second, second_done) = match self.heap.get_mut(iter_id)? {
+                            HeapObj::Iter(IterNode::Chain {
+                                second,
+                                first_done,
+                                second_done,
+                                ..
+                            }) => {
+                                *first_done = true;
+                                (*second, *second_done)
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected Chain".into())),
+                        };
+                        if !reverse && !second_done {
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::ChainSecondWait;
+                            state.stack.push(IterFrame {
+                                iter_id: second,
+                                reverse: false,
+                                phase: IterFramePhase::Start,
+                            });
+                        } else {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                        }
+                        self.frames[top_idx].active_iter = Some(state);
+                    }
+                }
+                IterFramePhase::ChainSecondWait => {
+                    let child_res = state.pending_value.take().unwrap_or(None);
+                    if child_res.is_some() {
+                        state.stack.pop();
+                        state.pending_value = Some(child_res);
+                        self.frames[top_idx].active_iter = Some(state);
+                    } else {
+                        let (first, first_done) = match self.heap.get_mut(iter_id)? {
+                            HeapObj::Iter(IterNode::Chain {
+                                first,
+                                first_done,
+                                second_done,
+                                ..
+                            }) => {
+                                *second_done = true;
+                                (*first, *first_done)
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected Chain".into())),
+                        };
+                        if reverse && !first_done {
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::ChainFirstWait;
+                            state.stack.push(IterFrame {
+                                iter_id: first,
+                                reverse: true,
+                                phase: IterFramePhase::Start,
+                            });
+                        } else {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                        }
+                        self.frames[top_idx].active_iter = Some(state);
+                    }
+                }
+                IterFramePhase::ZipLeftWait => {
+                    let left_res = state.pending_value.take().unwrap_or(None);
+                    match left_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(l_item) => {
+                            let right_id = match self.heap.get(iter_id)? {
+                                HeapObj::Iter(IterNode::Zip { right, .. }) => *right,
+                                _ => return Err(VmError::InvalidBytecode("expected Zip".into())),
+                            };
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::ZipWaitRight { left_item: l_item };
+                            state.stack.push(IterFrame {
+                                iter_id: right_id,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                    }
+                }
+                IterFramePhase::ZipWaitRight { left_item } => {
+                    let right_res = state.pending_value.take().unwrap_or(None);
+                    let out = match right_res {
+                        None => None,
+                        Some(r_item) => {
+                            let thid = self.heap.alloc(HeapObj::Tuple(vec![left_item, r_item]))?;
+                            Some(Value::Heap(thid))
+                        }
+                    };
+                    state.stack.pop();
+                    state.pending_value = Some(out);
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::MapWaitInput => {
+                    let input_res = state.pending_value.take().unwrap_or(None);
+                    match input_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(item) => {
+                            let func = match self.heap.get(iter_id)? {
+                                HeapObj::Iter(IterNode::Map { func, .. }) => func.clone(),
+                                _ => return Err(VmError::InvalidBytecode("expected Map".into())),
+                            };
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::MapWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                    }
+                }
+                IterFramePhase::MapWaitClosure => {
+                    let mapped = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("MapWaitClosure missing closure return".into())
+                    })?;
+                    state.stack.pop();
+                    state.pending_value = Some(Some(mapped));
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::FilterWaitInput => {
+                    let input_res = state.pending_value.take().unwrap_or(None);
+                    match input_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(item) => {
+                            let pred = match self.heap.get_mut(iter_id)? {
+                                HeapObj::Iter(IterNode::Filter {
+                                    pred,
+                                    pending_item,
+                                    ..
+                                }) => {
+                                    *pending_item = Some(item);
+                                    pred.clone()
+                                }
+                                _ => {
+                                    return Err(VmError::InvalidBytecode("expected Filter".into()));
+                                }
+                            };
+                            let item_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::IterPendingItem],
+                                is_mut: false,
+                            });
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::FilterWaitPred;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                pred,
+                                vec![item_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                    }
+                }
+                IterFramePhase::FilterWaitPred => {
+                    let pred_val = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("FilterWaitPred missing closure return".into())
+                    })?;
+                    let keep = pred_val.as_bool() == Some(true);
+                    let (pending, inner_id) = match self.heap.get_mut(iter_id)? {
+                        HeapObj::Iter(IterNode::Filter {
+                            inner,
+                            pending_item,
+                            ..
+                        }) => (pending_item.take(), *inner),
+                        _ => return Err(VmError::InvalidBytecode("expected Filter".into())),
+                    };
+                    if keep {
+                        state.stack.pop();
+                        state.pending_value = Some(pending);
+                    } else {
+                        state.stack.last_mut().unwrap().phase = IterFramePhase::FilterWaitInput;
+                        state.stack.push(IterFrame {
+                            iter_id: inner_id,
+                            reverse,
+                            phase: IterFramePhase::Start,
+                        });
+                    }
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::FilterMapWaitInput => {
+                    let input_res = state.pending_value.take().unwrap_or(None);
+                    match input_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(item) => {
+                            let func = match self.heap.get(iter_id)? {
+                                HeapObj::Iter(IterNode::FilterMap { func, .. }) => func.clone(),
+                                _ => {
+                                    return Err(VmError::InvalidBytecode(
+                                        "expected FilterMap".into(),
+                                    ));
+                                }
+                            };
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::FilterMapWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                    }
+                }
+                IterFramePhase::FilterMapWaitClosure => {
+                    let opt_val = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode(
+                            "FilterMapWaitClosure missing closure return".into(),
+                        )
+                    })?;
+                    let mapped_opt = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_val)? {
+                        Value::Heap(ohid) => match self.heap.get(ohid)? {
+                            HeapObj::Option(o) => o.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "FilterMap expected Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "FilterMap expected Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    if let Some(mapped) = mapped_opt {
+                        state.stack.pop();
+                        state.pending_value = Some(Some(mapped));
+                    } else {
+                        let inner_id = match self.heap.get(iter_id)? {
+                            HeapObj::Iter(IterNode::FilterMap { inner, .. }) => *inner,
+                            _ => {
+                                return Err(VmError::InvalidBytecode(
+                                    "expected FilterMap".into(),
+                                ));
+                            }
+                        };
+                        state.stack.last_mut().unwrap().phase = IterFramePhase::FilterMapWaitInput;
+                        state.stack.push(IterFrame {
+                            iter_id: inner_id,
+                            reverse,
+                            phase: IterFramePhase::Start,
+                        });
+                    }
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::InspectWaitInput => {
+                    let input_res = state.pending_value.take().unwrap_or(None);
+                    match input_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(item) => {
+                            let func = match self.heap.get_mut(iter_id)? {
+                                HeapObj::Iter(IterNode::Inspect {
+                                    func,
+                                    pending_item,
+                                    ..
+                                }) => {
+                                    *pending_item = Some(item);
+                                    func.clone()
+                                }
+                                _ => {
+                                    return Err(VmError::InvalidBytecode("expected Inspect".into()));
+                                }
+                            };
+                            let item_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::IterPendingItem],
+                                is_mut: false,
+                            });
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::InspectWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                    }
+                }
+                IterFramePhase::InspectWaitClosure => {
+                    let _ = state.pending_value.take();
+                    let pending = match self.heap.get_mut(iter_id)? {
+                        HeapObj::Iter(IterNode::Inspect { pending_item, .. }) => {
+                            pending_item.take()
+                        }
+                        _ => return Err(VmError::InvalidBytecode("expected Inspect".into())),
+                    };
+                    state.stack.pop();
+                    state.pending_value = Some(pending);
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::FlattenWaitSub => {
+                    let sub_res = state.pending_value.take().unwrap_or(None);
+                    if sub_res.is_some() {
+                        state.stack.pop();
+                        state.pending_value = Some(sub_res);
+                    } else {
+                        let inner_id = match self.heap.get_mut(iter_id)? {
+                            HeapObj::Iter(IterNode::Flatten {
+                                inner, current_sub, ..
+                            }) => {
+                                *current_sub = None;
+                                *inner
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected Flatten".into())),
+                        };
+                        state.stack.last_mut().unwrap().phase = IterFramePhase::FlattenWaitOuter;
+                        state.stack.push(IterFrame {
+                            iter_id: inner_id,
+                            reverse,
+                            phase: IterFramePhase::Start,
+                        });
+                    }
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::FlattenWaitOuter => {
+                    let outer_res = state.pending_value.take().unwrap_or(None);
+                    match outer_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(sub_val) => {
+                            let sub_id = self.value_into_iter_hid(&sub_val)?;
+                            match self.heap.get_mut(iter_id)? {
+                                HeapObj::Iter(IterNode::Flatten { current_sub, .. }) => {
+                                    *current_sub = Some(sub_id);
+                                }
+                                _ => {
+                                    return Err(VmError::InvalidBytecode("expected Flatten".into()));
+                                }
+                            }
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::FlattenWaitSub;
+                            state.stack.push(IterFrame {
+                                iter_id: sub_id,
+                                reverse,
+                                phase: IterFramePhase::Start,
+                            });
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                    }
+                }
+                IterFramePhase::FlatMapWaitSub => {
+                    let sub_res = state.pending_value.take().unwrap_or(None);
+                    if sub_res.is_some() {
+                        state.stack.pop();
+                        state.pending_value = Some(sub_res);
+                    } else {
+                        let inner_id = match self.heap.get_mut(iter_id)? {
+                            HeapObj::Iter(IterNode::FlatMap {
+                                inner, current_sub, ..
+                            }) => {
+                                *current_sub = None;
+                                *inner
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected FlatMap".into())),
+                        };
+                        state.stack.last_mut().unwrap().phase = IterFramePhase::FlatMapWaitOuter;
+                        state.stack.push(IterFrame {
+                            iter_id: inner_id,
+                            reverse,
+                            phase: IterFramePhase::Start,
+                        });
+                    }
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::FlatMapWaitOuter => {
+                    let outer_res = state.pending_value.take().unwrap_or(None);
+                    match outer_res {
+                        None => {
+                            state.stack.pop();
+                            state.pending_value = Some(None);
+                            self.frames[top_idx].active_iter = Some(state);
+                        }
+                        Some(item) => {
+                            let func = match self.heap.get(iter_id)? {
+                                HeapObj::Iter(IterNode::FlatMap { func, .. }) => func.clone(),
+                                _ => return Err(VmError::InvalidBytecode("expected FlatMap".into())),
+                            };
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::FlatMapWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                    }
+                }
+                IterFramePhase::FlatMapWaitClosure => {
+                    let sub_val = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("FlatMapWaitClosure missing closure return".into())
+                    })?;
+                    let sub_id = self.value_into_iter_hid(&sub_val)?;
+                    match self.heap.get_mut(iter_id)? {
+                        HeapObj::Iter(IterNode::FlatMap { current_sub, .. }) => {
+                            *current_sub = Some(sub_id);
+                        }
+                        _ => return Err(VmError::InvalidBytecode("expected FlatMap".into())),
+                    }
+                    state.stack.last_mut().unwrap().phase = IterFramePhase::FlatMapWaitSub;
+                    state.stack.push(IterFrame {
+                        iter_id: sub_id,
+                        reverse,
+                        phase: IterFramePhase::Start,
+                    });
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+            }
+        }
+    }
+
+    fn value_into_iter_hid(&mut self, val: &Value) -> Result<HeapId, VmError> {
+        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, val)?;
+        if let Value::Heap(hid) = peeled {
+            let kind_opt = match self.heap.get(hid)? {
+                HeapObj::Iter(_) => return Ok(hid),
+                HeapObj::Vec(_) => Some(tine_check::hir::IterKind::VecIntoIter),
+                HeapObj::Array(_) => Some(tine_check::hir::IterKind::ArrayIntoIter),
+                HeapObj::Option(_) => Some(tine_check::hir::IterKind::OptionIntoIter),
+                HeapObj::BTreeSet(_) | HeapObj::HashSet(_) => {
+                    Some(tine_check::hir::IterKind::SetIntoIter)
+                }
+                HeapObj::BTreeMap(_) | HeapObj::HashMap(_) => {
+                    Some(tine_check::hir::IterKind::MapIntoIter)
+                }
+                HeapObj::Range { inclusive, .. } => Some(if *inclusive {
+                    tine_check::hir::IterKind::RangeInclusive
+                } else {
+                    tine_check::hir::IterKind::Range
+                }),
+                HeapObj::String(_) => None,
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "cannot convert {other:?} into iterator for flatten/flat_map"
+                    )));
+                }
+            };
+            if let Some(kind) = kind_opt {
+                let locals = ReadonlyLocals {
+                    frames: &self.frames,
+                };
+                let (iv, _) =
+                    make_source_iter(&self.module, &mut self.heap, &locals, &kind, val, None)?;
+                let Value::Heap(ihid) = iv else {
+                    unreachable!();
+                };
+                return Ok(ihid);
+            }
+        }
+        if matches!(peeled, Value::Ref(_)) {
+            let locals = ReadonlyLocals {
+                frames: &self.frames,
+            };
+            let (iv, _) = make_source_iter(
+                &self.module,
+                &mut self.heap,
+                &locals,
+                &tine_check::hir::IterKind::SliceIter,
+                val,
+                None,
+            )?;
+            let Value::Heap(ihid) = iv else {
+                unreachable!();
+            };
+            return Ok(ihid);
+        }
+        Err(VmError::InvalidBytecode(format!(
+            "cannot convert {peeled:?} into iterator"
+        )))
+    }
+
+    fn step_source_iter(&mut self, iter_id: HeapId, reverse: bool) -> Result<Option<Value>, VmError> {
+        let node = match self.heap.get(iter_id)? {
+            HeapObj::Iter(n) => n.clone(),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "expected source Iter, got {other:?}"
+                )));
+            }
+        };
+        match node {
+            IterNode::SliceIter {
+                source,
+                base_start: _,
+                mut front,
+                mut back,
+                is_mut,
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let idx = if !reverse {
+                    let cur = front;
+                    front += 1;
+                    cur
+                } else {
+                    back -= 1;
+                    back
+                };
+                if let HeapObj::Iter(IterNode::SliceIter {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(Some(Value::Ref(source.elem_place(idx, is_mut))))
+            }
+            IterNode::SliceWindows {
+                source,
+                base_start,
+                len: _,
+                size,
+                mut front,
+                mut back,
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let w_idx = if !reverse {
+                    let cur = front;
+                    front += 1;
+                    cur
+                } else {
+                    back -= 1;
+                    back
+                };
+                if let HeapObj::Iter(IterNode::SliceWindows {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                let ws = base_start + w_idx;
+                Ok(Some(Value::Ref(source.subslice_place(ws, ws + size, false))))
+            }
+            IterNode::SliceChunks {
+                source,
+                base_start,
+                len,
+                size,
+                mut front,
+                mut back,
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let c_idx = if !reverse {
+                    let cur = front;
+                    front += 1;
+                    cur
+                } else {
+                    back -= 1;
+                    back
+                };
+                if let HeapObj::Iter(IterNode::SliceChunks {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                let cs = base_start + c_idx * size;
+                let ce = (cs + size).min(base_start + len);
+                Ok(Some(Value::Ref(source.subslice_place(cs, ce, false))))
+            }
+            IterNode::VecIntoIter {
+                mut front,
+                mut back,
+                ..
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let item = match self.heap.get_mut(iter_id)? {
+                    HeapObj::Iter(IterNode::VecIntoIter {
+                        items,
+                        front: fs,
+                        back: bs,
+                    }) => {
+                        let idx = if !reverse {
+                            let c = front;
+                            front += 1;
+                            c
+                        } else {
+                            back -= 1;
+                            back
+                        };
+                        *fs = front;
+                        *bs = back;
+                        std::mem::replace(&mut items[idx], Value::Unit)
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Some(item))
+            }
+            IterNode::StrChars {
+                src,
+                mut front,
+                mut back,
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let ch = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    let sub = &s[front..back];
+                    if !reverse {
+                        let c = sub.chars().next().ok_or_else(|| {
+                            VmError::InvalidBytecode("StrChars empty".into())
+                        })?;
+                        front += c.len_utf8();
+                        c
+                    } else {
+                        let c = sub.chars().next_back().ok_or_else(|| {
+                            VmError::InvalidBytecode("StrChars empty".into())
+                        })?;
+                        back -= c.len_utf8();
+                        c
+                    }
+                };
+                if let HeapObj::Iter(IterNode::StrChars {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(Some(Value::Char(ch)))
+            }
+            IterNode::StrBytes {
+                src,
+                mut front,
+                mut back,
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let b = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    if !reverse {
+                        let x = s.as_bytes()[front];
+                        front += 1;
+                        x
+                    } else {
+                        back -= 1;
+                        s.as_bytes()[back]
+                    }
+                };
+                if let HeapObj::Iter(IterNode::StrBytes {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(Some(Value::U8(b)))
+            }
+            IterNode::StrLines {
+                src,
+                mut front,
+                mut back,
+            } => {
+                let step = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    if !reverse {
+                        step_lines_front(s, front, back)
+                    } else {
+                        step_lines_back(s, front, back)
+                    }
+                };
+                let Some((ls, le, next_pos)) = step else {
+                    return Ok(None);
+                };
+                if !reverse {
+                    front = next_pos;
+                } else {
+                    back = next_pos;
+                }
+                if let HeapObj::Iter(IterNode::StrLines {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(Some(src.make_subslice_place(ls, le)))
+            }
+            IterNode::StrSplit {
+                src,
+                pat,
+                mut pos,
+                mut finished,
+                mut empty_stage,
+            } => {
+                if finished {
+                    return Ok(None);
+                }
+                let (slice_start, slice_end) = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    match &pat {
+                        StrPat::Str(p) if p.is_empty() => {
+                            if empty_stage == 0 {
+                                empty_stage = 1;
+                                (pos, pos)
+                            } else if pos < src.base_end {
+                                let ch = s[pos..src.base_end].chars().next().unwrap();
+                                let old = pos;
+                                pos += ch.len_utf8();
+                                (old, pos)
+                            } else {
+                                finished = true;
+                                (pos, pos)
+                            }
+                        }
+                        StrPat::Char(c) => {
+                            let tail = &s[pos..src.base_end];
+                            if let Some(rel) = tail.find(*c) {
+                                let abs = pos + rel;
+                                let out = (pos, abs);
+                                pos = abs + c.len_utf8();
+                                out
+                            } else {
+                                finished = true;
+                                (pos, src.base_end)
+                            }
+                        }
+                        StrPat::Str(p) => {
+                            let tail = &s[pos..src.base_end];
+                            if let Some(rel) = tail.find(p.as_str()) {
+                                let abs = pos + rel;
+                                let out = (pos, abs);
+                                pos = abs + p.len();
+                                out
+                            } else {
+                                finished = true;
+                                (pos, src.base_end)
+                            }
+                        }
+                    }
+                };
+                if let HeapObj::Iter(IterNode::StrSplit {
+                    pos: ps,
+                    finished: fs,
+                    empty_stage: es,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *ps = pos;
+                    *fs = finished;
+                    *es = empty_stage;
+                }
+                Ok(Some(src.make_subslice_place(slice_start, slice_end)))
+            }
+            IterNode::StrRsplit {
+                src,
+                pat,
+                mut end,
+                mut finished,
+                mut empty_stage,
+            } => {
+                if finished {
+                    return Ok(None);
+                }
+                let (slice_start, slice_end) = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    match &pat {
+                        StrPat::Str(p) if p.is_empty() => {
+                            if empty_stage == 0 {
+                                empty_stage = 1;
+                                (end, end)
+                            } else if end > src.base_start {
+                                let ch = s[src.base_start..end].chars().next_back().unwrap();
+                                let old = end;
+                                end -= ch.len_utf8();
+                                (end, old)
+                            } else {
+                                finished = true;
+                                (end, end)
+                            }
+                        }
+                        StrPat::Char(c) => {
+                            let head = &s[src.base_start..end];
+                            if let Some(rel) = head.rfind(*c) {
+                                let abs = src.base_start + rel;
+                                let out = (abs + c.len_utf8(), end);
+                                end = abs;
+                                out
+                            } else {
+                                finished = true;
+                                (src.base_start, end)
+                            }
+                        }
+                        StrPat::Str(p) => {
+                            let head = &s[src.base_start..end];
+                            if let Some(rel) = head.rfind(p.as_str()) {
+                                let abs = src.base_start + rel;
+                                let out = (abs + p.len(), end);
+                                end = abs;
+                                out
+                            } else {
+                                finished = true;
+                                (src.base_start, end)
+                            }
+                        }
+                    }
+                };
+                if let HeapObj::Iter(IterNode::StrRsplit {
+                    end: es_end,
+                    finished: fs,
+                    empty_stage: es,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *es_end = end;
+                    *fs = finished;
+                    *es = empty_stage;
+                }
+                Ok(Some(src.make_subslice_place(slice_start, slice_end)))
+            }
+            IterNode::StrSplitWhitespace {
+                src,
+                mut front,
+                mut back,
+            } => {
+                let tok = {
+                    let s = borrow_str_slice_ref(&self.module, &self.heap, &src)?;
+                    if !reverse {
+                        let sub = &s[front..back];
+                        let trimmed = sub.trim_start();
+                        let skip = sub.len() - trimmed.len();
+                        front += skip;
+                        if front >= back {
+                            None
+                        } else {
+                            let rem = &s[front..back];
+                            let tok_len = rem
+                                .find(char::is_whitespace)
+                                .unwrap_or(rem.len());
+                            let start = front;
+                            let end = front + tok_len;
+                            front = end;
+                            Some((start, end))
+                        }
+                    } else {
+                        let sub = &s[front..back];
+                        let trimmed = sub.trim_end();
+                        back = front + trimmed.len();
+                        if front >= back {
+                            None
+                        } else {
+                            let rem = &s[front..back];
+                            let tok_start = rem
+                                .rfind(char::is_whitespace)
+                                .map_or(front, |rel| {
+                                    let ch = rem[rel..].chars().next().unwrap();
+                                    front + rel + ch.len_utf8()
+                                });
+                            let end = back;
+                            back = tok_start;
+                            Some((tok_start, end))
+                        }
+                    }
+                };
+                if let HeapObj::Iter(IterNode::StrSplitWhitespace {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(tok.map(|(a, b)| src.make_subslice_place(a, b)))
+            }
+            IterNode::MapIter {
+                map_hid,
+                keys,
+                mut front,
+                mut back,
+                kind,
+                ..
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let idx = if !reverse {
+                    let c = front;
+                    front += 1;
+                    c
+                } else {
+                    back -= 1;
+                    back
+                };
+                if let HeapObj::Iter(IterNode::MapIter {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                let vk = keys[idx].clone();
+                let k_ref = Value::Ref(Place {
+                    root: PlaceRoot::Heap(map_hid),
+                    proj: vec![Projection::MapEntryKey(vk.clone())],
+                    is_mut: false,
+                });
+                let v_ref = Value::Ref(Place {
+                    root: PlaceRoot::Heap(map_hid),
+                    proj: vec![Projection::MapKey(vk)],
+                    is_mut: matches!(
+                        kind,
+                        crate::iter::MapIterKind::IterMut | crate::iter::MapIterKind::ValuesMut
+                    ),
+                });
+                let item = match kind {
+                    crate::iter::MapIterKind::Keys => k_ref,
+                    crate::iter::MapIterKind::Values | crate::iter::MapIterKind::ValuesMut => v_ref,
+                    crate::iter::MapIterKind::Iter | crate::iter::MapIterKind::IterMut => {
+                        let thid = self.heap.alloc(HeapObj::Tuple(vec![k_ref, v_ref]))?;
+                        Value::Heap(thid)
+                    }
+                };
+                Ok(Some(item))
+            }
+            IterNode::MapIntoIter {
+                mut front,
+                mut back,
+                kind,
+                ..
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let (k, v) = match self.heap.get_mut(iter_id)? {
+                    HeapObj::Iter(IterNode::MapIntoIter {
+                        entries,
+                        front: fs,
+                        back: bs,
+                        ..
+                    }) => {
+                        let idx = if !reverse {
+                            let c = front;
+                            front += 1;
+                            c
+                        } else {
+                            back -= 1;
+                            back
+                        };
+                        *fs = front;
+                        *bs = back;
+                        std::mem::replace(&mut entries[idx], (Value::Unit, Value::Unit))
+                    }
+                    _ => unreachable!(),
+                };
+                let item = match kind {
+                    crate::iter::MapIntoKind::Keys => k,
+                    crate::iter::MapIntoKind::Values => v,
+                    crate::iter::MapIntoKind::Entries => {
+                        Value::Heap(self.heap.alloc(HeapObj::Tuple(vec![k, v]))?)
+                    }
+                };
+                Ok(Some(item))
+            }
+            IterNode::SetIter {
+                set_hid,
+                keys,
+                mut front,
+                mut back,
+                ..
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let idx = if !reverse {
+                    let c = front;
+                    front += 1;
+                    c
+                } else {
+                    back -= 1;
+                    back
+                };
+                if let HeapObj::Iter(IterNode::SetIter {
+                    front: fs,
+                    back: bs,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *fs = front;
+                    *bs = back;
+                }
+                Ok(Some(Value::Ref(Place {
+                    root: PlaceRoot::Heap(set_hid),
+                    proj: vec![Projection::MapKey(keys[idx].clone())],
+                    is_mut: false,
+                })))
+            }
+            IterNode::SetIntoIter {
+                mut front,
+                mut back,
+                ..
+            } => {
+                if front >= back {
+                    return Ok(None);
+                }
+                let item = match self.heap.get_mut(iter_id)? {
+                    HeapObj::Iter(IterNode::SetIntoIter {
+                        items,
+                        front: fs,
+                        back: bs,
+                    }) => {
+                        let idx = if !reverse {
+                            let c = front;
+                            front += 1;
+                            c
+                        } else {
+                            back -= 1;
+                            back
+                        };
+                        *fs = front;
+                        *bs = back;
+                        std::mem::replace(&mut items[idx], Value::Unit)
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Some(item))
+            }
+            IterNode::OptionIter {
+                opt_hid,
+                yielded,
+                is_mut,
+            } => {
+                if yielded {
+                    return Ok(None);
+                }
+                if let HeapObj::Iter(IterNode::OptionIter { yielded: ys, .. }) =
+                    self.heap.get_mut(iter_id)?
+                {
+                    *ys = true;
+                }
+                match self.heap.get(opt_hid)? {
+                    HeapObj::Option(Some(_)) => Ok(Some(Value::Ref(Place {
+                        root: PlaceRoot::Heap(opt_hid),
+                        proj: vec![Projection::Field(0)],
+                        is_mut,
+                    }))),
+                    HeapObj::Option(None) => Ok(None),
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "OptionIter target {other:?}"
+                    ))),
+                }
+            }
+            IterNode::OptionIntoIter { .. } => match self.heap.get_mut(iter_id)? {
+                HeapObj::Iter(IterNode::OptionIntoIter { item }) => Ok(item.take()),
+                _ => unreachable!(),
+            },
+            IterNode::Range {
+                mut cur_front,
+                mut cur_back,
+                ty,
+                mut empty,
+            } => {
+                if empty {
+                    return Ok(None);
+                }
+                let val = if !reverse {
+                    let v = int_value_for_scalar(cur_front, ty)?;
+                    if cur_front >= cur_back {
+                        empty = true;
+                    } else {
+                        cur_front += 1;
+                    }
+                    v
+                } else {
+                    let v = int_value_for_scalar(cur_back, ty)?;
+                    if cur_front >= cur_back {
+                        empty = true;
+                    } else {
+                        cur_back -= 1;
+                    }
+                    v
+                };
+                if let HeapObj::Iter(IterNode::Range {
+                    cur_front: cf,
+                    cur_back: cb,
+                    empty: em,
+                    ..
+                }) = self.heap.get_mut(iter_id)?
+                {
+                    *cf = cur_front;
+                    *cb = cur_back;
+                    *em = empty;
+                }
+                Ok(Some(val))
+            }
+            other => Err(VmError::InvalidBytecode(format!(
+                "step_source_iter called on adapter {other:?}"
+            ))),
+        }
+    }
+
+    // ── Non-Recursive `sort_by` & `sort_by_key` ──────────────────────────────
+
+    fn init_sort_by(
+        &mut self,
+        dst: Reg,
+        target: MutSliceTarget,
+        closure: Value,
+    ) -> Result<(), VmError> {
+        let len = target.end.saturating_sub(target.start);
+        if len <= 1 {
+            return self.write_current_reg(dst, Value::Unit);
+        }
+        let items = match self.heap.get(target.hid)? {
+            HeapObj::Vec(v) | HeapObj::Array(v) => v[target.start..target.end].to_vec(),
+            other => return Err(VmError::InvalidBytecode(format!("sort_by on {other:?}"))),
+        };
+        let items_hid = self.heap.alloc(HeapObj::Vec(items))?;
+        let top_idx = self.frames.len() - 1;
+        self.frames[top_idx].active_sort_by = Some(SortByState {
+            dst,
+            target,
+            closure,
+            items_hid,
+            len,
+            indices: (0..len).collect(),
+            scratch: vec![0; len],
+            width: 1,
+            start: 0,
+            mid: 0,
+            end: 0,
+            i: 0,
+            j: 0,
+            k: 0,
+            phase: SortByPhase::InitRun,
+            last_cmp: None,
+        });
+        Ok(())
+    }
+
+    fn drive_active_sort_by(&mut self) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        loop {
+            self.charge_fuel(1)?;
+            let Some(mut sb) = self.frames[top_idx].active_sort_by.take() else {
+                return Ok(());
+            };
+            match sb.phase {
+                SortByPhase::InitRun => {
+                    if sb.width >= sb.len {
+                        // Done sorting! Permute back into `sb.target`.
+                        let orig_items = match self.heap.get(sb.items_hid)? {
+                            HeapObj::Vec(v) => v.clone(),
+                            _ => unreachable!(),
+                        };
+                        match self.heap.get_mut(sb.target.hid)? {
+                            HeapObj::Vec(v) | HeapObj::Array(v) => {
+                                for (out_i, &src_i) in sb.indices.iter().enumerate() {
+                                    v[sb.target.start + out_i] = orig_items[src_i].clone();
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.heap.sync_slot_cost(sb.target.hid)?;
+                        return self.write_current_reg(sb.dst, Value::Unit);
+                    }
+                    if sb.start >= sb.len {
+                        sb.indices = sb.scratch.clone();
+                        sb.width *= 2;
+                        sb.start = 0;
+                        self.frames[top_idx].active_sort_by = Some(sb);
+                        continue;
+                    }
+                    sb.mid = (sb.start + sb.width).min(sb.len);
+                    sb.end = (sb.start + sb.width * 2).min(sb.len);
+                    sb.i = sb.start;
+                    sb.j = sb.mid;
+                    sb.k = sb.start;
+                    sb.phase = SortByPhase::WaitCmp;
+                    sb.last_cmp = None;
+                }
+                SortByPhase::WaitCmp => {
+                    if let Some(ord) = sb.last_cmp.take() {
+                        if ord != OrderingVal::Greater {
+                            sb.scratch[sb.k] = sb.indices[sb.i];
+                            sb.i += 1;
+                        } else {
+                            sb.scratch[sb.k] = sb.indices[sb.j];
+                            sb.j += 1;
+                        }
+                        sb.k += 1;
+                    }
+                }
+            }
+
+            if sb.i < sb.mid && sb.j < sb.end {
+                let lhs_ref = Value::Ref(Place {
+                    root: PlaceRoot::Heap(sb.items_hid),
+                    proj: vec![Projection::Index(sb.indices[sb.i])],
+                    is_mut: false,
+                });
+                let rhs_ref = Value::Ref(Place {
+                    root: PlaceRoot::Heap(sb.items_hid),
+                    proj: vec![Projection::Index(sb.indices[sb.j])],
+                    is_mut: false,
+                });
+                let closure = sb.closure.clone();
+                self.frames[top_idx].active_sort_by = Some(sb);
+                return self.invoke_closure_val(
+                    closure,
+                    vec![lhs_ref, rhs_ref],
+                    ReturnTarget::SortByCmp,
+                );
+            }
+
+            while sb.i < sb.mid {
+                sb.scratch[sb.k] = sb.indices[sb.i];
+                sb.i += 1;
+                sb.k += 1;
+            }
+            while sb.j < sb.end {
+                sb.scratch[sb.k] = sb.indices[sb.j];
+                sb.j += 1;
+                sb.k += 1;
+            }
+            sb.start = sb.end;
+            sb.phase = SortByPhase::InitRun;
+            self.frames[top_idx].active_sort_by = Some(sb);
+        }
+    }
+
+    fn init_sort_by_key(
+        &mut self,
+        dst: Reg,
+        target: MutSliceTarget,
+        closure: Value,
+    ) -> Result<(), VmError> {
+        let len = target.end.saturating_sub(target.start);
+        if len <= 1 {
+            return self.write_current_reg(dst, Value::Unit);
+        }
+        let items = match self.heap.get(target.hid)? {
+            HeapObj::Vec(v) | HeapObj::Array(v) => v[target.start..target.end].to_vec(),
+            other => return Err(VmError::InvalidBytecode(format!("sort_by_key on {other:?}"))),
+        };
+        let items_hid = self.heap.alloc(HeapObj::Vec(items))?;
+        let top_idx = self.frames.len() - 1;
+        self.frames[top_idx].active_sort_key = Some(SortKeyState {
+            dst,
+            target,
+            closure,
+            items_hid,
+            len,
+            next_idx: 0,
+            keys: Vec::with_capacity(len),
+        });
+        Ok(())
+    }
+
+    fn drive_active_sort_key(&mut self) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        let Some(mut sk) = self.frames[top_idx].active_sort_key.take() else {
+            return Ok(());
+        };
+        if sk.next_idx < sk.len {
+            let idx = sk.next_idx;
+            sk.next_idx += 1;
+            let elem_ref = Value::Ref(Place {
+                root: PlaceRoot::Heap(sk.items_hid),
+                proj: vec![Projection::Index(idx)],
+                is_mut: false,
+            });
+            let closure = sk.closure.clone();
+            self.frames[top_idx].active_sort_key = Some(sk);
+            return self.invoke_closure_val(closure, vec![elem_ref], ReturnTarget::SortByKeyEval);
+        }
+
+        // All keys collected — stable iterative merge sort on indices by key!
+        let n = sk.len;
+        let mut a: Vec<usize> = (0..n).collect();
+        let mut b = vec![0usize; n];
+        let mut width = 1usize;
+        let mut from_a = true;
+        {
+            let locals = ReadonlyLocals {
+                frames: &self.frames,
+            };
+            while width < n {
+                let (src, dst_slice) = if from_a { (&a, &mut b) } else { (&b, &mut a) };
+                let mut start = 0usize;
+                while start < n {
+                    let mid = (start + width).min(n);
+                    let end = (start + width * 2).min(n);
+                    let mut i = start;
+                    let mut j = mid;
+                    let mut k = start;
+                    while i < mid && j < end {
+                        let ord = crate::format_and_traits::val_cmp(
+                            &self.module,
+                            &self.heap,
+                            &locals,
+                            &sk.keys[src[i]],
+                            &sk.keys[src[j]],
+                        )?;
+                        if ord != Ordering::Greater {
+                            dst_slice[k] = src[i];
+                            i += 1;
+                        } else {
+                            dst_slice[k] = src[j];
+                            j += 1;
+                        }
+                        k += 1;
+                    }
+                    while i < mid {
+                        dst_slice[k] = src[i];
+                        i += 1;
+                        k += 1;
+                    }
+                    while j < end {
+                        dst_slice[k] = src[j];
+                        j += 1;
+                        k += 1;
+                    }
+                    start = end;
+                }
+                from_a = !from_a;
+                width *= 2;
+            }
+        }
+        let sorted_indices = if from_a { a } else { b };
+        let orig_items = match self.heap.get(sk.items_hid)? {
+            HeapObj::Vec(v) => v.clone(),
+            _ => unreachable!(),
+        };
+        match self.heap.get_mut(sk.target.hid)? {
+            HeapObj::Vec(v) | HeapObj::Array(v) => {
+                for (out_i, &src_i) in sorted_indices.iter().enumerate() {
+                    v[sk.target.start + out_i] = orig_items[src_i].clone();
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.heap.sync_slot_cost(sk.target.hid)?;
+        self.charge_fuel(((n as u64) * ((n as u64).ilog2() as u64 + 1)) / 2)?;
+        self.write_current_reg(sk.dst, Value::Unit)
+    }
+}
+
+// ── Free VM Semantics Helpers ─────────────────────────────────────────────
+
+fn as_usize_vm(val: &Value, what: &str) -> Result<usize, VmError> {
+    match val {
+        Value::Usize(u) => Ok(*u as usize),
+        Value::U64(u) => Ok(*u as usize),
+        Value::U32(u) => Ok(*u as usize),
+        Value::U8(u) => Ok(*u as usize),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected usize for {what}, got {other:?}"
+        ))),
+    }
+}
+
+fn as_u64_vm(val: &Value, what: &str) -> Result<u64, VmError> {
+    match val {
+        Value::U64(u) | Value::Usize(u) => Ok(*u),
+        Value::U32(u) => Ok(*u as u64),
+        Value::U8(u) => Ok(*u as u64),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected u64 for {what}, got {other:?}"
+        ))),
+    }
+}
+
+fn peel_val_ref(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    val: &Value,
+) -> Result<Value, VmError> {
+    let locals = ReadonlyLocals { frames };
+    let mut cur = val.clone();
+    for _ in 0..16 {
+        match &cur {
+            Value::Ref(p) => {
+                if p.proj
+                    .iter()
+                    .any(|pr| matches!(pr, Projection::SliceRange { .. } | Projection::AsBytes))
+                    || matches!(
+                        p.root,
+                        PlaceRoot::StaticStr(_)
+                            | PlaceRoot::StaticBytes(_)
+                            | PlaceRoot::StaticJsonNull
+                    )
+                {
+                    return Ok(cur);
+                }
+                let next = read_place_value(module, heap, &locals, p)?;
+                if next == cur {
+                    return Ok(cur);
+                }
+                cur = next;
+            }
+            Value::Heap(hid) => {
+                if let HeapObj::Box(inner) = heap.get(*hid)? {
+                    cur = inner.clone();
+                } else {
+                    return Ok(cur);
+                }
+            }
+            _ => return Ok(cur),
+        }
+    }
+    Err(VmError::Limit(LimitKind::RecursionDepth))
+}
+
+fn borrow_str_slice_ref<'a>(
+    module: &'a BcModule,
+    heap: &'a MeteredHeap,
+    src: &StrSliceRef,
+) -> Result<&'a str, VmError> {
+    match &src.root {
+        PlaceRoot::StaticStr(idx) => module
+            .strings
+            .get(*idx as usize)
+            .map(String::as_str)
+            .ok_or_else(|| VmError::InvalidBytecode("invalid string pool idx".into())),
+        PlaceRoot::Heap(hid) => match heap.get(*hid)? {
+            HeapObj::String(s) => Ok(s.as_str()),
+            _ => Err(VmError::InvalidBytecode("StrSliceRef not String".into())),
+        },
+        other => Err(VmError::InvalidBytecode(format!(
+            "invalid StrSliceRef root {other:?}"
+        ))),
+    }
+}
+
+fn resolve_concrete_range_bounds(
+    start: Option<usize>,
+    end: Option<usize>,
+    inclusive: bool,
+    len: usize,
+) -> Result<(usize, usize), VmError> {
+    let s = start.unwrap_or(0);
+    let e = match end {
+        Some(raw_e) => {
+            if inclusive {
+                raw_e
+                    .checked_add(1)
+                    .ok_or_else(|| vm_panic("attempt to add with overflow"))?
+            } else {
+                raw_e
+            }
+        }
+        None => len,
+    };
+    if s > len {
+        return Err(vm_panic(format!(
+            "range start index {s} out of range for slice of length {len}"
+        )));
+    }
+    if e > len {
+        return Err(vm_panic(format!(
+            "range end index {e} out of range for slice of length {len}"
+        )));
+    }
+    if s > e {
+        return Err(vm_panic(format!(
+            "slice index starts at {s} but ends at {e}"
+        )));
+    }
+    Ok((s, e))
+}
+
+fn extract_cap_id(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    val: Option<&Value>,
+) -> Result<CapId, VmError> {
+    let Some(v) = val else {
+        return Err(VmError::InvalidBytecode("missing capability receiver".into()));
+    };
+    let peeled = peel_val_ref(module, heap, frames, v)?;
+    match peeled {
+        Value::Cap(cid) => Ok(cid),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected capability handle, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_agent_handle_id(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    caps: &CapTable,
+    val: &Value,
+) -> Result<String, VmError> {
+    let peeled = peel_val_ref(module, heap, frames, val)?;
+    let Value::Cap(cid) = peeled else {
+        return Err(VmError::InvalidBytecode(format!(
+            "expected AgentHandle, got {peeled:?}"
+        )));
+    };
+    match caps.get(cid)? {
+        CapEntry::AgentHandle { id } => Ok(id.clone()),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected AgentHandle, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_agent_handles_vec(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    val: &Value,
+) -> Result<Vec<CapId>, VmError> {
+    let peeled = peel_val_ref(module, heap, frames, val)?;
+    let Value::Heap(vhid) = peeled else {
+        return Err(VmError::InvalidBytecode("expected Vec<AgentHandle>".into()));
+    };
+    let HeapObj::Vec(items) = heap.get(vhid)? else {
+        return Err(VmError::InvalidBytecode("expected Vec<AgentHandle>".into()));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(extract_cap_id(module, heap, frames, Some(item))?);
+    }
+    Ok(out)
+}
+
+fn task_val_to_json(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    task_val: &Value,
+) -> Result<JsonValue, VmError> {
+    let Value::Heap(thid) = task_val else {
+        return Err(VmError::InvalidBytecode("expected Task heap obj".into()));
+    };
+    let HeapObj::CapStruct { fields, .. } = heap.get(*thid)? else {
+        return Err(VmError::InvalidBytecode("expected Task CapStruct".into()));
+    };
+    let locals = ReadonlyLocals { frames };
+    let mut obj = BTreeMap::new();
+    let prompt_val = fields.get("prompt").cloned().unwrap_or(Value::Unit);
+    let prompt = read_str(module, heap, &locals, &prompt_val)?.to_string();
+    obj.insert("prompt".to_string(), JsonValue::String(prompt));
+
+    if let Some(Value::Heap(ohid)) = fields.get("budget_microusd")
+        && let HeapObj::Option(Some(Value::U64(b))) = heap.get(*ohid)?
+    {
+        obj.insert("budget_microusd".to_string(), JsonValue::Int(*b as i64));
+    }
+    if let Some(Value::Heap(ohid)) = fields.get("profile")
+        && let HeapObj::Option(Some(pv)) = heap.get(*ohid)?
+    {
+        let p = read_str(module, heap, &locals, pv)?.to_string();
+        obj.insert("profile".to_string(), JsonValue::String(p));
+    }
+
+    let mut grants_json = Vec::new();
+    if let Some(Value::Heap(ghid)) = fields.get("grants")
+        && let HeapObj::Vec(gs) = heap.get(*ghid)?
+    {
+        for gv in gs {
+            if let Value::Heap(item_h) = gv
+                && let HeapObj::Grant(g) = heap.get(*item_h)?
+            {
+                let mut m = BTreeMap::new();
+                match g {
+                    GrantVal::Dir {
+                        capability,
+                        root,
+                        writable,
+                    } => {
+                        m.insert("kind".to_string(), JsonValue::String("dir".to_string()));
+                        m.insert(
+                            "capability".to_string(),
+                            JsonValue::String(capability.clone()),
+                        );
+                        m.insert("root".to_string(), JsonValue::String(root.clone()));
+                        m.insert("writable".to_string(), JsonValue::Bool(*writable));
+                    }
+                    GrantVal::File {
+                        capability,
+                        path,
+                        writable,
+                    } => {
+                        m.insert("kind".to_string(), JsonValue::String("file".to_string()));
+                        m.insert(
+                            "capability".to_string(),
+                            JsonValue::String(capability.clone()),
+                        );
+                        m.insert("path".to_string(), JsonValue::String(path.clone()));
+                        m.insert("writable".to_string(), JsonValue::Bool(*writable));
+                    }
+                    GrantVal::Vc {
+                        repo,
+                        rev,
+                        root,
+                        writable,
+                    } => {
+                        m.insert("kind".to_string(), JsonValue::String("vc".to_string()));
+                        m.insert("repo".to_string(), JsonValue::String(repo.clone()));
+                        m.insert(
+                            "rev".to_string(),
+                            match rev {
+                                Some(r) => JsonValue::String(r.clone()),
+                                None => JsonValue::Null,
+                            },
+                        );
+                        m.insert("root".to_string(), JsonValue::String(root.clone()));
+                        m.insert("writable".to_string(), JsonValue::Bool(*writable));
+                    }
+                }
+                grants_json.push(JsonValue::Object(m));
+            }
+        }
+    }
+    obj.insert("grants".to_string(), JsonValue::Array(grants_json));
+    Ok(JsonValue::Object(obj))
+}
+
+fn eval_unary_op(op: UnaryOp, ty: ScalarTy, sv: &Value) -> Result<Value, VmError> {
+    match op {
+        UnaryOp::Not => match (ty, sv) {
+            (ScalarTy::Bool, Value::Bool(b)) => Ok(Value::Bool(!b)),
+            (ScalarTy::I32, Value::I32(x)) => Ok(Value::I32(!x)),
+            (ScalarTy::I64, Value::I64(x)) => Ok(Value::I64(!x)),
+            (ScalarTy::U8, Value::U8(x)) => Ok(Value::U8(!x)),
+            (ScalarTy::U32, Value::U32(x)) => Ok(Value::U32(!x)),
+            (ScalarTy::U64, Value::U64(x)) => Ok(Value::U64(!x)),
+            (ScalarTy::Usize, Value::Usize(x)) => Ok(Value::Usize(!x)),
+            other => Err(VmError::InvalidBytecode(format!("Unary::Not invalid {other:?}"))),
+        },
+        UnaryOp::Neg => match sv {
+            Value::I32(x) => x
+                .checked_neg()
+                .map(Value::I32)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::I64(x) => x
+                .checked_neg()
+                .map(Value::I64)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::F64(f) => Ok(Value::F64(-f)),
+            other => Err(VmError::InvalidBytecode(format!("Unary::Neg invalid {other:?}"))),
+        },
+        UnaryOp::Deref => Err(VmError::InvalidBytecode(
+            "UnaryOp::Deref not supported in Op::Unary".into(),
+        )),
+    }
+}
+
+fn eval_cmp_op(
+    op: BinOp,
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    lv: &Value,
+    rv: &Value,
+) -> Result<bool, VmError> {
+    match op {
+        BinOp::Eq => val_eq(module, heap, locals, lv, rv, 0),
+        BinOp::Ne => Ok(!val_eq(module, heap, locals, lv, rv, 0)?),
+        BinOp::Lt => Ok(val_partial_cmp(module, heap, locals, lv, rv, 0)? == Some(Ordering::Less)),
+        BinOp::Le => Ok(matches!(
+            val_partial_cmp(module, heap, locals, lv, rv, 0)?,
+            Some(Ordering::Less | Ordering::Equal)
+        )),
+        BinOp::Gt => {
+            Ok(val_partial_cmp(module, heap, locals, lv, rv, 0)? == Some(Ordering::Greater))
+        }
+        BinOp::Ge => Ok(matches!(
+            val_partial_cmp(module, heap, locals, lv, rv, 0)?,
+            Some(Ordering::Greater | Ordering::Equal)
+        )),
+        other => Err(VmError::InvalidBytecode(format!(
+            "CmpVal invalid op {other:?}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseWrap {
+    Result,
+    Option,
+    Direct,
+}
+
+fn scalar_to_checked_ty(st: ScalarTy) -> Option<CheckedTy> {
+    match st {
+        ScalarTy::I32 => Some(CheckedTy::I32),
+        ScalarTy::I64 => Some(CheckedTy::I64),
+        ScalarTy::U8 => Some(CheckedTy::U8),
+        ScalarTy::U32 => Some(CheckedTy::U32),
+        ScalarTy::U64 => Some(CheckedTy::U64),
+        ScalarTy::Usize => Some(CheckedTy::Usize),
+        ScalarTy::F64 => Some(CheckedTy::F64),
+        ScalarTy::Bool => Some(CheckedTy::Bool),
+        ScalarTy::Char => Some(CheckedTy::Char),
+        ScalarTy::String => Some(CheckedTy::String),
+        ScalarTy::Str => None,
+    }
+}
+
+fn unwrap_ty_for_parse(ty: &CheckedTy, wrap: ParseWrap) -> Option<CheckedTy> {
+    let inner = match (wrap, ty) {
+        (ParseWrap::Result, CheckedTy::Result { ok, .. }) => ok.as_ref().clone(),
+        (ParseWrap::Option, CheckedTy::Option(inner)) => inner.as_ref().clone(),
+        (ParseWrap::Direct, t) => t.clone(),
+        _ => return None,
+    };
+    match inner {
+        CheckedTy::I32
+        | CheckedTy::I64
+        | CheckedTy::U8
+        | CheckedTy::U32
+        | CheckedTy::U64
+        | CheckedTy::Usize
+        | CheckedTy::F64
+        | CheckedTy::Bool
+        | CheckedTy::Char
+        | CheckedTy::String
+        | CheckedTy::JsonValue => Some(inner),
+        _ => None,
+    }
+}
+
+fn def_reg_scalar_ty(code: &[Op], target_reg: Reg) -> Option<CheckedTy> {
+    for op in code.iter().rev() {
+        match op {
+            Op::LoadBool { dst, .. } if *dst == target_reg => return Some(CheckedTy::Bool),
+            Op::LoadChar { dst, .. } if *dst == target_reg => return Some(CheckedTy::Char),
+            Op::LoadInt { dst, ty, .. } if *dst == target_reg => return scalar_to_checked_ty(*ty),
+            Op::LoadFloat { dst, .. } if *dst == target_reg => return Some(CheckedTy::F64),
+            Op::LoadStr { dst, .. } if *dst == target_reg => return Some(CheckedTy::String),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Recovers the inferred target type of `str::parse()` when `tine_check` omitted `type_args`
+/// (e.g. `s.parse().ok().unwrap_or(0)` or `let x: i64 = s.parse()?;`).
+fn infer_str_parse_target(
+    module: &BcModule,
+    fn_idx: FnIdx,
+    pc_after_call: usize,
+    dst_reg: Reg,
+) -> Option<CheckedTy> {
+    let fdesc = module.functions.get(fn_idx as usize)?;
+    let mut tracked: BTreeMap<Reg, ParseWrap> = BTreeMap::new();
+    tracked.insert(dst_reg, ParseWrap::Result);
+
+    // Track whether `TestBuiltinVariant` just checked `ResultErr` so `?` Err-arm `GetBuiltinField` is ignored.
+    let mut last_test_err_reg: Option<Reg> = None;
+
+    for (idx, op) in fdesc.code.iter().enumerate().skip(pc_after_call) {
+        match op {
+            Op::Move { dst, src }
+            | Op::Copy { dst, src }
+            | Op::CloneVal { dst, src }
+            | Op::Assign { dst, src } => {
+                if let Some(&w) = tracked.get(src) {
+                    tracked.insert(*dst, w);
+                }
+            }
+            Op::TestBuiltinVariant { src, kind, .. } => {
+                if *kind == BuiltinVariantKind::ResultErr && tracked.contains_key(src) {
+                    last_test_err_reg = Some(*src);
+                } else {
+                    last_test_err_reg = None;
+                }
+            }
+            Op::GetBuiltinField { dst, src, .. } => {
+                if let Some(&w) = tracked.get(src) {
+                    match w {
+                        ParseWrap::Option => {
+                            tracked.insert(*dst, ParseWrap::Direct);
+                        }
+                        ParseWrap::Result if last_test_err_reg != Some(*src) => {
+                            tracked.insert(*dst, ParseWrap::Direct);
+                        }
+                        _ => {}
+                    }
+                }
+                last_test_err_reg = None;
+            }
+            Op::MakeBuiltinVariant { dst, kind, fields } => {
+                if let Some((_, f_reg)) = fields.first()
+                    && tracked.get(f_reg) == Some(&ParseWrap::Direct)
+                {
+                    match kind {
+                        BuiltinVariantKind::OptionSome => {
+                            tracked.insert(*dst, ParseWrap::Option);
+                        }
+                        BuiltinVariantKind::ResultOk => {
+                            tracked.insert(*dst, ParseWrap::Result);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Op::CallMethod {
+                dst,
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if let Some(&w) = tracked.get(receiver) {
+                    match (w, method.as_str()) {
+                        (ParseWrap::Result, "ok") => {
+                            tracked.insert(*dst, ParseWrap::Option);
+                        }
+                        (ParseWrap::Result | ParseWrap::Option, "unwrap" | "expect") => {
+                            tracked.insert(*dst, ParseWrap::Direct);
+                        }
+                        (ParseWrap::Result | ParseWrap::Option, "unwrap_or") => {
+                            if let Some(&arg0) = args.first()
+                                && let Some(t) = def_reg_scalar_ty(&fdesc.code[..idx], arg0)
+                            {
+                                return Some(t);
+                            }
+                            tracked.insert(*dst, ParseWrap::Direct);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Op::Unary { src, ty, .. } => {
+                if tracked.get(src) == Some(&ParseWrap::Direct)
+                    && let Some(t) = scalar_to_checked_ty(*ty)
+                {
+                    return Some(t);
+                }
+            }
+            Op::Binary { lhs, rhs, ty, .. } => {
+                if (tracked.get(lhs) == Some(&ParseWrap::Direct)
+                    || tracked.get(rhs) == Some(&ParseWrap::Direct))
+                    && let Some(t) = scalar_to_checked_ty(*ty)
+                {
+                    return Some(t);
+                }
+            }
+            Op::Cast { src, from, .. } => {
+                if tracked.get(src) == Some(&ParseWrap::Direct)
+                    && let Some(t) = scalar_to_checked_ty(*from)
+                {
+                    return Some(t);
+                }
+            }
+            Op::Call { fn_idx: cid, args, .. } => {
+                if let Some(callee) = module.functions.get(*cid as usize) {
+                    for (pos, arg_reg) in args.iter().enumerate() {
+                        if let Some(&w) = tracked.get(arg_reg)
+                            && let Some(pty) = callee.param_tys.get(pos)
+                            && let Some(t) = unwrap_ty_for_parse(pty, w)
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+            Op::MakeStruct {
+                struct_id, fields, ..
+            } => {
+                if let Some(sdesc) = module.structs.get(*struct_id as usize) {
+                    for (pos, freg) in fields.iter().enumerate() {
+                        if let Some(&w) = tracked.get(freg)
+                            && let Some(fty) = sdesc.field_tys.get(pos)
+                            && let Some(t) = unwrap_ty_for_parse(fty, w)
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+            Op::Return(ret_reg) => {
+                if let Some(&w) = tracked.get(ret_reg)
+                    && let Some(t) = unwrap_ty_for_parse(&fdesc.ret_ty, w)
+                {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Value, VmError> {
+    if ty == ScalarTy::F64 {
+        let (Value::F64(a), Value::F64(b)) = (lv, rv) else {
+            return Err(VmError::InvalidBytecode("Binary F64 type mismatch".into()));
+        };
+        return Ok(match op {
+            BinOp::Add => Value::F64(a + b),
+            BinOp::Sub => Value::F64(a - b),
+            BinOp::Mul => Value::F64(a * b),
+            BinOp::Div => Value::F64(a / b),
+            BinOp::Rem => Value::F64(a % b),
+            BinOp::Eq => Value::Bool(a == b),
+            BinOp::Ne => Value::Bool(a != b),
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            other => return Err(VmError::InvalidBytecode(format!("F64 invalid op {other:?}"))),
+        });
+    }
+    if ty == ScalarTy::Bool {
+        let (Value::Bool(a), Value::Bool(b)) = (lv, rv) else {
+            return Err(VmError::InvalidBytecode("Binary Bool type mismatch".into()));
+        };
+        return Ok(match op {
+            BinOp::Eq => Value::Bool(a == b),
+            BinOp::Ne => Value::Bool(a != b),
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            BinOp::BitAnd => Value::Bool(a & b),
+            BinOp::BitOr => Value::Bool(a | b),
+            BinOp::BitXor => Value::Bool(a ^ b),
+            BinOp::And => Value::Bool(*a && *b),
+            BinOp::Or => Value::Bool(*a || *b),
+            other => return Err(VmError::InvalidBytecode(format!("Bool invalid op {other:?}"))),
+        });
+    }
+    if ty == ScalarTy::Char {
+        let (Value::Char(a), Value::Char(b)) = (lv, rv) else {
+            return Err(VmError::InvalidBytecode("Binary Char type mismatch".into()));
+        };
+        return Ok(match op {
+            BinOp::Eq => Value::Bool(a == b),
+            BinOp::Ne => Value::Bool(a != b),
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            other => return Err(VmError::InvalidBytecode(format!("Char invalid op {other:?}"))),
+        });
+    }
+
+    let shift_amt = || -> Result<u32, VmError> {
+        let width: u32 = match ty {
+            ScalarTy::U8 => 8,
+            ScalarTy::I32 | ScalarTy::U32 => 32,
+            ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Usize => 64,
+            _ => 64,
+        };
+        let raw: u128 = match rv {
+            Value::I32(x) => {
+                if *x < 0 {
+                    width as u128
+                } else {
+                    *x as u128
+                }
+            }
+            Value::I64(x) => {
+                if *x < 0 {
+                    width as u128
+                } else {
+                    *x as u128
+                }
+            }
+            Value::U8(x) => *x as u128,
+            Value::U32(x) => *x as u128,
+            Value::U64(x) | Value::Usize(x) => *x as u128,
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "shift rhs must be integer, got {other:?}"
+                )));
+            }
+        };
+        if raw >= width as u128 {
+            let dir = if op == BinOp::Shl { "left" } else { "right" };
+            return Err(vm_panic(format!("attempt to shift {dir} with overflow")));
+        }
+        Ok(raw as u32)
+    };
+
+    macro_rules! signed_ops {
+        ($t:ty, $a:expr, $b:expr, $wrap:path) => {{
+            let a: $t = $a;
+            let b: $t = $b;
+            match op {
+                BinOp::Add => a
+                    .checked_add(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to add with overflow")),
+                BinOp::Sub => a
+                    .checked_sub(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to subtract with overflow")),
+                BinOp::Mul => a
+                    .checked_mul(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to multiply with overflow")),
+                BinOp::Div => {
+                    if b == 0 {
+                        Err(vm_panic("attempt to divide by zero"))
+                    } else {
+                        a.checked_div(b)
+                            .map($wrap)
+                            .ok_or_else(|| vm_panic("attempt to divide with overflow"))
+                    }
+                }
+                BinOp::Rem => {
+                    if b == 0 {
+                        Err(vm_panic("attempt to calculate the remainder with a divisor of zero"))
+                    } else {
+                        a.checked_rem(b)
+                            .map($wrap)
+                            .ok_or_else(|| vm_panic("attempt to calculate the remainder with overflow"))
+                    }
+                }
+                BinOp::BitAnd => Ok($wrap(a & b)),
+                BinOp::BitOr => Ok($wrap(a | b)),
+                BinOp::BitXor => Ok($wrap(a ^ b)),
+                BinOp::Eq => Ok(Value::Bool(a == b)),
+                BinOp::Ne => Ok(Value::Bool(a != b)),
+                BinOp::Lt => Ok(Value::Bool(a < b)),
+                BinOp::Le => Ok(Value::Bool(a <= b)),
+                BinOp::Gt => Ok(Value::Bool(a > b)),
+                BinOp::Ge => Ok(Value::Bool(a >= b)),
+                _ => Err(VmError::InvalidBytecode(format!("invalid signed op {op:?}"))),
+            }
+        }};
+    }
+
+    macro_rules! unsigned_ops {
+        ($t:ty, $a:expr, $b:expr, $wrap:path) => {{
+            let a: $t = $a;
+            let b: $t = $b;
+            match op {
+                BinOp::Add => a
+                    .checked_add(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to add with overflow")),
+                BinOp::Sub => a
+                    .checked_sub(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to subtract with overflow")),
+                BinOp::Mul => a
+                    .checked_mul(b)
+                    .map($wrap)
+                    .ok_or_else(|| vm_panic("attempt to multiply with overflow")),
+                BinOp::Div => {
+                    if b == 0 {
+                        Err(vm_panic("attempt to divide by zero"))
+                    } else {
+                        Ok($wrap(a / b))
+                    }
+                }
+                BinOp::Rem => {
+                    if b == 0 {
+                        Err(vm_panic("attempt to calculate the remainder with a divisor of zero"))
+                    } else {
+                        Ok($wrap(a % b))
+                    }
+                }
+                BinOp::BitAnd => Ok($wrap(a & b)),
+                BinOp::BitOr => Ok($wrap(a | b)),
+                BinOp::BitXor => Ok($wrap(a ^ b)),
+                BinOp::Eq => Ok(Value::Bool(a == b)),
+                BinOp::Ne => Ok(Value::Bool(a != b)),
+                BinOp::Lt => Ok(Value::Bool(a < b)),
+                BinOp::Le => Ok(Value::Bool(a <= b)),
+                BinOp::Gt => Ok(Value::Bool(a > b)),
+                BinOp::Ge => Ok(Value::Bool(a >= b)),
+                _ => Err(VmError::InvalidBytecode(format!("invalid unsigned op {op:?}"))),
+            }
+        }};
+    }
+
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        let s = shift_amt()?;
+        return match (ty, lv) {
+            (ScalarTy::I32, Value::I32(a)) => Ok(Value::I32(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            (ScalarTy::I64, Value::I64(a)) => Ok(Value::I64(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            (ScalarTy::U8, Value::U8(a)) => Ok(Value::U8(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            (ScalarTy::U32, Value::U32(a)) => Ok(Value::U32(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            (ScalarTy::U64, Value::U64(a)) => Ok(Value::U64(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            (ScalarTy::Usize, Value::Usize(a)) => Ok(Value::Usize(if op == BinOp::Shl {
+                a.wrapping_shl(s)
+            } else {
+                a.wrapping_shr(s)
+            })),
+            other => Err(VmError::InvalidBytecode(format!(
+                "shift lhs type mismatch {other:?}"
+            ))),
+        };
+    }
+
+    match (ty, lv, rv) {
+        (ScalarTy::I32, Value::I32(a), Value::I32(b)) => signed_ops!(i32, *a, *b, Value::I32),
+        (ScalarTy::I64, Value::I64(a), Value::I64(b)) => signed_ops!(i64, *a, *b, Value::I64),
+        (ScalarTy::U8, Value::U8(a), Value::U8(b)) => unsigned_ops!(u8, *a, *b, Value::U8),
+        (ScalarTy::U32, Value::U32(a), Value::U32(b)) => unsigned_ops!(u32, *a, *b, Value::U32),
+        (ScalarTy::U64, Value::U64(a), Value::U64(b)) => unsigned_ops!(u64, *a, *b, Value::U64),
+        (ScalarTy::Usize, Value::Usize(a), Value::Usize(b)) => {
+            unsigned_ops!(u64, *a, *b, Value::Usize)
+        }
+        other => Err(VmError::InvalidBytecode(format!(
+            "Binary type mismatch for {ty:?}: {other:?}"
+        ))),
+    }
+}
+
+fn eval_cast(_from: ScalarTy, to: ScalarTy, sv: &Value) -> Result<Value, VmError> {
+    match sv {
+        Value::Bool(b) => {
+            let n = u8::from(*b);
+            Ok(match to {
+                ScalarTy::Bool => Value::Bool(*b),
+                ScalarTy::U8 => Value::U8(n),
+                ScalarTy::I32 => Value::I32(n as i32),
+                ScalarTy::I64 => Value::I64(n as i64),
+                ScalarTy::U32 => Value::U32(n as u32),
+                ScalarTy::U64 => Value::U64(n as u64),
+                ScalarTy::Usize => Value::Usize(n as u64),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "unsupported bool as {other:?}"
+                    )));
+                }
+            })
+        }
+        Value::Char(c) => {
+            let code = *c as u32;
+            Ok(match to {
+                ScalarTy::Char => Value::Char(*c),
+                ScalarTy::U8 => Value::U8(code as u8),
+                ScalarTy::U32 => Value::U32(code),
+                ScalarTy::U64 => Value::U64(code as u64),
+                ScalarTy::Usize => Value::Usize(code as u64),
+                ScalarTy::I32 => Value::I32(code as i32),
+                ScalarTy::I64 => Value::I64(code as i64),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "unsupported char as {other:?}"
+                    )));
+                }
+            })
+        }
+        Value::I32(x) => Ok(match to {
+            ScalarTy::I32 => Value::I32(*x),
+            ScalarTy::I64 => Value::I64(*x as i64),
+            ScalarTy::U8 => Value::U8(*x as u8),
+            ScalarTy::U32 => Value::U32(*x as u32),
+            ScalarTy::U64 => Value::U64(*x as u64),
+            ScalarTy::Usize => Value::Usize(*x as usize as u64),
+            ScalarTy::F64 => Value::F64(*x as f64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported i32 as {other:?}"
+                )));
+            }
+        }),
+        Value::I64(x) => Ok(match to {
+            ScalarTy::I32 => Value::I32(*x as i32),
+            ScalarTy::I64 => Value::I64(*x),
+            ScalarTy::U8 => Value::U8(*x as u8),
+            ScalarTy::U32 => Value::U32(*x as u32),
+            ScalarTy::U64 => Value::U64(*x as u64),
+            ScalarTy::Usize => Value::Usize(*x as usize as u64),
+            ScalarTy::F64 => Value::F64(*x as f64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported i64 as {other:?}"
+                )));
+            }
+        }),
+        Value::U8(x) => Ok(match to {
+            ScalarTy::U8 => Value::U8(*x),
+            ScalarTy::Char => Value::Char(*x as char),
+            ScalarTy::I32 => Value::I32(*x as i32),
+            ScalarTy::I64 => Value::I64(*x as i64),
+            ScalarTy::U32 => Value::U32(*x as u32),
+            ScalarTy::U64 => Value::U64(*x as u64),
+            ScalarTy::Usize => Value::Usize(*x as u64),
+            ScalarTy::F64 => Value::F64(*x as f64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported u8 as {other:?}"
+                )));
+            }
+        }),
+        Value::U32(x) => Ok(match to {
+            ScalarTy::U32 => Value::U32(*x),
+            ScalarTy::U8 => Value::U8(*x as u8),
+            ScalarTy::I32 => Value::I32(*x as i32),
+            ScalarTy::I64 => Value::I64(*x as i64),
+            ScalarTy::U64 => Value::U64(*x as u64),
+            ScalarTy::Usize => Value::Usize(*x as u64),
+            ScalarTy::F64 => Value::F64(*x as f64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported u32 as {other:?}"
+                )));
+            }
+        }),
+        Value::U64(x) | Value::Usize(x) => Ok(match to {
+            ScalarTy::U8 => Value::U8(*x as u8),
+            ScalarTy::I32 => Value::I32(*x as i32),
+            ScalarTy::I64 => Value::I64(*x as i64),
+            ScalarTy::U32 => Value::U32(*x as u32),
+            ScalarTy::U64 => Value::U64(*x),
+            ScalarTy::Usize => Value::Usize(*x),
+            ScalarTy::F64 => Value::F64(*x as f64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported u64/usize as {other:?}"
+                )));
+            }
+        }),
+        Value::F64(f) => Ok(match to {
+            ScalarTy::F64 => Value::F64(*f),
+            // Saturating float-to-int casts matching Rust semantics
+            ScalarTy::I32 => Value::I32(*f as i32),
+            ScalarTy::I64 => Value::I64(*f as i64),
+            ScalarTy::U8 => Value::U8(*f as u8),
+            ScalarTy::U32 => Value::U32(*f as u32),
+            ScalarTy::U64 => Value::U64(*f as u64),
+            ScalarTy::Usize => Value::Usize(*f as usize as u64),
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "unsupported f64 as {other:?}"
+                )));
+            }
+        }),
+        other => Err(VmError::InvalidBytecode(format!(
+            "cannot Cast non-scalar {other:?}"
+        ))),
+    }
+}

@@ -1,0 +1,40 @@
+{
+  "id": "task_21_canary_metric_triage",
+  "category": "triage",
+  "prompt": "Read canary vs baseline service metrics under `metrics/*.json`. Flag a regression whenever `canary_p99_ms * 100 > baseline_p99_ms * 125` OR `canary_err_bps > baseline_err_bps + 50`. Spawn an anomaly triage agent per regressed service, set decision to `rollback` if any regressions exist else `promote`, write `canary_decision.json`, and print `decision=<decision> regressions=<r>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 121,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "checkout",
+      "found": true,
+      "summary": "p99 latency jumped 60% due to missing connection cache",
+      "text": "Rollback checkout",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "cause": "latency_spike"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "decision=rollback regressions=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "canary_decision.json"
+    ],
+    "work_file_contains": {
+      "canary_decision.json": "\"decision\":\"rollback\""
+    }
+  }
+}

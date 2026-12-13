@@ -1,0 +1,8590 @@
+use std::collections::{BTreeMap, BTreeSet};
+use tine_syntax::Span;
+use tine_syntax::ast::{
+    self, ArrayKind, BinOp, Block, Expr, FormatArg, GenericArg, Lit, MacroArgs, MacroCall, Pat,
+    Path, PathArgs, Stmt, UnaryOp,
+};
+
+use crate::diag::Diagnostic;
+use crate::format::{FormatPlaceholderTarget, parse_format_template};
+use crate::generated_caps::ReceiverKind;
+use crate::hir::{
+    BuiltinVariantKind, CapTyKind, ClosureKind, DeriveKind, FormatMacroKind, FormatMode,
+    FormatSpec, IndexKind, IterKind, MethodReceiverKind, PanicKind, TryKind,
+};
+use crate::resolve::{
+    BuiltinTypeTarget, BuiltinVariantRef, MethodOwnerKey, ModuleId, RawConstId, RawFnDef,
+    RawGenericParam, RawStructKind, ResolvedModTarget, ResolvedProgram, ResolvedTraitTarget,
+    ResolvedTypeTarget, ResolvedValueTarget, lookup_builtin_enum_variant,
+    lookup_builtin_type_name,
+};
+use crate::types::{
+    BuiltinTrait, InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId, TypeCtx,
+    builtins, format_infer_ty, substitute_infer_ty,
+};
+
+/// Pre-monomorphization typed IR produced by [`infer_program`].
+pub struct InferredProgram {
+    pub raw: ResolvedProgram,
+    pub tcx: TypeCtx,
+    pub fn_bodies: BTreeMap<RawFnId, InferredFnBody>,
+    pub closures: Vec<InferredClosure>,
+    pub const_exprs: BTreeMap<RawConstId, InferredExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredLocal {
+    pub id: usize,
+    pub name: String,
+    pub ty: InferTy,
+    pub is_mut: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredCapture {
+    pub outer_var: usize,
+    pub inner_var: usize,
+    pub name: String,
+    pub ty: InferTy,
+    pub is_mut_borrow: bool,
+    pub is_by_value: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredClosure {
+    pub id: RawClosureId,
+    pub owner_fn: RawFnId,
+    pub kind: ClosureKind,
+    pub is_move: bool,
+    pub captures: Vec<InferredCapture>,
+    pub params: Vec<(usize, String, InferTy, bool, InferredPat, Span)>,
+    pub ret_ty: InferTy,
+    pub locals: Vec<InferredLocal>,
+    pub body: InferredExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredFnBody {
+    pub fn_id: RawFnId,
+    pub params: Vec<(usize, String, InferTy, bool, InferredPat, Span)>,
+    pub ret_ty: InferTy,
+    pub locals: Vec<InferredLocal>,
+    pub body: InferredBlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredBlock {
+    pub label: Option<String>,
+    pub stmts: Vec<InferredStmt>,
+    pub tail_expr: Option<Box<InferredExpr>>,
+    pub ty: InferTy,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum InferredStmt {
+    Let {
+        pat: InferredPat,
+        ty: InferTy,
+        init: Option<InferredExpr>,
+        else_branch: Option<InferredBlock>,
+        span: Span,
+    },
+    Expr {
+        expr: InferredExpr,
+        has_semi: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredExpr {
+    pub kind: InferredExprKind,
+    pub ty: InferTy,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum InferredLit {
+    Bool(bool),
+    Char(char),
+    Int { val: i128, raw_u128: u128, is_neg: bool },
+    Float(f64),
+    Str(String),
+    Byte(u8),
+    ByteStr(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub enum InferredMethodTarget {
+    Fn {
+        fn_id: RawFnId,
+        type_args: Vec<InferTy>,
+    },
+    TraitMethod {
+        trait_id: RawTraitId,
+        method_idx: usize,
+        self_ty: InferTy,
+        method_name: String,
+    },
+    GenericBoundMethod {
+        param_index: usize,
+        trait_target: ResolvedTraitTarget,
+        method_name: String,
+    },
+    CapMethod {
+        cap_type: String,
+        method: String,
+        is_async: bool,
+        host_method: Option<String>,
+    },
+    Builtin {
+        owner: String,
+        method: String,
+        type_args: Vec<InferTy>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum InferredUnsize {
+    BoxToDyn {
+        trait_id: RawTraitId,
+        concrete_ty: InferTy,
+    },
+    ArrayToSlice,
+    DerefStr,
+    DerefSlice,
+    RefMutToRef,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredFormatArg {
+    pub name: Option<String>,
+    pub expr: InferredExpr,
+    pub is_captured: bool,
+    pub spec: FormatSpec,
+}
+
+#[derive(Debug, Clone)]
+pub enum InferredExprKind {
+    Lit(InferredLit),
+    Var(usize),
+    Const(RawConstId),
+    FnRef {
+        fn_id: RawFnId,
+        type_args: Vec<InferTy>,
+    },
+    BuiltinFnRef {
+        path: String,
+        type_args: Vec<InferTy>,
+    },
+    Tuple(Vec<InferredExpr>),
+    Array(Vec<InferredExpr>),
+    ArrayRepeat {
+        value: Box<InferredExpr>,
+        count: usize,
+    },
+    StructLit {
+        struct_id: RawStructId,
+        type_args: Vec<InferTy>,
+        fields: Vec<(usize, InferredExpr)>,
+        rest: Option<Box<InferredExpr>>,
+    },
+    CapStructLit {
+        cap_type: CapTyKind,
+        fields: Vec<(String, InferredExpr)>,
+    },
+    EnumVariantLit {
+        enum_id: RawEnumId,
+        type_args: Vec<InferTy>,
+        variant_idx: usize,
+        fields: Vec<(usize, InferredExpr)>,
+    },
+    BuiltinVariantLit {
+        kind: BuiltinVariantKind,
+        fields: Vec<(Option<String>, InferredExpr)>,
+    },
+    Field {
+        base: Box<InferredExpr>,
+        field_name: String,
+        field_idx: Option<usize>,
+    },
+    Index {
+        base: Box<InferredExpr>,
+        index: Box<InferredExpr>,
+        kind: IndexKind,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<InferredExpr>,
+    },
+    Ref {
+        is_mut: bool,
+        expr: Box<InferredExpr>,
+    },
+    AutoRef {
+        is_mut: bool,
+        expr: Box<InferredExpr>,
+    },
+    AutoDeref(Box<InferredExpr>),
+    Unsize {
+        expr: Box<InferredExpr>,
+        kind: InferredUnsize,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<InferredExpr>,
+        rhs: Box<InferredExpr>,
+    },
+    Assign {
+        target: Box<InferredExpr>,
+        op: Option<BinOp>,
+        value: Box<InferredExpr>,
+    },
+    Cast {
+        expr: Box<InferredExpr>,
+        target_ty: InferTy,
+    },
+    Try {
+        expr: Box<InferredExpr>,
+        kind: TryKind,
+    },
+    Await(Box<InferredExpr>),
+    CallFn {
+        fn_id: RawFnId,
+        type_args: Vec<InferTy>,
+        args: Vec<InferredExpr>,
+    },
+    CallBuiltin {
+        path: String,
+        args: Vec<InferredExpr>,
+        type_args: Vec<InferTy>,
+    },
+    CallMethod {
+        receiver: Box<InferredExpr>,
+        receiver_kind: MethodReceiverKind,
+        target: InferredMethodTarget,
+        args: Vec<InferredExpr>,
+    },
+    CallClosure {
+        callee: Box<InferredExpr>,
+        args: Vec<InferredExpr>,
+    },
+    Closure(RawClosureId),
+    Range {
+        start: Option<Box<InferredExpr>>,
+        end: Option<Box<InferredExpr>>,
+        inclusive: bool,
+    },
+    Block(InferredBlock),
+    If {
+        cond: Box<InferredExpr>,
+        then_branch: InferredBlock,
+        else_branch: Option<Box<InferredExpr>>,
+    },
+    IfLet {
+        pat: InferredPat,
+        scrutinee: Box<InferredExpr>,
+        then_branch: InferredBlock,
+        else_branch: Option<Box<InferredExpr>>,
+    },
+    Match {
+        scrutinee: Box<InferredExpr>,
+        arms: Vec<InferredMatchArm>,
+    },
+    Loop {
+        label: Option<String>,
+        body: InferredBlock,
+    },
+    While {
+        label: Option<String>,
+        cond: Box<InferredExpr>,
+        body: InferredBlock,
+    },
+    WhileLet {
+        label: Option<String>,
+        pat: InferredPat,
+        scrutinee: Box<InferredExpr>,
+        body: InferredBlock,
+    },
+    For {
+        label: Option<String>,
+        pat: InferredPat,
+        iter: Box<InferredExpr>,
+        body: InferredBlock,
+    },
+    Break {
+        label: Option<String>,
+        value: Option<Box<InferredExpr>>,
+    },
+    Continue {
+        label: Option<String>,
+    },
+    Return {
+        value: Option<Box<InferredExpr>>,
+    },
+    VecLit(Vec<InferredExpr>),
+    VecRepeat {
+        value: Box<InferredExpr>,
+        count: Box<InferredExpr>,
+    },
+    Matches {
+        expr: Box<InferredExpr>,
+        pat: InferredPat,
+        guard: Option<Box<InferredExpr>>,
+    },
+    FormatCall {
+        kind: FormatMacroKind,
+        writer: Option<Box<InferredExpr>>,
+        template: crate::hir::CheckedFormatTemplate,
+        args: Vec<InferredFormatArg>,
+    },
+    Assert {
+        cond: Box<InferredExpr>,
+        message: Option<(crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>)>,
+    },
+    AssertEq {
+        negate: bool,
+        left: Box<InferredExpr>,
+        right: Box<InferredExpr>,
+        message: Option<(crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>)>,
+    },
+    Panic {
+        kind: PanicKind,
+        message: Option<(crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredMatchArm {
+    pub pat: InferredPat,
+    pub guard: Option<InferredExpr>,
+    pub body: InferredExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredPat {
+    pub kind: InferredPatKind,
+    pub ty: InferTy,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum InferredPatKind {
+    Wildcard,
+    Binding {
+        var_id: usize,
+        name: String,
+        is_mut: bool,
+        by_ref: Option<bool>,
+        subpat: Option<Box<InferredPat>>,
+    },
+    Lit {
+        lit: InferredLit,
+    },
+    Tuple(Vec<InferredPat>),
+    Slice(Vec<InferredPat>),
+    Struct {
+        struct_id: RawStructId,
+        fields: Vec<(usize, InferredPat)>,
+        has_rest: bool,
+    },
+    CapStruct {
+        cap_type: CapTyKind,
+        fields: Vec<(String, InferredPat)>,
+        has_rest: bool,
+    },
+    EnumVariant {
+        enum_id: RawEnumId,
+        variant_idx: usize,
+        fields: Vec<(usize, InferredPat)>,
+        has_rest: bool,
+    },
+    BuiltinVariant {
+        kind: BuiltinVariantKind,
+        fields: Vec<(Option<String>, InferredPat)>,
+        has_rest: bool,
+    },
+    Or(Vec<InferredPat>),
+    Rest,
+    Range {
+        start: Option<Box<InferredPat>>,
+        end: Option<Box<InferredPat>>,
+        inclusive: bool,
+    },
+    Ref {
+        is_mut: bool,
+        pat: Box<InferredPat>,
+    },
+}
+
+enum Obligation {
+    BuiltinTrait {
+        ty: InferTy,
+        tr: BuiltinTrait,
+        span: Span,
+    },
+    UserTrait {
+        ty: InferTy,
+        trait_id: RawTraitId,
+        span: Span,
+    },
+    FnTraitCall {
+        callee_ty: InferTy,
+        arg_tys: Vec<InferTy>,
+        ret_ty: InferTy,
+        span: Span,
+    },
+    FormatMode {
+        ty: InferTy,
+        mode: FormatMode,
+        span: Span,
+    },
+    Collect {
+        item_ty: InferTy,
+        target_ty: InferTy,
+        span: Span,
+    },
+    Sum {
+        item_ty: InferTy,
+        target_ty: InferTy,
+        span: Span,
+    },
+    Parse {
+        target_ty: InferTy,
+        span: Span,
+    },
+    MapKeyLookup {
+        map_key: InferTy,
+        lookup_ty: InferTy,
+        span: Span,
+    },
+    IntRange {
+        val: u128,
+        is_neg: bool,
+        ty: InferTy,
+        span: Span,
+    },
+    FromConversion {
+        from: InferTy,
+        into: InferTy,
+        span: Span,
+    },
+    JoinTarget {
+        elem_ty: InferTy,
+        span: Span,
+    },
+    Cast {
+        from: InferTy,
+        to: InferTy,
+        span: Span,
+    },
+}
+
+#[derive(Clone)]
+struct LocalBinding {
+    var_id: usize,
+    ty: InferTy,
+    is_mut: bool,
+    closure_depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakKind {
+    Loop,
+    Block,
+    WhileOrFor,
+}
+
+struct BreakTarget {
+    label: Option<String>,
+    kind: BreakKind,
+    result_ty: InferTy,
+}
+
+struct ClosureScopeState {
+    owner_fn: RawFnId,
+    locals: Vec<InferredLocal>,
+    next_var_id: usize,
+    captures: Vec<InferredCapture>,
+    capture_map: BTreeMap<usize, usize>, // outer_var -> inner_var
+    is_move: bool,
+    kind: ClosureKind,
+}
+
+pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> InferredProgram {
+    let mut tcx = TypeCtx::new();
+    let mut fn_bodies = BTreeMap::new();
+    let mut closures = Vec::new();
+    let mut const_exprs = BTreeMap::new();
+
+    for idx in 0..raw.consts.len() {
+        let Some(ref expr) = raw.consts[idx].value_expr else {
+            continue;
+        };
+        let (c_id, c_mod_id, c_ty) = {
+            let c = &raw.consts[idx];
+            (c.id, c.module_id, c.ty.clone())
+        };
+        let mut bc = BodyChecker::new(
+            &raw,
+            &mut tcx,
+            &mut closures,
+            diags,
+            c_mod_id,
+            RawFnId(0),
+            Vec::new(),
+            None,
+            c_ty.clone(),
+            None,
+        );
+        let checked = bc.check_expr_expect(expr, Some(&c_ty));
+        bc.coerce_or_unify(&checked.ty, &c_ty, expr.span());
+        bc.solve_obligations();
+        bc.tcx.default_numeric_vars();
+        bc.solve_obligations();
+        const_exprs.insert(c_id, checked);
+    }
+
+    for idx in 0..raw.fns.len() {
+        let Some(ref body_ast) = raw.fns[idx].body else {
+            continue;
+        };
+        let (f_id, f_mod_id, f_generics, f_owner_self, f_ret_ty, f_impl_iter) = {
+            let f = &raw.fns[idx];
+            (
+                f.id,
+                f.module_id,
+                f.generic_params.clone(),
+                f.owner_self_ty.clone(),
+                f.ret_ty.clone(),
+                f.impl_iter_ret.clone(),
+            )
+        };
+        let f_params = &raw.fns[idx].params;
+        let mut bc = BodyChecker::new(
+            &raw,
+            &mut tcx,
+            &mut closures,
+            diags,
+            f_mod_id,
+            f_id,
+            f_generics,
+            f_owner_self,
+            f_ret_ty.clone(),
+            f_impl_iter.clone(),
+        );
+
+        let mut params_out = Vec::with_capacity(f_params.len());
+        for p in f_params {
+            let pat_out = bc.bind_pat(&p.pat, &p.ty, p.is_mut, None, true);
+            let var_id = first_pat_var(&pat_out).unwrap_or_else(|| bc.alloc_var(p.name.clone(), p.ty.clone(), p.is_mut, p.span));
+            params_out.push((var_id, p.name.clone(), p.ty.clone(), p.is_mut, pat_out, p.span));
+        }
+
+        let body_out = bc.check_block(body_ast, Some(&f_ret_ty));
+        let final_ret_ty = if let Some((_, item_ty)) = &f_impl_iter {
+            // Ensure body evaluates to an Iterator with Item == item_ty
+            let item = bc.tcx.resolve_deep(&body_out.ty);
+            match &item {
+                InferTy::Iterator { item: got, .. } | InferTy::ImplIter { item: got, .. } => {
+                    bc.unify(got, item_ty, body_ast.span);
+                }
+                InferTy::Never | InferTy::Error => {}
+                other => {
+                    bc.emit(
+                        "T0105",
+                        format!(
+                            "expected `impl Iterator<Item = {}>`, found `{}`",
+                            format_infer_ty(item_ty),
+                            format_infer_ty(other)
+                        ),
+                        body_ast.span,
+                    );
+                }
+            }
+            if matches!(item, InferTy::Iterator { .. }) {
+                item
+            } else {
+                f_ret_ty.clone()
+            }
+        } else {
+            bc.coerce_or_unify(&body_out.ty, &f_ret_ty, body_ast.span);
+            f_ret_ty.clone()
+        };
+
+        bc.solve_obligations();
+        bc.tcx.default_numeric_vars();
+        bc.solve_obligations();
+
+        let locals = bc.take_top_locals();
+        fn_bodies.insert(
+            f_id,
+            InferredFnBody {
+                fn_id: f_id,
+                params: params_out,
+                ret_ty: final_ret_ty,
+                locals,
+                body: body_out,
+            },
+        );
+    }
+
+    validate_derive_field_bounds(&raw, &mut tcx, diags);
+
+    InferredProgram {
+        raw,
+        tcx,
+        fn_bodies,
+        closures,
+        const_exprs,
+    }
+}
+
+struct BodyChecker<'a> {
+    raw: &'a ResolvedProgram,
+    tcx: &'a mut TypeCtx,
+    closures: &'a mut Vec<InferredClosure>,
+    diags: &'a mut Vec<Diagnostic>,
+    mod_id: ModuleId,
+    fn_id: RawFnId,
+    generic_params: Vec<RawGenericParam>,
+    self_ty: Option<InferTy>,
+    ret_ty: InferTy,
+    impl_iter_ret: Option<(usize, InferTy)>,
+    impl_iter_concrete: Option<InferTy>,
+    scopes: Vec<BTreeMap<String, LocalBinding>>,
+    top_locals: Vec<InferredLocal>,
+    top_next_var: usize,
+    closure_stack: Vec<ClosureScopeState>,
+    break_stack: Vec<BreakTarget>,
+    obligations: Vec<Obligation>,
+}
+
+impl<'a> BodyChecker<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        raw: &'a ResolvedProgram,
+        tcx: &'a mut TypeCtx,
+        closures: &'a mut Vec<InferredClosure>,
+        diags: &'a mut Vec<Diagnostic>,
+        mod_id: ModuleId,
+        fn_id: RawFnId,
+        generic_params: Vec<RawGenericParam>,
+        self_ty: Option<InferTy>,
+        ret_ty: InferTy,
+        impl_iter_ret: Option<(usize, InferTy)>,
+    ) -> Self {
+        Self {
+            raw,
+            tcx,
+            closures,
+            diags,
+            mod_id,
+            fn_id,
+            generic_params,
+            self_ty,
+            ret_ty,
+            impl_iter_ret,
+            impl_iter_concrete: None,
+            scopes: vec![BTreeMap::new()],
+            top_locals: Vec::new(),
+            top_next_var: 0,
+            closure_stack: Vec::new(),
+            break_stack: Vec::new(),
+            obligations: Vec::new(),
+        }
+    }
+
+    fn take_top_locals(&mut self) -> Vec<InferredLocal> {
+        std::mem::take(&mut self.top_locals)
+    }
+
+    fn cur_closure_depth(&self) -> usize {
+        self.closure_stack.len()
+    }
+
+    fn alloc_var(&mut self, name: String, ty: InferTy, is_mut: bool, span: Span) -> usize {
+        if let Some(cs) = self.closure_stack.last_mut() {
+            let id = cs.next_var_id;
+            cs.next_var_id += 1;
+            cs.locals.push(InferredLocal {
+                id,
+                name,
+                ty,
+                is_mut,
+                span,
+            });
+            id
+        } else {
+            let id = self.top_next_var;
+            self.top_next_var += 1;
+            self.top_locals.push(InferredLocal {
+                id,
+                name,
+                ty,
+                is_mut,
+                span,
+            });
+            id
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn insert_local(&mut self, name: String, ty: InferTy, is_mut: bool, span: Span) -> usize {
+        let id = self.alloc_var(name.clone(), ty.clone(), is_mut, span);
+        let depth = self.cur_closure_depth();
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(
+                name,
+                LocalBinding {
+                    var_id: id,
+                    ty,
+                    is_mut,
+                    closure_depth: depth,
+                },
+            );
+        }
+        id
+    }
+
+    fn lookup_local(&mut self, name: &str, span: Span) -> Option<(usize, InferTy, bool)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.get(name).cloned() {
+                let cur_depth = self.cur_closure_depth();
+                if binding.closure_depth == cur_depth {
+                    return Some((binding.var_id, binding.ty, binding.is_mut));
+                }
+                // Captured across closure boundary(ies)!
+                return Some(self.capture_through_closures(
+                    name,
+                    binding.var_id,
+                    binding.ty,
+                    binding.is_mut,
+                    binding.closure_depth,
+                    span,
+                ));
+            }
+        }
+        None
+    }
+
+    fn capture_through_closures(
+        &mut self,
+        name: &str,
+        mut outer_var: usize,
+        ty: InferTy,
+        is_mut: bool,
+        start_depth: usize,
+        span: Span,
+    ) -> (usize, InferTy, bool) {
+        for cs in &mut self.closure_stack[start_depth..] {
+            if let Some(&inner) = cs.capture_map.get(&outer_var) {
+                outer_var = inner;
+                continue;
+            }
+            let inner_id = cs.next_var_id;
+            cs.next_var_id += 1;
+            let is_by_value = cs.is_move;
+            cs.captures.push(InferredCapture {
+                outer_var,
+                inner_var: inner_id,
+                name: name.to_string(),
+                ty: ty.clone(),
+                is_mut_borrow: false,
+                is_by_value,
+                span,
+            });
+            cs.capture_map.insert(outer_var, inner_id);
+            outer_var = inner_id;
+        }
+        (outer_var, ty, is_mut)
+    }
+
+    fn mark_var_mutated(&mut self, var_id: usize) {
+        for cs in self.closure_stack.iter_mut().rev() {
+            let mut cur = var_id;
+            if let Some(cap) = cs.captures.iter_mut().find(|c| c.inner_var == cur) {
+                if !cap.is_by_value {
+                    cap.is_mut_borrow = true;
+                }
+                if cs.kind == ClosureKind::Fn {
+                    cs.kind = ClosureKind::FnMut;
+                }
+                cur = cap.outer_var;
+                let _ = cur;
+            }
+        }
+    }
+
+    fn emit(&mut self, code: &str, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diagnostic::new(code, msg, span));
+    }
+
+    fn unify(&mut self, a: &InferTy, b: &InferTy, span: Span) {
+        if let Err(err) = self.tcx.unify(a, b) {
+            self.emit("T0105", err, span);
+        }
+    }
+
+    fn coerce_or_unify(&mut self, actual: &InferTy, expected: &InferTy, span: Span) {
+        let a = self.tcx.resolve_shallow(actual);
+        let e = self.tcx.resolve_shallow(expected);
+        if self.can_coerce_without_wrap(&a, &e) {
+            return;
+        }
+        self.unify(&a, &e, span);
+    }
+
+    fn can_coerce_without_wrap(&mut self, a: &InferTy, e: &InferTy) -> bool {
+        if matches!(a, InferTy::Never | InferTy::Error) || matches!(e, InferTy::Error) {
+            return true;
+        }
+        match (a, e) {
+            (
+                InferTy::Ref {
+                    is_mut: true,
+                    inner: ai,
+                },
+                InferTy::Ref {
+                    is_mut: false,
+                    inner: ei,
+                },
+            ) => self.tcx.unify(ai, ei).is_ok() || self.can_deref_ref(ai, ei),
+            (
+                InferTy::Ref {
+                    is_mut: false,
+                    inner: ai,
+                },
+                InferTy::Ref {
+                    is_mut: false,
+                    inner: ei,
+                },
+            ) => self.can_deref_ref(ai, ei),
+            (InferTy::Box(inner_a), InferTy::Box(inner_e))
+                if matches!(self.tcx.resolve_shallow(inner_e), InferTy::DynTrait { .. }) =>
+            {
+                if let InferTy::DynTrait { id, .. } = self.tcx.resolve_shallow(inner_e) {
+                    self.obligations.push(Obligation::UserTrait {
+                        ty: (**inner_a).clone(),
+                        trait_id: id,
+                        span: Span::dummy(),
+                    });
+                    return true;
+                }
+                false
+            }
+            (_, InferTy::ImplInto(inner)) => {
+                let inner_res = self.tcx.resolve_shallow(inner);
+                if self.tcx.unify(a, &inner_res).is_ok() {
+                    return true;
+                }
+                self.obligations.push(Obligation::FromConversion {
+                    from: a.clone(),
+                    into: inner_res,
+                    span: Span::dummy(),
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn can_deref_ref(&mut self, ai: &InferTy, ei: &InferTy) -> bool {
+        let ai_s = self.tcx.resolve_shallow(ai);
+        let ei_s = self.tcx.resolve_shallow(ei);
+        match (&ai_s, &ei_s) {
+            (InferTy::String, InferTy::Str) => true,
+            (InferTy::Vec(x), InferTy::Slice(y)) => self.tcx.unify(x, y).is_ok(),
+            (InferTy::Array { elem, .. }, InferTy::Slice(y)) => self.tcx.unify(elem, y).is_ok(),
+            (InferTy::Ref { inner: inner_a, .. }, _) => {
+                self.tcx.unify(inner_a, &ei_s).is_ok() || self.can_deref_ref(inner_a, &ei_s)
+            }
+            (InferTy::Box(inner_a), _) => self.tcx.unify(inner_a, &ei_s).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Coerces an expression to `expected` if needed, wrapping in `Unsize` / `AutoDeref`.
+    fn coerce_expr(&mut self, expr: InferredExpr, expected: &InferTy) -> InferredExpr {
+        let a = self.tcx.resolve_shallow(&expr.ty);
+        let e = self.tcx.resolve_shallow(expected);
+        let span = expr.span;
+
+        if matches!(a, InferTy::Never | InferTy::Error) || matches!(e, InferTy::Error) {
+            return expr;
+        }
+
+        // Box<Concrete> -> Box<dyn Trait>
+        if let (InferTy::Box(inner_a), InferTy::Box(inner_e)) = (&a, &e) {
+            let inner_e_s = self.tcx.resolve_shallow(inner_e);
+            if let InferTy::DynTrait { id: tid, .. } = inner_e_s {
+                let concrete = self.tcx.resolve_shallow(inner_a);
+                if !matches!(concrete, InferTy::DynTrait { .. }) {
+                    self.obligations.push(Obligation::UserTrait {
+                        ty: concrete.clone(),
+                        trait_id: tid,
+                        span,
+                    });
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::BoxToDyn {
+                                trait_id: tid,
+                                concrete_ty: concrete,
+                            },
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+            }
+        }
+
+        // &String -> &str, &Vec<T> -> &[T], &[T; N] -> &[T], &mut T -> &T, &&T -> &T
+        if let (
+            InferTy::Ref {
+                is_mut: mut_a,
+                inner: inner_a,
+            },
+            InferTy::Ref {
+                is_mut: mut_e,
+                inner: inner_e,
+            },
+        ) = (&a, &e)
+        {
+            if *mut_a && !*mut_e {
+                let inner_as = self.tcx.resolve_shallow(inner_a);
+                let inner_es = self.tcx.resolve_shallow(inner_e);
+                if matches!((&inner_as, &inner_es), (InferTy::String, InferTy::Str)) {
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::DerefStr,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if let (InferTy::Vec(x), InferTy::Slice(y)) = (&inner_as, &inner_es) {
+                    self.unify(x, y, span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::DerefSlice,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if let (InferTy::Array { elem, .. }, InferTy::Slice(y)) = (&inner_as, &inner_es) {
+                    self.unify(elem, y, span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::ArrayToSlice,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if self.tcx.unify(&inner_as, &inner_es).is_ok() {
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::RefMutToRef,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+            }
+            if *mut_a == *mut_e {
+                let inner_as = self.tcx.resolve_shallow(inner_a);
+                let inner_es = self.tcx.resolve_shallow(inner_e);
+                if matches!((&inner_as, &inner_es), (InferTy::String, InferTy::Str)) && !*mut_a {
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::DerefStr,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if let (InferTy::Vec(x), InferTy::Slice(y)) = (&inner_as, &inner_es) {
+                    self.unify(x, y, span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::DerefSlice,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if let (InferTy::Array { elem, .. }, InferTy::Slice(y)) = (&inner_as, &inner_es) {
+                    self.unify(elem, y, span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::ArrayToSlice,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if let InferTy::Ref {
+                    inner: double_inner,
+                    ..
+                } = &inner_as
+                    && !*mut_e
+                    && (self.tcx.unify(double_inner, &inner_es).is_ok()
+                        || self.can_deref_ref(double_inner, &inner_es))
+                {
+                    let derefed = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(expr)),
+                        ty: (**inner_a).clone(),
+                        span,
+                    };
+                    return self.coerce_expr(derefed, &e);
+                }
+            }
+        }
+
+        // Handle `impl Into<T>` parameter coercion (e.g. `Task::new(&str)` or `Task::grant(FileCap)`)
+        if let InferTy::ImplInto(target_inner) = &e {
+            let target_s = self.tcx.resolve_shallow(target_inner);
+            if self.tcx.unify(&a, &target_s).is_err() {
+                self.obligations.push(Obligation::FromConversion {
+                    from: a,
+                    into: target_s,
+                    span,
+                });
+            }
+            return expr;
+        }
+
+        self.unify(&a, &e, span);
+        expr
+    }
+
+    fn check_block(&mut self, block: &Block, expected: Option<&InferTy>) -> InferredBlock {
+        self.push_scope();
+        let has_label = block.label.is_some();
+        let block_result_ty = expected
+            .cloned()
+            .unwrap_or_else(|| self.tcx.fresh_var());
+        if has_label {
+            self.break_stack.push(BreakTarget {
+                label: block.label.clone(),
+                kind: BreakKind::Block,
+                result_ty: block_result_ty.clone(),
+            });
+        }
+
+        let mut stmts_out = Vec::new();
+        let mut diverged = false;
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let(ls) => {
+                    let ann_ty = ls
+                        .ty
+                        .as_ref()
+                        .map(|t| self.raw.resolve_ty(self.mod_id, t, &self.generic_params, self.self_ty.as_ref(), self.diags));
+                    let var_ty = ann_ty.clone().unwrap_or_else(|| self.tcx.fresh_var());
+                    let init_out = ls.init.as_ref().map(|init_expr| {
+                        let e = self.check_expr_expect(init_expr, ann_ty.as_ref());
+                        self.coerce_expr(e, &var_ty)
+                    });
+                    let else_out = ls.else_branch.as_ref().map(|eb| {
+                        let b = self.check_block(eb, Some(&InferTy::Never));
+                        let b_ty = self.tcx.resolve_shallow(&b.ty);
+                        if !matches!(b_ty, InferTy::Never | InferTy::Error) {
+                            self.emit(
+                                "T0106",
+                                format!(
+                                    "`else` branch of `let ... else` must diverge, found `{}`",
+                                    format_infer_ty(&b_ty)
+                                ),
+                                eb.span,
+                            );
+                        }
+                        b
+                    });
+                    let pat_out = self.bind_pat(&ls.pat, &var_ty, false, None, else_out.is_none());
+                    stmts_out.push(InferredStmt::Let {
+                        pat: pat_out,
+                        ty: var_ty,
+                        init: init_out,
+                        else_branch: else_out,
+                        span: ls.span,
+                    });
+                }
+                Stmt::Expr(e, has_semi) => {
+                    let expr_out = self.check_expr_expect(e, None);
+                    if matches!(self.tcx.resolve_shallow(&expr_out.ty), InferTy::Never) {
+                        diverged = true;
+                    }
+                    stmts_out.push(InferredStmt::Expr {
+                        expr: expr_out,
+                        has_semi: *has_semi,
+                    });
+                }
+                Stmt::Item(_) | Stmt::Empty => {}
+            }
+        }
+
+        let (tail_out, raw_ty) = if let Some(tail) = &block.tail_expr {
+            let t = self.check_expr_expect(tail, expected);
+            let ty = t.ty.clone();
+            (Some(Box::new(t)), ty)
+        } else if diverged {
+            (None, InferTy::Never)
+        } else {
+            (None, InferTy::Unit)
+        };
+
+        let ty = if has_label {
+            self.break_stack.pop();
+            self.coerce_or_unify(&raw_ty, &block_result_ty, block.span);
+            block_result_ty
+        } else {
+            raw_ty
+        };
+
+        self.pop_scope();
+        InferredBlock {
+            label: block.label.clone(),
+            stmts: stmts_out,
+            tail_expr: tail_out,
+            ty,
+            span: block.span,
+        }
+    }
+
+    fn bind_pat(
+        &mut self,
+        pat: &Pat,
+        expected_ty: &InferTy,
+        default_mut: bool,
+        ergo_ref: Option<bool>, // Some(false) = &, Some(true) = &mut from match ergonomics
+        _irrefutable_ctx: bool,
+    ) -> InferredPat {
+        let span = pat.span();
+        let exp = self.tcx.resolve_shallow(expected_ty);
+        match pat {
+            Pat::Wildcard(_) => InferredPat {
+                kind: InferredPatKind::Wildcard,
+                ty: exp,
+                span,
+            },
+            Pat::Rest(_) => InferredPat {
+                kind: InferredPatKind::Rest,
+                ty: exp,
+                span,
+            },
+            Pat::Paren { pat: inner, .. } => {
+                self.bind_pat(inner, &exp, default_mut, ergo_ref, _irrefutable_ctx)
+            }
+            Pat::Ident {
+                is_mut,
+                is_ref,
+                name,
+                subpat,
+                ..
+            } => {
+                // Check if this identifier actually names a unit enum variant or unit struct or const!
+                if subpat.is_none()
+                    && !*is_mut
+                    && !*is_ref
+                    && let Some(val_target) = self.resolve_single_ident_pattern_value(name)
+                {
+                    return self.bind_value_pat(val_target, &exp, ergo_ref, span);
+                }
+
+                let eff_mut = *is_mut || default_mut;
+                let (bind_ty, by_ref) = if *is_ref {
+                    (
+                        InferTy::Ref {
+                            is_mut: *is_mut,
+                            inner: Box::new(exp.clone()),
+                        },
+                        Some(*is_mut),
+                    )
+                } else if let Some(emut) = ergo_ref {
+                    (
+                        InferTy::Ref {
+                            is_mut: emut,
+                            inner: Box::new(exp.clone()),
+                        },
+                        Some(emut),
+                    )
+                } else {
+                    (exp.clone(), None)
+                };
+
+                let var_id = self.insert_local(name.clone(), bind_ty.clone(), eff_mut, span);
+                let sub_out = subpat.as_ref().map(|sp| {
+                    Box::new(self.bind_pat(sp, &exp, default_mut, ergo_ref, _irrefutable_ctx))
+                });
+                InferredPat {
+                    kind: InferredPatKind::Binding {
+                        var_id,
+                        name: name.clone(),
+                        is_mut: eff_mut,
+                        by_ref,
+                        subpat: sub_out,
+                    },
+                    ty: bind_ty,
+                    span,
+                }
+            }
+            Pat::Ref { is_mut, pat: inner, .. } => {
+                let inner_ty = self.tcx.fresh_var();
+                let ref_ty = InferTy::Ref {
+                    is_mut: *is_mut,
+                    inner: Box::new(inner_ty.clone()),
+                };
+                self.unify(&exp, &ref_ty, span);
+                let inner_pat = self.bind_pat(inner, &inner_ty, default_mut, None, _irrefutable_ctx);
+                InferredPat {
+                    kind: InferredPatKind::Ref {
+                        is_mut: *is_mut,
+                        pat: Box::new(inner_pat),
+                    },
+                    ty: ref_ty,
+                    span,
+                }
+            }
+            Pat::Lit { neg, lit, .. } => {
+                let lit_out = self.check_lit(lit, *neg, Some(&exp));
+                self.unify(&exp, &lit_out.ty, span);
+                let InferredExprKind::Lit(clit) = lit_out.kind else {
+                    unreachable!()
+                };
+                InferredPat {
+                    kind: InferredPatKind::Lit { lit: clit },
+                    ty: lit_out.ty,
+                    span,
+                }
+            }
+            Pat::Tuple { elems, .. } => {
+                let (peeled, next_ergo) = self.peel_match_ergonomics(&exp, ergo_ref);
+                let elem_tys: Vec<InferTy> = (0..elems.len()).map(|_| self.tcx.fresh_var()).collect();
+                let tup_ty = if elem_tys.is_empty() {
+                    InferTy::Unit
+                } else {
+                    InferTy::Tuple(elem_tys.clone())
+                };
+                self.unify(&peeled, &tup_ty, span);
+                let pats_out: Vec<InferredPat> = elems
+                    .iter()
+                    .zip(elem_tys.iter())
+                    .map(|(p, t)| self.bind_pat(p, t, default_mut, next_ergo, _irrefutable_ctx))
+                    .collect();
+                InferredPat {
+                    kind: InferredPatKind::Tuple(pats_out),
+                    ty: exp,
+                    span,
+                }
+            }
+            Pat::Slice { elems, .. } => {
+                let (peeled, next_ergo) = self.peel_match_ergonomics(&exp, ergo_ref);
+                let elem_ty = match self.tcx.resolve_shallow(&peeled) {
+                    InferTy::Slice(t) | InferTy::Vec(t) | InferTy::Array { elem: t, .. } => *t,
+                    _ => self.tcx.fresh_var(),
+                };
+                let pats_out: Vec<InferredPat> = elems
+                    .iter()
+                    .map(|p| self.bind_pat(p, &elem_ty, default_mut, next_ergo, _irrefutable_ctx))
+                    .collect();
+                InferredPat {
+                    kind: InferredPatKind::Slice(pats_out),
+                    ty: exp,
+                    span,
+                }
+            }
+            Pat::Path { path, .. } => {
+                let (peeled, next_ergo) = self.peel_match_ergonomics(&exp, ergo_ref);
+                if let Some(target) = self.resolve_value_path(path, false) {
+                    self.bind_value_pat(target, &peeled, next_ergo, span)
+                } else {
+                    self.emit(
+                        "T0101",
+                        format!("unresolved pattern path `{}`", path.joined_names()),
+                        span,
+                    );
+                    InferredPat {
+                        kind: InferredPatKind::Wildcard,
+                        ty: exp,
+                        span,
+                    }
+                }
+            }
+            Pat::TupleStruct { path, elems, .. } => {
+                let (peeled, next_ergo) = self.peel_match_ergonomics(&exp, ergo_ref);
+                let Some(target) = self.resolve_value_path(path, false) else {
+                    self.emit(
+                        "T0101",
+                        format!("unresolved pattern `{}`", path.joined_names()),
+                        span,
+                    );
+                    return InferredPat {
+                        kind: InferredPatKind::Wildcard,
+                        ty: exp,
+                        span,
+                    };
+                };
+                match target {
+                    ResolvedValueTarget::EnumVariant {
+                        enum_id,
+                        variant_idx,
+                    } => {
+                        let edef = self.raw.enums[enum_id.0].clone();
+                        let type_args: Vec<InferTy> =
+                            edef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                        let enum_ty = InferTy::Enum {
+                            id: enum_id,
+                            args: type_args.clone(),
+                        };
+                        self.unify(&peeled, &enum_ty, span);
+                        let variant = &edef.variants[variant_idx];
+                        let mut field_pats = Vec::new();
+                        if let RawStructKind::Tuple(ftys) = &variant.kind {
+                            if elems.len() != ftys.len() {
+                                self.emit(
+                                    "T0105",
+                                    format!(
+                                        "variant `{}` has {} field(s), pattern supplied {}",
+                                        variant.name,
+                                        ftys.len(),
+                                        elems.len()
+                                    ),
+                                    span,
+                                );
+                            }
+                            for (idx, (p, ft)) in elems.iter().zip(ftys.iter()).enumerate() {
+                                let sub_ft = substitute_infer_ty(ft, &type_args, Some(&enum_ty));
+                                let bound = self.bind_pat(p, &sub_ft, default_mut, next_ergo, _irrefutable_ctx);
+                                field_pats.push((idx, bound));
+                            }
+                        }
+                        InferredPat {
+                            kind: InferredPatKind::EnumVariant {
+                                enum_id,
+                                variant_idx,
+                                fields: field_pats,
+                                has_rest: false,
+                            },
+                            ty: exp,
+                            span,
+                        }
+                    }
+                    ResolvedValueTarget::StructCtor(sid) => {
+                        let sdef = self.raw.structs[sid.0].clone();
+                        let type_args: Vec<InferTy> =
+                            sdef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                        let sty = InferTy::Struct {
+                            id: sid,
+                            args: type_args.clone(),
+                        };
+                        self.unify(&peeled, &sty, span);
+                        let mut field_pats = Vec::new();
+                        if let RawStructKind::Tuple(ftys) = &sdef.kind {
+                            for (idx, (p, ft)) in elems.iter().zip(ftys.iter()).enumerate() {
+                                let sub_ft = substitute_infer_ty(ft, &type_args, Some(&sty));
+                                field_pats.push((
+                                    idx,
+                                    self.bind_pat(p, &sub_ft, default_mut, next_ergo, _irrefutable_ctx),
+                                ));
+                            }
+                        }
+                        InferredPat {
+                            kind: InferredPatKind::Struct {
+                                struct_id: sid,
+                                fields: field_pats,
+                                has_rest: false,
+                            },
+                            ty: exp,
+                            span,
+                        }
+                    }
+                    ResolvedValueTarget::BuiltinVariant { kind } => {
+                        self.bind_builtin_tuple_variant(kind, elems, &peeled, next_ergo, default_mut, _irrefutable_ctx, span)
+                    }
+                    _ => {
+                        self.emit("T0105", "expected tuple struct or enum variant in pattern", span);
+                        InferredPat {
+                            kind: InferredPatKind::Wildcard,
+                            ty: exp,
+                            span,
+                        }
+                    }
+                }
+            }
+            Pat::Struct {
+                path,
+                fields,
+                has_rest,
+                ..
+            } => {
+                let (peeled, next_ergo) = self.peel_match_ergonomics(&exp, ergo_ref);
+                if let Some(target) = self.resolve_type_path_for_pat(path) {
+                    match target {
+                        ResolvedTypeTarget::Struct(sid) => {
+                            let sdef = self.raw.structs[sid.0].clone();
+                            let type_args: Vec<InferTy> =
+                                sdef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                            let sty = InferTy::Struct {
+                                id: sid,
+                                args: type_args.clone(),
+                            };
+                            self.unify(&peeled, &sty, span);
+                            let mut field_pats = Vec::new();
+                            if let RawStructKind::Named(sfields) = &sdef.kind {
+                                for fp in fields {
+                                    if let Some((idx, sf)) = sfields.iter().enumerate().find(|(_, f)| f.name == fp.name) {
+                                        let sub_ft = substitute_infer_ty(&sf.ty, &type_args, Some(&sty));
+                                        field_pats.push((
+                                            idx,
+                                            self.bind_pat(&fp.pat, &sub_ft, default_mut, next_ergo, _irrefutable_ctx),
+                                        ));
+                                    } else {
+                                        self.emit(
+                                            "T0101",
+                                            format!("struct `{}` has no field `{}`", sdef.name, fp.name),
+                                            fp.name_span,
+                                        );
+                                    }
+                                }
+                            }
+                            return InferredPat {
+                                kind: InferredPatKind::Struct {
+                                    struct_id: sid,
+                                    fields: field_pats,
+                                    has_rest: *has_rest,
+                                },
+                                ty: exp,
+                                span,
+                            };
+                        }
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cap(cap)) => {
+                            let cap_ty = InferTy::Cap(cap);
+                            self.unify(&peeled, &cap_ty, span);
+                            let mut field_pats = Vec::new();
+                            if let Some(info) = builtins().cap_types.get(cap.as_str()) {
+                                for fp in fields {
+                                    let fty = info.fields.get(&fp.name).cloned().unwrap_or(InferTy::Error);
+                                    field_pats.push((
+                                        fp.name.clone(),
+                                        self.bind_pat(&fp.pat, &fty, default_mut, next_ergo, _irrefutable_ctx),
+                                    ));
+                                }
+                            }
+                            return InferredPat {
+                                kind: InferredPatKind::CapStruct {
+                                    cap_type: cap,
+                                    fields: field_pats,
+                                    has_rest: *has_rest,
+                                },
+                                ty: exp,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ResolvedValueTarget::EnumVariant { enum_id, variant_idx }) =
+                    self.resolve_value_path(path, false)
+                {
+                    let edef = self.raw.enums[enum_id.0].clone();
+                    let type_args: Vec<InferTy> =
+                        edef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                    let ety = InferTy::Enum {
+                        id: enum_id,
+                        args: type_args.clone(),
+                    };
+                    self.unify(&peeled, &ety, span);
+                    let mut field_pats = Vec::new();
+                    if let RawStructKind::Named(vfields) = &edef.variants[variant_idx].kind {
+                        for fp in fields {
+                            if let Some((idx, vf)) = vfields.iter().enumerate().find(|(_, f)| f.name == fp.name) {
+                                let sub_ft = substitute_infer_ty(&vf.ty, &type_args, Some(&ety));
+                                field_pats.push((
+                                    idx,
+                                    self.bind_pat(&fp.pat, &sub_ft, default_mut, next_ergo, _irrefutable_ctx),
+                                ));
+                            }
+                        }
+                    }
+                    return InferredPat {
+                        kind: InferredPatKind::EnumVariant {
+                            enum_id,
+                            variant_idx,
+                            fields: field_pats,
+                            has_rest: *has_rest,
+                        },
+                        ty: exp,
+                        span,
+                    };
+                }
+                if let Some(ResolvedValueTarget::BuiltinVariant { kind }) =
+                    self.resolve_value_path(path, false)
+                    && matches!(
+                        kind,
+                        BuiltinVariantRef::GrantDir
+                            | BuiltinVariantRef::GrantFile
+                            | BuiltinVariantRef::GrantVc
+                    )
+                {
+                    self.unify(&peeled, &InferTy::Cap(CapTyKind::Grant), span);
+                    let (bkind, vname) = match kind {
+                        BuiltinVariantRef::GrantDir => (BuiltinVariantKind::GrantDir, "Dir"),
+                        BuiltinVariantRef::GrantFile => (BuiltinVariantKind::GrantFile, "File"),
+                        BuiltinVariantRef::GrantVc => (BuiltinVariantKind::GrantVc, "Vc"),
+                        _ => unreachable!(),
+                    };
+                    let info = &builtins().cap_types["Grant"];
+                    let vfields = &info.variants[vname];
+                    let mut out_fields = Vec::new();
+                    for fp in fields {
+                        let fty = vfields.get(&fp.name).cloned().unwrap_or(InferTy::Error);
+                        out_fields.push((
+                            Some(fp.name.clone()),
+                            self.bind_pat(&fp.pat, &fty, default_mut, next_ergo, _irrefutable_ctx),
+                        ));
+                    }
+                    return InferredPat {
+                        kind: InferredPatKind::BuiltinVariant {
+                            kind: bkind,
+                            fields: out_fields,
+                            has_rest: *has_rest,
+                        },
+                        ty: exp,
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("unresolved struct pattern `{}`", path.joined_names()), span);
+                InferredPat {
+                    kind: InferredPatKind::Wildcard,
+                    ty: exp,
+                    span,
+                }
+            }
+            Pat::Or { pats, .. } => {
+                // Save existing bindings in top scope and verify each branch binds same vars
+                let mut alt_outs = Vec::new();
+                let mut first_bindings: Option<BTreeMap<String, LocalBinding>> = None;
+                let base_scope = self.scopes.last().cloned().unwrap_or_default();
+                for alt in pats {
+                    if let Some(top) = self.scopes.last_mut() {
+                        *top = base_scope.clone();
+                    }
+                    let p_out = self.bind_pat(alt, &exp, default_mut, ergo_ref, _irrefutable_ctx);
+                    let cur_scope = self.scopes.last().cloned().unwrap_or_default();
+                    let new_bindings: BTreeMap<String, LocalBinding> = cur_scope
+                        .into_iter()
+                        .filter(|(k, v)| {
+                            base_scope
+                                .get(k)
+                                .is_none_or(|old| old.var_id != v.var_id)
+                        })
+                        .collect();
+                    if let Some(ref fb) = first_bindings {
+                        let fb_keys: BTreeSet<&String> = fb.keys().collect();
+                        let cur_keys: BTreeSet<&String> = new_bindings.keys().collect();
+                        if fb_keys != cur_keys {
+                            self.emit(
+                                "T0105",
+                                "or-pattern alternatives bind different variables",
+                                alt.span(),
+                            );
+                        } else {
+                            for (k, b) in &new_bindings {
+                                if let Some(fb_b) = fb.get(k) {
+                                    self.unify(&b.ty, &fb_b.ty, alt.span());
+                                }
+                            }
+                        }
+                    } else {
+                        first_bindings = Some(new_bindings);
+                    }
+                    alt_outs.push(p_out);
+                }
+                if let Some(fb) = first_bindings
+                    && let Some(top) = self.scopes.last_mut()
+                {
+                    *top = base_scope;
+                    for (k, b) in fb {
+                        top.insert(k, b);
+                    }
+                }
+                InferredPat {
+                    kind: InferredPatKind::Or(alt_outs),
+                    ty: exp,
+                    span,
+                }
+            }
+            Pat::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let s = start
+                    .as_ref()
+                    .map(|p| Box::new(self.bind_pat(p, &exp, default_mut, ergo_ref, false)));
+                let e = end
+                    .as_ref()
+                    .map(|p| Box::new(self.bind_pat(p, &exp, default_mut, ergo_ref, false)));
+                InferredPat {
+                    kind: InferredPatKind::Range {
+                        start: s,
+                        end: e,
+                        inclusive: *inclusive,
+                    },
+                    ty: exp,
+                    span,
+                }
+            }
+            _ => InferredPat {
+                kind: InferredPatKind::Wildcard,
+                ty: exp,
+                span,
+            },
+        }
+    }
+
+    fn peel_match_ergonomics(&mut self, ty: &InferTy, cur_ergo: Option<bool>) -> (InferTy, Option<bool>) {
+        let mut t = self.tcx.resolve_shallow(ty);
+        let mut mode = cur_ergo;
+        while let InferTy::Ref { is_mut, inner } = t {
+            mode = Some(match mode {
+                None => is_mut,
+                Some(prev) => prev && is_mut,
+            });
+            t = self.tcx.resolve_shallow(&inner);
+        }
+        (t, mode)
+    }
+
+    fn bind_value_pat(
+        &mut self,
+        target: ResolvedValueTarget,
+        expected: &InferTy,
+        _ergo_ref: Option<bool>,
+        span: Span,
+    ) -> InferredPat {
+        match target {
+            ResolvedValueTarget::EnumVariant {
+                enum_id,
+                variant_idx,
+            } => {
+                let edef = &self.raw.enums[enum_id.0];
+                let type_args: Vec<InferTy> =
+                    edef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                let ety = InferTy::Enum {
+                    id: enum_id,
+                    args: type_args,
+                };
+                self.unify(expected, &ety, span);
+                InferredPat {
+                    kind: InferredPatKind::EnumVariant {
+                        enum_id,
+                        variant_idx,
+                        fields: Vec::new(),
+                        has_rest: false,
+                    },
+                    ty: ety,
+                    span,
+                }
+            }
+            ResolvedValueTarget::BuiltinVariant { kind } => {
+                self.bind_builtin_tuple_variant(kind, &[], expected, None, false, false, span)
+            }
+            ResolvedValueTarget::StructCtor(sid) => {
+                let sdef = &self.raw.structs[sid.0];
+                let type_args: Vec<InferTy> =
+                    sdef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+                let sty = InferTy::Struct {
+                    id: sid,
+                    args: type_args,
+                };
+                self.unify(expected, &sty, span);
+                InferredPat {
+                    kind: InferredPatKind::Struct {
+                        struct_id: sid,
+                        fields: Vec::new(),
+                        has_rest: false,
+                    },
+                    ty: sty,
+                    span,
+                }
+            }
+            ResolvedValueTarget::Const(cid) => {
+                let cty = self.raw.consts[cid.0].ty.clone();
+                self.unify(expected, &cty, span);
+                InferredPat {
+                    kind: InferredPatKind::Wildcard,
+                    ty: cty,
+                    span,
+                }
+            }
+            _ => {
+                self.emit("T0105", "invalid item in pattern position", span);
+                InferredPat {
+                    kind: InferredPatKind::Wildcard,
+                    ty: expected.clone(),
+                    span,
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_builtin_tuple_variant(
+        &mut self,
+        kind: BuiltinVariantRef,
+        elems: &[Pat],
+        expected: &InferTy,
+        next_ergo: Option<bool>,
+        default_mut: bool,
+        irrefutable: bool,
+        span: Span,
+    ) -> InferredPat {
+        let (bkind, ty, arg_tys) = match &kind {
+            BuiltinVariantRef::Some => {
+                let t = self.tcx.fresh_var();
+                (BuiltinVariantKind::OptionSome, InferTy::Option(Box::new(t.clone())), vec![t])
+            }
+            BuiltinVariantRef::None => {
+                let t = self.tcx.fresh_var();
+                (BuiltinVariantKind::OptionNone, InferTy::Option(Box::new(t)), vec![])
+            }
+            BuiltinVariantRef::Ok => {
+                let ok = self.tcx.fresh_var();
+                let err = self.tcx.fresh_var();
+                (
+                    BuiltinVariantKind::ResultOk,
+                    InferTy::Result {
+                        ok: Box::new(ok.clone()),
+                        err: Box::new(err),
+                    },
+                    vec![ok],
+                )
+            }
+            BuiltinVariantRef::Err => {
+                let ok = self.tcx.fresh_var();
+                let err = self.tcx.fresh_var();
+                (
+                    BuiltinVariantKind::ResultErr,
+                    InferTy::Result {
+                        ok: Box::new(ok),
+                        err: Box::new(err.clone()),
+                    },
+                    vec![err],
+                )
+            }
+            BuiltinVariantRef::OrderingLess => (BuiltinVariantKind::OrderingLess, InferTy::Ordering, vec![]),
+            BuiltinVariantRef::OrderingEqual => (BuiltinVariantKind::OrderingEqual, InferTy::Ordering, vec![]),
+            BuiltinVariantRef::OrderingGreater => (BuiltinVariantKind::OrderingGreater, InferTy::Ordering, vec![]),
+            BuiltinVariantRef::DiffTagEqual => (BuiltinVariantKind::DiffTagEqual, InferTy::DiffTag, vec![]),
+            BuiltinVariantRef::DiffTagDelete => (BuiltinVariantKind::DiffTagDelete, InferTy::DiffTag, vec![]),
+            BuiltinVariantRef::DiffTagInsert => (BuiltinVariantKind::DiffTagInsert, InferTy::DiffTag, vec![]),
+            BuiltinVariantRef::JsonNull => (BuiltinVariantKind::JsonNull, InferTy::JsonValue, vec![]),
+            BuiltinVariantRef::JsonBool => (BuiltinVariantKind::JsonBool, InferTy::JsonValue, vec![InferTy::Bool]),
+            BuiltinVariantRef::JsonInt => (BuiltinVariantKind::JsonInt, InferTy::JsonValue, vec![InferTy::I64]),
+            BuiltinVariantRef::JsonFloat => (BuiltinVariantKind::JsonFloat, InferTy::JsonValue, vec![InferTy::F64]),
+            BuiltinVariantRef::JsonString => (BuiltinVariantKind::JsonString, InferTy::JsonValue, vec![InferTy::String]),
+            BuiltinVariantRef::JsonArray => (
+                BuiltinVariantKind::JsonArray,
+                InferTy::JsonValue,
+                vec![InferTy::Vec(Box::new(InferTy::JsonValue))],
+            ),
+            BuiltinVariantRef::JsonObject => (
+                BuiltinVariantKind::JsonObject,
+                InferTy::JsonValue,
+                vec![InferTy::BTreeMap {
+                    key: Box::new(InferTy::String),
+                    val: Box::new(InferTy::JsonValue),
+                }],
+            ),
+            BuiltinVariantRef::TineError(name) => (
+                BuiltinVariantKind::TineError(name.clone()),
+                InferTy::TineError,
+                vec![InferTy::String],
+            ),
+            BuiltinVariantRef::GrantDir
+            | BuiltinVariantRef::GrantFile
+            | BuiltinVariantRef::GrantVc => {
+                self.emit("T0105", "Grant variants require struct pattern syntax `Grant::Dir { .. }`", span);
+                return InferredPat {
+                    kind: InferredPatKind::Wildcard,
+                    ty: expected.clone(),
+                    span,
+                };
+            }
+        };
+
+        self.unify(expected, &ty, span);
+        if elems.len() != arg_tys.len() {
+            self.emit(
+                "T0105",
+                format!(
+                    "variant pattern expects {} field(s), found {}",
+                    arg_tys.len(),
+                    elems.len()
+                ),
+                span,
+            );
+        }
+        let fields = elems
+            .iter()
+            .zip(arg_tys.iter())
+            .map(|(p, t)| (None, self.bind_pat(p, t, default_mut, next_ergo, irrefutable)))
+            .collect();
+        InferredPat {
+            kind: InferredPatKind::BuiltinVariant {
+                kind: bkind,
+                fields,
+                has_rest: false,
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn check_expr_expect(&mut self, expr: &Expr, expected: Option<&InferTy>) -> InferredExpr {
+        let span = expr.span();
+        match expr {
+            Expr::Paren { expr: inner, .. } => self.check_expr_expect(inner, expected),
+            Expr::Lit(lit) => self.check_lit(lit, false, expected),
+            Expr::Path(p) => self.check_path_expr(p),
+            Expr::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    return InferredExpr {
+                        kind: InferredExprKind::Tuple(Vec::new()),
+                        ty: InferTy::Unit,
+                        span,
+                    };
+                }
+                let exp_elems = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                    Some(InferTy::Tuple(es)) if es.len() == elems.len() => Some(es),
+                    _ => None,
+                };
+                let mut out = Vec::with_capacity(elems.len());
+                let mut tys = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let item_exp = exp_elems.as_ref().and_then(|v| v.get(i));
+                    let c = self.check_expr_expect(e, item_exp);
+                    tys.push(c.ty.clone());
+                    out.push(c);
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Tuple(out),
+                    ty: InferTy::Tuple(tys),
+                    span,
+                }
+            }
+            Expr::Array { kind, .. } => match kind {
+                ArrayKind::List(elems) => {
+                    let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                        Some(InferTy::Array { elem, .. }) | Some(InferTy::Slice(elem)) => Some(*elem),
+                        _ => None,
+                    };
+                    let elem_ty = elem_exp.clone().unwrap_or_else(|| self.tcx.fresh_var());
+                    let mut out = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        let ce = self.check_expr_expect(e, Some(&elem_ty));
+                        let ce = self.coerce_expr(ce, &elem_ty);
+                        out.push(ce);
+                    }
+                    InferredExpr {
+                        kind: InferredExprKind::Array(out),
+                        ty: InferTy::Array {
+                            elem: Box::new(elem_ty),
+                            len: elems.len(),
+                        },
+                        span,
+                    }
+                }
+                ArrayKind::Repeat { value, count } => {
+                    let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                        Some(InferTy::Array { elem, .. }) => Some(*elem),
+                        _ => None,
+                    };
+                    let val_out = self.check_expr_expect(value, elem_exp.as_ref());
+                    let cnt_out = self.check_expr_expect(count, Some(&InferTy::Usize));
+                    self.unify(&cnt_out.ty, &InferTy::Usize, count.span());
+                    let len = match &cnt_out.kind {
+                        InferredExprKind::Lit(InferredLit::Int { val, .. }) if *val >= 0 => {
+                            *val as usize
+                        }
+                        _ => {
+                            self.emit("T0105", "array repeat length must be an integer literal", count.span());
+                            0
+                        }
+                    };
+                    let ty = InferTy::Array {
+                        elem: Box::new(val_out.ty.clone()),
+                        len,
+                    };
+                    InferredExpr {
+                        kind: InferredExprKind::ArrayRepeat {
+                            value: Box::new(val_out),
+                            count: len,
+                        },
+                        ty,
+                        span,
+                    }
+                }
+            },
+            Expr::StructLit {
+                path, fields, rest, ..
+            } => self.check_struct_lit(path, fields, rest.as_deref(), span),
+            Expr::Field {
+                base,
+                field,
+                field_span,
+                ..
+            } => self.check_field_access(base, field, *field_span, span),
+            Expr::Index { base, index, .. } => self.check_index(base, index, span),
+            Expr::Unary { op, expr: inner, .. } => self.check_unary(*op, inner, expected, span),
+            Expr::Reference {
+                is_mut,
+                expr: inner,
+                ..
+            } => {
+                let inner_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                    Some(InferTy::Ref { inner: ei, .. }) => Some(*ei),
+                    _ => None,
+                };
+                let inner_out = self.check_expr_expect(inner, inner_exp.as_ref());
+                let ty = InferTy::Ref {
+                    is_mut: *is_mut,
+                    inner: Box::new(inner_out.ty.clone()),
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Ref {
+                        is_mut: *is_mut,
+                        expr: Box::new(inner_out),
+                    },
+                    ty,
+                    span,
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => self.check_binary(*op, lhs, rhs, span),
+            Expr::Cast {
+                expr: inner, ty, ..
+            } => {
+                let target_ty = self.raw.resolve_ty(
+                    self.mod_id,
+                    ty,
+                    &self.generic_params,
+                    self.self_ty.as_ref(),
+                    self.diags,
+                );
+                let inner_out = self.check_expr_expect(inner, None);
+                self.obligations.push(Obligation::Cast {
+                    from: inner_out.ty.clone(),
+                    to: target_ty.clone(),
+                    span,
+                });
+                InferredExpr {
+                    kind: InferredExprKind::Cast {
+                        expr: Box::new(inner_out),
+                        target_ty: target_ty.clone(),
+                    },
+                    ty: target_ty,
+                    span,
+                }
+            }
+            Expr::Try { expr: inner, .. } => self.check_try(inner, span),
+            Expr::Await { expr: inner, .. } => {
+                let inner_out = self.check_expr_expect(inner, None);
+                let out_ty = self.tcx.fresh_var();
+                let resolved_inner = self.tcx.resolve_shallow(&inner_out.ty);
+                match resolved_inner {
+                    InferTy::Future(inner_t) => {
+                        self.unify(&out_ty, &inner_t, span);
+                    }
+                    InferTy::Error => {
+                        self.unify(&out_ty, &InferTy::Error, span);
+                    }
+                    other => {
+                        self.emit(
+                            "T0105",
+                            format!("`{}` is not a future and cannot be `.await`ed", format_infer_ty(&other)),
+                            span,
+                        );
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Await(Box::new(inner_out)),
+                    ty: out_ty,
+                    span,
+                }
+            }
+            Expr::Call { callee, args, .. } => self.check_call(callee, args, expected, span),
+            Expr::MethodCall {
+                receiver,
+                method,
+                turbofish,
+                args,
+                ..
+            } => self.check_method_call(receiver, method, turbofish, args, expected, span),
+            Expr::Closure {
+                is_move,
+                params,
+                ret_ty,
+                body,
+                ..
+            } => self.check_closure(*is_move, params, ret_ty.as_ref(), body, expected, span),
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                    Some(InferTy::Range(t)) | Some(InferTy::RangeInclusive(t)) => Some(*t),
+                    _ => None,
+                };
+                let elem_ty = elem_exp.unwrap_or_else(|| self.tcx.fresh_var());
+                let s_out = start.as_ref().map(|s| {
+                    let c = self.check_expr_expect(s, Some(&elem_ty));
+                    self.unify(&c.ty, &elem_ty, s.span());
+                    Box::new(c)
+                });
+                let e_out = end.as_ref().map(|e| {
+                    let c = self.check_expr_expect(e, Some(&elem_ty));
+                    self.unify(&c.ty, &elem_ty, e.span());
+                    Box::new(c)
+                });
+                let ty = if *inclusive {
+                    InferTy::RangeInclusive(Box::new(elem_ty))
+                } else {
+                    InferTy::Range(Box::new(elem_ty))
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Range {
+                        start: s_out,
+                        end: e_out,
+                        inclusive: *inclusive,
+                    },
+                    ty,
+                    span,
+                }
+            }
+            Expr::Block(b) => {
+                let cb = self.check_block(b, expected);
+                let ty = cb.ty.clone();
+                InferredExpr {
+                    kind: InferredExprKind::Block(cb),
+                    ty,
+                    span,
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => self.check_if(cond, then_branch, else_branch.as_deref(), expected, span),
+            Expr::Match { expr: scrut, arms, .. } => {
+                self.check_match(scrut, arms, expected, span)
+            }
+            Expr::Loop { label, body, .. } => {
+                let res_ty = expected.cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                self.break_stack.push(BreakTarget {
+                    label: label.clone(),
+                    kind: BreakKind::Loop,
+                    result_ty: res_ty.clone(),
+                });
+                let b_out = self.check_block(body, Some(&InferTy::Unit));
+                let _ = self.tcx.unify(&b_out.ty, &InferTy::Unit);
+                self.break_stack.pop();
+                // If no `break value` occurred and `res_ty` is still unbound, loop diverges (`Never`)?
+                // Actually if no `break`, `loop {}` has type `!`. If `break` with no value, `()`.
+                let final_ty = match self.tcx.resolve_shallow(&res_ty) {
+                    InferTy::TyVar(_) => InferTy::Never,
+                    other => other,
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Loop {
+                        label: label.clone(),
+                        body: b_out,
+                    },
+                    ty: final_ty,
+                    span,
+                }
+            }
+            Expr::While {
+                label, cond, body, ..
+            } => {
+                if let Expr::Let { pat, expr: scrut, .. } = cond.peel_parens() {
+                    let scrut_out = self.check_expr_expect(scrut, None);
+                    self.push_scope();
+                    let pat_out = self.bind_pat(pat, &scrut_out.ty, false, None, false);
+                    self.break_stack.push(BreakTarget {
+                        label: label.clone(),
+                        kind: BreakKind::WhileOrFor,
+                        result_ty: InferTy::Unit,
+                    });
+                    let b_out = self.check_block(body, Some(&InferTy::Unit));
+                    self.break_stack.pop();
+                    self.pop_scope();
+                    return InferredExpr {
+                        kind: InferredExprKind::WhileLet {
+                            label: label.clone(),
+                            pat: pat_out,
+                            scrutinee: Box::new(scrut_out),
+                            body: b_out,
+                        },
+                        ty: InferTy::Unit,
+                        span,
+                    };
+                }
+                let c_out = self.check_expr_expect(cond, Some(&InferTy::Bool));
+                self.unify(&c_out.ty, &InferTy::Bool, cond.span());
+                self.break_stack.push(BreakTarget {
+                    label: label.clone(),
+                    kind: BreakKind::WhileOrFor,
+                    result_ty: InferTy::Unit,
+                });
+                let b_out = self.check_block(body, Some(&InferTy::Unit));
+                self.break_stack.pop();
+                InferredExpr {
+                    kind: InferredExprKind::While {
+                        label: label.clone(),
+                        cond: Box::new(c_out),
+                        body: b_out,
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                }
+            }
+            Expr::For {
+                label,
+                pat,
+                iter,
+                body,
+                ..
+            } => {
+                let iter_out = self.check_expr_expect(iter, None);
+                let elem_ty = self.iterator_elem_ty(&iter_out.ty, iter.span());
+                self.push_scope();
+                let pat_out = self.bind_pat(pat, &elem_ty, false, None, true);
+                self.break_stack.push(BreakTarget {
+                    label: label.clone(),
+                    kind: BreakKind::WhileOrFor,
+                    result_ty: InferTy::Unit,
+                });
+                let b_out = self.check_block(body, Some(&InferTy::Unit));
+                self.break_stack.pop();
+                self.pop_scope();
+                InferredExpr {
+                    kind: InferredExprKind::For {
+                        label: label.clone(),
+                        pat: pat_out,
+                        iter: Box::new(iter_out),
+                        body: b_out,
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                }
+            }
+            Expr::Break { label, value, .. } => {
+                let val_out = value.as_ref().map(|v| Box::new(self.check_expr_expect(v, None)));
+                let target_idx = if let Some(lbl) = label {
+                    self.break_stack.iter().rposition(|b| b.label.as_ref() == Some(lbl))
+                } else {
+                    self.break_stack
+                        .iter()
+                        .rposition(|b| matches!(b.kind, BreakKind::Loop | BreakKind::WhileOrFor))
+                };
+                match target_idx {
+                    Some(idx) => {
+                        let kind = self.break_stack[idx].kind;
+                        let target_ty = self.break_stack[idx].result_ty.clone();
+                        match (kind, &val_out) {
+                            (BreakKind::WhileOrFor, Some(_)) => {
+                                self.emit("T0105", "`break` with a value is not allowed in `while` or `for` loops", span);
+                            }
+                            (BreakKind::Loop | BreakKind::Block, Some(v)) => {
+                                self.coerce_or_unify(&v.ty, &target_ty, span);
+                            }
+                            (BreakKind::Loop | BreakKind::Block, None) => {
+                                self.unify(&InferTy::Unit, &target_ty, span);
+                            }
+                            (BreakKind::WhileOrFor, None) => {}
+                        }
+                    }
+                    None => {
+                        self.emit(
+                            "T0105",
+                            if let Some(l) = label {
+                                format!("use of undeclared label `{l}`")
+                            } else {
+                                "`break` outside of a loop".to_string()
+                            },
+                            span,
+                        );
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Break {
+                        label: label.clone(),
+                        value: val_out,
+                    },
+                    ty: InferTy::Never,
+                    span,
+                }
+            }
+            Expr::Continue { label, .. } => {
+                let ok = if let Some(lbl) = label {
+                    self.break_stack
+                        .iter()
+                        .any(|b| b.label.as_ref() == Some(lbl) && b.kind != BreakKind::Block)
+                } else {
+                    self.break_stack.iter().any(|b| b.kind != BreakKind::Block)
+                };
+                if !ok {
+                    self.emit("T0105", "`continue` outside of a loop", span);
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Continue {
+                        label: label.clone(),
+                    },
+                    ty: InferTy::Never,
+                    span,
+                }
+            }
+            Expr::Return { value, .. } => {
+                let expected_ret = self.ret_ty.clone();
+                let val_out = if let Some(v) = value {
+                    let e = self.check_expr_expect(v, Some(&expected_ret));
+                    if let Some((_, item_ty)) = self.impl_iter_ret.clone() {
+                        let resolved = self.tcx.resolve_deep(&e.ty);
+                        if let InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } = &resolved {
+                            self.unify(item, &item_ty, v.span());
+                        }
+                        if let Some(prev) = self.impl_iter_concrete.clone() {
+                            self.unify(&resolved, &prev, v.span());
+                        } else {
+                            self.impl_iter_concrete = Some(resolved);
+                        }
+                        Box::new(e)
+                    } else {
+                        Box::new(self.coerce_expr(e, &expected_ret))
+                    }
+                } else {
+                    self.unify(&InferTy::Unit, &expected_ret, span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Return { value: None },
+                        ty: InferTy::Never,
+                        span,
+                    };
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Return {
+                        value: Some(val_out),
+                    },
+                    ty: InferTy::Never,
+                    span,
+                }
+            }
+            Expr::MacroCall(mc) => self.check_macro(mc, expected),
+            Expr::Let { pat, expr: scrut, .. } => {
+                // `let` chain or standalone `if let` handled in `check_if`/`check_while`;
+                // if nested inside `&&` chain, bind pat into current scope
+                let s_out = self.check_expr_expect(scrut, None);
+                let _p_out = self.bind_pat(pat, &s_out.ty, false, None, false);
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(true)),
+                    ty: InferTy::Bool,
+                    span,
+                }
+            }
+            Expr::Underscore(_) => {
+                self.emit("T0105", "`_` is not valid in expression position", span);
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            _ => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Error,
+                span,
+            },
+        }
+    }
+
+    fn check_lit(&mut self, lit: &Lit, is_neg: bool, expected: Option<&InferTy>) -> InferredExpr {
+        let span = lit.span();
+        match lit {
+            Lit::Bool { value, .. } => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(*value)),
+                ty: InferTy::Bool,
+                span,
+            },
+            Lit::Char { value, .. } => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Char(*value)),
+                ty: InferTy::Char,
+                span,
+            },
+            Lit::Str { value, .. } => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Str(value.clone())),
+                ty: InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::Str),
+                },
+                span,
+            },
+            Lit::Byte { value, .. } => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Byte(*value)),
+                ty: InferTy::U8,
+                span,
+            },
+            Lit::ByteStr { value, .. } => {
+                let len = value.len();
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::ByteStr(value.clone())),
+                    ty: InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Array {
+                            elem: Box::new(InferTy::U8),
+                            len,
+                        }),
+                    },
+                    span,
+                }
+            }
+            Lit::Int(il) => {
+                let ty = match il.suffix.as_deref() {
+                    Some("i32") => InferTy::I32,
+                    Some("i64") => InferTy::I64,
+                    Some("u8") => InferTy::U8,
+                    Some("u32") => InferTy::U32,
+                    Some("u64") => InferTy::U64,
+                    Some("usize") => InferTy::Usize,
+                    Some(other) => {
+                        self.emit(
+                            "T0101",
+                            format!("unsupported integer literal suffix `{other}` in Tine"),
+                            span,
+                        );
+                        InferTy::Error
+                    }
+                    None => {
+                        if let Some(exp) = expected.map(|e| self.tcx.resolve_shallow(e))
+                            && exp.is_integer()
+                        {
+                            exp
+                        } else {
+                            self.tcx.fresh_int_var()
+                        }
+                    }
+                };
+                let raw_u = il.value.unwrap_or(0);
+                let val = if is_neg {
+                    -(raw_u as i128)
+                } else {
+                    raw_u as i128
+                };
+                self.obligations.push(Obligation::IntRange {
+                    val: raw_u,
+                    is_neg,
+                    ty: ty.clone(),
+                    span,
+                });
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int {
+                        val,
+                        raw_u128: raw_u,
+                        is_neg,
+                    }),
+                    ty,
+                    span,
+                }
+            }
+            Lit::Float(fl) => {
+                let ty = match fl.suffix.as_deref() {
+                    Some("f64") | None => {
+                        if fl.suffix.is_none() {
+                            if let Some(InferTy::F64) = expected.map(|e| self.tcx.resolve_shallow(e)) {
+                                InferTy::F64
+                            } else {
+                                self.tcx.fresh_float_var()
+                            }
+                        } else {
+                            InferTy::F64
+                        }
+                    }
+                    Some(other) => {
+                        self.emit(
+                            "T0101",
+                            format!("unsupported float literal suffix `{other}` in Tine (use `f64`)"),
+                            span,
+                        );
+                        InferTy::Error
+                    }
+                };
+                let val = fl.value.unwrap_or(0.0);
+                let final_val = if is_neg { -val } else { val };
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Float(final_val)),
+                    ty,
+                    span,
+                }
+            }
+            Lit::CStr { .. } => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Str(String::new())),
+                ty: InferTy::Error,
+                span,
+            },
+        }
+    }
+
+    fn resolve_single_ident_pattern_value(&self, name: &str) -> Option<ResolvedValueTarget> {
+        let m = &self.raw.modules[self.mod_id.0];
+        if let Some((imp, _)) = m.imported_values.get(name) {
+            return Some(imp.clone());
+        }
+        if let Some(&(cid, _)) = m.consts.get(name) {
+            return Some(ResolvedValueTarget::Const(cid));
+        }
+        if let Some(&(sid, _)) = m.structs.get(name)
+            && matches!(self.raw.structs[sid.0].kind, RawStructKind::Unit)
+        {
+            return Some(ResolvedValueTarget::StructCtor(sid));
+        }
+        match name {
+            "None" => Some(ResolvedValueTarget::BuiltinVariant {
+                kind: BuiltinVariantRef::None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn resolve_value_path(&mut self, path: &Path, emit_err: bool) -> Option<ResolvedValueTarget> {
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
+        if segs.is_empty() {
+            return None;
+        }
+        if segs.len() == 1 && !path.leading_colon && path.qualified_self.is_none() {
+            let name = segs[0];
+            let m = &self.raw.modules[self.mod_id.0];
+            if let Some(&(fid, _)) = m.fns.get(name) {
+                return Some(ResolvedValueTarget::Fn(fid));
+            }
+            if let Some(&(cid, _)) = m.consts.get(name) {
+                return Some(ResolvedValueTarget::Const(cid));
+            }
+            if let Some(&(sid, _)) = m.structs.get(name)
+                && !matches!(self.raw.structs[sid.0].kind, RawStructKind::Named(_))
+            {
+                return Some(ResolvedValueTarget::StructCtor(sid));
+            }
+            if let Some((imp, _)) = m.imported_values.get(name) {
+                return Some(imp.clone());
+            }
+            // Rust standard prelude constructors/fns
+            match name {
+                "Some" => return Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Some }),
+                "None" => return Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::None }),
+                "Ok" => return Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Ok }),
+                "Err" => return Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Err }),
+                "drop" => return Some(ResolvedValueTarget::BuiltinFn("std::mem::drop".to_string())),
+                _ => {}
+            }
+            if m.has_prelude && builtins().free_fns.contains_key(name) {
+                return Some(ResolvedValueTarget::BuiltinFn(format!("tine_std::cx::{name}")));
+            }
+            if m.has_prelude {
+                match name {
+                    "from_json" | "from_json_str" | "to_json" | "to_json_string" => {
+                        return Some(ResolvedValueTarget::BuiltinFn(format!("tine_std::json::{name}")));
+                    }
+                    "parent_dir" => {
+                        return Some(ResolvedValueTarget::BuiltinFn(
+                            "tine_std::path::parent_dir".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if emit_err {
+                self.emit("T0101", format!("cannot find value `{name}` in this scope"), path.span);
+            }
+            return None;
+        }
+
+        if let Some(qs) = &path.qualified_self {
+            let _sty = self.raw.resolve_ty(
+                self.mod_id,
+                &qs.ty,
+                &self.generic_params,
+                self.self_ty.as_ref(),
+                self.diags,
+            );
+            // Fall through to method/assoc lookup below
+        }
+
+        let (parent_segs, leaf) = (&segs[..segs.len() - 1], segs[segs.len() - 1]);
+        // Check `Self::foo`
+        if parent_segs == ["Self"]
+            && let Some(sty) = self.self_ty.clone()
+        {
+            return self.resolve_type_assoc_value(&sty, leaf, path.span);
+        }
+        // Check `T::foo` where T is generic param
+        if parent_segs.len() == 1
+            && let Some(gp) = self.generic_params.iter().find(|g| g.name == parent_segs[0])
+            && leaf == "default"
+        {
+            return Some(ResolvedValueTarget::BuiltinFn(format!("__generic_{}::default", gp.index)));
+        }
+
+        match self
+            .raw
+            .resolve_module_path(self.mod_id, parent_segs, path.span, false, self.diags)
+        {
+            Some(ResolvedModTarget::UserMod(m_id)) => {
+                let can_see_priv = self.raw.is_visible(self.mod_id, m_id, true);
+                let m = &self.raw.modules[m_id.0];
+                if let Some(&(fid, is_pub)) = m.fns.get(leaf) {
+                    if !is_pub && !can_see_priv {
+                        self.emit("T0104", format!("function `{leaf}` is private"), path.span);
+                    }
+                    return Some(ResolvedValueTarget::Fn(fid));
+                }
+                if let Some(&(cid, is_pub)) = m.consts.get(leaf) {
+                    if !is_pub && !can_see_priv {
+                        self.emit("T0104", format!("constant `{leaf}` is private"), path.span);
+                    }
+                    return Some(ResolvedValueTarget::Const(cid));
+                }
+                if let Some(&(sid, is_pub)) = m.structs.get(leaf)
+                    && !matches!(self.raw.structs[sid.0].kind, RawStructKind::Named(_))
+                {
+                    if !is_pub && !can_see_priv {
+                        self.emit("T0104", format!("struct `{leaf}` is private"), path.span);
+                    }
+                    return Some(ResolvedValueTarget::StructCtor(sid));
+                }
+                if let Some((imp, is_pub)) = m.imported_values.get(leaf) {
+                    if !*is_pub && !can_see_priv {
+                        self.emit("T0104", format!("item `{leaf}` is private"), path.span);
+                    }
+                    return Some(imp.clone());
+                }
+                // Check inherent assoc fns on struct in `m_id`?
+                if emit_err {
+                    self.emit("T0101", format!("cannot find `{leaf}` in module `{}`", m.name), path.span);
+                }
+                None
+            }
+            Some(ResolvedModTarget::EnumType(eid)) => {
+                if let Some((vidx, _)) = self.raw.enums[eid.0]
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == leaf)
+                {
+                    return Some(ResolvedValueTarget::EnumVariant {
+                        enum_id: eid,
+                        variant_idx: vidx,
+                    });
+                }
+                if let Some(methods) = self.raw.inherent_methods.get(&MethodOwnerKey::Enum(eid))
+                    && let Some(&fid) = methods.get(leaf)
+                {
+                    return Some(ResolvedValueTarget::Fn(fid));
+                }
+                if emit_err {
+                    self.emit("T0101", format!("enum `{}` has no variant or method `{leaf}`", self.raw.enums[eid.0].name), path.span);
+                }
+                None
+            }
+            Some(ResolvedModTarget::BuiltinEnum(bt)) => {
+                if let Some(v) = lookup_builtin_enum_variant(bt, leaf) {
+                    return Some(v);
+                }
+                let full = match bt {
+                    BuiltinTypeTarget::String => format!("String::{leaf}"),
+                    BuiltinTypeTarget::Vec => format!("Vec::{leaf}"),
+                    BuiltinTypeTarget::BTreeMap => format!("BTreeMap::{leaf}"),
+                    BuiltinTypeTarget::BTreeSet => format!("BTreeSet::{leaf}"),
+                    BuiltinTypeTarget::HashMap => format!("HashMap::{leaf}"),
+                    BuiltinTypeTarget::HashSet => format!("HashSet::{leaf}"),
+                    BuiltinTypeTarget::Box => format!("Box::{leaf}"),
+                    BuiltinTypeTarget::Regex => format!("Regex::{leaf}"),
+                    BuiltinTypeTarget::I32 => format!("i32::{leaf}"),
+                    BuiltinTypeTarget::I64 => format!("i64::{leaf}"),
+                    BuiltinTypeTarget::U8 => format!("u8::{leaf}"),
+                    BuiltinTypeTarget::U32 => format!("u32::{leaf}"),
+                    BuiltinTypeTarget::U64 => format!("u64::{leaf}"),
+                    BuiltinTypeTarget::Usize => format!("usize::{leaf}"),
+                    BuiltinTypeTarget::F64 => format!("f64::{leaf}"),
+                    BuiltinTypeTarget::Char => format!("char::{leaf}"),
+                    BuiltinTypeTarget::Cap(c) => format!("{}::{leaf}", c.as_str()),
+                    _ => format!("{bt:?}::{leaf}"),
+                };
+                Some(ResolvedValueTarget::BuiltinFn(full))
+            }
+            Some(ResolvedModTarget::StdMod(prefix)) => {
+                let full = format!("{prefix}::{leaf}");
+                if builtins().std_module_fns.contains_key(&full) {
+                    return Some(ResolvedValueTarget::BuiltinFn(full));
+                }
+                None
+            }
+            None => {
+                // Check if `parent_segs` is a struct name (e.g. `Point::new` or `mod::Point::new`)
+                let parent_path = Path {
+                    leading_colon: path.leading_colon,
+                    qualified_self: None,
+                    segments: path.segments[..path.segments.len() - 1].to_vec(),
+                    span: path.span,
+                };
+                if let Some(tt) = self.resolve_type_path_for_pat(&parent_path) {
+                    let ty = self.raw.instantiate_type_target(tt, Vec::new(), path.span, self.diags);
+                    return self.resolve_type_assoc_value(&ty, leaf, path.span);
+                }
+                if parent_segs == ["ToString"] && leaf == "to_string" {
+                    return Some(ResolvedValueTarget::BuiltinFn("ToString::to_string".to_string()));
+                }
+                if parent_segs == ["Default"] && leaf == "default" {
+                    return Some(ResolvedValueTarget::BuiltinFn("Default::default".to_string()));
+                }
+                if parent_segs == ["Clone"] && leaf == "clone" {
+                    return Some(ResolvedValueTarget::BuiltinFn("Clone::clone".to_string()));
+                }
+                if emit_err {
+                    self.emit("T0101", format!("cannot resolve path `{}`", path.joined_names()), path.span);
+                }
+                None
+            }
+        }
+    }
+
+    fn resolve_type_assoc_value(
+        &mut self,
+        ty: &InferTy,
+        leaf: &str,
+        span: Span,
+    ) -> Option<ResolvedValueTarget> {
+        match ty {
+            InferTy::Struct { id, .. } => {
+                if let Some(methods) = self.raw.inherent_methods.get(&MethodOwnerKey::Struct(*id))
+                    && let Some(&fid) = methods.get(leaf)
+                {
+                    return Some(ResolvedValueTarget::Fn(fid));
+                }
+                if leaf == "default" {
+                    return Some(ResolvedValueTarget::BuiltinFn(format!("__struct_{}::default", id.0)));
+                }
+            }
+            InferTy::Enum { id, .. } => {
+                if let Some((vidx, _)) = self.raw.enums[id.0]
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == leaf)
+                {
+                    return Some(ResolvedValueTarget::EnumVariant {
+                        enum_id: *id,
+                        variant_idx: vidx,
+                    });
+                }
+                if let Some(methods) = self.raw.inherent_methods.get(&MethodOwnerKey::Enum(*id))
+                    && let Some(&fid) = methods.get(leaf)
+                {
+                    return Some(ResolvedValueTarget::Fn(fid));
+                }
+            }
+            _ => {}
+        }
+        let _ = span;
+        None
+    }
+
+    fn resolve_type_path_for_pat(&self, path: &Path) -> Option<ResolvedTypeTarget> {
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
+        if segs.is_empty() {
+            return None;
+        }
+        if segs.len() == 1 && !path.leading_colon {
+            let name = segs[0];
+            if name == "Self"
+                && let Some(InferTy::Struct { id, .. }) = &self.self_ty
+            {
+                return Some(ResolvedTypeTarget::Struct(*id));
+            }
+            if let Some(&(sid, _)) = self.raw.modules[self.mod_id.0].structs.get(name) {
+                return Some(ResolvedTypeTarget::Struct(sid));
+            }
+            if let Some(&(eid, _)) = self.raw.modules[self.mod_id.0].enums.get(name) {
+                return Some(ResolvedTypeTarget::Enum(eid));
+            }
+            if let Some(&(tid, _)) = self.raw.modules[self.mod_id.0].type_aliases.get(name) {
+                return Some(ResolvedTypeTarget::TypeAlias(tid));
+            }
+            if let Some((imp, _)) = self.raw.modules[self.mod_id.0].imported_types.get(name) {
+                return Some(imp.clone());
+            }
+            return lookup_builtin_type_name(name, self.raw.modules[self.mod_id.0].has_prelude)
+                .map(ResolvedTypeTarget::Builtin);
+        }
+        let (parent_segs, leaf) = (&segs[..segs.len() - 1], segs[segs.len() - 1]);
+        let mut dummy_diags = Vec::new();
+        match self.raw.resolve_module_path(self.mod_id, parent_segs, path.span, false, &mut dummy_diags) {
+            Some(ResolvedModTarget::UserMod(m_id)) => {
+                let m = &self.raw.modules[m_id.0];
+                if let Some(&(sid, _)) = m.structs.get(leaf) {
+                    return Some(ResolvedTypeTarget::Struct(sid));
+                }
+                if let Some(&(eid, _)) = m.enums.get(leaf) {
+                    return Some(ResolvedTypeTarget::Enum(eid));
+                }
+                if let Some((imp, _)) = m.imported_types.get(leaf) {
+                    return Some(imp.clone());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_path_expr(&mut self, path: &Path) -> InferredExpr {
+        let span = path.span;
+        if let Some(name) = path.as_ident()
+            && let Some((vid, ty, _)) = self.lookup_local(name, span)
+        {
+            return InferredExpr {
+                kind: InferredExprKind::Var(vid),
+                ty,
+                span,
+            };
+        }
+
+        let Some(target) = self.resolve_value_path(path, true) else {
+            return InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Error,
+                span,
+            };
+        };
+
+        let explicit_targs = self.resolve_path_turbofish(path);
+
+        match target {
+            ResolvedValueTarget::Const(cid) => {
+                let cty = self.raw.consts[cid.0].ty.clone();
+                InferredExpr {
+                    kind: InferredExprKind::Const(cid),
+                    ty: cty,
+                    span,
+                }
+            }
+            ResolvedValueTarget::Fn(fid) => {
+                let fdef = &self.raw.fns[fid.0];
+                let targs: Vec<InferTy> = if !explicit_targs.is_empty() {
+                    explicit_targs
+                } else {
+                    fdef.generic_params
+                        .iter()
+                        .map(|_| self.tcx.fresh_var())
+                        .collect()
+                };
+                let params: Vec<InferTy> = fdef
+                    .params
+                    .iter()
+                    .map(|p| substitute_infer_ty(&p.ty, &targs, fdef.owner_self_ty.as_ref()))
+                    .collect();
+                let mut ret = substitute_infer_ty(&fdef.ret_ty, &targs, fdef.owner_self_ty.as_ref());
+                if fdef.is_async {
+                    ret = InferTy::Future(Box::new(ret));
+                }
+                InferredExpr {
+                    kind: InferredExprKind::FnRef {
+                        fn_id: fid,
+                        type_args: targs.clone(),
+                    },
+                    ty: InferTy::FnDef {
+                        fn_id: fid,
+                        type_args: targs,
+                        params,
+                        ret: Box::new(ret),
+                    },
+                    span,
+                }
+            }
+            ResolvedValueTarget::StructCtor(sid) => {
+                let sdef = &self.raw.structs[sid.0];
+                let targs: Vec<InferTy> = if !explicit_targs.is_empty() {
+                    explicit_targs
+                } else {
+                    sdef.generic_params
+                        .iter()
+                        .map(|_| self.tcx.fresh_var())
+                        .collect()
+                };
+                let sty = InferTy::Struct {
+                    id: sid,
+                    args: targs,
+                };
+                match &sdef.kind {
+                    RawStructKind::Unit => InferredExpr {
+                        kind: InferredExprKind::StructLit {
+                            struct_id: sid,
+                            type_args: Vec::new(),
+                            fields: Vec::new(),
+                            rest: None,
+                        },
+                        ty: sty,
+                        span,
+                    },
+                    RawStructKind::Tuple(ftys) => {
+                        let params: Vec<InferTy> = ftys
+                            .iter()
+                            .map(|t| substitute_infer_ty(t, &[], Some(&sty)))
+                            .collect();
+                        InferredExpr {
+                            kind: InferredExprKind::BuiltinFnRef {
+                                path: format!("__struct_ctor_{}", sid.0),
+                                type_args: Vec::new(),
+                            },
+                            ty: InferTy::FnPtr {
+                                params,
+                                ret: Box::new(sty),
+                            },
+                            span,
+                        }
+                    }
+                    RawStructKind::Named(_) => {
+                        self.emit("T0105", format!("struct `{}` requires `{{ .. }}` syntax", sdef.name), span);
+                        InferredExpr {
+                            kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                            ty: InferTy::Error,
+                            span,
+                        }
+                    }
+                }
+            }
+            ResolvedValueTarget::EnumVariant {
+                enum_id,
+                variant_idx,
+            } => {
+                let edef = &self.raw.enums[enum_id.0];
+                let targs: Vec<InferTy> = edef
+                    .generic_params
+                    .iter()
+                    .map(|_| self.tcx.fresh_var())
+                    .collect();
+                let ety = InferTy::Enum {
+                    id: enum_id,
+                    args: targs.clone(),
+                };
+                match &edef.variants[variant_idx].kind {
+                    RawStructKind::Unit => InferredExpr {
+                        kind: InferredExprKind::EnumVariantLit {
+                            enum_id,
+                            type_args: targs,
+                            variant_idx,
+                            fields: Vec::new(),
+                        },
+                        ty: ety,
+                        span,
+                    },
+                    RawStructKind::Tuple(ftys) => {
+                        let params: Vec<InferTy> = ftys
+                            .iter()
+                            .map(|t| substitute_infer_ty(t, &targs, Some(&ety)))
+                            .collect();
+                        InferredExpr {
+                            kind: InferredExprKind::BuiltinFnRef {
+                                path: format!("__enum_ctor_{}_{}", enum_id.0, variant_idx),
+                                type_args: targs,
+                            },
+                            ty: InferTy::FnPtr {
+                                params,
+                                ret: Box::new(ety),
+                            },
+                            span,
+                        }
+                    }
+                    RawStructKind::Named(_) => {
+                        self.emit("T0105", "struct variant requires `{ .. }` syntax", span);
+                        InferredExpr {
+                            kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                            ty: InferTy::Error,
+                            span,
+                        }
+                    }
+                }
+            }
+            ResolvedValueTarget::BuiltinVariant { kind } => self.builtin_variant_expr(kind, span),
+            ResolvedValueTarget::BuiltinFn(bpath) => self.builtin_fn_expr(&bpath, explicit_targs, span),
+        }
+    }
+
+    fn resolve_path_turbofish(&self, path: &Path) -> Vec<InferTy> {
+        let mut out = Vec::new();
+        for seg in &path.segments {
+            if let Some(PathArgs::AngleBracketed { args, .. }) = &seg.args {
+                for a in args {
+                    if let GenericArg::Type(t) = a {
+                        out.push(self.resolve_ty_with_infer(t));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_ty_with_infer(&self, ty: &ast::Ty) -> InferTy {
+        // Like `raw.resolve_ty` except `Ty::Infer` creates a fresh `TyVar`!
+        match ty {
+            ast::Ty::Infer(_) => self.tcx_fresh_via_raw_hack(),
+            _ => self.raw.resolve_ty(
+                self.mod_id,
+                ty,
+                &self.generic_params,
+                self.self_ty.as_ref(),
+                &mut Vec::new(),
+            ),
+        }
+    }
+
+    fn tcx_fresh_via_raw_hack(&self) -> InferTy {
+        InferTy::Error
+    }
+
+    fn resolve_ty_infer(&mut self, ty: &ast::Ty) -> InferTy {
+        match ty {
+            ast::Ty::Infer(_) => self.tcx.fresh_var(),
+            ast::Ty::Paren { inner, .. } => self.resolve_ty_infer(inner),
+            ast::Ty::Ref { is_mut, inner, .. } => InferTy::Ref {
+                is_mut: *is_mut,
+                inner: Box::new(self.resolve_ty_infer(inner)),
+            },
+            ast::Ty::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    InferTy::Unit
+                } else {
+                    InferTy::Tuple(elems.iter().map(|e| self.resolve_ty_infer(e)).collect())
+                }
+            }
+            ast::Ty::Slice { inner, .. } => InferTy::Slice(Box::new(self.resolve_ty_infer(inner))),
+            ast::Ty::Path(p) => {
+                let segs: Vec<&str> = p.segments.iter().map(|s| s.ident.as_str()).collect();
+                if segs.len() == 1 && !p.leading_colon {
+                    let name = segs[0];
+                    if name == "Self"
+                        && let Some(st) = &self.self_ty
+                    {
+                        return st.clone();
+                    }
+                    if let Some(gp) = self.generic_params.iter().find(|g| g.name == name) {
+                        return InferTy::GenericParam {
+                            index: gp.index,
+                            name: gp.name.clone(),
+                        };
+                    }
+                }
+                let mut targs = Vec::new();
+                if let Some(last) = p.segments.last()
+                    && let Some(PathArgs::AngleBracketed { args, .. }) = &last.args
+                {
+                    for a in args {
+                        if let GenericArg::Type(t) = a {
+                            targs.push(self.resolve_ty_infer(t));
+                        }
+                    }
+                }
+                if let Some(tt) = self.resolve_type_path_for_pat(p) {
+                    return self.raw.instantiate_type_target(tt, targs, p.span, self.diags);
+                }
+                self.raw.resolve_ty(
+                    self.mod_id,
+                    ty,
+                    &self.generic_params,
+                    self.self_ty.as_ref(),
+                    self.diags,
+                )
+            }
+            _ => self.raw.resolve_ty(
+                self.mod_id,
+                ty,
+                &self.generic_params,
+                self.self_ty.as_ref(),
+                self.diags,
+            ),
+        }
+    }
+
+    fn builtin_variant_expr(&mut self, kind: BuiltinVariantRef, span: Span) -> InferredExpr {
+        match kind {
+            BuiltinVariantRef::None => {
+                let t = self.tcx.fresh_var();
+                InferredExpr {
+                    kind: InferredExprKind::BuiltinVariantLit {
+                        kind: BuiltinVariantKind::OptionNone,
+                        fields: Vec::new(),
+                    },
+                    ty: InferTy::Option(Box::new(t)),
+                    span,
+                }
+            }
+            BuiltinVariantRef::Some => {
+                let t = self.tcx.fresh_var();
+                InferredExpr {
+                    kind: InferredExprKind::BuiltinFnRef {
+                        path: "Option::Some".to_string(),
+                        type_args: vec![t.clone()],
+                    },
+                    ty: InferTy::BuiltinFnDef {
+                        path: "Option::Some".to_string(),
+                        type_args: vec![t.clone()],
+                        params: vec![t.clone()],
+                        ret: Box::new(InferTy::Option(Box::new(t))),
+                    },
+                    span,
+                }
+            }
+            BuiltinVariantRef::Ok => {
+                let ok = self.tcx.fresh_var();
+                let err = self.tcx.fresh_var();
+                InferredExpr {
+                    kind: InferredExprKind::BuiltinFnRef {
+                        path: "Result::Ok".to_string(),
+                        type_args: vec![ok.clone(), err.clone()],
+                    },
+                    ty: InferTy::BuiltinFnDef {
+                        path: "Result::Ok".to_string(),
+                        type_args: vec![ok.clone(), err.clone()],
+                        params: vec![ok.clone()],
+                        ret: Box::new(InferTy::Result {
+                            ok: Box::new(ok),
+                            err: Box::new(err),
+                        }),
+                    },
+                    span,
+                }
+            }
+            BuiltinVariantRef::Err => {
+                let ok = self.tcx.fresh_var();
+                let err = self.tcx.fresh_var();
+                InferredExpr {
+                    kind: InferredExprKind::BuiltinFnRef {
+                        path: "Result::Err".to_string(),
+                        type_args: vec![ok.clone(), err.clone()],
+                    },
+                    ty: InferTy::BuiltinFnDef {
+                        path: "Result::Err".to_string(),
+                        type_args: vec![ok.clone(), err.clone()],
+                        params: vec![err.clone()],
+                        ret: Box::new(InferTy::Result {
+                            ok: Box::new(ok),
+                            err: Box::new(err),
+                        }),
+                    },
+                    span,
+                }
+            }
+            BuiltinVariantRef::OrderingLess => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::OrderingLess,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::Ordering,
+                span,
+            },
+            BuiltinVariantRef::OrderingEqual => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::OrderingEqual,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::Ordering,
+                span,
+            },
+            BuiltinVariantRef::OrderingGreater => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::OrderingGreater,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::Ordering,
+                span,
+            },
+            BuiltinVariantRef::DiffTagEqual => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::DiffTagEqual,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::DiffTag,
+                span,
+            },
+            BuiltinVariantRef::DiffTagDelete => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::DiffTagDelete,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::DiffTag,
+                span,
+            },
+            BuiltinVariantRef::DiffTagInsert => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::DiffTagInsert,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::DiffTag,
+                span,
+            },
+            BuiltinVariantRef::JsonNull => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::JsonNull,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::JsonValue,
+                span,
+            },
+            BuiltinVariantRef::JsonBool => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::Bool".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::Bool".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::Bool],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::JsonInt => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::Int".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::Int".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::I64],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::JsonFloat => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::Float".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::Float".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::F64],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::JsonString => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::String".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::String".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::String],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::JsonArray => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::Array".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::Array".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::Vec(Box::new(InferTy::JsonValue))],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::JsonObject => InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: "JsonValue::Object".to_string(),
+                    type_args: vec![],
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: "JsonValue::Object".to_string(),
+                    type_args: vec![],
+                    params: vec![InferTy::BTreeMap {
+                        key: Box::new(InferTy::String),
+                        val: Box::new(InferTy::JsonValue),
+                    }],
+                    ret: Box::new(InferTy::JsonValue),
+                },
+                span,
+            },
+            BuiltinVariantRef::TineError(vname) => {
+                let p = format!("TineError::{vname}");
+                InferredExpr {
+                    kind: InferredExprKind::BuiltinFnRef {
+                        path: p.clone(),
+                        type_args: vec![],
+                    },
+                    ty: InferTy::BuiltinFnDef {
+                        path: p,
+                        type_args: vec![],
+                        params: vec![InferTy::String],
+                        ret: Box::new(InferTy::TineError),
+                    },
+                    span,
+                }
+            }
+            BuiltinVariantRef::GrantDir
+            | BuiltinVariantRef::GrantFile
+            | BuiltinVariantRef::GrantVc => {
+                self.emit("T0105", "Grant variants require `{ ... }` struct literal syntax", span);
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn builtin_fn_expr(
+        &mut self,
+        bpath: &str,
+        explicit_targs: Vec<InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        if let Some(sig) = builtins().std_module_fns.get(bpath) {
+            let targs: Vec<InferTy> = if !explicit_targs.is_empty() {
+                explicit_targs
+            } else {
+                sig.generics.iter().map(|_| self.tcx.fresh_var()).collect()
+            };
+            let params: Vec<InferTy> = sig
+                .params
+                .iter()
+                .map(|p| substitute_infer_ty(p, &targs, None))
+                .collect();
+            let ret = substitute_infer_ty(&sig.ret_ty, &targs, None);
+            if (bpath == "tine_std::json::to_json"
+                || bpath == "tine_std::json::from_json"
+                || bpath == "tine_std::json::to_json_string"
+                || bpath == "tine_std::json::from_json_str")
+                && let Some(t) = targs.first()
+            {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::TineJson,
+                    span,
+                });
+            }
+            return InferredExpr {
+                kind: InferredExprKind::BuiltinFnRef {
+                    path: bpath.to_string(),
+                    type_args: targs.clone(),
+                },
+                ty: InferTy::BuiltinFnDef {
+                    path: bpath.to_string(),
+                    type_args: targs,
+                    params,
+                    ret: Box::new(ret),
+                },
+                span,
+            };
+        }
+
+        // Builtin associated constants (i32::MAX, f64::NAN, etc.)
+        match bpath {
+            "i32::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int {
+                        val: i32::MIN as i128,
+                        raw_u128: (i32::MIN as i64).unsigned_abs() as u128,
+                        is_neg: true,
+                    }),
+                    ty: InferTy::I32,
+                    span,
+                };
+            }
+            "i32::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int {
+                        val: i32::MAX as i128,
+                        raw_u128: i32::MAX as u128,
+                        is_neg: false,
+                    }),
+                    ty: InferTy::I32,
+                    span,
+                };
+            }
+            "i64::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int {
+                        val: i64::MIN as i128,
+                        raw_u128: i64::MIN.unsigned_abs() as u128,
+                        is_neg: true,
+                    }),
+                    ty: InferTy::I64,
+                    span,
+                };
+            }
+            "i64::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int {
+                        val: i64::MAX as i128,
+                        raw_u128: i64::MAX as u128,
+                        is_neg: false,
+                    }),
+                    ty: InferTy::I64,
+                    span,
+                };
+            }
+            "u8::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
+                    ty: InferTy::U8,
+                    span,
+                };
+            }
+            "u8::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: u8::MAX as i128, raw_u128: u8::MAX as u128, is_neg: false }),
+                    ty: InferTy::U8,
+                    span,
+                };
+            }
+            "u32::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
+                    ty: InferTy::U32,
+                    span,
+                };
+            }
+            "u32::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: u32::MAX as i128, raw_u128: u32::MAX as u128, is_neg: false }),
+                    ty: InferTy::U32,
+                    span,
+                };
+            }
+            "u64::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
+                    ty: InferTy::U64,
+                    span,
+                };
+            }
+            "u64::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: u64::MAX as i128, raw_u128: u64::MAX as u128, is_neg: false }),
+                    ty: InferTy::U64,
+                    span,
+                };
+            }
+            "usize::MIN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: 0, raw_u128: 0, is_neg: false }),
+                    ty: InferTy::Usize,
+                    span,
+                };
+            }
+            "usize::MAX" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Int { val: usize::MAX as i128, raw_u128: usize::MAX as u128, is_neg: false }),
+                    ty: InferTy::Usize,
+                    span,
+                };
+            }
+            "f64::NAN" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Float(f64::NAN)),
+                    ty: InferTy::F64,
+                    span,
+                };
+            }
+            "f64::INFINITY" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Float(f64::INFINITY)),
+                    ty: InferTy::F64,
+                    span,
+                };
+            }
+            "f64::NEG_INFINITY" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Float(f64::NEG_INFINITY)),
+                    ty: InferTy::F64,
+                    span,
+                };
+            }
+            "f64::EPSILON" => {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Float(f64::EPSILON)),
+                    ty: InferTy::F64,
+                    span,
+                };
+            }
+            _ => {}
+        }
+
+        // Builtin associated constructors/functions
+        let (params, ret, targs) = match bpath {
+            "String::new" => (vec![], InferTy::String, vec![]),
+            "String::with_capacity" => (vec![InferTy::Usize], InferTy::String, vec![]),
+            "String::from" => (
+                vec![InferTy::ImplInto(Box::new(InferTy::String))],
+                InferTy::String,
+                vec![],
+            ),
+            "Vec::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![], InferTy::Vec(Box::new(t.clone())), vec![t])
+            }
+            "Vec::with_capacity" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![InferTy::Usize], InferTy::Vec(Box::new(t.clone())), vec![t])
+            }
+            "BTreeMap::new" => {
+                let k = explicit_targs.first().cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                let v = explicit_targs.get(1).cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: k.clone(), tr: BuiltinTrait::Ord, span });
+                (vec![], InferTy::BTreeMap { key: Box::new(k.clone()), val: Box::new(v.clone()) }, vec![k, v])
+            }
+            "BTreeSet::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Ord, span });
+                (vec![], InferTy::BTreeSet(Box::new(t.clone())), vec![t])
+            }
+            "HashMap::new" => {
+                let k = explicit_targs.first().cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                let v = explicit_targs.get(1).cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: k.clone(), tr: BuiltinTrait::Eq, span });
+                self.obligations.push(Obligation::BuiltinTrait { ty: k.clone(), tr: BuiltinTrait::Hash, span });
+                (vec![], InferTy::HashMap { key: Box::new(k.clone()), val: Box::new(v.clone()) }, vec![k, v])
+            }
+            "HashMap::with_capacity" => {
+                let k = explicit_targs.first().cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                let v = explicit_targs.get(1).cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: k.clone(), tr: BuiltinTrait::Eq, span });
+                self.obligations.push(Obligation::BuiltinTrait { ty: k.clone(), tr: BuiltinTrait::Hash, span });
+                (vec![InferTy::Usize], InferTy::HashMap { key: Box::new(k.clone()), val: Box::new(v.clone()) }, vec![k, v])
+            }
+            "HashSet::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Eq, span });
+                self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Hash, span });
+                (vec![], InferTy::HashSet(Box::new(t.clone())), vec![t])
+            }
+            "HashSet::with_capacity" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Eq, span });
+                self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Hash, span });
+                (vec![InferTy::Usize], InferTy::HashSet(Box::new(t.clone())), vec![t])
+            }
+            "Box::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![t.clone()], InferTy::Box(Box::new(t.clone())), vec![t])
+            }
+            "Regex::new" => (
+                vec![InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::Str),
+                }],
+                InferTy::Result {
+                    ok: Box::new(InferTy::Regex),
+                    err: Box::new(InferTy::TineError),
+                },
+                vec![],
+            ),
+            "Task::new" => (
+                vec![InferTy::ImplInto(Box::new(InferTy::String))],
+                InferTy::Cap(CapTyKind::Task),
+                vec![],
+            ),
+            "Report::from_json_value" => (
+                vec![InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::JsonValue),
+                }],
+                InferTy::Result {
+                    ok: Box::new(InferTy::Cap(CapTyKind::Report)),
+                    err: Box::new(InferTy::TineError),
+                },
+                vec![],
+            ),
+            "ToString::to_string" => {
+                let t = self.tcx.fresh_var();
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::ToString,
+                    span,
+                });
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(t.clone()),
+                    }],
+                    InferTy::String,
+                    vec![t],
+                )
+            }
+            "Default::default" => {
+                let t = self.tcx.fresh_var();
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::Default,
+                    span,
+                });
+                (vec![], t.clone(), vec![t])
+            }
+            "Clone::clone" => {
+                let t = self.tcx.fresh_var();
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::Clone,
+                    span,
+                });
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(t.clone()),
+                    }],
+                    t.clone(),
+                    vec![t],
+                )
+            }
+            "std::mem::drop" => {
+                let t = self.tcx.fresh_var();
+                (vec![t.clone()], InferTy::Unit, vec![t])
+            }
+            other if other.starts_with("__generic_") && other.ends_with("::default") => {
+                let idx_str = other
+                    .trim_start_matches("__generic_")
+                    .trim_end_matches("::default");
+                let idx: usize = idx_str.parse().unwrap_or(0);
+                let gp = &self.generic_params[idx];
+                let t = InferTy::GenericParam {
+                    index: gp.index,
+                    name: gp.name.clone(),
+                };
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::Default,
+                    span,
+                });
+                (vec![], t.clone(), vec![t])
+            }
+            other if other.starts_with("__struct_") && other.ends_with("::default") => {
+                let idx_str = other
+                    .trim_start_matches("__struct_")
+                    .trim_end_matches("::default");
+                let sid = RawStructId(idx_str.parse().unwrap_or(0));
+                let sdef = &self.raw.structs[sid.0];
+                let targs: Vec<InferTy> = sdef
+                    .generic_params
+                    .iter()
+                    .map(|_| self.tcx.fresh_var())
+                    .collect();
+                let sty = InferTy::Struct {
+                    id: sid,
+                    args: targs.clone(),
+                };
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: sty.clone(),
+                    tr: BuiltinTrait::Default,
+                    span,
+                });
+                (vec![], sty, targs)
+            }
+            _ => {
+                self.emit("T0101", format!("unresolved associated function `{bpath}`"), span);
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                };
+            }
+        };
+
+        InferredExpr {
+            kind: InferredExprKind::BuiltinFnRef {
+                path: bpath.to_string(),
+                type_args: targs.clone(),
+            },
+            ty: InferTy::BuiltinFnDef {
+                path: bpath.to_string(),
+                type_args: targs,
+                params,
+                ret: Box::new(ret),
+            },
+            span,
+        }
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        path: &Path,
+        fields: &[ast::StructLitField],
+        rest: Option<&Expr>,
+        span: Span,
+    ) -> InferredExpr {
+        if let Some(ResolvedValueTarget::EnumVariant { enum_id, variant_idx }) =
+            self.resolve_value_path(path, false)
+        {
+            let edef = self.raw.enums[enum_id.0].clone();
+            let type_args: Vec<InferTy> =
+                edef.generic_params.iter().map(|_| self.tcx.fresh_var()).collect();
+            let ety = InferTy::Enum {
+                id: enum_id,
+                args: type_args.clone(),
+            };
+            let var = &edef.variants[variant_idx];
+            let RawStructKind::Named(vfields) = &var.kind else {
+                self.emit("T0105", format!("variant `{}::{}` is not a struct variant", edef.name, var.name), span);
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                };
+            };
+            let mut out_fields = Vec::new();
+            let mut seen = BTreeSet::new();
+            for f in fields {
+                if !seen.insert(f.name.clone()) {
+                    self.emit("T0100", format!("duplicate field `{}`", f.name), f.name_span);
+                }
+                if let Some((idx, vf)) = vfields.iter().enumerate().find(|(_, vf)| vf.name == f.name) {
+                    let sub_ty = substitute_infer_ty(&vf.ty, &type_args, Some(&ety));
+                    let val = self.check_expr_expect(&f.value, Some(&sub_ty));
+                    let val = self.coerce_expr(val, &sub_ty);
+                    out_fields.push((idx, val));
+                } else {
+                    self.emit("T0101", format!("variant `{}` has no field `{}`", var.name, f.name), f.name_span);
+                }
+            }
+            for vf in vfields {
+                if !seen.contains(&vf.name) {
+                    self.emit("T0105", format!("missing field `{}` in variant `{}`", vf.name, var.name), span);
+                }
+            }
+            return InferredExpr {
+                kind: InferredExprKind::EnumVariantLit {
+                    enum_id,
+                    type_args,
+                    variant_idx,
+                    fields: out_fields,
+                },
+                ty: ety,
+                span,
+            };
+        }
+
+        if let Some(ResolvedValueTarget::BuiltinVariant {
+            kind:
+                kind @ (BuiltinVariantRef::GrantDir
+                | BuiltinVariantRef::GrantFile
+                | BuiltinVariantRef::GrantVc),
+        }) = self.resolve_value_path(path, false)
+        {
+            let (bkind, vname) = match kind {
+                BuiltinVariantRef::GrantDir => (BuiltinVariantKind::GrantDir, "Dir"),
+                BuiltinVariantRef::GrantFile => (BuiltinVariantKind::GrantFile, "File"),
+                BuiltinVariantRef::GrantVc => (BuiltinVariantKind::GrantVc, "Vc"),
+                _ => unreachable!(),
+            };
+            let info = &builtins().cap_types["Grant"];
+            let vfields = &info.variants[vname];
+            let mut out_fields = Vec::new();
+            let mut seen = BTreeSet::new();
+            for f in fields {
+                seen.insert(f.name.clone());
+                if let Some(fty) = vfields.get(&f.name) {
+                    let val = self.check_expr_expect(&f.value, Some(fty));
+                    let val = self.coerce_expr(val, fty);
+                    out_fields.push((Some(f.name.clone()), val));
+                } else {
+                    self.emit("T0101", format!("`Grant::{vname}` has no field `{}`", f.name), f.name_span);
+                }
+            }
+            for req in vfields.keys() {
+                if !seen.contains(req) {
+                    self.emit("T0105", format!("missing field `{req}` in `Grant::{vname}`"), span);
+                }
+            }
+            return InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: bkind,
+                    fields: out_fields,
+                },
+                ty: InferTy::Cap(CapTyKind::Grant),
+                span,
+            };
+        }
+
+        let Some(tt) = self.resolve_type_path_for_pat(path) else {
+            self.emit(
+                "T0101",
+                format!("cannot find struct `{}` in this scope", path.joined_names()),
+                span,
+            );
+            return InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Error,
+                span,
+            };
+        };
+
+        match tt {
+            ResolvedTypeTarget::Struct(sid) => {
+                let sdef = self.raw.structs[sid.0].clone();
+                let explicit_targs = self.resolve_path_turbofish(path);
+                let type_args: Vec<InferTy> = if !explicit_targs.is_empty() {
+                    explicit_targs
+                } else {
+                    sdef.generic_params
+                        .iter()
+                        .map(|_| self.tcx.fresh_var())
+                        .collect()
+                };
+                let sty = InferTy::Struct {
+                    id: sid,
+                    args: type_args.clone(),
+                };
+                let RawStructKind::Named(sfields) = &sdef.kind else {
+                    self.emit("T0105", format!("`{}` is not a named-field struct", sdef.name), span);
+                    return InferredExpr {
+                        kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                        ty: InferTy::Error,
+                        span,
+                    };
+                };
+                let mut out_fields = Vec::new();
+                let mut seen = BTreeSet::new();
+                for f in fields {
+                    if !seen.insert(f.name.clone()) {
+                        self.emit("T0100", format!("duplicate field `{}`", f.name), f.name_span);
+                    }
+                    if let Some((idx, sf)) = sfields.iter().enumerate().find(|(_, sf)| sf.name == f.name) {
+                        if !sf.is_pub && !self.raw.is_visible(self.mod_id, sdef.module_id, false) {
+                            self.emit("T0104", format!("field `{}` of struct `{}` is private", f.name, sdef.name), f.name_span);
+                        }
+                        let sub_ty = substitute_infer_ty(&sf.ty, &type_args, Some(&sty));
+                        let val = self.check_expr_expect(&f.value, Some(&sub_ty));
+                        let val = self.coerce_expr(val, &sub_ty);
+                        out_fields.push((idx, val));
+                    } else {
+                        self.emit("T0101", format!("struct `{}` has no field `{}`", sdef.name, f.name), f.name_span);
+                    }
+                }
+                let rest_out = rest.map(|r| {
+                    let cr = self.check_expr_expect(r, Some(&sty));
+                    Box::new(self.coerce_expr(cr, &sty))
+                });
+                if rest_out.is_none() {
+                    for sf in sfields {
+                        if !seen.contains(&sf.name) {
+                            self.emit("T0105", format!("missing field `{}` in initializer of `{}`", sf.name, sdef.name), span);
+                        }
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::StructLit {
+                        struct_id: sid,
+                        type_args,
+                        fields: out_fields,
+                        rest: rest_out,
+                    },
+                    ty: sty,
+                    span,
+                }
+            }
+            ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cap(cap))
+                if !builtins()
+                    .cap_types
+                    .get(cap.as_str())
+                    .is_some_and(|i| i.is_capability) =>
+            {
+                let info = &builtins().cap_types[cap.as_str()];
+                let mut out_fields = Vec::new();
+                let mut seen = BTreeSet::new();
+                for f in fields {
+                    seen.insert(f.name.clone());
+                    if let Some(fty) = info.fields.get(&f.name) {
+                        let val = self.check_expr_expect(&f.value, Some(fty));
+                        let val = self.coerce_expr(val, fty);
+                        out_fields.push((f.name.clone(), val));
+                    } else {
+                        self.emit("T0101", format!("`{}` has no field `{}`", cap.as_str(), f.name), f.name_span);
+                    }
+                }
+                for req in info.fields.keys() {
+                    if !seen.contains(req) {
+                        self.emit("T0105", format!("missing field `{req}` in `{}`", cap.as_str()), span);
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::CapStructLit {
+                        cap_type: cap,
+                        fields: out_fields,
+                    },
+                    ty: InferTy::Cap(cap),
+                    span,
+                }
+            }
+            ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RegexMatch) => {
+                let mut out_fields = Vec::new();
+                for f in fields {
+                    let expected_ty = match f.name.as_str() {
+                        "start" | "end" => InferTy::Usize,
+                        "text" => InferTy::String,
+                        _ => InferTy::Error,
+                    };
+                    let val = self.check_expr_expect(&f.value, Some(&expected_ty));
+                    let val = self.coerce_expr(val, &expected_ty);
+                    out_fields.push((f.name.clone(), val));
+                }
+                InferredExpr {
+                    kind: InferredExprKind::CapStructLit {
+                        cap_type: CapTyKind::Metadata,
+                        fields: out_fields,
+                    },
+                    ty: InferTy::RegexMatch,
+                    span,
+                }
+            }
+            _ => {
+                self.emit("T0105", "cannot construct this type with struct literal syntax", span);
+                InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_field_access(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        field_span: Span,
+        span: Span,
+    ) -> InferredExpr {
+        let mut cur = self.check_expr_expect(base, None);
+        // Auto-deref through `&T`, `&mut T`, `Box<T>`
+        for _ in 0..4 {
+            let ty_s = self.tcx.resolve_shallow(&cur.ty);
+            match ty_s {
+                InferTy::Ref { inner, .. } | InferTy::Box(inner) => {
+                    cur = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(cur)),
+                        ty: *inner,
+                        span,
+                    };
+                }
+                _ => break,
+            }
+        }
+
+        let base_ty = self.tcx.resolve_shallow(&cur.ty);
+        match base_ty {
+            InferTy::Error => InferredExpr {
+                kind: InferredExprKind::Field {
+                    base: Box::new(cur),
+                    field_name: field.to_string(),
+                    field_idx: None,
+                },
+                ty: InferTy::Error,
+                span,
+            },
+            InferTy::Tuple(elems) => {
+                if let Ok(idx) = field.parse::<usize>()
+                    && let Some(fty) = elems.get(idx)
+                {
+                    return InferredExpr {
+                        kind: InferredExprKind::Field {
+                            base: Box::new(cur),
+                            field_name: field.to_string(),
+                            field_idx: Some(idx),
+                        },
+                        ty: fty.clone(),
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("no tuple field `{field}`"), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            InferTy::Struct { id, args } => {
+                let sdef = &self.raw.structs[id.0];
+                let sty = InferTy::Struct {
+                    id,
+                    args: args.clone(),
+                };
+                match &sdef.kind {
+                    RawStructKind::Named(fields) => {
+                        if let Some((idx, sf)) = fields.iter().enumerate().find(|(_, f)| f.name == field) {
+                            if !sf.is_pub && !self.raw.is_visible(self.mod_id, sdef.module_id, false) {
+                                self.emit("T0104", format!("field `{field}` of struct `{}` is private", sdef.name), field_span);
+                            }
+                            let fty = substitute_infer_ty(&sf.ty, &args, Some(&sty));
+                            return InferredExpr {
+                                kind: InferredExprKind::Field {
+                                    base: Box::new(cur),
+                                    field_name: field.to_string(),
+                                    field_idx: Some(idx),
+                                },
+                                ty: fty,
+                                span,
+                            };
+                        }
+                    }
+                    RawStructKind::Tuple(elems) => {
+                        if let Ok(idx) = field.parse::<usize>()
+                            && let Some(t) = elems.get(idx)
+                        {
+                            let fty = substitute_infer_ty(t, &args, Some(&sty));
+                            return InferredExpr {
+                                kind: InferredExprKind::Field {
+                                    base: Box::new(cur),
+                                    field_name: field.to_string(),
+                                    field_idx: Some(idx),
+                                },
+                                ty: fty,
+                                span,
+                            };
+                        }
+                    }
+                    RawStructKind::Unit => {}
+                }
+                self.emit("T0101", format!("no field `{field}` on type `{}`", sdef.name), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            InferTy::Cap(CapTyKind::Cx) => {
+                if let Some(fty) = builtins().cx_fields.get(field) {
+                    return InferredExpr {
+                        kind: InferredExprKind::Field {
+                            base: Box::new(cur),
+                            field_name: field.to_string(),
+                            field_idx: None,
+                        },
+                        ty: fty.clone(),
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("no field `{field}` on `Cx`"), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            InferTy::Cap(cap) => {
+                if let Some(info) = builtins().cap_types.get(cap.as_str())
+                    && let Some(fty) = info.fields.get(field)
+                {
+                    return InferredExpr {
+                        kind: InferredExprKind::Field {
+                            base: Box::new(cur),
+                            field_name: field.to_string(),
+                            field_idx: None,
+                        },
+                        ty: fty.clone(),
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("no field `{field}` on `{}`", cap.as_str()), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            InferTy::RegexMatch => {
+                let fty = match field {
+                    "start" | "end" => Some(InferTy::Usize),
+                    "text" => Some(InferTy::String),
+                    _ => None,
+                };
+                if let Some(t) = fty {
+                    return InferredExpr {
+                        kind: InferredExprKind::Field {
+                            base: Box::new(cur),
+                            field_name: field.to_string(),
+                            field_idx: None,
+                        },
+                        ty: t,
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("no field `{field}` on `Match`"), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            InferTy::DiffLine => {
+                let fty = match field {
+                    "tag" => Some(InferTy::DiffTag),
+                    "value" => Some(InferTy::String),
+                    _ => None,
+                };
+                if let Some(t) = fty {
+                    return InferredExpr {
+                        kind: InferredExprKind::Field {
+                            base: Box::new(cur),
+                            field_name: field.to_string(),
+                            field_idx: None,
+                        },
+                        ty: t,
+                        span,
+                    };
+                }
+                self.emit("T0101", format!("no field `{field}` on `DiffLine`"), field_span);
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+            other => {
+                self.emit(
+                    "T0101",
+                    format!("no field `{field}` on type `{}`", format_infer_ty(&other)),
+                    field_span,
+                );
+                InferredExpr {
+                    kind: InferredExprKind::Field {
+                        base: Box::new(cur),
+                        field_name: field.to_string(),
+                        field_idx: None,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_index(&mut self, base: &Expr, index: &Expr, span: Span) -> InferredExpr {
+        let mut cur = self.check_expr_expect(base, None);
+        for _ in 0..4 {
+            let ty_s = self.tcx.resolve_shallow(&cur.ty);
+            match ty_s {
+                InferTy::Ref { inner, .. } | InferTy::Box(inner) => {
+                    cur = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(cur)),
+                        ty: *inner,
+                        span,
+                    };
+                }
+                _ => break,
+            }
+        }
+        let idx_out = self.check_expr_expect(index, None);
+        let base_ty = self.tcx.resolve_shallow(&cur.ty);
+        let idx_ty = self.tcx.resolve_shallow(&idx_out.ty);
+
+        match base_ty {
+            InferTy::Vec(elem) => {
+                if matches!(idx_ty, InferTy::Range(_) | InferTy::RangeInclusive(_)) {
+                    let r_inner = match idx_ty {
+                        InferTy::Range(t) | InferTy::RangeInclusive(t) => t,
+                        _ => unreachable!(),
+                    };
+                    self.unify(&r_inner, &InferTy::Usize, index.span());
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::SliceRange,
+                        },
+                        ty: InferTy::Slice(elem),
+                        span,
+                    }
+                } else {
+                    self.unify(&idx_ty, &InferTy::Usize, index.span());
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::Vec,
+                        },
+                        ty: *elem,
+                        span,
+                    }
+                }
+            }
+            InferTy::Slice(elem) => {
+                if matches!(idx_ty, InferTy::Range(_) | InferTy::RangeInclusive(_)) {
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::SliceRange,
+                        },
+                        ty: InferTy::Slice(elem),
+                        span,
+                    }
+                } else {
+                    self.unify(&idx_ty, &InferTy::Usize, index.span());
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::Slice,
+                        },
+                        ty: *elem,
+                        span,
+                    }
+                }
+            }
+            InferTy::Array { elem, .. } => {
+                if matches!(idx_ty, InferTy::Range(_) | InferTy::RangeInclusive(_)) {
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::SliceRange,
+                        },
+                        ty: InferTy::Slice(elem),
+                        span,
+                    }
+                } else {
+                    self.unify(&idx_ty, &InferTy::Usize, index.span());
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::Array,
+                        },
+                        ty: *elem,
+                        span,
+                    }
+                }
+            }
+            InferTy::String | InferTy::Str => {
+                if matches!(idx_ty, InferTy::Range(_) | InferTy::RangeInclusive(_)) {
+                    let r_inner = match idx_ty {
+                        InferTy::Range(t) | InferTy::RangeInclusive(t) => t,
+                        _ => unreachable!(),
+                    };
+                    self.unify(&r_inner, &InferTy::Usize, index.span());
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::StrRange,
+                        },
+                        ty: InferTy::Str,
+                        span,
+                    }
+                } else {
+                    self.emit(
+                        "T0105",
+                        "`str`/`String` cannot be indexed by an integer; use `.chars().nth(...)` or a byte range `&s[a..b]`",
+                        span,
+                    );
+                    InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(idx_out),
+                            kind: IndexKind::StrRange,
+                        },
+                        ty: InferTy::Error,
+                        span,
+                    }
+                }
+            }
+            InferTy::JsonValue => {
+                let kind = if idx_ty.is_integer() {
+                    self.unify(&idx_ty, &InferTy::Usize, index.span());
+                    IndexKind::JsonIndex
+                } else {
+                    let str_ref = InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Str),
+                    };
+                    let coerced = self.coerce_expr(idx_out, &str_ref);
+                    return InferredExpr {
+                        kind: InferredExprKind::Index {
+                            base: Box::new(cur),
+                            index: Box::new(coerced),
+                            kind: IndexKind::JsonKey,
+                        },
+                        ty: InferTy::JsonValue,
+                        span,
+                    };
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Index {
+                        base: Box::new(cur),
+                        index: Box::new(idx_out),
+                        kind,
+                    },
+                    ty: InferTy::JsonValue,
+                    span,
+                }
+            }
+            InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
+                self.obligations.push(Obligation::MapKeyLookup {
+                    map_key: *key,
+                    lookup_ty: idx_ty,
+                    span: index.span(),
+                });
+                InferredExpr {
+                    kind: InferredExprKind::Index {
+                        base: Box::new(cur),
+                        index: Box::new(idx_out),
+                        kind: IndexKind::MapKey,
+                    },
+                    ty: *val,
+                    span,
+                }
+            }
+            other => {
+                if other != InferTy::Error {
+                    self.emit(
+                        "T0105",
+                        format!("cannot index into type `{}`", format_infer_ty(&other)),
+                        span,
+                    );
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Index {
+                        base: Box::new(cur),
+                        index: Box::new(idx_out),
+                        kind: IndexKind::Vec,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        inner: &Expr,
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        if op == UnaryOp::Neg
+            && let Expr::Lit(lit @ (Lit::Int(_) | Lit::Float(_))) = inner.peel_parens()
+        {
+            return self.check_lit(lit, true, expected);
+        }
+        let inner_out = self.check_expr_expect(inner, None);
+        let ty = self.tcx.resolve_shallow(&inner_out.ty);
+        match op {
+            UnaryOp::Neg => {
+                if !ty.is_signed_integer() && !ty.is_float() && ty != InferTy::Error {
+                    self.emit(
+                        "T0105",
+                        format!("cannot apply unary operator `-` to type `{}`", format_infer_ty(&ty)),
+                        span,
+                    );
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Unary {
+                        op,
+                        expr: Box::new(inner_out),
+                    },
+                    ty: ty.clone(),
+                    span,
+                }
+            }
+            UnaryOp::Not => {
+                if ty != InferTy::Bool && !ty.is_integer() && ty != InferTy::Error {
+                    self.emit(
+                        "T0105",
+                        format!("cannot apply unary operator `!` to type `{}`", format_infer_ty(&ty)),
+                        span,
+                    );
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Unary {
+                        op,
+                        expr: Box::new(inner_out),
+                    },
+                    ty,
+                    span,
+                }
+            }
+            UnaryOp::Deref => {
+                let res_ty = match ty {
+                    InferTy::Ref { inner: i, .. } | InferTy::Box(i) => *i,
+                    InferTy::Error => InferTy::Error,
+                    other => {
+                        self.emit(
+                            "T0105",
+                            format!("type `{}` cannot be dereferenced", format_infer_ty(&other)),
+                            span,
+                        );
+                        InferTy::Error
+                    }
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Unary {
+                        op,
+                        expr: Box::new(inner_out),
+                    },
+                    ty: res_ty,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> InferredExpr {
+        if op.is_assignment() {
+            let lhs_out = self.check_expr_expect(lhs, None);
+            self.mark_expr_mutated(&lhs_out);
+            let rhs_out = self.check_expr_expect(rhs, Some(&lhs_out.ty));
+            if let Some(cop) = op.compound_op() {
+                if cop == BinOp::Add
+                    && self.tcx.resolve_shallow(&lhs_out.ty) == InferTy::String
+                {
+                    let str_ref = InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Str),
+                    };
+                    let coerced = self.coerce_expr(rhs_out, &str_ref);
+                    return InferredExpr {
+                        kind: InferredExprKind::Assign {
+                            target: Box::new(lhs_out),
+                            op: Some(cop),
+                            value: Box::new(coerced),
+                        },
+                        ty: InferTy::Unit,
+                        span,
+                    };
+                }
+                self.check_binop_types(cop, &lhs_out.ty, &rhs_out.ty, span);
+                return InferredExpr {
+                    kind: InferredExprKind::Assign {
+                        target: Box::new(lhs_out),
+                        op: Some(cop),
+                        value: Box::new(rhs_out),
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                };
+            }
+            let rhs_coerced = self.coerce_expr(rhs_out, &lhs_out.ty);
+            return InferredExpr {
+                kind: InferredExprKind::Assign {
+                    target: Box::new(lhs_out),
+                    op: None,
+                    value: Box::new(rhs_coerced),
+                },
+                ty: InferTy::Unit,
+                span,
+            };
+        }
+
+        if op.is_logical() {
+            let l_out = self.check_expr_expect(lhs, Some(&InferTy::Bool));
+            self.unify(&l_out.ty, &InferTy::Bool, lhs.span());
+            let r_out = self.check_expr_expect(rhs, Some(&InferTy::Bool));
+            self.unify(&r_out.ty, &InferTy::Bool, rhs.span());
+            return InferredExpr {
+                kind: InferredExprKind::Binary {
+                    op,
+                    lhs: Box::new(l_out),
+                    rhs: Box::new(r_out),
+                },
+                ty: InferTy::Bool,
+                span,
+            };
+        }
+
+        let l_out = self.check_expr_expect(lhs, None);
+        let r_out = self.check_expr_expect(rhs, Some(&l_out.ty));
+
+        // String + &str -> String
+        if op == BinOp::Add && self.tcx.resolve_shallow(&l_out.ty) == InferTy::String {
+            let str_ref = InferTy::Ref {
+                is_mut: false,
+                inner: Box::new(InferTy::Str),
+            };
+            let coerced_r = self.coerce_expr(r_out, &str_ref);
+            return InferredExpr {
+                kind: InferredExprKind::Binary {
+                    op,
+                    lhs: Box::new(l_out),
+                    rhs: Box::new(coerced_r),
+                },
+                ty: InferTy::String,
+                span,
+            };
+        }
+
+        // String == &str, &str == String, &String == &str, etc.
+        if matches!(op, BinOp::Eq | BinOp::Ne) && self.is_string_str_eq_pair(&l_out.ty, &r_out.ty) {
+            return InferredExpr {
+                kind: InferredExprKind::Binary {
+                    op,
+                    lhs: Box::new(l_out),
+                    rhs: Box::new(r_out),
+                },
+                ty: InferTy::Bool,
+                span,
+            };
+        }
+
+        let res_ty = self.check_binop_types(op, &l_out.ty, &r_out.ty, span);
+        InferredExpr {
+            kind: InferredExprKind::Binary {
+                op,
+                lhs: Box::new(l_out),
+                rhs: Box::new(r_out),
+            },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    fn check_binop_types(&mut self, op: BinOp, lhs: &InferTy, rhs: &InferTy, span: Span) -> InferTy {
+        let lt = self.tcx.resolve_shallow(lhs);
+        let rt = self.tcx.resolve_shallow(rhs);
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                self.unify(&lt, &rt, span);
+                let unified = self.tcx.resolve_shallow(&lt);
+                if !unified.is_numeric() && unified != InferTy::Error && !matches!(unified, InferTy::TyVar(_)) {
+                    self.emit(
+                        "T0105",
+                        format!("binary arithmetic operator requires numeric operands, found `{}`", format_infer_ty(&unified)),
+                        span,
+                    );
+                }
+                unified
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                self.unify(&lt, &rt, span);
+                let unified = self.tcx.resolve_shallow(&lt);
+                if !unified.is_integer() && unified != InferTy::Bool && unified != InferTy::Error && !matches!(unified, InferTy::TyVar(_)) {
+                    self.emit(
+                        "T0105",
+                        format!("bitwise operator requires integer or `bool` operands, found `{}`", format_infer_ty(&unified)),
+                        span,
+                    );
+                }
+                unified
+            }
+            BinOp::Shl | BinOp::Shr => {
+                if !lt.is_integer() && lt != InferTy::Error {
+                    self.emit("T0105", "shift lhs must be an integer", span);
+                }
+                if !rt.is_integer() && rt != InferTy::Error {
+                    self.emit("T0105", "shift rhs must be an integer", span);
+                }
+                lt
+            }
+            BinOp::Eq | BinOp::Ne => {
+                self.unify(&lt, &rt, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: lt,
+                    tr: BuiltinTrait::PartialEq,
+                    span,
+                });
+                InferTy::Bool
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.unify(&lt, &rt, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: lt,
+                    tr: BuiltinTrait::PartialOrd,
+                    span,
+                });
+                InferTy::Bool
+            }
+            _ => InferTy::Unit,
+        }
+    }
+
+    fn mark_expr_mutated(&mut self, expr: &InferredExpr) {
+        match &expr.kind {
+            InferredExprKind::Var(vid) => self.mark_var_mutated(*vid),
+            InferredExprKind::Field { base, .. }
+            | InferredExprKind::Index { base, .. }
+            | InferredExprKind::AutoDeref(base)
+            | InferredExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: base,
+            } => self.mark_expr_mutated(base),
+            _ => {}
+        }
+    }
+
+    fn check_try(&mut self, inner: &Expr, span: Span) -> InferredExpr {
+        let inner_out = self.check_expr_expect(inner, None);
+        let inner_ty = self.tcx.resolve_shallow(&inner_out.ty);
+        let ret_ty = self.tcx.resolve_shallow(&self.ret_ty);
+
+        match inner_ty {
+            InferTy::Result { ok, err } => {
+                let mut convert_err_from = false;
+                match ret_ty {
+                    InferTy::Result { err: ret_err, .. } => {
+                        if self.tcx.unify(&err, &ret_err).is_err() {
+                            convert_err_from = true;
+                            self.obligations.push(Obligation::FromConversion {
+                                from: *err,
+                                into: *ret_err,
+                                span,
+                            });
+                        }
+                    }
+                    InferTy::Error => {}
+                    other => {
+                        self.emit(
+                            "T0105",
+                            format!("`?` on `Result` cannot be used in a function returning `{}`", format_infer_ty(&other)),
+                            span,
+                        );
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Try {
+                        expr: Box::new(inner_out),
+                        kind: TryKind::Result { convert_err_from },
+                    },
+                    ty: *ok,
+                    span,
+                }
+            }
+            InferTy::Option(inner_t) => {
+                match ret_ty {
+                    InferTy::Option(_) => {}
+                    InferTy::Error => {}
+                    other => {
+                        self.emit(
+                            "T0105",
+                            format!("`?` on `Option` cannot be used in a function returning `{}`", format_infer_ty(&other)),
+                            span,
+                        );
+                    }
+                }
+                InferredExpr {
+                    kind: InferredExprKind::Try {
+                        expr: Box::new(inner_out),
+                        kind: TryKind::Option,
+                    },
+                    ty: *inner_t,
+                    span,
+                }
+            }
+            InferTy::Error => InferredExpr {
+                kind: InferredExprKind::Try {
+                    expr: Box::new(inner_out),
+                    kind: TryKind::Option,
+                },
+                ty: InferTy::Error,
+                span,
+            },
+            other => {
+                self.emit(
+                    "T0105",
+                    format!("`?` operator can only be applied to `Result` or `Option`, found `{}`", format_infer_ty(&other)),
+                    span,
+                );
+                InferredExpr {
+                    kind: InferredExprKind::Try {
+                        expr: Box::new(inner_out),
+                        kind: TryKind::Option,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let callee_out = self.check_expr_expect(callee, None);
+        let callee_ty = self.tcx.resolve_shallow(&callee_out.ty);
+
+        match callee_ty {
+            InferTy::FnDef {
+                fn_id,
+                type_args,
+                params,
+                ret,
+            } => {
+                self.unify_call_ret_with_expected(&ret, expected);
+                let args_out = self.check_call_args(&params, args, span);
+                InferredExpr {
+                    kind: InferredExprKind::CallFn {
+                        fn_id,
+                        type_args,
+                        args: args_out,
+                    },
+                    ty: *ret,
+                    span,
+                }
+            }
+            InferTy::BuiltinFnDef {
+                path,
+                type_args,
+                params,
+                ret,
+            } => {
+                self.unify_call_ret_with_expected(&ret, expected);
+                let args_out = self.check_call_args(&params, args, span);
+                InferredExpr {
+                    kind: InferredExprKind::CallBuiltin {
+                        path,
+                        args: args_out,
+                        type_args,
+                    },
+                    ty: *ret,
+                    span,
+                }
+            }
+            InferTy::FnPtr { params, ret } | InferTy::Closure { params, ret, .. } => {
+                self.unify_call_ret_with_expected(&ret, expected);
+                let args_out = self.check_call_args(&params, args, span);
+                InferredExpr {
+                    kind: InferredExprKind::CallClosure {
+                        callee: Box::new(callee_out),
+                        args: args_out,
+                    },
+                    ty: *ret,
+                    span,
+                }
+            }
+            InferTy::GenericParam { index, .. } => {
+                let mut fn_sig: Option<(Vec<InferTy>, InferTy)> = None;
+                for b in &self.generic_params[index].bounds {
+                    if let ResolvedTraitTarget::FnTrait(_) = b.trait_target
+                        && b.type_args.len() == 2
+                        && let InferTy::Tuple(ins) = &b.type_args[0]
+                    {
+                        fn_sig = Some((ins.clone(), b.type_args[1].clone()));
+                        break;
+                    }
+                }
+                if let Some((params, ret)) = fn_sig {
+                    let args_out = self.check_call_args(&params, args, span);
+                    InferredExpr {
+                        kind: InferredExprKind::CallClosure {
+                            callee: Box::new(callee_out),
+                            args: args_out,
+                        },
+                        ty: ret,
+                        span,
+                    }
+                } else {
+                    self.emit("T0105", "generic parameter does not have a `Fn`/`FnMut`/`FnOnce` bound", span);
+                    InferredExpr {
+                        kind: InferredExprKind::CallClosure {
+                            callee: Box::new(callee_out),
+                            args: Vec::new(),
+                        },
+                        ty: InferTy::Error,
+                        span,
+                    }
+                }
+            }
+            InferTy::TyVar(_) => {
+                let mut arg_outs = Vec::new();
+                let mut arg_tys = Vec::new();
+                for a in args {
+                    let ca = self.check_expr_expect(a, None);
+                    arg_tys.push(ca.ty.clone());
+                    arg_outs.push(ca);
+                }
+                let ret = expected.cloned().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::FnTraitCall {
+                    callee_ty: callee_out.ty.clone(),
+                    arg_tys,
+                    ret_ty: ret.clone(),
+                    span,
+                });
+                InferredExpr {
+                    kind: InferredExprKind::CallClosure {
+                        callee: Box::new(callee_out),
+                        args: arg_outs,
+                    },
+                    ty: ret,
+                    span,
+                }
+            }
+            InferTy::Error => InferredExpr {
+                kind: InferredExprKind::CallClosure {
+                    callee: Box::new(callee_out),
+                    args: Vec::new(),
+                },
+                ty: InferTy::Error,
+                span,
+            },
+            other => {
+                self.emit(
+                    "T0105",
+                    format!("expected function or closure, found `{}`", format_infer_ty(&other)),
+                    callee.span(),
+                );
+                InferredExpr {
+                    kind: InferredExprKind::CallClosure {
+                        callee: Box::new(callee_out),
+                        args: Vec::new(),
+                    },
+                    ty: InferTy::Error,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_call_args(
+        &mut self,
+        params: &[InferTy],
+        args: &[Expr],
+        span: Span,
+    ) -> Vec<InferredExpr> {
+        if params.len() != args.len() {
+            self.emit(
+                "T0105",
+                format!(
+                    "expected {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(pty) = params.get(i) {
+                let p_res = self.tcx.resolve_deep(pty);
+                let c = self.check_expr_expect(arg, Some(&p_res));
+                let coerced = self.coerce_expr(c, &p_res);
+                out.push(coerced);
+            } else {
+                out.push(self.check_expr_expect(arg, None));
+            }
+        }
+        out
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        turbofish: &[GenericArg],
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let mut recv_out = self.check_expr_expect(receiver, None);
+        if matches!(self.tcx.resolve_shallow(&recv_out.ty), InferTy::IntVar(_)) {
+            self.unify(&recv_out.ty, &InferTy::I32, receiver.span());
+        } else if matches!(self.tcx.resolve_shallow(&recv_out.ty), InferTy::FloatVar(_)) {
+            self.unify(&recv_out.ty, &InferTy::F64, receiver.span());
+        }
+
+        let targs: Vec<InferTy> = turbofish
+            .iter()
+            .filter_map(|ga| match ga {
+                GenericArg::Type(t) => Some(self.resolve_ty_infer(t)),
+                _ => None,
+            })
+            .collect();
+
+        // Walk auto-deref chain from `recv_out`
+        let mut cur_recv = recv_out.clone();
+        for _step in 0..=4 {
+            let cur_ty = self.tcx.resolve_shallow(&cur_recv.ty);
+            if cur_ty == InferTy::Error {
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                };
+            }
+            if let Some(res) = self.try_method_on_ty(
+                &cur_recv,
+                &cur_ty,
+                method,
+                &targs,
+                args,
+                expected,
+                span,
+            ) {
+                return res;
+            }
+
+            // Advance one deref step
+            cur_recv = match cur_ty {
+                InferTy::Ref { inner, .. } | InferTy::Box(inner) => InferredExpr {
+                    kind: InferredExprKind::AutoDeref(Box::new(cur_recv)),
+                    ty: *inner,
+                    span: receiver.span(),
+                },
+                InferTy::String => InferredExpr {
+                    kind: InferredExprKind::Unsize {
+                        expr: Box::new(cur_recv),
+                        kind: InferredUnsize::DerefStr,
+                    },
+                    ty: InferTy::Str,
+                    span: receiver.span(),
+                },
+                InferTy::Vec(elem) => InferredExpr {
+                    kind: InferredExprKind::Unsize {
+                        expr: Box::new(cur_recv),
+                        kind: InferredUnsize::DerefSlice,
+                    },
+                    ty: InferTy::Slice(elem),
+                    span: receiver.span(),
+                },
+                InferTy::Array { elem, .. } => InferredExpr {
+                    kind: InferredExprKind::Unsize {
+                        expr: Box::new(cur_recv),
+                        kind: InferredUnsize::ArrayToSlice,
+                    },
+                    ty: InferTy::Slice(elem),
+                    span: receiver.span(),
+                },
+                _ => break,
+            };
+        }
+
+        recv_out.ty = self.tcx.resolve_deep(&recv_out.ty);
+        self.emit(
+            "T0101",
+            format!(
+                "no method named `{method}` found for type `{}`",
+                format_infer_ty(&recv_out.ty)
+            ),
+            span,
+        );
+        InferredExpr {
+            kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+            ty: InferTy::Error,
+            span,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_method_on_ty(
+        &mut self,
+        cur_recv: &InferredExpr,
+        cur_ty: &InferTy,
+        method: &str,
+        targs: &[InferTy],
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        // 1. Inherent methods on user struct/enum
+        if let InferTy::Struct { id, args: sargs } = cur_ty
+            && let Some(methods) = self.raw.inherent_methods.get(&MethodOwnerKey::Struct(*id))
+            && let Some(&fid) = methods.get(method)
+        {
+            return Some(self.finish_user_method_call(cur_recv, cur_ty, fid, sargs, targs, args, expected, span));
+        }
+        if let InferTy::Enum { id, args: eargs } = cur_ty
+            && let Some(methods) = self.raw.inherent_methods.get(&MethodOwnerKey::Enum(*id))
+            && let Some(&fid) = methods.get(method)
+        {
+            return Some(self.finish_user_method_call(cur_recv, cur_ty, fid, eargs, targs, args, expected, span));
+        }
+
+        // 2. Cap types from `generated_caps.rs`
+        if let InferTy::Cap(cap) = cur_ty
+            && let Some(info) = builtins().cap_types.get(cap.as_str())
+            && let Some(msig) = info.methods.get(method)
+            && msig.receiver != ReceiverKind::None
+        {
+            let m_targs: Vec<InferTy> = if !targs.is_empty() {
+                targs.to_vec()
+            } else {
+                msig.generics.iter().map(|_| self.tcx.fresh_var()).collect()
+            };
+            let params: Vec<InferTy> = msig
+                .params
+                .iter()
+                .map(|p| substitute_infer_ty(p, &m_targs, Some(cur_ty)))
+                .collect();
+            let ret = substitute_infer_ty(&msig.ret_ty, &m_targs, Some(cur_ty));
+            let recv_wrapped = self.adapt_receiver(cur_recv.clone(), msig.receiver);
+            let args_out = self.check_call_args(&params, args, span);
+            return Some(InferredExpr {
+                kind: InferredExprKind::CallMethod {
+                    receiver: Box::new(recv_wrapped),
+                    receiver_kind: to_method_recv_kind(msig.receiver),
+                    target: InferredMethodTarget::CapMethod {
+                        cap_type: cap.as_str().to_string(),
+                        method: method.to_string(),
+                        is_async: msig.is_async,
+                        host_method: msig.host_method.clone(),
+                    },
+                    args: args_out,
+                },
+                ty: ret,
+                span,
+            });
+        }
+
+        // 3. `dyn Trait` dispatch
+        if let InferTy::DynTrait { id: tid, .. } = cur_ty {
+            let tdef = &self.raw.traits[tid.0];
+            if let Some((midx, msig)) = tdef.methods.iter().enumerate().find(|(_, m)| m.name == method) {
+                let params: Vec<InferTy> = msig.params.iter().map(|(_, t)| t.clone()).collect();
+                let recv_wrapped = self.adapt_receiver(cur_recv.clone(), msig.receiver);
+                let args_out = self.check_call_args(&params, args, span);
+                return Some(InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: to_method_recv_kind(msig.receiver),
+                        target: InferredMethodTarget::TraitMethod {
+                            trait_id: *tid,
+                            method_idx: midx,
+                            self_ty: cur_ty.clone(),
+                            method_name: method.to_string(),
+                        },
+                        args: args_out,
+                    },
+                    ty: msig.ret_ty.clone(),
+                    span,
+                });
+            }
+        }
+
+        // 4. Built-in type methods (`String`, `str`, `Vec`, `[T]`, `Option`, `Result`, `Map`, `Set`, `MapEntry`, `Iterator`, `JsonValue`, `Regex`, `Captures`, primitives, `Ordering`)
+        if let Some(expr) = self.try_builtin_method(cur_recv, cur_ty, method, targs, args, expected, span) {
+            return Some(expr);
+        }
+
+        // 5. GenericParam bounds
+        if let InferTy::GenericParam { index, .. } = cur_ty {
+            let bounds = self.generic_params[*index].bounds.clone();
+            for b in bounds {
+                if let ResolvedTraitTarget::User(tid) = b.trait_target {
+                    let tdef = &self.raw.traits[tid.0];
+                    if let Some((_, msig)) = tdef.methods.iter().enumerate().find(|(_, m)| m.name == method) {
+                        let params: Vec<InferTy> = msig
+                            .params
+                            .iter()
+                            .map(|(_, t)| substitute_infer_ty(t, &b.type_args, Some(cur_ty)))
+                            .collect();
+                        let ret = substitute_infer_ty(&msig.ret_ty, &b.type_args, Some(cur_ty));
+                        let recv_wrapped = self.adapt_receiver(cur_recv.clone(), msig.receiver);
+                        let args_out = self.check_call_args(&params, args, span);
+                        return Some(InferredExpr {
+                            kind: InferredExprKind::CallMethod {
+                                receiver: Box::new(recv_wrapped),
+                                receiver_kind: to_method_recv_kind(msig.receiver),
+                                target: InferredMethodTarget::GenericBoundMethod {
+                                    param_index: *index,
+                                    trait_target: ResolvedTraitTarget::User(tid),
+                                    method_name: method.to_string(),
+                                },
+                                args: args_out,
+                            },
+                            ty: ret,
+                            span,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 6. User trait impls for `cur_ty`
+        let matching_impls: Vec<_> = self
+            .raw
+            .trait_impls
+            .iter()
+            .filter(|imp| self.impl_matches_ty(&imp.self_ty, cur_ty) && imp.methods.contains_key(method))
+            .cloned()
+            .collect();
+        if let Some(imp) = matching_impls.first() {
+            let fid = imp.methods[method];
+            let owner_args = match cur_ty {
+                InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            return Some(self.finish_user_method_call(cur_recv, cur_ty, fid, &owner_args, targs, args, expected, span));
+        }
+
+        // 7. Universal trait methods (`clone`, `to_string`, `cmp`, `partial_cmp`)
+        let allow_ref_clone = match cur_ty {
+            InferTy::Ref { is_mut: false, inner } => {
+                let resolved_inner = self.tcx.resolve_shallow(inner);
+                !self.satisfies_builtin_trait(&resolved_inner, BuiltinTrait::Clone)
+            }
+            InferTy::Ref { is_mut: true, .. } => false,
+            _ => true,
+        };
+        match method {
+            "clone" if args.is_empty() && allow_ref_clone => {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: cur_ty.clone(),
+                    tr: BuiltinTrait::Clone,
+                    span,
+                });
+                let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::Ref);
+                return Some(InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: MethodReceiverKind::Ref,
+                        target: InferredMethodTarget::Builtin {
+                            owner: "Clone".to_string(),
+                            method: "clone".to_string(),
+                            type_args: vec![cur_ty.clone()],
+                        },
+                        args: Vec::new(),
+                    },
+                    ty: cur_ty.clone(),
+                    span,
+                });
+            }
+            "to_string" if args.is_empty() && !matches!(cur_ty, InferTy::Ref { .. }) => {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: cur_ty.clone(),
+                    tr: BuiltinTrait::ToString,
+                    span,
+                });
+                let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::Ref);
+                return Some(InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: MethodReceiverKind::Ref,
+                        target: InferredMethodTarget::Builtin {
+                            owner: "ToString".to_string(),
+                            method: "to_string".to_string(),
+                            type_args: vec![],
+                        },
+                        args: Vec::new(),
+                    },
+                    ty: InferTy::String,
+                    span,
+                });
+            }
+            "cmp" if args.len() == 1 && !matches!(cur_ty, InferTy::Ref { .. }) => {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: cur_ty.clone(),
+                    tr: BuiltinTrait::Ord,
+                    span,
+                });
+                let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::Ref);
+                let ref_self = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(cur_ty.clone()),
+                };
+                let args_out = self.check_call_args(&[ref_self], args, span);
+                return Some(InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: MethodReceiverKind::Ref,
+                        target: InferredMethodTarget::Builtin {
+                            owner: "Ord".to_string(),
+                            method: "cmp".to_string(),
+                            type_args: vec![],
+                        },
+                        args: args_out,
+                    },
+                    ty: InferTy::Ordering,
+                    span,
+                });
+            }
+            "partial_cmp" if args.len() == 1 && !matches!(cur_ty, InferTy::Ref { .. }) => {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: cur_ty.clone(),
+                    tr: BuiltinTrait::PartialOrd,
+                    span,
+                });
+                let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::Ref);
+                let ref_self = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(cur_ty.clone()),
+                };
+                let args_out = self.check_call_args(&[ref_self], args, span);
+                return Some(InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: MethodReceiverKind::Ref,
+                        target: InferredMethodTarget::Builtin {
+                            owner: "PartialOrd".to_string(),
+                            method: "partial_cmp".to_string(),
+                            type_args: vec![],
+                        },
+                        args: args_out,
+                    },
+                    ty: InferTy::Option(Box::new(InferTy::Ordering)),
+                    span,
+                });
+            }
+            _ => {}
+        }
+
+        None
+    }
+
+    fn impl_matches_ty(&self, pattern_ty: &InferTy, concrete: &InferTy) -> bool {
+        match (pattern_ty, concrete) {
+            (InferTy::Struct { id: a, .. }, InferTy::Struct { id: b, .. }) => a == b,
+            (InferTy::Enum { id: a, .. }, InferTy::Enum { id: b, .. }) => a == b,
+            (a, b) => a == b,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_user_method_call(
+        &mut self,
+        cur_recv: &InferredExpr,
+        cur_ty: &InferTy,
+        fid: RawFnId,
+        owner_args: &[InferTy],
+        method_targs: &[InferTy],
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let fdef = &self.raw.fns[fid.0];
+        let mut all_targs = owner_args.to_vec();
+        let method_own_count = fdef.generic_params.len().saturating_sub(owner_args.len());
+        if !method_targs.is_empty() {
+            all_targs.extend_from_slice(method_targs);
+        } else {
+            for _ in 0..method_own_count {
+                all_targs.push(self.tcx.fresh_var());
+            }
+        }
+        let params: Vec<InferTy> = fdef
+            .params
+            .iter()
+            .skip(usize::from(fdef.receiver != ReceiverKind::None))
+            .map(|p| substitute_infer_ty(&p.ty, &all_targs, Some(cur_ty)))
+            .collect();
+        let mut ret = substitute_infer_ty(&fdef.ret_ty, &all_targs, Some(cur_ty));
+        if fdef.is_async {
+            ret = InferTy::Future(Box::new(ret));
+        }
+        if let Some(exp) = expected {
+            let _ = self.tcx.unify(&ret, exp);
+        }
+        let recv_wrapped = self.adapt_receiver(cur_recv.clone(), fdef.receiver);
+        let args_out = self.check_call_args(&params, args, span);
+        InferredExpr {
+            kind: InferredExprKind::CallMethod {
+                receiver: Box::new(recv_wrapped),
+                receiver_kind: to_method_recv_kind(fdef.receiver),
+                target: InferredMethodTarget::Fn {
+                    fn_id: fid,
+                    type_args: all_targs,
+                },
+                args: args_out,
+            },
+            ty: ret,
+            span,
+        }
+    }
+
+    fn adapt_receiver(&mut self, recv: InferredExpr, needed: ReceiverKind) -> InferredExpr {
+        let span = recv.span;
+        match needed {
+            ReceiverKind::None | ReceiverKind::Value => recv,
+            ReceiverKind::Ref => {
+                if matches!(self.tcx.resolve_shallow(&recv.ty), InferTy::Ref { .. }) {
+                    recv
+                } else {
+                    let ty = InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(recv.ty.clone()),
+                    };
+                    InferredExpr {
+                        kind: InferredExprKind::AutoRef {
+                            is_mut: false,
+                            expr: Box::new(recv),
+                        },
+                        ty,
+                        span,
+                    }
+                }
+            }
+            ReceiverKind::RefMut => {
+                self.mark_expr_mutated(&recv);
+                if matches!(
+                    self.tcx.resolve_shallow(&recv.ty),
+                    InferTy::Ref { is_mut: true, .. }
+                ) {
+                    recv
+                } else {
+                    let ty = InferTy::Ref {
+                        is_mut: true,
+                        inner: Box::new(recv.ty.clone()),
+                    };
+                    InferredExpr {
+                        kind: InferredExprKind::AutoRef {
+                            is_mut: true,
+                            expr: Box::new(recv),
+                        },
+                        ty,
+                        span,
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_builtin_method(
+        &mut self,
+        cur_recv: &InferredExpr,
+        cur_ty: &InferTy,
+        method: &str,
+        targs: &[InferTy],
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        let ref_str = InferTy::Ref {
+            is_mut: false,
+            inner: Box::new(InferTy::Str),
+        };
+        match cur_ty {
+            InferTy::String => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "push" => (ReceiverKind::RefMut, vec![InferTy::Char], InferTy::Unit),
+                    "push_str" => (ReceiverKind::RefMut, vec![ref_str.clone()], InferTy::Unit),
+                    "pop" => (ReceiverKind::RefMut, vec![], InferTy::Option(Box::new(InferTy::Char))),
+                    "clear" => (ReceiverKind::RefMut, vec![], InferTy::Unit),
+                    "truncate" => (ReceiverKind::RefMut, vec![InferTy::Usize], InferTy::Unit),
+                    "as_str" => (ReceiverKind::Ref, vec![], ref_str.clone()),
+                    "as_mut_str" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(InferTy::Str),
+                        },
+                    ),
+                    "into_bytes" => (ReceiverKind::Value, vec![], InferTy::Vec(Box::new(InferTy::U8))),
+                    "to_owned" => (ReceiverKind::Ref, vec![], InferTy::String),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "String", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Str => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "len" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "is_empty" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "as_bytes" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(InferTy::Slice(Box::new(InferTy::U8))),
+                        },
+                    ),
+                    "chars" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Char),
+                            kind: IterKind::StrChars,
+                            double_ended: true,
+                        },
+                    ),
+                    "bytes" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::U8),
+                            kind: IterKind::StrBytes,
+                            double_ended: true,
+                        },
+                    ),
+                    "lines" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_str.clone()),
+                            kind: IterKind::StrLines,
+                            double_ended: true,
+                        },
+                    ),
+                    "split" | "rsplit" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (
+                            ReceiverKind::Ref,
+                            vec![pat_ty],
+                            InferTy::Iterator {
+                                item: Box::new(ref_str.clone()),
+                                kind: IterKind::StrSplit,
+                                double_ended: false,
+                            },
+                        )
+                    }
+                    "split_whitespace" | "split_ascii_whitespace" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_str.clone()),
+                            kind: IterKind::StrSplitWhitespace,
+                            double_ended: false,
+                        },
+                    ),
+                    "split_once" | "rsplit_once" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (
+                            ReceiverKind::Ref,
+                            vec![pat_ty],
+                            InferTy::Option(Box::new(InferTy::Tuple(vec![ref_str.clone(), ref_str.clone()]))),
+                        )
+                    }
+                    "trim" | "trim_start" | "trim_end" => (ReceiverKind::Ref, vec![], ref_str.clone()),
+                    "trim_matches" | "trim_start_matches" | "trim_end_matches" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (ReceiverKind::Ref, vec![pat_ty], ref_str.clone())
+                    }
+                    "starts_with" | "ends_with" | "contains" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (ReceiverKind::Ref, vec![pat_ty], InferTy::Bool)
+                    }
+                    "find" | "rfind" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (ReceiverKind::Ref, vec![pat_ty], InferTy::Option(Box::new(InferTy::Usize)))
+                    }
+                    "strip_prefix" | "strip_suffix" => {
+                        let pat_ty = self.str_pattern_arg_ty(args);
+                        (ReceiverKind::Ref, vec![pat_ty], InferTy::Option(Box::new(ref_str.clone())))
+                    }
+                    "replace" => (ReceiverKind::Ref, vec![ref_str.clone(), ref_str.clone()], InferTy::String),
+                    "replacen" => (
+                        ReceiverKind::Ref,
+                        vec![ref_str.clone(), ref_str.clone(), InferTy::Usize],
+                        InferTy::String,
+                    ),
+                    "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase" | "to_owned" => {
+                        (ReceiverKind::Ref, vec![], InferTy::String)
+                    }
+                    "repeat" => (ReceiverKind::Ref, vec![InferTy::Usize], InferTy::String),
+                    "parse" => {
+                        let target_t = targs
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| self.tcx.fresh_var());
+                        self.obligations.push(Obligation::Parse {
+                            target_ty: target_t.clone(),
+                            span,
+                        });
+                        (
+                            ReceiverKind::Ref,
+                            vec![],
+                            InferTy::Result {
+                                ok: Box::new(target_t),
+                                err: Box::new(InferTy::TineError),
+                            },
+                        )
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "str", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Vec(elem) => {
+                let elem = (**elem).clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "push" => (ReceiverKind::RefMut, vec![elem], InferTy::Unit),
+                    "pop" => (ReceiverKind::RefMut, vec![], InferTy::Option(Box::new(elem))),
+                    "insert" => (ReceiverKind::RefMut, vec![InferTy::Usize, elem], InferTy::Unit),
+                    "remove" | "swap_remove" => (ReceiverKind::RefMut, vec![InferTy::Usize], elem),
+                    "clear" => (ReceiverKind::RefMut, vec![], InferTy::Unit),
+                    "truncate" => (ReceiverKind::RefMut, vec![InferTy::Usize], InferTy::Unit),
+                    "dedup" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem,
+                            tr: BuiltinTrait::PartialEq,
+                            span,
+                        });
+                        (ReceiverKind::RefMut, vec![], InferTy::Unit)
+                    }
+                    "retain" => (
+                        ReceiverKind::RefMut,
+                        vec![InferTy::FnPtr {
+                            params: vec![InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(elem),
+                            }],
+                            ret: Box::new(InferTy::Bool),
+                        }],
+                        InferTy::Unit,
+                    ),
+                    "extend" => {
+                        let ext_iter = self.tcx.fresh_var();
+                        (ReceiverKind::RefMut, vec![ext_iter], InferTy::Unit)
+                    }
+                    "append" => (
+                        ReceiverKind::RefMut,
+                        vec![InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(InferTy::Vec(Box::new(elem))),
+                        }],
+                        InferTy::Unit,
+                    ),
+                    "resize" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem.clone(),
+                            tr: BuiltinTrait::Clone,
+                            span,
+                        });
+                        (ReceiverKind::RefMut, vec![InferTy::Usize, elem], InferTy::Unit)
+                    }
+                    "as_slice" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(InferTy::Slice(Box::new(elem))),
+                        },
+                    ),
+                    "as_mut_slice" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(InferTy::Slice(Box::new(elem))),
+                        },
+                    ),
+                    "into_iter" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(elem),
+                            kind: IterKind::VecIntoIter,
+                            double_ended: true,
+                        },
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Vec", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Array { elem, .. } if method == "into_iter" => {
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "Array",
+                    "into_iter",
+                    ReceiverKind::Value,
+                    &[],
+                    InferTy::Iterator {
+                        item: elem.clone(),
+                        kind: IterKind::ArrayIntoIter,
+                        double_ended: true,
+                    },
+                    targs,
+                    args,
+                    span,
+                ));
+            }
+            InferTy::Slice(elem) => {
+                let elem = (**elem).clone();
+                let ref_elem = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(elem.clone()),
+                };
+                let ref_mut_elem = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(elem.clone()),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "len" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "is_empty" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "first" | "last" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(ref_elem))),
+                    "get" => (ReceiverKind::Ref, vec![InferTy::Usize], InferTy::Option(Box::new(ref_elem))),
+                    "get_mut" => (ReceiverKind::RefMut, vec![InferTy::Usize], InferTy::Option(Box::new(ref_mut_elem))),
+                    "contains" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem.clone(),
+                            tr: BuiltinTrait::PartialEq,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![ref_elem], InferTy::Bool)
+                    }
+                    "starts_with" | "ends_with" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem.clone(),
+                            tr: BuiltinTrait::PartialEq,
+                            span,
+                        });
+                        (
+                            ReceiverKind::Ref,
+                            vec![InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(InferTy::Slice(Box::new(elem))),
+                            }],
+                            InferTy::Bool,
+                        )
+                    }
+                    "iter" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_elem),
+                            kind: IterKind::SliceIter,
+                            double_ended: true,
+                        },
+                    ),
+                    "iter_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_mut_elem),
+                            kind: IterKind::SliceIterMut,
+                            double_ended: true,
+                        },
+                    ),
+                    "into_iter" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_elem),
+                            kind: IterKind::SliceIter,
+                            double_ended: true,
+                        },
+                    ),
+                    "to_vec" | "to_owned" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem.clone(),
+                            tr: BuiltinTrait::Clone,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], InferTy::Vec(Box::new(elem)))
+                    }
+                    "join" => {
+                        self.obligations.push(Obligation::JoinTarget {
+                            elem_ty: elem,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![ref_str], InferTy::String)
+                    }
+                    "sort" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem,
+                            tr: BuiltinTrait::Ord,
+                            span,
+                        });
+                        (ReceiverKind::RefMut, vec![], InferTy::Unit)
+                    }
+                    "sort_by" => (
+                        ReceiverKind::RefMut,
+                        vec![InferTy::FnPtr {
+                            params: vec![ref_elem.clone(), ref_elem],
+                            ret: Box::new(InferTy::Ordering),
+                        }],
+                        InferTy::Unit,
+                    ),
+                    "sort_by_key" => {
+                        let k = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: k.clone(),
+                            tr: BuiltinTrait::Ord,
+                            span,
+                        });
+                        (
+                            ReceiverKind::RefMut,
+                            vec![InferTy::FnPtr {
+                                params: vec![ref_elem],
+                                ret: Box::new(k),
+                            }],
+                            InferTy::Unit,
+                        )
+                    }
+                    "reverse" => (ReceiverKind::RefMut, vec![], InferTy::Unit),
+                    "swap" => (ReceiverKind::RefMut, vec![InferTy::Usize, InferTy::Usize], InferTy::Unit),
+                    "windows" | "chunks" => (
+                        ReceiverKind::Ref,
+                        vec![InferTy::Usize],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(InferTy::Slice(Box::new(elem))),
+                            }),
+                            kind: IterKind::SliceIter,
+                            double_ended: true,
+                        },
+                    ),
+                    "binary_search" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem,
+                            tr: BuiltinTrait::Ord,
+                            span,
+                        });
+                        (
+                            ReceiverKind::Ref,
+                            vec![ref_elem],
+                            InferTy::Result {
+                                ok: Box::new(InferTy::Usize),
+                                err: Box::new(InferTy::Usize),
+                            },
+                        )
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Slice", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Option(inner) => {
+                let inner = (**inner).clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "is_some" | "is_none" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "unwrap" => (ReceiverKind::Value, vec![], inner),
+                    "expect" => (ReceiverKind::Value, vec![ref_str], inner),
+                    "unwrap_or" => (ReceiverKind::Value, vec![inner.clone()], inner),
+                    "unwrap_or_else" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![],
+                            ret: Box::new(inner.clone()),
+                        }],
+                        inner,
+                    ),
+                    "unwrap_or_default" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Default,
+                            span,
+                        });
+                        (ReceiverKind::Value, vec![], inner)
+                    }
+                    "map" => {
+                        let u = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![inner],
+                                ret: Box::new(u.clone()),
+                            }],
+                            InferTy::Option(Box::new(u)),
+                        )
+                    }
+                    "and_then" => {
+                        let u = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![inner],
+                                ret: Box::new(InferTy::Option(Box::new(u.clone()))),
+                            }],
+                            InferTy::Option(Box::new(u)),
+                        )
+                    }
+                    "or" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::Option(Box::new(inner.clone()))],
+                        InferTy::Option(Box::new(inner)),
+                    ),
+                    "or_else" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![],
+                            ret: Box::new(InferTy::Option(Box::new(inner.clone()))),
+                        }],
+                        InferTy::Option(Box::new(inner)),
+                    ),
+                    "filter" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(inner.clone()),
+                            }],
+                            ret: Box::new(InferTy::Bool),
+                        }],
+                        InferTy::Option(Box::new(inner)),
+                    ),
+                    "ok_or" => {
+                        let e = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![e.clone()],
+                            InferTy::Result {
+                                ok: Box::new(inner),
+                                err: Box::new(e),
+                            },
+                        )
+                    }
+                    "ok_or_else" => {
+                        let e = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![],
+                                ret: Box::new(e.clone()),
+                            }],
+                            InferTy::Result {
+                                ok: Box::new(inner),
+                                err: Box::new(e),
+                            },
+                        )
+                    }
+                    "as_ref" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(inner),
+                        })),
+                    ),
+                    "as_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(inner),
+                        })),
+                    ),
+                    "as_deref" => {
+                        let deref_t = match self.tcx.resolve_shallow(&inner) {
+                            InferTy::String => InferTy::Str,
+                            InferTy::Vec(x) => InferTy::Slice(x),
+                            InferTy::Box(x) => *x,
+                            _ => self.tcx.fresh_var(),
+                        };
+                        (
+                            ReceiverKind::Ref,
+                            vec![],
+                            InferTy::Option(Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(deref_t),
+                            })),
+                        )
+                    }
+                    "copied" => {
+                        let u = match self.tcx.resolve_shallow(&inner) {
+                            InferTy::Ref { inner: x, .. } => *x,
+                            _ => self.tcx.fresh_var(),
+                        };
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: u.clone(),
+                            tr: BuiltinTrait::Copy,
+                            span,
+                        });
+                        (ReceiverKind::Value, vec![], InferTy::Option(Box::new(u)))
+                    }
+                    "cloned" => {
+                        let u = match self.tcx.resolve_shallow(&inner) {
+                            InferTy::Ref { inner: x, .. } => *x,
+                            _ => self.tcx.fresh_var(),
+                        };
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: u.clone(),
+                            tr: BuiltinTrait::Clone,
+                            span,
+                        });
+                        (ReceiverKind::Value, vec![], InferTy::Option(Box::new(u)))
+                    }
+                    "take" => (ReceiverKind::RefMut, vec![], InferTy::Option(Box::new(inner))),
+                    "replace" => (ReceiverKind::RefMut, vec![inner.clone()], InferTy::Option(Box::new(inner))),
+                    "iter" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(inner),
+                            }),
+                            kind: IterKind::OptionIter,
+                            double_ended: true,
+                        },
+                    ),
+                    "into_iter" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(inner),
+                            kind: IterKind::OptionIntoIter,
+                            double_ended: true,
+                        },
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Option", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Result { ok, err } => {
+                let (ok, err) = ((**ok).clone(), (**err).clone());
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "is_ok" | "is_err" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "ok" => (ReceiverKind::Value, vec![], InferTy::Option(Box::new(ok))),
+                    "err" => (ReceiverKind::Value, vec![], InferTy::Option(Box::new(err))),
+                    "unwrap" => (ReceiverKind::Value, vec![], ok),
+                    "expect" => (ReceiverKind::Value, vec![ref_str], ok),
+                    "unwrap_or" => (ReceiverKind::Value, vec![ok.clone()], ok),
+                    "unwrap_or_else" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![err],
+                            ret: Box::new(ok.clone()),
+                        }],
+                        ok,
+                    ),
+                    "unwrap_or_default" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: ok.clone(),
+                            tr: BuiltinTrait::Default,
+                            span,
+                        });
+                        (ReceiverKind::Value, vec![], ok)
+                    }
+                    "map" => {
+                        let u = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![ok],
+                                ret: Box::new(u.clone()),
+                            }],
+                            InferTy::Result {
+                                ok: Box::new(u),
+                                err: Box::new(err),
+                            },
+                        )
+                    }
+                    "map_err" => {
+                        let e2 = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![err],
+                                ret: Box::new(e2.clone()),
+                            }],
+                            InferTy::Result {
+                                ok: Box::new(ok),
+                                err: Box::new(e2),
+                            },
+                        )
+                    }
+                    "and_then" => {
+                        let u = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![ok],
+                                ret: Box::new(InferTy::Result {
+                                    ok: Box::new(u.clone()),
+                                    err: Box::new(err.clone()),
+                                }),
+                            }],
+                            InferTy::Result {
+                                ok: Box::new(u),
+                                err: Box::new(err),
+                            },
+                        )
+                    }
+                    "as_ref" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Result {
+                            ok: Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(ok),
+                            }),
+                            err: Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(err),
+                            }),
+                        },
+                    ),
+                    "as_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Result {
+                            ok: Box::new(InferTy::Ref {
+                                is_mut: true,
+                                inner: Box::new(ok),
+                            }),
+                            err: Box::new(InferTy::Ref {
+                                is_mut: true,
+                                inner: Box::new(err),
+                            }),
+                        },
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Result", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
+                let is_btree = matches!(cur_ty, InferTy::BTreeMap { .. });
+                let owner = if is_btree { "BTreeMap" } else { "HashMap" };
+                let (k, v) = ((**key).clone(), (**val).clone());
+                let ref_k = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(k.clone()),
+                };
+                let ref_v = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(v.clone()),
+                };
+                let ref_mut_v = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(v.clone()),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "len" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "is_empty" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "clear" => (ReceiverKind::RefMut, vec![], InferTy::Unit),
+                    "get" => {
+                        let q = self.map_lookup_param_ty(&k, span);
+                        (ReceiverKind::Ref, vec![q], InferTy::Option(Box::new(ref_v)))
+                    }
+                    "get_mut" => {
+                        let q = self.map_lookup_param_ty(&k, span);
+                        (ReceiverKind::RefMut, vec![q], InferTy::Option(Box::new(ref_mut_v)))
+                    }
+                    "contains_key" => {
+                        let q = self.map_lookup_param_ty(&k, span);
+                        (ReceiverKind::Ref, vec![q], InferTy::Bool)
+                    }
+                    "remove" => {
+                        let q = self.map_lookup_param_ty(&k, span);
+                        (ReceiverKind::RefMut, vec![q], InferTy::Option(Box::new(v)))
+                    }
+                    "insert" => (ReceiverKind::RefMut, vec![k, v.clone()], InferTy::Option(Box::new(v))),
+                    "entry" => (
+                        ReceiverKind::RefMut,
+                        vec![k.clone()],
+                        InferTy::MapEntry {
+                            key: Box::new(k),
+                            val: Box::new(v),
+                            is_btree,
+                        },
+                    ),
+                    "iter" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Tuple(vec![ref_k, ref_v])),
+                            kind: IterKind::MapIter,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "iter_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Tuple(vec![ref_k, ref_mut_v])),
+                            kind: IterKind::MapIterMut,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "into_iter" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Tuple(vec![k, v])),
+                            kind: IterKind::MapIntoIter,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "keys" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_k),
+                            kind: IterKind::MapKeys,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "values" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_v),
+                            kind: IterKind::MapValues,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "values_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_mut_v),
+                            kind: IterKind::MapValuesMut,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "into_keys" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(k),
+                            kind: IterKind::MapIntoKeys,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "into_values" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(v),
+                            kind: IterKind::MapIntoValues,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "extend" => {
+                        let it = self.tcx.fresh_var();
+                        (ReceiverKind::RefMut, vec![it], InferTy::Unit)
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, owner, method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::MapEntry { key, val, is_btree } => {
+                let (k, v, is_btree) = ((**key).clone(), (**val).clone(), *is_btree);
+                let ref_mut_v = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(v.clone()),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "or_insert" => (ReceiverKind::Value, vec![v], ref_mut_v),
+                    "or_insert_with" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![],
+                            ret: Box::new(v),
+                        }],
+                        ref_mut_v,
+                    ),
+                    "or_default" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: v,
+                            tr: BuiltinTrait::Default,
+                            span,
+                        });
+                        (ReceiverKind::Value, vec![], ref_mut_v)
+                    }
+                    "and_modify" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![ref_mut_v],
+                            ret: Box::new(InferTy::Unit),
+                        }],
+                        InferTy::MapEntry {
+                            key: Box::new(k),
+                            val: Box::new(v),
+                            is_btree,
+                        },
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "MapEntry", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::BTreeSet(elem) | InferTy::HashSet(elem) => {
+                let is_btree = matches!(cur_ty, InferTy::BTreeSet(_));
+                let owner = if is_btree { "BTreeSet" } else { "HashSet" };
+                let elem = (**elem).clone();
+                let ref_elem = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(elem.clone()),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "len" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "is_empty" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "clear" => (ReceiverKind::RefMut, vec![], InferTy::Unit),
+                    "insert" => (ReceiverKind::RefMut, vec![elem], InferTy::Bool),
+                    "contains" => {
+                        let q = self.map_lookup_param_ty(&elem, span);
+                        (ReceiverKind::Ref, vec![q], InferTy::Bool)
+                    }
+                    "remove" => {
+                        let q = self.map_lookup_param_ty(&elem, span);
+                        (ReceiverKind::RefMut, vec![q], InferTy::Bool)
+                    }
+                    "iter" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(ref_elem),
+                            kind: IterKind::SetIter,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    "into_iter" => (
+                        ReceiverKind::Value,
+                        vec![],
+                        InferTy::Iterator {
+                            item: Box::new(elem),
+                            kind: IterKind::SetIntoIter,
+                            double_ended: is_btree,
+                        },
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, owner, method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::JsonValue => {
+                let ref_self = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::JsonValue),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "is_null" | "is_bool" | "is_i64" | "is_f64" | "is_string" | "is_array" | "is_object" => {
+                        (ReceiverKind::Ref, vec![], InferTy::Bool)
+                    }
+                    "as_bool" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::Bool))),
+                    "as_i64" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::I64))),
+                    "as_u64" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::U64))),
+                    "as_f64" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::F64))),
+                    "as_str" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(ref_str.clone()))),
+                    "as_array" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(InferTy::Vec(Box::new(InferTy::JsonValue))),
+                        })),
+                    ),
+                    "as_array_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(InferTy::Vec(Box::new(InferTy::JsonValue))),
+                        })),
+                    ),
+                    "as_object" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(InferTy::BTreeMap {
+                                key: Box::new(InferTy::String),
+                                val: Box::new(InferTy::JsonValue),
+                            }),
+                        })),
+                    ),
+                    "as_object_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(InferTy::BTreeMap {
+                                key: Box::new(InferTy::String),
+                                val: Box::new(InferTy::JsonValue),
+                            }),
+                        })),
+                    ),
+                    "get" => (ReceiverKind::Ref, vec![ref_str], InferTy::Option(Box::new(ref_self))),
+                    "get_index" => (ReceiverKind::Ref, vec![InferTy::Usize], InferTy::Option(Box::new(ref_self))),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "JsonValue", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Regex => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "as_str" => (ReceiverKind::Ref, vec![], ref_str),
+                    "is_match" => (ReceiverKind::Ref, vec![ref_str], InferTy::Bool),
+                    "find" => (ReceiverKind::Ref, vec![ref_str], InferTy::Option(Box::new(InferTy::RegexMatch))),
+                    "find_all" => (ReceiverKind::Ref, vec![ref_str], InferTy::Vec(Box::new(InferTy::RegexMatch))),
+                    "captures" => (ReceiverKind::Ref, vec![ref_str], InferTy::Option(Box::new(InferTy::Captures))),
+                    "captures_all" => (ReceiverKind::Ref, vec![ref_str], InferTy::Vec(Box::new(InferTy::Captures))),
+                    "replace" | "replace_all" => (
+                        ReceiverKind::Ref,
+                        vec![ref_str.clone(), ref_str],
+                        InferTy::String,
+                    ),
+                    "split" => (ReceiverKind::Ref, vec![ref_str], InferTy::Vec(Box::new(InferTy::String))),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Regex", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Captures => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "len" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "is_empty" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "get" => (
+                        ReceiverKind::Ref,
+                        vec![InferTy::Usize],
+                        InferTy::Option(Box::new(InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(InferTy::RegexMatch),
+                        })),
+                    ),
+                    "as_str" => (
+                        ReceiverKind::Ref,
+                        vec![InferTy::Usize],
+                        InferTy::Option(Box::new(ref_str)),
+                    ),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Captures", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Range(inner) | InferTy::RangeInclusive(inner) => {
+                let inner = (**inner).clone();
+                if matches!(method, "contains" | "is_empty") {
+                    let (recv_k, params, ret) = if method == "contains" {
+                        (
+                            ReceiverKind::Ref,
+                            vec![InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(inner),
+                            }],
+                            InferTy::Bool,
+                        )
+                    } else {
+                        (ReceiverKind::Ref, vec![], InferTy::Bool)
+                    };
+                    return Some(self.build_builtin_method(cur_recv, "Range", method, recv_k, &params, ret, targs, args, span));
+                }
+                if method == "into_iter" {
+                    let kind = if matches!(cur_ty, InferTy::Range(_)) {
+                        IterKind::Range
+                    } else {
+                        IterKind::RangeInclusive
+                    };
+                    return Some(self.build_builtin_method(
+                        cur_recv,
+                        "Range",
+                        method,
+                        ReceiverKind::Value,
+                        &[],
+                        InferTy::Iterator {
+                            item: Box::new(inner),
+                            kind,
+                            double_ended: true,
+                        },
+                        targs,
+                        args,
+                        span,
+                    ));
+                }
+                // Treat Range directly as Iterator for `.rev()`, `.map()`, `.collect()`, etc.
+                return self.try_iterator_method(cur_recv, &inner, true, false, method, targs, args, expected, span);
+            }
+            InferTy::Iterator {
+                item,
+                kind,
+                double_ended,
+            } => {
+                return self.try_iterator_method(
+                    cur_recv,
+                    item,
+                    *double_ended,
+                    *kind == IterKind::Peekable,
+                    method,
+                    targs,
+                    args,
+                    expected,
+                    span,
+                );
+            }
+            InferTy::ImplIter {
+                item,
+                double_ended,
+                ..
+            } => {
+                return self.try_iterator_method(cur_recv, item, *double_ended, false, method, targs, args, expected, span);
+            }
+            InferTy::Ordering => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "then" => (ReceiverKind::Value, vec![InferTy::Ordering], InferTy::Ordering),
+                    "then_with" => (
+                        ReceiverKind::Value,
+                        vec![InferTy::FnPtr {
+                            params: vec![],
+                            ret: Box::new(InferTy::Ordering),
+                        }],
+                        InferTy::Ordering,
+                    ),
+                    "reverse" => (ReceiverKind::Value, vec![], InferTy::Ordering),
+                    "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" => {
+                        (ReceiverKind::Value, vec![], InferTy::Bool)
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Ordering", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Bool => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "then" => {
+                        let t = self.tcx.fresh_var();
+                        (
+                            ReceiverKind::Value,
+                            vec![InferTy::FnPtr {
+                                params: vec![],
+                                ret: Box::new(t.clone()),
+                            }],
+                            InferTy::Option(Box::new(t)),
+                        )
+                    }
+                    "then_some" => {
+                        let t = self.tcx.fresh_var();
+                        (ReceiverKind::Value, vec![t.clone()], InferTy::Option(Box::new(t)))
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "bool", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::Char => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "is_alphabetic"
+                    | "is_alphanumeric"
+                    | "is_numeric"
+                    | "is_ascii"
+                    | "is_ascii_digit"
+                    | "is_ascii_hexdigit"
+                    | "is_ascii_alphabetic"
+                    | "is_ascii_alphanumeric"
+                    | "is_ascii_whitespace"
+                    | "is_ascii_punctuation"
+                    | "is_ascii_graphic"
+                    | "is_ascii_control"
+                    | "is_control"
+                    | "is_whitespace"
+                    | "is_uppercase"
+                    | "is_lowercase"
+                    | "is_ascii_uppercase"
+                    | "is_ascii_lowercase" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "to_ascii_lowercase" | "to_ascii_uppercase" => (ReceiverKind::Ref, vec![], InferTy::Char),
+                    "to_digit" => (ReceiverKind::Ref, vec![InferTy::U32], InferTy::Option(Box::new(InferTy::U32))),
+                    "len_utf8" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "char", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::F64 => {
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "abs" | "floor" | "ceil" | "round" | "trunc" | "fract" | "sqrt" | "sin" | "cos"
+                    | "tan" | "ln" | "log10" | "log2" | "exp" => (ReceiverKind::Value, vec![], InferTy::F64),
+                    "powf" | "min" | "max" => (ReceiverKind::Value, vec![InferTy::F64], InferTy::F64),
+                    "powi" => (ReceiverKind::Value, vec![InferTy::I32], InferTy::F64),
+                    "clamp" => (ReceiverKind::Value, vec![InferTy::F64, InferTy::F64], InferTy::F64),
+                    "is_nan" | "is_finite" | "is_infinite" => (ReceiverKind::Value, vec![], InferTy::Bool),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "f64", method, recv_k, &params, ret, targs, args, span));
+            }
+            t if t.is_concrete_integer() => {
+                let it = t.clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "abs" if it.is_signed_integer() => (ReceiverKind::Value, vec![], it),
+                    "min" | "max" => (ReceiverKind::Value, vec![it.clone()], it),
+                    "clamp" => (ReceiverKind::Value, vec![it.clone(), it.clone()], it),
+                    "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" => {
+                        (ReceiverKind::Value, vec![it.clone()], InferTy::Option(Box::new(it)))
+                    }
+                    "saturating_add" | "saturating_sub" | "saturating_mul" | "wrapping_add"
+                    | "wrapping_sub" | "wrapping_mul" => (ReceiverKind::Value, vec![it.clone()], it),
+                    "pow" => (ReceiverKind::Value, vec![InferTy::U32], it),
+                    "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
+                        (ReceiverKind::Value, vec![], InferTy::U32)
+                    }
+                    "is_ascii"
+                    | "is_ascii_digit"
+                    | "is_ascii_hexdigit"
+                    | "is_ascii_alphabetic"
+                    | "is_ascii_alphanumeric"
+                    | "is_ascii_whitespace"
+                    | "is_ascii_punctuation"
+                    | "is_ascii_graphic"
+                    | "is_ascii_control"
+                    | "is_ascii_uppercase"
+                    | "is_ascii_lowercase"
+                        if it == InferTy::U8 =>
+                    {
+                        (ReceiverKind::Ref, vec![], InferTy::Bool)
+                    }
+                    "to_ascii_lowercase" | "to_ascii_uppercase" if it == InferTy::U8 => {
+                        (ReceiverKind::Ref, vec![], InferTy::U8)
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "int", method, recv_k, &params, ret, targs, args, span));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_iterator_method(
+        &mut self,
+        cur_recv: &InferredExpr,
+        item: &InferTy,
+        double_ended: bool,
+        is_peekable: bool,
+        method: &str,
+        targs: &[InferTy],
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        let item = item.clone();
+        let ref_item = InferTy::Ref {
+            is_mut: false,
+            inner: Box::new(item.clone()),
+        };
+        let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+            "next" => (ReceiverKind::RefMut, vec![], InferTy::Option(Box::new(item))),
+            "peek" if is_peekable => (ReceiverKind::RefMut, vec![], InferTy::Option(Box::new(ref_item))),
+            "map" => {
+                let b = self.tcx.fresh_var();
+                (
+                    ReceiverKind::Value,
+                    vec![InferTy::FnPtr {
+                        params: vec![item],
+                        ret: Box::new(b.clone()),
+                    }],
+                    InferTy::Iterator {
+                        item: Box::new(b),
+                        kind: IterKind::Map,
+                        double_ended,
+                    },
+                )
+            }
+            "filter" => (
+                ReceiverKind::Value,
+                vec![InferTy::FnPtr {
+                    params: vec![ref_item],
+                    ret: Box::new(InferTy::Bool),
+                }],
+                InferTy::Iterator {
+                    item: Box::new(item),
+                    kind: IterKind::Filter,
+                    double_ended,
+                },
+            ),
+            "filter_map" => {
+                let b = self.tcx.fresh_var();
+                (
+                    ReceiverKind::Value,
+                    vec![InferTy::FnPtr {
+                        params: vec![item],
+                        ret: Box::new(InferTy::Option(Box::new(b.clone()))),
+                    }],
+                    InferTy::Iterator {
+                        item: Box::new(b),
+                        kind: IterKind::FilterMap,
+                        double_ended,
+                    },
+                )
+            }
+            "flat_map" => {
+                let b = self.tcx.fresh_var();
+                let inner_it = self.tcx.fresh_var();
+                let _ = &b;
+                (
+                    ReceiverKind::Value,
+                    vec![InferTy::FnPtr {
+                        params: vec![item],
+                        ret: Box::new(inner_it.clone()),
+                    }],
+                    {
+                        // Determine item from inner_it after checking arg; we resolve below via special case!
+                        InferTy::Iterator {
+                            item: Box::new(b),
+                            kind: IterKind::FlatMap,
+                            double_ended: false,
+                        }
+                    },
+                )
+            }
+            "flatten" => {
+                let inner_elem = self.iterator_elem_ty(&item, span);
+                (
+                    ReceiverKind::Value,
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(inner_elem),
+                        kind: IterKind::Flatten,
+                        double_ended: false,
+                    },
+                )
+            }
+            "enumerate" => (
+                ReceiverKind::Value,
+                vec![],
+                InferTy::Iterator {
+                    item: Box::new(InferTy::Tuple(vec![InferTy::Usize, item])),
+                    kind: IterKind::Enumerate,
+                    double_ended: false,
+                },
+            ),
+            "zip" => {
+                let b = if let Some(a0) = args.first() {
+                    let a0_out = self.check_expr_expect(a0, None);
+                    let elem = self.iterator_elem_ty(&a0_out.ty, a0.span());
+                    return Some(InferredExpr {
+                        kind: InferredExprKind::CallMethod {
+                            receiver: Box::new(cur_recv.clone()),
+                            receiver_kind: MethodReceiverKind::Value,
+                            target: InferredMethodTarget::Builtin {
+                                owner: "Iterator".to_string(),
+                                method: "zip".to_string(),
+                                type_args: targs.to_vec(),
+                            },
+                            args: vec![a0_out],
+                        },
+                        ty: InferTy::Iterator {
+                            item: Box::new(InferTy::Tuple(vec![item, elem])),
+                            kind: IterKind::Zip,
+                            double_ended: false,
+                        },
+                        span,
+                    });
+                } else {
+                    self.tcx.fresh_var()
+                };
+                (
+                    ReceiverKind::Value,
+                    vec![b.clone()],
+                    InferTy::Iterator {
+                        item: Box::new(InferTy::Tuple(vec![item, b])),
+                        kind: IterKind::Zip,
+                        double_ended: false,
+                    },
+                )
+            }
+            "chain" => {
+                if let Some(a0) = args.first() {
+                    let a0_out = self.check_expr_expect(a0, None);
+                    let elem = self.iterator_elem_ty(&a0_out.ty, a0.span());
+                    self.unify(&item, &elem, a0.span());
+                    return Some(InferredExpr {
+                        kind: InferredExprKind::CallMethod {
+                            receiver: Box::new(cur_recv.clone()),
+                            receiver_kind: MethodReceiverKind::Value,
+                            target: InferredMethodTarget::Builtin {
+                                owner: "Iterator".to_string(),
+                                method: "chain".to_string(),
+                                type_args: targs.to_vec(),
+                            },
+                            args: vec![a0_out],
+                        },
+                        ty: InferTy::Iterator {
+                            item: Box::new(item),
+                            kind: IterKind::Chain,
+                            double_ended,
+                        },
+                        span,
+                    });
+                }
+                (
+                    ReceiverKind::Value,
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(item),
+                        kind: IterKind::Chain,
+                        double_ended,
+                    },
+                )
+            }
+            "take" => (
+                ReceiverKind::Value,
+                vec![InferTy::Usize],
+                InferTy::Iterator {
+                    item: Box::new(item),
+                    kind: IterKind::Take,
+                    double_ended: false,
+                },
+            ),
+            "skip" => (
+                ReceiverKind::Value,
+                vec![InferTy::Usize],
+                InferTy::Iterator {
+                    item: Box::new(item),
+                    kind: IterKind::Skip,
+                    double_ended: false,
+                },
+            ),
+            "rev" => {
+                if !double_ended {
+                    self.emit(
+                        "T0105",
+                        "`.rev()` requires a `DoubleEndedIterator` (not supported after `take`, `skip`, `flat_map`, `split`, etc.)",
+                        span,
+                    );
+                }
+                (
+                    ReceiverKind::Value,
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(item),
+                        kind: IterKind::Rev,
+                        double_ended: true,
+                    },
+                )
+            }
+            "peekable" => (
+                ReceiverKind::Value,
+                vec![],
+                InferTy::Iterator {
+                    item: Box::new(item),
+                    kind: IterKind::Peekable,
+                    double_ended: false,
+                },
+            ),
+            "copied" => {
+                let inner_t = match self.tcx.resolve_shallow(&item) {
+                    InferTy::Ref { inner, .. } => *inner,
+                    _ => self.tcx.fresh_var(),
+                };
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: inner_t.clone(),
+                    tr: BuiltinTrait::Copy,
+                    span,
+                });
+                (
+                    ReceiverKind::Value,
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(inner_t),
+                        kind: IterKind::Copied,
+                        double_ended,
+                    },
+                )
+            }
+            "cloned" => {
+                let inner_t = match self.tcx.resolve_shallow(&item) {
+                    InferTy::Ref { inner, .. } => *inner,
+                    _ => self.tcx.fresh_var(),
+                };
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: inner_t.clone(),
+                    tr: BuiltinTrait::Clone,
+                    span,
+                });
+                (
+                    ReceiverKind::Value,
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(inner_t),
+                        kind: IterKind::Cloned,
+                        double_ended,
+                    },
+                )
+            }
+            "inspect" => (
+                ReceiverKind::Value,
+                vec![InferTy::FnPtr {
+                    params: vec![ref_item],
+                    ret: Box::new(InferTy::Unit),
+                }],
+                InferTy::Iterator {
+                    item: Box::new(item),
+                    kind: IterKind::Inspect,
+                    double_ended,
+                },
+            ),
+            "fold" => {
+                let acc = self.tcx.fresh_var();
+                (
+                    ReceiverKind::Value,
+                    vec![
+                        acc.clone(),
+                        InferTy::FnPtr {
+                            params: vec![acc.clone(), item],
+                            ret: Box::new(acc.clone()),
+                        },
+                    ],
+                    acc,
+                )
+            }
+            "sum" => {
+                let target = targs
+                    .first()
+                    .cloned()
+                    .or_else(|| expected.cloned())
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::Sum {
+                    item_ty: item,
+                    target_ty: target.clone(),
+                    span,
+                });
+                (ReceiverKind::Value, vec![], target)
+            }
+            "count" => (ReceiverKind::Value, vec![], InferTy::Usize),
+            "min" | "max" => {
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: item.clone(),
+                    tr: BuiltinTrait::Ord,
+                    span,
+                });
+                (ReceiverKind::Value, vec![], InferTy::Option(Box::new(item)))
+            }
+            "min_by_key" | "max_by_key" => {
+                let k = self.tcx.fresh_var();
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: k.clone(),
+                    tr: BuiltinTrait::Ord,
+                    span,
+                });
+                (
+                    ReceiverKind::Value,
+                    vec![InferTy::FnPtr {
+                        params: vec![ref_item],
+                        ret: Box::new(k),
+                    }],
+                    InferTy::Option(Box::new(item)),
+                )
+            }
+            "any" | "all" => (
+                ReceiverKind::RefMut,
+                vec![InferTy::FnPtr {
+                    params: vec![item],
+                    ret: Box::new(InferTy::Bool),
+                }],
+                InferTy::Bool,
+            ),
+            "find" => (
+                ReceiverKind::RefMut,
+                vec![InferTy::FnPtr {
+                    params: vec![ref_item],
+                    ret: Box::new(InferTy::Bool),
+                }],
+                InferTy::Option(Box::new(item)),
+            ),
+            "position" => (
+                ReceiverKind::RefMut,
+                vec![InferTy::FnPtr {
+                    params: vec![item],
+                    ret: Box::new(InferTy::Bool),
+                }],
+                InferTy::Option(Box::new(InferTy::Usize)),
+            ),
+            "for_each" => (
+                ReceiverKind::Value,
+                vec![InferTy::FnPtr {
+                    params: vec![item],
+                    ret: Box::new(InferTy::Unit),
+                }],
+                InferTy::Unit,
+            ),
+            "last" => (ReceiverKind::Value, vec![], InferTy::Option(Box::new(item))),
+            "nth" => (ReceiverKind::RefMut, vec![InferTy::Usize], InferTy::Option(Box::new(item))),
+            "collect" => {
+                let target = targs
+                    .first()
+                    .cloned()
+                    .or_else(|| expected.cloned())
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::Collect {
+                    item_ty: item,
+                    target_ty: target.clone(),
+                    span,
+                });
+                (ReceiverKind::Value, vec![], target)
+            }
+            _ => return None,
+        };
+
+        if method == "flat_map" && args.len() == 1 {
+            // Check closure/fn argument first and link output element type of `flat_map`
+            let a0_out = self.check_expr_expect(&args[0], Some(&params[0]));
+            let inner_ret = match self.tcx.resolve_shallow(&a0_out.ty) {
+                InferTy::Closure { ret, .. }
+                | InferTy::FnPtr { ret, .. }
+                | InferTy::FnDef { ret, .. }
+                | InferTy::BuiltinFnDef { ret, .. } => *ret,
+                _ => self.tcx.fresh_var(),
+            };
+            let elem = self.iterator_elem_ty(&inner_ret, args[0].span());
+            return Some(InferredExpr {
+                kind: InferredExprKind::CallMethod {
+                    receiver: Box::new(cur_recv.clone()),
+                    receiver_kind: MethodReceiverKind::Value,
+                    target: InferredMethodTarget::Builtin {
+                        owner: "Iterator".to_string(),
+                        method: "flat_map".to_string(),
+                        type_args: targs.to_vec(),
+                    },
+                    args: vec![a0_out],
+                },
+                ty: InferTy::Iterator {
+                    item: Box::new(elem),
+                    kind: IterKind::FlatMap,
+                    double_ended: false,
+                },
+                span,
+            });
+        }
+
+        Some(self.build_builtin_method(
+            cur_recv,
+            "Iterator",
+            method,
+            recv_k,
+            &params,
+            ret,
+            targs,
+            args,
+            span,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_builtin_method(
+        &mut self,
+        cur_recv: &InferredExpr,
+        owner: &str,
+        method: &str,
+        recv_k: ReceiverKind,
+        params: &[InferTy],
+        ret: InferTy,
+        targs: &[InferTy],
+        args: &[Expr],
+        span: Span,
+    ) -> InferredExpr {
+        let recv_wrapped = self.adapt_receiver(cur_recv.clone(), recv_k);
+        let args_out = self.check_call_args(params, args, span);
+        InferredExpr {
+            kind: InferredExprKind::CallMethod {
+                receiver: Box::new(recv_wrapped),
+                receiver_kind: to_method_recv_kind(recv_k),
+                target: InferredMethodTarget::Builtin {
+                    owner: owner.to_string(),
+                    method: method.to_string(),
+                    type_args: targs.to_vec(),
+                },
+                args: args_out,
+            },
+            ty: ret,
+            span,
+        }
+    }
+
+    fn str_pattern_arg_ty(&mut self, args: &[Expr]) -> InferTy {
+        if let Some(a0) = args.first()
+            && matches!(a0.peel_parens(), Expr::Lit(Lit::Char { .. }))
+        {
+            return InferTy::Char;
+        }
+        InferTy::Ref {
+            is_mut: false,
+            inner: Box::new(InferTy::Str),
+        }
+    }
+
+    fn map_lookup_param_ty(&mut self, map_key: &InferTy, span: Span) -> InferTy {
+        let mk = self.tcx.resolve_shallow(map_key);
+        if mk == InferTy::String {
+            let q = self.tcx.fresh_var();
+            self.obligations.push(Obligation::MapKeyLookup {
+                map_key: mk,
+                lookup_ty: q.clone(),
+                span,
+            });
+            q
+        } else {
+            InferTy::Ref {
+                is_mut: false,
+                inner: Box::new(mk),
+            }
+        }
+    }
+
+    fn iterator_elem_ty(&mut self, ty: &InferTy, span: Span) -> InferTy {
+        let t = self.tcx.resolve_shallow(ty);
+        match t {
+            InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => *item,
+            InferTy::Vec(e) | InferTy::BTreeSet(e) | InferTy::HashSet(e) | InferTy::Option(e) => *e,
+            InferTy::Array { elem, .. } => *elem,
+            InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
+                InferTy::Tuple(vec![*key, *val])
+            }
+            InferTy::Range(e) | InferTy::RangeInclusive(e) => *e,
+            InferTy::Ref { is_mut, inner } => {
+                let inner_s = self.tcx.resolve_shallow(&inner);
+                match inner_s {
+                    InferTy::Vec(e) | InferTy::Slice(e) | InferTy::Array { elem: e, .. } => {
+                        InferTy::Ref {
+                            is_mut,
+                            inner: e,
+                        }
+                    }
+                    InferTy::BTreeSet(e) | InferTy::HashSet(e) if !is_mut => InferTy::Ref {
+                        is_mut: false,
+                        inner: e,
+                    },
+                    InferTy::Option(e) => InferTy::Ref {
+                        is_mut,
+                        inner: e,
+                    },
+                    InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
+                        InferTy::Tuple(vec![
+                            InferTy::Ref {
+                                is_mut: false,
+                                inner: key,
+                            },
+                            InferTy::Ref { is_mut, inner: val },
+                        ])
+                    }
+                    _ => self.tcx.fresh_var(),
+                }
+            }
+            InferTy::Error => InferTy::Error,
+            other => {
+                self.emit(
+                    "T0105",
+                    format!("`{}` is not an iterator", format_infer_ty(&other)),
+                    span,
+                );
+                InferTy::Error
+            }
+        }
+    }
+
+    fn check_closure(
+        &mut self,
+        is_move: bool,
+        params: &[ast::ClosureParam],
+        ret_ty: Option<&ast::Ty>,
+        body: &Expr,
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let (exp_params, exp_ret) = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+            Some(InferTy::FnPtr { params: ps, ret })
+            | Some(InferTy::Closure { params: ps, ret, .. }) => (Some(ps), Some(*ret)),
+            _ => (None, None),
+        };
+
+        if let Some(ep) = &exp_params
+            && ep.len() != params.len()
+        {
+            self.emit(
+                "T0105",
+                format!(
+                    "closure takes {} parameter(s), expected {}",
+                    params.len(),
+                    ep.len()
+                ),
+                span,
+            );
+        }
+
+        let cid = RawClosureId(self.closures.len());
+        self.closures.push(InferredClosure {
+            id: cid,
+            owner_fn: self.fn_id,
+            kind: ClosureKind::Fn,
+            is_move,
+            captures: Vec::new(),
+            params: Vec::new(),
+            ret_ty: InferTy::Unit,
+            locals: Vec::new(),
+            body: InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Unit,
+                span,
+            },
+            span,
+        });
+        let saved_ret_ty = self.ret_ty.clone();
+        let saved_break = std::mem::take(&mut self.break_stack);
+
+        self.closure_stack.push(ClosureScopeState {
+            owner_fn: self.fn_id,
+            locals: Vec::new(),
+            next_var_id: 0,
+            captures: Vec::new(),
+            capture_map: BTreeMap::new(),
+            is_move,
+            kind: if is_move {
+                ClosureKind::FnOnce
+            } else {
+                ClosureKind::Fn
+            },
+        });
+        self.push_scope();
+
+        let mut param_tys = Vec::with_capacity(params.len());
+        let mut params_out = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let pty = if let Some(ty_ast) = &p.ty {
+                self.resolve_ty_infer(ty_ast)
+            } else if let Some(ep) = exp_params.as_ref().and_then(|v| v.get(i)) {
+                ep.clone()
+            } else {
+                self.tcx.fresh_var()
+            };
+            let pat_out = self.bind_pat(&p.pat, &pty, false, None, true);
+            let var_id = first_pat_var(&pat_out).unwrap_or_else(|| self.alloc_var(format!("_p{i}"), pty.clone(), false, p.span));
+            param_tys.push(pty.clone());
+            params_out.push((var_id, format!("_p{i}"), pty, false, pat_out, p.span));
+        }
+
+        let c_ret_ty = ret_ty
+            .map(|rt| self.resolve_ty_infer(rt))
+            .or(exp_ret)
+            .unwrap_or_else(|| self.tcx.fresh_var());
+        self.ret_ty = c_ret_ty.clone();
+
+        let body_out = self.check_expr_expect(body, Some(&c_ret_ty));
+        let body_coerced = self.coerce_expr(body_out, &c_ret_ty);
+
+        self.pop_scope();
+        let cs = self.closure_stack.pop().unwrap();
+        self.ret_ty = saved_ret_ty;
+        self.break_stack = saved_break;
+
+        let kind = cs.kind;
+        let cl = InferredClosure {
+            id: cid,
+            owner_fn: cs.owner_fn,
+            kind,
+            is_move: cs.is_move,
+            captures: cs.captures,
+            params: params_out,
+            ret_ty: c_ret_ty.clone(),
+            locals: cs.locals,
+            body: body_coerced,
+            span,
+        };
+        self.closures[cid.0] = cl;
+
+        InferredExpr {
+            kind: InferredExprKind::Closure(cid),
+            ty: InferTy::Closure {
+                id: cid,
+                params: param_tys,
+                ret: Box::new(c_ret_ty),
+                kind,
+            },
+            span,
+        }
+    }
+
+    fn check_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&Expr>,
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        if let Expr::Let { pat, expr: scrut, .. } = cond.peel_parens() {
+            let scrut_out = self.check_expr_expect(scrut, None);
+            self.push_scope();
+            let pat_out = self.bind_pat(pat, &scrut_out.ty, false, None, false);
+            let mut then_out = self.check_block(then_branch, expected);
+            self.pop_scope();
+            let (else_out, res_ty) = if let Some(eb) = else_branch {
+                let e = self.check_expr_expect(eb, expected);
+                let (e_out, res_ty) =
+                    self.coerce_or_unify_if_branches(&mut then_out, e, expected, span);
+                (Some(Box::new(e_out)), res_ty)
+            } else {
+                self.unify(&then_out.ty, &InferTy::Unit, then_branch.span);
+                (None, InferTy::Unit)
+            };
+            return InferredExpr {
+                kind: InferredExprKind::IfLet {
+                    pat: pat_out,
+                    scrutinee: Box::new(scrut_out),
+                    then_branch: then_out,
+                    else_branch: else_out,
+                },
+                ty: res_ty,
+                span,
+            };
+        }
+
+        self.push_scope();
+        let cond_out = self.check_expr_expect(cond, Some(&InferTy::Bool));
+        self.unify(&cond_out.ty, &InferTy::Bool, cond.span());
+        let mut then_out = self.check_block(then_branch, expected);
+        self.pop_scope();
+        let (else_out, res_ty) = if let Some(eb) = else_branch {
+            let e = self.check_expr_expect(eb, expected);
+            let (e_out, res_ty) =
+                self.coerce_or_unify_if_branches(&mut then_out, e, expected, span);
+            (Some(Box::new(e_out)), res_ty)
+        } else {
+            self.unify(&then_out.ty, &InferTy::Unit, then_branch.span);
+            (None, InferTy::Unit)
+        };
+        InferredExpr {
+            kind: InferredExprKind::If {
+                cond: Box::new(cond_out),
+                then_branch: then_out,
+                else_branch: else_out,
+            },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        scrut: &Expr,
+        arms: &[ast::MatchArm],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let scrut_out = self.check_expr_expect(scrut, None);
+        let result_ty = expected.cloned().unwrap_or_else(|| self.tcx.fresh_var());
+        let mut arms_out = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.push_scope();
+            let pat_out = self.bind_pat(&arm.pat, &scrut_out.ty, false, None, false);
+            let guard_out = arm.guard.as_ref().map(|g| {
+                let cg = self.check_expr_expect(g, Some(&InferTy::Bool));
+                self.unify(&cg.ty, &InferTy::Bool, g.span());
+                cg
+            });
+            let body_out = self.check_expr_expect(&arm.body, Some(&result_ty));
+            let body_coerced = self.coerce_expr(body_out, &result_ty);
+            self.pop_scope();
+            arms_out.push(InferredMatchArm {
+                pat: pat_out,
+                guard: guard_out,
+                body: body_coerced,
+                span: arm.span,
+            });
+        }
+        InferredExpr {
+            kind: InferredExprKind::Match {
+                scrutinee: Box::new(scrut_out),
+                arms: arms_out,
+            },
+            ty: result_ty,
+            span,
+        }
+    }
+
+    fn unify_branch_types(&mut self, a: &InferTy, b: &InferTy, span: Span) -> InferTy {
+        let as_ = self.tcx.resolve_shallow(a);
+        let bs = self.tcx.resolve_shallow(b);
+        if as_ == InferTy::Never {
+            return bs;
+        }
+        if bs == InferTy::Never {
+            return as_;
+        }
+        self.unify(&as_, &bs, span);
+        self.tcx.resolve_shallow(&as_)
+    }
+
+    fn matches_or_can_coerce(&mut self, actual: &InferTy, expected: &InferTy) -> bool {
+        let a = self.tcx.resolve_shallow(actual);
+        let e = self.tcx.resolve_shallow(expected);
+        if matches!(a, InferTy::Never | InferTy::Error) || matches!(e, InferTy::Error) {
+            return true;
+        }
+        if matches!(e, InferTy::ImplInto(_)) {
+            return false;
+        }
+        a == e || self.can_coerce_without_wrap(&a, &e)
+    }
+
+    fn coerce_block_tail(&mut self, block: &mut InferredBlock, target: &InferTy) {
+        if let Some(tail) = block.tail_expr.take() {
+            let coerced = self.coerce_expr(*tail, target);
+            block.ty = coerced.ty.clone();
+            block.tail_expr = Some(Box::new(coerced));
+        }
+    }
+
+    fn coerce_or_unify_if_branches(
+        &mut self,
+        then_out: &mut InferredBlock,
+        else_out: InferredExpr,
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> (InferredExpr, InferTy) {
+        if let Some(exp) = expected {
+            let exp_s = self.tcx.resolve_shallow(exp);
+            if !matches!(exp_s, InferTy::ImplInto(_))
+                && self.matches_or_can_coerce(&then_out.ty, &exp_s)
+                && self.matches_or_can_coerce(&else_out.ty, &exp_s)
+            {
+                self.coerce_block_tail(then_out, &exp_s);
+                let else_coerced = self.coerce_expr(else_out, &exp_s);
+                return (else_coerced, exp_s);
+            }
+        }
+        let ts = self.tcx.resolve_shallow(&then_out.ty);
+        let es = self.tcx.resolve_shallow(&else_out.ty);
+        if !matches!(es, InferTy::ImplInto(_)) && self.can_coerce_without_wrap(&ts, &es) {
+            self.coerce_block_tail(then_out, &es);
+            return (else_out, es);
+        }
+        if !matches!(ts, InferTy::ImplInto(_)) && self.can_coerce_without_wrap(&es, &ts) {
+            let else_coerced = self.coerce_expr(else_out, &ts);
+            return (else_coerced, ts);
+        }
+        let unified = self.unify_branch_types(&then_out.ty, &else_out.ty, span);
+        (else_out, unified)
+    }
+
+    fn unify_call_ret_with_expected(&mut self, ret: &InferTy, expected: Option<&InferTy>) {
+        let Some(exp) = expected else {
+            return;
+        };
+        let exp_s = self.tcx.resolve_shallow(exp);
+        let ret_s = self.tcx.resolve_shallow(ret);
+        if matches!(
+            (&ret_s, &exp_s),
+            (InferTy::Box(_), InferTy::Box(ei))
+                if matches!(self.tcx.resolve_shallow(ei), InferTy::DynTrait { .. })
+        ) {
+            return;
+        }
+        let _ = self.tcx.unify(ret, exp);
+    }
+
+    fn peel_ref_layers(&mut self, ty: &InferTy) -> (usize, InferTy) {
+        let mut depth = 0;
+        let mut cur = self.tcx.resolve_shallow(ty);
+        while let InferTy::Ref { inner, .. } = cur {
+            depth += 1;
+            cur = self.tcx.resolve_shallow(&inner);
+        }
+        (depth, cur)
+    }
+
+    fn is_string_str_eq_pair(&mut self, lhs: &InferTy, rhs: &InferTy) -> bool {
+        let (ld, lb) = self.peel_ref_layers(lhs);
+        let (rd, rb) = self.peel_ref_layers(rhs);
+        let is_str_pair = matches!(
+            (&lb, &rb),
+            (InferTy::String, InferTy::Str) | (InferTy::Str, InferTy::String)
+        );
+        if !is_str_pair {
+            return false;
+        }
+        (ld == rd && ld >= 1)
+            || (ld == 0 && rd == 1 && lb == InferTy::String && rb == InferTy::Str)
+            || (ld == 1 && rd == 0 && lb == InferTy::Str && rb == InferTy::String)
+    }
+
+    fn check_macro(&mut self, mc: &MacroCall, expected: Option<&InferTy>) -> InferredExpr {
+        let span = mc.span;
+        let name = mc.macro_name().unwrap_or("");
+        match (name, &mc.args) {
+            ("vec", MacroArgs::Exprs(exprs)) => {
+                let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                    Some(InferTy::Vec(t)) => Some(*t),
+                    _ => None,
+                };
+                let elem_ty = elem_exp.unwrap_or_else(|| self.tcx.fresh_var());
+                let mut out = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    let ce = self.check_expr_expect(e, Some(&elem_ty));
+                    out.push(self.coerce_expr(ce, &elem_ty));
+                }
+                InferredExpr {
+                    kind: InferredExprKind::VecLit(out),
+                    ty: InferTy::Vec(Box::new(elem_ty)),
+                    span,
+                }
+            }
+            ("vec", MacroArgs::Repeat { value, count }) => {
+                let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+                    Some(InferTy::Vec(t)) => Some(*t),
+                    _ => None,
+                };
+                let val_out = self.check_expr_expect(value, elem_exp.as_ref());
+                let cnt_out = self.check_expr_expect(count, Some(&InferTy::Usize));
+                self.unify(&cnt_out.ty, &InferTy::Usize, count.span());
+                let ty = InferTy::Vec(Box::new(val_out.ty.clone()));
+                InferredExpr {
+                    kind: InferredExprKind::VecRepeat {
+                        value: Box::new(val_out),
+                        count: Box::new(cnt_out),
+                    },
+                    ty,
+                    span,
+                }
+            }
+            ("matches", MacroArgs::Matches { expr, pat, guard }) => {
+                let e_out = self.check_expr_expect(expr, None);
+                self.push_scope();
+                let p_out = self.bind_pat(pat, &e_out.ty, false, None, false);
+                let g_out = guard.as_ref().map(|g| {
+                    let cg = self.check_expr_expect(g, Some(&InferTy::Bool));
+                    self.unify(&cg.ty, &InferTy::Bool, g.span());
+                    Box::new(cg)
+                });
+                self.pop_scope();
+                InferredExpr {
+                    kind: InferredExprKind::Matches {
+                        expr: Box::new(e_out),
+                        pat: p_out,
+                        guard: g_out,
+                    },
+                    ty: InferTy::Bool,
+                    span,
+                }
+            }
+            (
+                "println" | "eprintln" | "print" | "format" | "write" | "writeln",
+                MacroArgs::Format {
+                    writer,
+                    template,
+                    template_span,
+                    template_expr,
+                    args,
+                },
+            ) => {
+                let kind = match name {
+                    "println" => FormatMacroKind::Println,
+                    "eprintln" => FormatMacroKind::Eprintln,
+                    "print" => FormatMacroKind::Print,
+                    "format" => FormatMacroKind::Format,
+                    "write" => FormatMacroKind::Write,
+                    _ => FormatMacroKind::Writeln,
+                };
+                let writer_out = writer.as_ref().map(|w| {
+                    let wo = self.check_expr_expect(w, None);
+                    let wty = self.tcx.resolve_shallow(&wo.ty);
+                    let ok_writer = matches!(
+                        wty,
+                        InferTy::Ref { is_mut: true, ref inner } if matches!(self.tcx.resolve_shallow(inner), InferTy::String)
+                    );
+                    if !ok_writer && wty != InferTy::Error {
+                        self.emit("T0105", "`write!`/`writeln!` destination must be `&mut String`", w.span());
+                    }
+                    Box::new(wo)
+                });
+                let (tpl, fargs) = self.check_format_parts(
+                    template.as_deref(),
+                    *template_span,
+                    template_expr.as_deref(),
+                    args,
+                    true,
+                    span,
+                );
+                let ret_ty = match kind {
+                    FormatMacroKind::Format => InferTy::String,
+                    FormatMacroKind::Write | FormatMacroKind::Writeln => InferTy::Result {
+                        ok: Box::new(InferTy::Unit),
+                        err: Box::new(InferTy::TineError),
+                    },
+                    _ => InferTy::Unit,
+                };
+                InferredExpr {
+                    kind: InferredExprKind::FormatCall {
+                        kind,
+                        writer: writer_out,
+                        template: tpl,
+                        args: fargs,
+                    },
+                    ty: ret_ty,
+                    span,
+                }
+            }
+            (
+                "assert",
+                MacroArgs::Assert {
+                    cond,
+                    template,
+                    template_span,
+                    template_expr,
+                    args,
+                },
+            ) => {
+                let c_out = self.check_expr_expect(cond, Some(&InferTy::Bool));
+                self.unify(&c_out.ty, &InferTy::Bool, cond.span());
+                let message = if template.is_some() || template_expr.is_some() {
+                    Some(self.check_format_parts(
+                        template.as_deref(),
+                        *template_span,
+                        template_expr.as_deref(),
+                        args,
+                        false,
+                        span,
+                    ))
+                } else {
+                    None
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Assert {
+                        cond: Box::new(c_out),
+                        message,
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                }
+            }
+            (
+                "assert_eq" | "assert_ne",
+                MacroArgs::AssertEq {
+                    left,
+                    right,
+                    template,
+                    template_span,
+                    template_expr,
+                    args,
+                },
+            ) => {
+                let l_out = self.check_expr_expect(left, None);
+                let r_out = self.check_expr_expect(right, Some(&l_out.ty));
+                if !self.is_string_str_eq_pair(&l_out.ty, &r_out.ty) {
+                    self.unify(&l_out.ty, &r_out.ty, span);
+                    self.obligations.push(Obligation::BuiltinTrait {
+                        ty: l_out.ty.clone(),
+                        tr: BuiltinTrait::PartialEq,
+                        span,
+                    });
+                    self.obligations.push(Obligation::BuiltinTrait {
+                        ty: l_out.ty.clone(),
+                        tr: BuiltinTrait::Debug,
+                        span,
+                    });
+                }
+                let message = if template.is_some() || template_expr.is_some() {
+                    Some(self.check_format_parts(
+                        template.as_deref(),
+                        *template_span,
+                        template_expr.as_deref(),
+                        args,
+                        false,
+                        span,
+                    ))
+                } else {
+                    None
+                };
+                InferredExpr {
+                    kind: InferredExprKind::AssertEq {
+                        negate: name == "assert_ne",
+                        left: Box::new(l_out),
+                        right: Box::new(r_out),
+                        message,
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                }
+            }
+            (
+                "panic" | "unreachable" | "todo",
+                MacroArgs::Format {
+                    template,
+                    template_span,
+                    template_expr,
+                    args,
+                    ..
+                },
+            ) => {
+                let pkind = match name {
+                    "panic" => PanicKind::Panic,
+                    "unreachable" => PanicKind::Unreachable,
+                    _ => PanicKind::Todo,
+                };
+                let message = if template.is_some() || template_expr.is_some() {
+                    Some(self.check_format_parts(
+                        template.as_deref(),
+                        *template_span,
+                        template_expr.as_deref(),
+                        args,
+                        false,
+                        span,
+                    ))
+                } else {
+                    None
+                };
+                InferredExpr {
+                    kind: InferredExprKind::Panic {
+                        kind: pkind,
+                        message,
+                    },
+                    ty: InferTy::Never,
+                    span,
+                }
+            }
+            _ => InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Error,
+                span,
+            },
+        }
+    }
+
+    fn check_format_parts(
+        &mut self,
+        template: Option<&str>,
+        template_span: Option<Span>,
+        template_expr: Option<&Expr>,
+        explicit_args: &[FormatArg],
+        allow_empty: bool,
+        macro_span: Span,
+    ) -> (crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>) {
+        let Some(raw_tpl) = template else {
+            if let Some(te) = template_expr {
+                let _ = self.check_expr_expect(te, None);
+                self.emit("T0110", "format string must be a string literal", te.span());
+            } else if !allow_empty {
+                self.emit("T0110", "expected format string literal", macro_span);
+            }
+            return (
+                crate::hir::CheckedFormatTemplate {
+                    raw: String::new(),
+                    segments: Vec::new(),
+                },
+                Vec::new(),
+            );
+        };
+        let tspan = template_span.unwrap_or(macro_span);
+        let parsed = parse_format_template(raw_tpl, tspan, explicit_args, self.diags);
+        let mut checked_explicit = Vec::with_capacity(explicit_args.len());
+        for arg in explicit_args {
+            let e = self.check_expr_expect(&arg.value, None);
+            checked_explicit.push(InferredFormatArg {
+                name: arg.name.clone(),
+                expr: e,
+                is_captured: false,
+                spec: FormatSpec {
+                    mode: FormatMode::Display,
+                    raw_spec: String::new(),
+                },
+            });
+        }
+
+        let Some(parsed) = parsed else {
+            return (
+                crate::hir::CheckedFormatTemplate {
+                    raw: raw_tpl.to_string(),
+                    segments: Vec::new(),
+                },
+                checked_explicit,
+            );
+        };
+
+        let mut fargs = checked_explicit;
+        // Resolve captured variable slots in exact order
+        for cap_name in &parsed.captures {
+            if let Some((vid, ty, _)) = self.lookup_local(cap_name, tspan) {
+                fargs.push(InferredFormatArg {
+                    name: Some(cap_name.clone()),
+                    expr: InferredExpr {
+                        kind: InferredExprKind::Var(vid),
+                        ty,
+                        span: tspan,
+                    },
+                    is_captured: true,
+                    spec: FormatSpec {
+                        mode: FormatMode::Display,
+                        raw_spec: String::new(),
+                    },
+                });
+            } else {
+                self.emit(
+                    "T0112",
+                    format!("cannot find value `{cap_name}` in this scope (captured in format string)"),
+                    tspan,
+                );
+                fargs.push(InferredFormatArg {
+                    name: Some(cap_name.clone()),
+                    expr: InferredExpr {
+                        kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                        ty: InferTy::Error,
+                        span: tspan,
+                    },
+                    is_captured: true,
+                    spec: FormatSpec {
+                        mode: FormatMode::Display,
+                        raw_spec: String::new(),
+                    },
+                });
+            }
+        }
+
+        // Check formatting trait obligations for every placeholder!
+        for seg in &parsed.template.segments {
+            if let crate::hir::FormatSegment::Placeholder { arg_index, spec } = seg
+                && let Some(arg) = fargs.get_mut(*arg_index)
+            {
+                arg.spec = spec.clone();
+                let _ = &parsed.placeholders;
+                self.obligations.push(Obligation::FormatMode {
+                    ty: arg.expr.ty.clone(),
+                    mode: spec.mode,
+                    span: arg.expr.span,
+                });
+            }
+        }
+        // Keep `FormatPlaceholderTarget` referenced cleanly
+        let _ = parsed
+            .placeholders
+            .first()
+            .map(|p| matches!(p.target, FormatPlaceholderTarget::Positional(_)));
+
+        (parsed.template, fargs)
+    }
+
+    fn solve_obligations(&mut self) {
+        let obligations = std::mem::take(&mut self.obligations);
+        let mut deferred = Vec::new();
+        for ob in obligations {
+            match &ob {
+                Obligation::BuiltinTrait { ty, tr, span } => {
+                    let r = self.tcx.resolve_deep(ty);
+                    if has_unresolved_var(&r) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    if !self.satisfies_builtin_trait(&r, *tr) {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "the trait `{}` is not implemented for `{}`",
+                                tr.name(),
+                                format_infer_ty(&r)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::UserTrait { ty, trait_id, span } => {
+                    let r = self.tcx.resolve_deep(ty);
+                    if has_unresolved_var(&r) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    if !self.satisfies_user_trait(&r, *trait_id) {
+                        let tname = &self.raw.traits[trait_id.0].name;
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "the trait `{tname}` is not implemented for `{}`",
+                                format_infer_ty(&r)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::FnTraitCall {
+                    callee_ty,
+                    arg_tys,
+                    ret_ty,
+                    span,
+                } => {
+                    let c = self.tcx.resolve_deep(callee_ty);
+                    if matches!(c, InferTy::TyVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    match c {
+                        InferTy::FnPtr { params, ret }
+                        | InferTy::Closure { params, ret, .. }
+                        | InferTy::FnDef { params, ret, .. }
+                        | InferTy::BuiltinFnDef { params, ret, .. } => {
+                            if params.len() == arg_tys.len() {
+                                for (p, a) in params.iter().zip(arg_tys.iter()) {
+                                    self.coerce_or_unify(a, p, *span);
+                                }
+                                self.unify(&ret, ret_ty, *span);
+                            } else {
+                                self.emit("T0105", "closure/function arity mismatch", *span);
+                            }
+                        }
+                        InferTy::Error => {}
+                        other => {
+                            self.emit(
+                                "T0105",
+                                format!("expected callable type, found `{}`", format_infer_ty(&other)),
+                                *span,
+                            );
+                        }
+                    }
+                }
+                Obligation::FormatMode { ty, mode, span } => {
+                    let r = self.tcx.resolve_deep(ty);
+                    if has_unresolved_var(&r) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    let needed = match mode {
+                        FormatMode::Display => BuiltinTrait::Display,
+                        FormatMode::Debug | FormatMode::DebugPretty => BuiltinTrait::Debug,
+                        FormatMode::LowerHex
+                        | FormatMode::UpperHex
+                        | FormatMode::Binary
+                        | FormatMode::Octal => {
+                            if !r.is_integer() && r != InferTy::Error {
+                                self.emit(
+                                    "T0105",
+                                    format!("integer formatting specifier requires integer type, found `{}`", format_infer_ty(&r)),
+                                    *span,
+                                );
+                            }
+                            continue;
+                        }
+                        FormatMode::LowerExp | FormatMode::UpperExp => {
+                            if r != InferTy::F64 && r != InferTy::Error {
+                                self.emit(
+                                    "T0105",
+                                    format!("scientific notation specifier requires `f64`, found `{}`", format_infer_ty(&r)),
+                                    *span,
+                                );
+                            }
+                            continue;
+                        }
+                        FormatMode::Pointer => BuiltinTrait::Debug,
+                    };
+                    if !self.satisfies_builtin_trait(&r, needed) {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "`{}` does not implement `{}` required by format placeholder",
+                                format_infer_ty(&r),
+                                needed.name()
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::Collect {
+                    item_ty,
+                    target_ty,
+                    span,
+                } => {
+                    let item_r = self.tcx.resolve_deep(item_ty);
+                    let target_r = self.tcx.resolve_deep(target_ty);
+                    if matches!(target_r, InferTy::TyVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    self.check_collect(&item_r, &target_r, *span);
+                }
+                Obligation::Sum {
+                    item_ty,
+                    target_ty,
+                    span,
+                } => {
+                    let item_r = self.tcx.resolve_deep(item_ty);
+                    let target_r = self.tcx.resolve_deep(target_ty);
+                    let elem = match &item_r {
+                        InferTy::Ref { inner, .. } => self.tcx.resolve_deep(inner),
+                        _ => item_r.clone(),
+                    };
+                    if matches!(target_r, InferTy::TyVar(_)) && !elem.is_numeric() {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    self.unify(&elem, &target_r, *span);
+                    let final_t = self.tcx.resolve_deep(&target_r);
+                    if !final_t.is_numeric() && final_t != InferTy::Error && !matches!(final_t, InferTy::TyVar(_)) {
+                        self.emit(
+                            "T0105",
+                            format!("cannot `.sum()` iterator of `{}`", format_infer_ty(&final_t)),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::Parse { target_ty, span } => {
+                    let r = self.tcx.resolve_deep(target_ty);
+                    if matches!(r, InferTy::TyVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    if !self.satisfies_builtin_trait(&r, BuiltinTrait::FromStr) {
+                        self.emit(
+                            "T0105",
+                            format!("cannot `.parse::<{}>()`", format_infer_ty(&r)),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::MapKeyLookup {
+                    map_key,
+                    lookup_ty,
+                    span,
+                } => {
+                    let mk = self.tcx.resolve_deep(map_key);
+                    let lt = self.tcx.resolve_deep(lookup_ty);
+                    if matches!(mk, InferTy::TyVar(_)) || matches!(lt, InferTy::TyVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    let valid = match (&mk, &lt) {
+                        (InferTy::String, InferTy::Ref { is_mut: false, inner }) => {
+                            let i = self.tcx.resolve_deep(inner);
+                            matches!(i, InferTy::Str | InferTy::String)
+                        }
+                        (k, InferTy::Ref { is_mut: false, inner }) => self.tcx.unify(k, inner).is_ok(),
+                        _ => false,
+                    };
+                    if !valid && mk != InferTy::Error && lt != InferTy::Error {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "invalid map/set lookup key `{}` for key type `{}`",
+                                format_infer_ty(&lt),
+                                format_infer_ty(&mk)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::IntRange {
+                    val,
+                    is_neg,
+                    ty,
+                    span,
+                } => {
+                    let r = self.tcx.resolve_deep(ty);
+                    if matches!(r, InferTy::IntVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    let ok = match r {
+                        InferTy::I32 => {
+                            if *is_neg {
+                                *val <= (i32::MIN as i64).unsigned_abs() as u128
+                            } else {
+                                *val <= i32::MAX as u128
+                            }
+                        }
+                        InferTy::I64 => {
+                            if *is_neg {
+                                *val <= i64::MIN.unsigned_abs() as u128
+                            } else {
+                                *val <= i64::MAX as u128
+                            }
+                        }
+                        InferTy::U8 => !*is_neg && *val <= u8::MAX as u128,
+                        InferTy::U32 => !*is_neg && *val <= u32::MAX as u128,
+                        InferTy::U64 => !*is_neg && *val <= u64::MAX as u128,
+                        InferTy::Usize => !*is_neg && *val <= usize::MAX as u128,
+                        _ => true,
+                    };
+                    if !ok {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "integer literal `{}{}` out of range for `{}`",
+                                if *is_neg { "-" } else { "" },
+                                val,
+                                format_infer_ty(&r)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::FromConversion { from, into, span } => {
+                    let f = self.tcx.resolve_deep(from);
+                    let i = self.tcx.resolve_deep(into);
+                    if has_unresolved_var(&f) || has_unresolved_var(&i) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    if !self.supports_from(&f, &i) {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "cannot convert `{}` into `{}`",
+                                format_infer_ty(&f),
+                                format_infer_ty(&i)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::JoinTarget { elem_ty, span } => {
+                    let r = self.tcx.resolve_deep(elem_ty);
+                    if has_unresolved_var(&r) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    let ok = matches!(
+                        r,
+                        InferTy::String
+                            | InferTy::Error
+                    ) || matches!(
+                        r,
+                        InferTy::Ref { is_mut: false, ref inner } if matches!(self.tcx.resolve_deep(inner), InferTy::Str)
+                    );
+                    if !ok {
+                        self.emit(
+                            "T0105",
+                            format!("`.join()` requires slice of `String` or `&str`, found `{}`", format_infer_ty(&r)),
+                            *span,
+                        );
+                    }
+                }
+                Obligation::Cast { from, to, span } => {
+                    let f = self.tcx.resolve_deep(from);
+                    let t = self.tcx.resolve_deep(to);
+                    if matches!(f, InferTy::IntVar(_) | InferTy::FloatVar(_) | InferTy::TyVar(_)) {
+                        deferred.push(ob);
+                        continue;
+                    }
+                    if !self.supports_cast(&f, &t) {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "non-primitive or invalid cast `{}` as `{}`",
+                                format_infer_ty(&f),
+                                format_infer_ty(&t)
+                            ),
+                            *span,
+                        );
+                    }
+                }
+            }
+        }
+        self.obligations = deferred;
+    }
+
+    fn check_collect(&mut self, item: &InferTy, target: &InferTy, span: Span) {
+        let ref_str = InferTy::Ref {
+            is_mut: false,
+            inner: Box::new(InferTy::Str),
+        };
+        match target {
+            InferTy::Vec(elem) => {
+                self.unify(item, elem, span);
+            }
+            InferTy::String => {
+                let ok = item == &InferTy::Char || item == &InferTy::String || item == &ref_str;
+                if !ok && item != &InferTy::Error {
+                    self.emit(
+                        "T0105",
+                        format!("cannot `.collect::<String>()` from iterator of `{}`", format_infer_ty(item)),
+                        span,
+                    );
+                }
+            }
+            InferTy::BTreeSet(elem) => {
+                self.unify(item, elem, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**elem).clone(),
+                    tr: BuiltinTrait::Ord,
+                    span,
+                });
+            }
+            InferTy::HashSet(elem) => {
+                self.unify(item, elem, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**elem).clone(),
+                    tr: BuiltinTrait::Eq,
+                    span,
+                });
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**elem).clone(),
+                    tr: BuiltinTrait::Hash,
+                    span,
+                });
+            }
+            InferTy::BTreeMap { key, val } => {
+                let pair = InferTy::Tuple(vec![(**key).clone(), (**val).clone()]);
+                self.unify(item, &pair, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**key).clone(),
+                    tr: BuiltinTrait::Ord,
+                    span,
+                });
+            }
+            InferTy::HashMap { key, val } => {
+                let pair = InferTy::Tuple(vec![(**key).clone(), (**val).clone()]);
+                self.unify(item, &pair, span);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**key).clone(),
+                    tr: BuiltinTrait::Eq,
+                    span,
+                });
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: (**key).clone(),
+                    tr: BuiltinTrait::Hash,
+                    span,
+                });
+            }
+            InferTy::Result { ok, err } => {
+                if let InferTy::Result { ok: i_ok, err: i_err } = item {
+                    self.unify(i_err, err, span);
+                    self.check_collect(i_ok, ok, span);
+                } else if item != &InferTy::Error {
+                    self.emit(
+                        "T0105",
+                        format!("collecting into `Result` requires iterator of `Result`, found `{}`", format_infer_ty(item)),
+                        span,
+                    );
+                }
+            }
+            InferTy::Error => {}
+            other => {
+                self.emit(
+                    "T0105",
+                    format!("cannot `.collect()` into `{}`", format_infer_ty(other)),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn satisfies_builtin_trait(&self, ty: &InferTy, tr: BuiltinTrait) -> bool {
+        self.satisfies_builtin_trait_inner(ty, tr, 0, false)
+    }
+
+    fn satisfies_builtin_trait_derive(&self, ty: &InferTy, tr: BuiltinTrait) -> bool {
+        self.satisfies_builtin_trait_inner(ty, tr, 0, true)
+    }
+
+    fn satisfies_builtin_trait_inner(
+        &self,
+        ty: &InferTy,
+        tr: BuiltinTrait,
+        depth: u8,
+        allow_unbound_gen: bool,
+    ) -> bool {
+        if depth > 16 || matches!(ty, InferTy::Error | InferTy::Never) {
+            return true;
+        }
+        if let InferTy::GenericParam { index, .. } = ty {
+            if allow_unbound_gen {
+                return true;
+            }
+            let bounds = &self.generic_params[*index].bounds;
+            return bounds.iter().any(|b| match b.trait_target {
+                ResolvedTraitTarget::Builtin(bt) => {
+                    bt == tr
+                        || (tr == BuiltinTrait::Clone && bt == BuiltinTrait::Copy)
+                        || (tr == BuiltinTrait::PartialEq && bt == BuiltinTrait::Eq)
+                        || (tr == BuiltinTrait::PartialOrd && bt == BuiltinTrait::Ord)
+                        || (tr == BuiltinTrait::ToString && bt == BuiltinTrait::Display)
+                }
+                _ => false,
+            });
+        }
+        // Check manual trait impls first
+        if self.raw.trait_impls.iter().any(|imp| {
+            imp.trait_target == ResolvedTraitTarget::Builtin(tr)
+                && self.impl_matches_ty(&imp.self_ty, ty)
+        }) {
+            return true;
+        }
+        if tr == BuiltinTrait::ToString
+            && self.satisfies_builtin_trait_inner(ty, BuiltinTrait::Display, depth + 1, allow_unbound_gen)
+        {
+            return true;
+        }
+        if tr == BuiltinTrait::PartialEq
+            && self.satisfies_builtin_trait_inner(ty, BuiltinTrait::Eq, depth + 1, allow_unbound_gen)
+        {
+            return true;
+        }
+        if tr == BuiltinTrait::PartialOrd
+            && self.satisfies_builtin_trait_inner(ty, BuiltinTrait::Ord, depth + 1, allow_unbound_gen)
+        {
+            return true;
+        }
+
+        match ty {
+            InferTy::Bool | InferTy::Char | InferTy::I32 | InferTy::I64 | InferTy::U8 | InferTy::U32 | InferTy::U64 | InferTy::Usize => true,
+            InferTy::F64 => !matches!(tr, BuiltinTrait::Eq | BuiltinTrait::Ord | BuiltinTrait::Hash | BuiltinTrait::TineJson),
+            InferTy::Unit => !matches!(tr, BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr),
+            InferTy::String => !matches!(tr, BuiltinTrait::Copy),
+            InferTy::Str => matches!(tr, BuiltinTrait::Debug | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::PartialEq | BuiltinTrait::Eq | BuiltinTrait::PartialOrd | BuiltinTrait::Ord | BuiltinTrait::Hash),
+            InferTy::Ref { is_mut, inner } => {
+                if matches!(tr, BuiltinTrait::Copy | BuiltinTrait::Clone) {
+                    !*is_mut
+                } else {
+                    self.satisfies_builtin_trait_inner(inner, tr, depth + 1, allow_unbound_gen)
+                }
+            }
+            InferTy::Slice(inner) => match tr {
+                BuiltinTrait::Debug | BuiltinTrait::PartialEq | BuiltinTrait::Eq | BuiltinTrait::PartialOrd | BuiltinTrait::Ord | BuiltinTrait::Hash => {
+                    self.satisfies_builtin_trait_inner(inner, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
+            },
+            InferTy::Array { elem, .. } => match tr {
+                BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr | BuiltinTrait::TineJson => false,
+                _ => self.satisfies_builtin_trait_inner(elem, tr, depth + 1, allow_unbound_gen),
+            },
+            InferTy::Tuple(elems) => match tr {
+                BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
+                BuiltinTrait::TineJson => {
+                    (elems.len() == 2 || elems.len() == 3)
+                        && elems.iter().all(|e| {
+                            self.satisfies_builtin_trait_inner(
+                                e,
+                                BuiltinTrait::TineJson,
+                                depth + 1,
+                                allow_unbound_gen,
+                            )
+                        })
+                }
+                _ => elems
+                    .iter()
+                    .all(|e| self.satisfies_builtin_trait_inner(e, tr, depth + 1, allow_unbound_gen)),
+            },
+            InferTy::Vec(t) | InferTy::BTreeSet(t) | InferTy::HashSet(t) => match tr {
+                BuiltinTrait::Copy | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
+                BuiltinTrait::Default => true,
+                BuiltinTrait::TineJson => {
+                    matches!(ty, InferTy::Vec(_))
+                        && self.satisfies_builtin_trait_inner(
+                            t,
+                            BuiltinTrait::TineJson,
+                            depth + 1,
+                            allow_unbound_gen,
+                        )
+                }
+                _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
+            },
+            InferTy::Option(t) => match tr {
+                BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
+                BuiltinTrait::Default => true,
+                _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
+            },
+            InferTy::Result { ok, err } => match tr {
+                BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr | BuiltinTrait::Default | BuiltinTrait::TineJson => false,
+                _ => {
+                    self.satisfies_builtin_trait_inner(ok, tr, depth + 1, allow_unbound_gen)
+                        && self.satisfies_builtin_trait_inner(err, tr, depth + 1, allow_unbound_gen)
+                }
+            },
+            InferTy::Box(t) => match tr {
+                BuiltinTrait::Copy | BuiltinTrait::FromStr | BuiltinTrait::TineJson => false,
+                _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
+            },
+            InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => match tr {
+                BuiltinTrait::Copy | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
+                BuiltinTrait::Default => true,
+                BuiltinTrait::TineJson => {
+                    (matches!(ty, InferTy::BTreeMap { .. }) && **key == InferTy::String
+                        || matches!(ty, InferTy::HashMap { .. }))
+                        && self.satisfies_builtin_trait_inner(
+                            val,
+                            BuiltinTrait::TineJson,
+                            depth + 1,
+                            allow_unbound_gen,
+                        )
+                }
+                _ => {
+                    self.satisfies_builtin_trait_inner(key, tr, depth + 1, allow_unbound_gen)
+                        && self.satisfies_builtin_trait_inner(val, tr, depth + 1, allow_unbound_gen)
+                }
+            },
+            InferTy::Ordering | InferTy::DiffTag => matches!(
+                tr,
+                BuiltinTrait::Copy
+                    | BuiltinTrait::Clone
+                    | BuiltinTrait::Debug
+                    | BuiltinTrait::PartialEq
+                    | BuiltinTrait::Eq
+                    | BuiltinTrait::PartialOrd
+                    | BuiltinTrait::Ord
+                    | BuiltinTrait::Hash
+            ),
+            InferTy::TineError => matches!(
+                tr,
+                BuiltinTrait::Clone
+                    | BuiltinTrait::Debug
+                    | BuiltinTrait::Display
+                    | BuiltinTrait::ToString
+                    | BuiltinTrait::PartialEq
+                    | BuiltinTrait::Eq
+            ),
+            InferTy::JsonValue => matches!(
+                tr,
+                BuiltinTrait::Clone | BuiltinTrait::Debug | BuiltinTrait::PartialEq | BuiltinTrait::TineJson
+            ),
+            InferTy::Regex => matches!(tr, BuiltinTrait::Clone | BuiltinTrait::Debug),
+            InferTy::RegexMatch | InferTy::Captures | InferTy::DiffLine => {
+                matches!(tr, BuiltinTrait::Clone | BuiltinTrait::Debug | BuiltinTrait::PartialEq | BuiltinTrait::Eq)
+            }
+            InferTy::Cap(c) => match c {
+                CapTyKind::Metadata
+                | CapTyKind::DirEntry
+                | CapTyKind::VcDirEntry
+                | CapTyKind::VcMetadata
+                | CapTyKind::SearchHit
+                | CapTyKind::LogEntry
+                | CapTyKind::BlameLine
+                | CapTyKind::Diagnostic
+                | CapTyKind::VcEdit
+                | CapTyKind::CommitReq
+                | CapTyKind::RevisionRef
+                | CapTyKind::CheckRun
+                | CapTyKind::SubmitStatus
+                | CapTyKind::ChangeStatus
+                | CapTyKind::Grant
+                | CapTyKind::Task
+                | CapTyKind::Verdict
+                | CapTyKind::Verdicts
+                | CapTyKind::ExecResult => {
+                    matches!(tr, BuiltinTrait::Clone | BuiltinTrait::Debug | BuiltinTrait::PartialEq | BuiltinTrait::Eq)
+                }
+                CapTyKind::Report => {
+                    matches!(tr, BuiltinTrait::Clone | BuiltinTrait::Debug | BuiltinTrait::PartialEq)
+                }
+                _ => false,
+            },
+            InferTy::Struct { id, args } => {
+                let sdef = &self.raw.structs[id.0];
+                let derived = DeriveKind::from_name(tr.name()).is_some_and(|d| sdef.derives.contains(&d));
+                if !derived {
+                    return false;
+                }
+                let sty = InferTy::Struct {
+                    id: *id,
+                    args: args.clone(),
+                };
+                match &sdef.kind {
+                    RawStructKind::Named(fields) => fields.iter().all(|f| {
+                        let ft = substitute_infer_ty(&f.ty, args, Some(&sty));
+                        self.satisfies_builtin_trait_inner(&ft, tr, depth + 1, allow_unbound_gen)
+                    }),
+                    RawStructKind::Tuple(elems) => elems.iter().all(|t| {
+                        let ft = substitute_infer_ty(t, args, Some(&sty));
+                        self.satisfies_builtin_trait_inner(&ft, tr, depth + 1, allow_unbound_gen)
+                    }),
+                    RawStructKind::Unit => true,
+                }
+            }
+            InferTy::Enum { id, args } => {
+                let edef = &self.raw.enums[id.0];
+                let derived = DeriveKind::from_name(tr.name()).is_some_and(|d| edef.derives.contains(&d));
+                if !derived {
+                    return false;
+                }
+                if tr == BuiltinTrait::Display
+                    && edef.variants.iter().all(|v| matches!(v.kind, RawStructKind::Unit))
+                {
+                    return true;
+                }
+                let ety = InferTy::Enum {
+                    id: *id,
+                    args: args.clone(),
+                };
+                edef.variants.iter().all(|v| match &v.kind {
+                    RawStructKind::Named(fields) => fields.iter().all(|f| {
+                        let ft = substitute_infer_ty(&f.ty, args, Some(&ety));
+                        self.satisfies_builtin_trait_inner(&ft, tr, depth + 1, allow_unbound_gen)
+                    }),
+                    RawStructKind::Tuple(elems) => elems.iter().all(|t| {
+                        let ft = substitute_infer_ty(t, args, Some(&ety));
+                        self.satisfies_builtin_trait_inner(&ft, tr, depth + 1, allow_unbound_gen)
+                    }),
+                    RawStructKind::Unit => true,
+                })
+            }
+            InferTy::FnPtr { .. } => matches!(tr, BuiltinTrait::Copy | BuiltinTrait::Clone),
+            _ => false,
+        }
+    }
+
+    fn satisfies_user_trait(&self, ty: &InferTy, trait_id: RawTraitId) -> bool {
+        if matches!(ty, InferTy::Error | InferTy::Never) {
+            return true;
+        }
+        if let InferTy::GenericParam { index, .. } = ty {
+            return self.generic_params[*index]
+                .bounds
+                .iter()
+                .any(|b| b.trait_target == ResolvedTraitTarget::User(trait_id));
+        }
+        self.raw.trait_impls.iter().any(|imp| {
+            imp.trait_target == ResolvedTraitTarget::User(trait_id)
+                && self.impl_matches_ty(&imp.self_ty, ty)
+        })
+    }
+
+    fn supports_from(&self, from: &InferTy, into: &InferTy) -> bool {
+        if from == into || matches!(from, InferTy::Error | InferTy::Never) || matches!(into, InferTy::Error) {
+            return true;
+        }
+        match (from, into) {
+            (InferTy::Ref { is_mut: false, inner }, InferTy::String)
+                if matches!(inner.as_ref(), InferTy::Str) =>
+            {
+                true
+            }
+            (
+                InferTy::Cap(
+                    CapTyKind::Dir | CapTyKind::FileCap | CapTyKind::VcRepo | CapTyKind::VcTree,
+                ),
+                InferTy::Cap(CapTyKind::Grant),
+            ) => true,
+            (InferTy::String, InferTy::TineError) => true,
+            (InferTy::Ref { is_mut: false, inner }, InferTy::TineError)
+                if matches!(inner.as_ref(), InferTy::Str) =>
+            {
+                true
+            }
+            (
+                InferTy::Bool | InferTy::I32 | InferTy::I64 | InferTy::F64 | InferTy::String,
+                InferTy::JsonValue,
+            ) => true,
+            (InferTy::Ref { is_mut: false, inner }, InferTy::JsonValue)
+                if matches!(inner.as_ref(), InferTy::Str) =>
+            {
+                true
+            }
+            (InferTy::Vec(_), InferTy::JsonValue) => true,
+            _ => self.raw.trait_impls.iter().any(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
+                    && self.impl_matches_ty(&imp.self_ty, into)
+                    && imp.trait_args.first().is_some_and(|a| a == from)
+            }),
+        }
+    }
+
+    fn supports_cast(&self, from: &InferTy, to: &InferTy) -> bool {
+        if matches!(from, InferTy::Error | InferTy::Never) || matches!(to, InferTy::Error) {
+            return true;
+        }
+        if from == to && (from.is_numeric() || matches!(from, InferTy::Bool | InferTy::Char)) {
+            return true;
+        }
+        if from.is_numeric() && to.is_numeric() {
+            return true;
+        }
+        if *from == InferTy::Bool && to.is_integer() {
+            return true;
+        }
+        if *from == InferTy::Char && to.is_integer() {
+            return true;
+        }
+        if *from == InferTy::U8 && *to == InferTy::Char {
+            return true;
+        }
+        if *from == InferTy::DiffTag && to.is_integer() {
+            return true;
+        }
+        if let InferTy::Enum { id, .. } = from
+            && to.is_integer()
+            && self.raw.enums[id.0]
+                .variants
+                .iter()
+                .all(|v| matches!(v.kind, RawStructKind::Unit))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn to_method_recv_kind(rk: ReceiverKind) -> MethodReceiverKind {
+    match rk {
+        ReceiverKind::None => MethodReceiverKind::None,
+        ReceiverKind::Value => MethodReceiverKind::Value,
+        ReceiverKind::Ref => MethodReceiverKind::Ref,
+        ReceiverKind::RefMut => MethodReceiverKind::RefMut,
+    }
+}
+
+fn first_pat_var(pat: &InferredPat) -> Option<usize> {
+    match &pat.kind {
+        InferredPatKind::Binding { var_id, .. } => Some(*var_id),
+        InferredPatKind::Ref { pat: inner, .. } => first_pat_var(inner),
+        _ => None,
+    }
+}
+
+fn has_unresolved_var(ty: &InferTy) -> bool {
+    match ty {
+        InferTy::TyVar(_) | InferTy::IntVar(_) | InferTy::FloatVar(_) => true,
+        InferTy::Slice(t)
+        | InferTy::Array { elem: t, .. }
+        | InferTy::Ref { inner: t, .. }
+        | InferTy::Vec(t)
+        | InferTy::Option(t)
+        | InferTy::Box(t)
+        | InferTy::BTreeSet(t)
+        | InferTy::HashSet(t)
+        | InferTy::Range(t)
+        | InferTy::RangeInclusive(t)
+        | InferTy::Future(t) => has_unresolved_var(t),
+        InferTy::Result { ok, err } => has_unresolved_var(ok) || has_unresolved_var(err),
+        InferTy::BTreeMap { key, val }
+        | InferTy::HashMap { key, val }
+        | InferTy::MapEntry { key, val, .. } => has_unresolved_var(key) || has_unresolved_var(val),
+        InferTy::Tuple(elems) => elems.iter().any(has_unresolved_var),
+        InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => {
+            args.iter().any(has_unresolved_var)
+        }
+        InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => has_unresolved_var(item),
+        _ => false,
+    }
+}
+
+// Keep unused RawFnDef import used cleanly
+fn _unused_raw_fn_def(_f: &RawFnDef) {}
+
+fn validate_derive_field_bounds(
+    raw: &ResolvedProgram,
+    tcx: &mut TypeCtx,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut dummy_closures = Vec::new();
+    let mut extra_diags = Vec::new();
+    {
+        let mod_id = raw
+            .structs
+            .first()
+            .map(|s| s.module_id)
+            .or_else(|| raw.enums.first().map(|e| e.module_id))
+            .unwrap_or(crate::resolve::ModuleId(0));
+        let bc = BodyChecker::new(
+            raw,
+            tcx,
+            &mut dummy_closures,
+            diags,
+            mod_id,
+            RawFnId(0),
+            Vec::new(),
+            None,
+            InferTy::Unit,
+            None,
+        );
+        for s in &raw.structs {
+            for &d in &s.derives {
+                let bt = BuiltinTrait::from_derive(d);
+                match &s.kind {
+                    RawStructKind::Named(fields) => {
+                        for f in fields {
+                            if !bc.satisfies_builtin_trait_derive(&f.ty, bt) {
+                                extra_diags.push(Diagnostic::new(
+                                    "T0108",
+                                    format!(
+                                        "cannot derive `{}` for `{}`: field `{}` of type `{}` does not implement `{}`",
+                                        bt.name(),
+                                        s.name,
+                                        f.name,
+                                        format_infer_ty(&f.ty),
+                                        bt.name()
+                                    ),
+                                    f.span,
+                                ));
+                            }
+                        }
+                    }
+                    RawStructKind::Tuple(elems) => {
+                        for (idx, ty) in elems.iter().enumerate() {
+                            if !bc.satisfies_builtin_trait_derive(ty, bt) {
+                                extra_diags.push(Diagnostic::new(
+                                    "T0108",
+                                    format!(
+                                        "cannot derive `{}` for `{}`: tuple field `{}` of type `{}` does not implement `{}`",
+                                        bt.name(),
+                                        s.name,
+                                        idx,
+                                        format_infer_ty(ty),
+                                        bt.name()
+                                    ),
+                                    s.span,
+                                ));
+                            }
+                        }
+                    }
+                    RawStructKind::Unit => {}
+                }
+            }
+        }
+        for e in &raw.enums {
+            let all_unit = e
+                .variants
+                .iter()
+                .all(|v| matches!(v.kind, RawStructKind::Unit));
+            for &d in &e.derives {
+                if d == DeriveKind::Display && all_unit {
+                    continue;
+                }
+                let bt = BuiltinTrait::from_derive(d);
+                for v in &e.variants {
+                    match &v.kind {
+                        RawStructKind::Named(fields) => {
+                            for f in fields {
+                                if !bc.satisfies_builtin_trait_derive(&f.ty, bt) {
+                                    extra_diags.push(Diagnostic::new(
+                                        "T0108",
+                                        format!(
+                                            "cannot derive `{}` for `{}`: variant `{}` field `{}` of type `{}` does not implement `{}`",
+                                            bt.name(),
+                                            e.name,
+                                            v.name,
+                                            f.name,
+                                            format_infer_ty(&f.ty),
+                                            bt.name()
+                                        ),
+                                        f.span,
+                                    ));
+                                }
+                            }
+                        }
+                        RawStructKind::Tuple(elems) => {
+                            for ty in elems {
+                                if !bc.satisfies_builtin_trait_derive(ty, bt) {
+                                    extra_diags.push(Diagnostic::new(
+                                        "T0108",
+                                        format!(
+                                            "cannot derive `{}` for `{}`: variant `{}` field of type `{}` does not implement `{}`",
+                                            bt.name(),
+                                            e.name,
+                                            v.name,
+                                            format_infer_ty(ty),
+                                            bt.name()
+                                        ),
+                                        v.span,
+                                    ));
+                                }
+                            }
+                        }
+                        RawStructKind::Unit => {}
+                    }
+                }
+            }
+        }
+    }
+    diags.extend(extra_diags);
+}

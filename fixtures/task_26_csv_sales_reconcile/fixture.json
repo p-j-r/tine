@@ -1,0 +1,30 @@
+{
+  "id": "task_26_csv_sales_reconcile",
+  "category": "collect_summarize",
+  "prompt": "Glob `sales/*.csv`, parse each CSV with headers (`sku,qty,unit_cents`), aggregate `total_qty` and `total_cents` per SKU, count negative-qty refund anomalies, write `reconciled.csv` (`sku,total_qty,total_cents`) and `reconcile_summary.json` in `cx.work`, and print `skus=<s> anomalies=<a> total_cents=<c>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 126,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "skus=3 anomalies=1 total_cents=16000"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "reconciled.csv",
+      "reconcile_summary.json"
+    ],
+    "work_file_contains": {
+      "reconciled.csv": "SKU-A,5,5000",
+      "reconcile_summary.json": "\"anomalies\":1"
+    }
+  }
+}

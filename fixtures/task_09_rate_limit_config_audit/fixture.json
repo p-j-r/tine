@@ -1,0 +1,62 @@
+{
+  "id": "task_09_rate_limit_config_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit gateway service configs matching `services/*.toml` for missing rate limits or unbounded timeouts. Spawn one auditor per config file, write `gateway_audit.json` in `cx.work`, and print `services_flagged=<f>/<n>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 109,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "services/auth.toml",
+      "found": false,
+      "summary": "rpm=120 timeout_ms=2000",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rpm": 120
+      }
+    },
+    {
+      "prompt_contains": "services/ingest.toml",
+      "found": true,
+      "summary": "rate_limit_rpm set to 0 (unlimited)",
+      "text": "Missing rate limit",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rpm": 0
+      }
+    },
+    {
+      "prompt_contains": "services/search.toml",
+      "found": true,
+      "summary": "timeout_ms=60000 exceeds 10s gateway cap",
+      "text": "Excessive timeout",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rpm": 300
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "services_flagged=2/3"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "gateway_audit.json"
+    ],
+    "work_file_contains": {
+      "gateway_audit.json": "\"service\":\"services/ingest.toml\""
+    }
+  }
+}

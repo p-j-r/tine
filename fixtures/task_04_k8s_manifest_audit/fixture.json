@@ -1,0 +1,67 @@
+{
+  "id": "task_04_k8s_manifest_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit Kubernetes manifests matching `deploy/*.yaml` for security misconfigurations (privileged pods, missing resource limits, `:latest` tags). Spawn one agent per manifest, aggregate `rep.data()[\"issues\"]` counts, write `k8s_audit.json` in `cx.work`, and print `manifests=<n> flagged=<f> total_issues=<t>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 104,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "deploy/api.yaml",
+      "found": true,
+      "summary": "uses :latest image tag and lacks memory limits",
+      "text": "2 issues",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "issues": [
+          "image_latest",
+          "missing_limits"
+        ]
+      }
+    },
+    {
+      "prompt_contains": "deploy/worker.yaml",
+      "found": true,
+      "summary": "privileged securityContext enabled",
+      "text": "1 issue",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "issues": [
+          "privileged_container"
+        ]
+      }
+    },
+    {
+      "prompt_contains": "deploy/cron.yaml",
+      "found": false,
+      "summary": "pinned digest, non-root, resource limits set",
+      "text": "clean",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "issues": []
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "manifests=3 flagged=2 total_issues=3"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "k8s_audit.json"
+    ],
+    "work_file_contains": {
+      "k8s_audit.json": "\"total_issues\":3"
+    }
+  }
+}

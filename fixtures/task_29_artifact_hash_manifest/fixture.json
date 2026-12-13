@@ -1,0 +1,28 @@
+{
+  "id": "task_29_artifact_hash_manifest",
+  "category": "collect_summarize",
+  "prompt": "Glob `artifacts/**/*`, read `expected_checksums.csv` (`path,sha256`), compute both `sha256_str` and `blake3_str` plus `file_name`/`extension` via `tine_std::path` for every artifact, verify SHA-256 against the CSV, write `manifest_verified.json` in `cx.work`, and print `verified=<v> mismatched=<m>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 129,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "verified=2 mismatched=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "manifest_verified.json"
+    ],
+    "work_file_contains": {
+      "manifest_verified.json": "\"mismatched\":1"
+    }
+  }
+}

@@ -1,0 +1,3 @@
+INFO started
+ERROR timeout talking to redis
+PANIC unwrap on None pool_conn

@@ -1,0 +1,58 @@
+{
+  "id": "task_40_retry_until_tests_pass",
+  "category": "coordination",
+  "prompt": "Run `cargo test --attempt 1` via `cx.exec.run`. If it fails, spawn a fix agent granted read-only `src/parser.rs`, wait for its completion, re-run `cargo test --attempt 2`, verify the final state via `cx.judge.ask`, write `ci_retry_report.json` in `cx.work`, and print `attempts=<n> passed=<bool>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 140,
+  "allow_exec": true,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "src/parser.rs",
+      "found": true,
+      "summary": "fixed off-by-one slice end index",
+      "text": "Patched parser",
+      "status": "fixed",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [
+    {
+      "state_contains": "exit_code=0",
+      "question_contains": "ready to merge",
+      "answer": true,
+      "reason": "attempt 2 tests pass cleanly"
+    }
+  ],
+  "exec": [
+    {
+      "cmd_contains": "attempt 1",
+      "exit_code": 1,
+      "stdout": "",
+      "stderr": "test parse_empty FAILED"
+    },
+    {
+      "cmd_contains": "attempt 2",
+      "exit_code": 0,
+      "stdout": "test result: ok. 12 passed",
+      "stderr": ""
+    }
+  ],
+  "checker": {
+    "stdout_contains": [
+      "attempts=2 passed=true"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "ci_retry_report.json"
+    ],
+    "work_file_contains": {
+      "ci_retry_report.json": "\"judge_ready\":true"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "id": "task_18_support_ticket_triage",
+  "category": "triage",
+  "prompt": "Read support tickets under `tickets/*.json`. Assign SLA hours (`outage`=1, `auth`=4, `billing`=12, `feature`=48). Spawn an escalation agent for `outage` tickets, sort rows by `(sla_hours ASC, ticket_id ASC)`, write `ticket_queue.csv` (`ticket_id,category,sla_hours,escalation_note`) in `cx.work`, and print `tickets=<n> escalated=<e>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 118,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "TKT-901",
+      "found": true,
+      "summary": "EU-west ingress 502 spike paged primary SRE",
+      "text": "Escalated",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "tickets=4 escalated=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "ticket_queue.csv"
+    ],
+    "work_file_contains": {
+      "ticket_queue.csv": "TKT-901,outage,1,EU-west ingress 502 spike paged primary SRE"
+    }
+  }
+}

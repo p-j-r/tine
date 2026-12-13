@@ -1,0 +1,30 @@
+{
+  "id": "task_30_path_tree_normalizer",
+  "category": "collect_summarize",
+  "prompt": "Read `raw_paths.txt` and `rules.json` (`pattern`). Normalize each non-empty path with `tine_std::path::normalize`, recording rejected paths (escapes/absolute) in `rejected_paths.txt`. Deduplicate valid paths, extract `parent`, `file_stem`, `extension`, and `glob_match(pattern, path)`, write `clean_paths.csv` (`path,parent,stem,ext,matches_pattern`), and print `valid=<v> rejected=<r> matched=<m>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 130,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "valid=3 rejected=2 matched=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "clean_paths.csv",
+      "rejected_paths.txt"
+    ],
+    "work_file_contains": {
+      "clean_paths.csv": "src/api/handler.rs,src/api,handler,rs,true",
+      "rejected_paths.txt": "../secrets.env"
+    }
+  }
+}

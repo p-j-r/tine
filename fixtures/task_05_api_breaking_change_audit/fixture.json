@@ -1,0 +1,56 @@
+{
+  "id": "task_05_api_breaking_change_audit",
+  "category": "fanout_audit",
+  "prompt": "Read each API spec under `specs/*.json`, parse its `service` and `version`, spawn an audit agent to check for breaking contract changes, write `breaking_changes.txt` to `cx.work`, and print `compatible=<a> breaking=<b>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 105,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "payments",
+      "found": true,
+      "summary": "removed required field currency_iso",
+      "text": "breaking change",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "inventory",
+      "found": false,
+      "summary": "only additive optional fields",
+      "text": "compatible",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "ledger",
+      "found": true,
+      "summary": "changed amount type from string to integer",
+      "text": "breaking change",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "compatible=1 breaking=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "breaking_changes.txt"
+    ],
+    "work_file_contains": {
+      "breaking_changes.txt": "BREAKING payments v2.0.0: removed required field currency_iso"
+    }
+  }
+}

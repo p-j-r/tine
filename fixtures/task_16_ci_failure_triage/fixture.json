@@ -1,0 +1,47 @@
+{
+  "id": "task_16_ci_failure_triage",
+  "category": "triage",
+  "prompt": "Classify CI job logs under `ci_runs/*.log` into `compile_error`, `timeout`, `assertion_failure`, or `flaky_infra`. Spawn root-cause agents for `assertion_failure` and `flaky_infra` logs, write `ci_triage.txt` in `cx.work`, and print `runs=<n> agents_invoked=<k>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 116,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "job_2.log",
+      "found": true,
+      "summary": "off-by-one rounding in tax_calc test",
+      "text": "Bug in tax_calc",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "job_4.log",
+      "found": true,
+      "summary": "transient npm registry 503 reset",
+      "text": "Infra flake",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "runs=4 agents_invoked=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "ci_triage.txt"
+    ],
+    "work_file_contains": {
+      "ci_triage.txt": "ci_runs/job_2.log [assertion_failure]: off-by-one rounding in tax_calc test"
+    }
+  }
+}

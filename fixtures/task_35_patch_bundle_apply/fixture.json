@@ -1,0 +1,31 @@
+{
+  "id": "task_35_patch_bundle_apply",
+  "category": "collect_summarize",
+  "prompt": "Glob `patches/*.patch`, apply each patch to its matching `src/<stem>.txt` via `tine_std::diff::apply_patch`, write the patched file to `patched/<stem>.txt` in `cx.work`, compute both `sha256_str` and `blake3_str` of the patched text into `bundle_receipt.json`, and print `patched=<n>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 135,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "patched=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "patched/config.txt",
+      "patched/routes.txt",
+      "bundle_receipt.json"
+    ],
+    "work_file_contains": {
+      "patched/config.txt": "timeout=30",
+      "patched/routes.txt": "/v2/health"
+    }
+  }
+}

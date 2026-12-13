@@ -1,0 +1,47 @@
+{
+  "id": "task_44_attenuated_worker_swarm",
+  "category": "coordination",
+  "prompt": "Narrow `cx.repo.subdir(\"modules\")` to read-only, spawn one worker per file with an attenuated `FileCap`, send a priority hint to the first worker via `cx.agents.send`, gather the first result via `join_any` and remaining via `join_all`, attempt `cx.transcript.propose` (which returns `false` when locked by the harness), record `cx.clock.now()`, write `swarm_coordination.json` in `cx.work`, and print `workers=<n> proposal_accepted=<bool>`.",
+  "clock_seed": 1700000030000,
+  "rand_seed": 144,
+  "allow_exec": false,
+  "transcript_initial": "{\"epoch\":7,\"locked\":true}",
+  "transcript_accept_propose": false,
+  "agents": [
+    {
+      "prompt_contains": "alpha.rs",
+      "found": true,
+      "summary": "alpha module verified",
+      "text": "ok",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "beta.rs",
+      "found": true,
+      "summary": "beta module verified",
+      "text": "ok",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "workers=2 proposal_accepted=false"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "swarm_coordination.json"
+    ],
+    "work_file_contains": {
+      "swarm_coordination.json": "\"proposal_accepted\":false"
+    }
+  }
+}

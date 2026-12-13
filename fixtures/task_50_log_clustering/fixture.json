@@ -1,0 +1,28 @@
+{
+  "id": "task_50_log_clustering",
+  "category": "pure_compute",
+  "prompt": "Read `logs/events.log` and `logs/config.json` (`jaccard_pct`). Call a pure helper function that normalizes numeric tokens to `<NUM>` and `0x...` hex tokens to `<HEX>`, groups lines into clusters via integer Jaccard similarity (`common * 100 >= jaccard_pct * union_len`), and sorts clusters by `(count DESC, template ASC)`. Write `log_clusters.json` in `cx.work`, and print `lines=<n> clusters=<c> top_count=<k>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 150,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "lines=180 clusters=6 top_count=30"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "log_clusters.json"
+    ],
+    "work_file_contains": {
+      "log_clusters.json": "\"count\":30"
+    }
+  }
+}

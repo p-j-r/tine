@@ -1,0 +1,15 @@
+apiVersion: batch/v1
+kind: CronJob
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          securityContext:
+            runAsNonRoot: true
+          containers:
+            - name: cron
+              image: acme/cron:1.4.2
+              resources:
+                limits:
+                  memory: 256Mi

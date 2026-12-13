@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "tine_std",
+    "tine_syntax",
+    "tine_ifgen",
+    "tine_check",
+    "tine_bc",
+    "tine_vm",
+    "tine_snap",
+    "tine_oracle",
+    "tine_host",
+    "tine_bench",
+    "tine_cli",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p-j-r/tine"
+authors = ["Tine Contributors"]
+
+[workspace.dependencies]
+tine_std = { path = "tine_std" }
+tine_syntax = { path = "tine_syntax" }
+tine_ifgen = { path = "tine_ifgen" }
+tine_check = { path = "tine_check" }
+tine_bc = { path = "tine_bc" }
+tine_vm = { path = "tine_vm" }
+tine_snap = { path = "tine_snap" }
+tine_oracle = { path = "tine_oracle" }
+tine_host = { path = "tine_host" }
+tine_bench = { path = "tine_bench" }
+
+ra_ap_syntax = "=0.0.331"
+syn = { version = "2.0.119", features = ["full", "parsing", "extra-traits"] }
+blake3 = "1.8.9"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hex = "0.4.3"
+regex = "1.13.2"
+similar = "3.3.0"
+csv = "1.4.0"
+globset = "0.4.22"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+clap = { version = "4.6.10", features = ["derive"] }
+tempfile = "3.27.0"

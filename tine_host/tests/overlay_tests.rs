@@ -1,0 +1,849 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::json;
+use tempfile::TempDir;
+use tine_host::fastpath::FastPathConfig;
+use tine_host::frame::{FrameCodec, FrameLimits, RawFrame};
+use tine_host::local_caps::{LocalCaps, LocalCapsConfig};
+use tine_host::overlay::{
+    BLAKE3_PREFIX, FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION, OverlayBlobStore,
+    OverlayDiffEntry, OverlayEntry, OverlayFs, OverlayManifest, OverlayRestoreError,
+    commit_manifest_to, compute_tree_hash, validate_blake3_hash,
+};
+use tine_host::server::{HostServer, HostServerConfig};
+use tine_std::error::TineError;
+use tine_std::host::HostRequest;
+use tine_std::json::Value as TineJsonValue;
+
+fn make_server_cfg(cache_dir: PathBuf, blob_store_dir: Option<PathBuf>) -> HostServerConfig {
+    HostServerConfig {
+        frame_limits: FrameLimits::default(),
+        fastpath: FastPathConfig {
+            enabled: false,
+            cache_dir,
+            ..FastPathConfig::default()
+        },
+        blob_store_dir,
+        auto_promote_fastpath: false,
+        wait_fastpath_on_done: false,
+        vc_replay_by_object_id: false,
+    }
+}
+
+fn req(cap: &str, method: &str, args: serde_json::Value) -> HostRequest {
+    HostRequest {
+        capability: cap.to_string(),
+        method: method.to_string(),
+        args: TineJsonValue::from_serde_json(args),
+    }
+}
+
+#[test]
+fn overlay_cow_isolation_and_complete_fs_ops() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(repo_dir.join("src/nested")).unwrap();
+    fs::write(repo_dir.join("README.md"), "# base\n").unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn v() -> i64 { 1 }\n").unwrap();
+    fs::write(repo_dir.join("src/nested/old.txt"), "old-content").unwrap();
+    fs::write(repo_dir.join("remove_me.txt"), "gone soon").unwrap();
+
+    let orig_hash = compute_tree_hash(&repo_dir).unwrap();
+    let store = Arc::new(MemoryBlobStore::new());
+    let overlay = OverlayFs::new(&repo_dir, store, 1024 * 1024, 256, true).unwrap();
+
+    let mut caps = LocalCaps::new(LocalCapsConfig {
+        repo_root: Some(repo_dir.clone()),
+        ..LocalCapsConfig::default()
+    })
+    .unwrap()
+    .with_work_overlay(overlay);
+
+    // Read base file via cx.work
+    let readme = caps
+        .dispatch(&req("work", "read_to_string", json!({"path": "README.md"})))
+        .unwrap();
+    assert_eq!(readme.as_str(), Some("# base\n"));
+
+    // Overwrite base file + create new virtual directory & binary file
+    caps.dispatch(&req(
+        "work",
+        "write",
+        json!({"path": "src/lib.rs", "contents": "pub fn v() -> i64 { 2 }\n"}),
+    ))
+    .unwrap();
+    caps.dispatch(&req("work", "create_dir_all", json!({"path": "virtual/sub"})))
+        .unwrap();
+    caps.dispatch(&req(
+        "work",
+        "write_bytes",
+        json!({"path": "virtual/sub/bin.dat", "bytes": [0, 1, 255, 42]}),
+    ))
+    .unwrap();
+
+    let bin_val = caps
+        .dispatch(&req("work", "read", json!({"path": "virtual/sub/bin.dat"})))
+        .unwrap();
+    let bytes: Vec<i64> = bin_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert_eq!(bytes, vec![0, 1, 255, 42]);
+
+    // Metadata + exists + file + subdir on virtual dir
+    let meta_file = caps
+        .dispatch(&req("work", "metadata", json!({"path": "virtual/sub/bin.dat"})))
+        .unwrap();
+    assert_eq!(meta_file["is_file"].as_bool(), Some(true));
+    assert_eq!(meta_file["is_dir"].as_bool(), Some(false));
+    assert_eq!(meta_file["len"].as_i64(), Some(4));
+
+    let meta_dir = caps
+        .dispatch(&req("work", "metadata", json!({"path": "virtual/sub"})))
+        .unwrap();
+    assert_eq!(meta_dir["is_file"].as_bool(), Some(false));
+    assert_eq!(meta_dir["is_dir"].as_bool(), Some(true));
+
+    let vsub = caps
+        .dispatch(&req("work", "subdir", json!({"path": "virtual/sub"})))
+        .unwrap();
+    assert_eq!(vsub["root"].as_str(), Some("virtual/sub"));
+    assert_eq!(vsub["writable"].as_bool(), Some(true));
+
+    let bin_via_sub = caps
+        .dispatch(&req(
+            "work",
+            "read",
+            json!({"root": "virtual/sub", "path": "virtual/sub/bin.dat"}),
+        ))
+        .unwrap();
+    assert_eq!(bin_via_sub, bin_val);
+
+    let fhandle = caps
+        .dispatch(&req("work", "file", json!({"path": "src/lib.rs"})))
+        .unwrap();
+    assert_eq!(fhandle["writable"].as_bool(), Some(true));
+
+    // Delete a base file
+    caps.dispatch(&req(
+        "work",
+        "remove_file",
+        json!({"path": "remove_me.txt"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        caps.dispatch(&req("work", "exists", json!({"path": "remove_me.txt"})))
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+    assert!(matches!(
+        caps.dispatch(&req(
+            "work",
+            "read_to_string",
+            json!({"path": "remove_me.txt"})
+        )),
+        Err(TineError::NotFound(_))
+    ));
+
+    // Rename single file (base -> overlay) and rename whole directory (base + overlay)
+    caps.dispatch(&req(
+        "work",
+        "rename",
+        json!({"from": "src/nested/old.txt", "to": "src/nested/moved.txt"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        caps.dispatch(&req(
+            "work",
+            "read_to_string",
+            json!({"path": "src/nested/moved.txt"})
+        ))
+        .unwrap()
+        .as_str(),
+        Some("old-content")
+    );
+    assert_eq!(
+        caps.dispatch(&req("work", "exists", json!({"path": "src/nested/old.txt"})))
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+
+    caps.dispatch(&req(
+        "work",
+        "rename",
+        json!({"from": "virtual", "to": "moved_virtual"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        caps.dispatch(&req("work", "exists", json!({"path": "virtual"})))
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        caps.dispatch(&req(
+            "work",
+            "exists",
+            json!({"path": "moved_virtual/sub/bin.dat"})
+        ))
+        .unwrap()
+        .as_bool(),
+        Some(true)
+    );
+
+    // read_dir merged & sorted
+    let root_entries = caps
+        .dispatch(&req("work", "read_dir", json!({"path": "."})))
+        .unwrap();
+    let names: Vec<String> = root_entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["README.md", "moved_virtual", "src"]);
+
+    // glob merged & sorted (and narrowed root)
+    let all_rs = caps
+        .dispatch(&req("work", "glob", json!({"pattern": "**/*"})))
+        .unwrap();
+    let all_paths: Vec<String> = all_rs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        all_paths,
+        vec![
+            "README.md",
+            "moved_virtual/sub/bin.dat",
+            "src/lib.rs",
+            "src/nested/moved.txt",
+        ]
+    );
+    let src_glob = caps
+        .dispatch(&req(
+            "work",
+            "glob",
+            json!({"root": "src/nested", "pattern": "*.txt"}),
+        ))
+        .unwrap();
+    assert_eq!(src_glob.as_array().unwrap().len(), 1);
+    assert_eq!(
+        src_glob.as_array().unwrap()[0].as_str(),
+        Some("src/nested/moved.txt")
+    );
+
+    // Base repo_dir MUST remain completely untouched!
+    assert_eq!(compute_tree_hash(&repo_dir).unwrap(), orig_hash);
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("src/lib.rs")).unwrap(),
+        "pub fn v() -> i64 { 1 }\n"
+    );
+    assert!(repo_dir.join("remove_me.txt").is_file());
+    assert!(!repo_dir.join("moved_virtual").exists());
+}
+
+#[test]
+fn overlay_create_then_delete_and_delete_then_recreate() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    fs::create_dir_all(base_dir.join("sub")).unwrap();
+    fs::write(base_dir.join("sub/base.txt"), "base-data").unwrap();
+    fs::write(base_dir.join("flat.txt"), "flat-data").unwrap();
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&base_dir, store, 1024 * 1024, 128, true).unwrap();
+
+    // 1. Create virtual-only file, then delete it -> bytes reclaimed and NO tombstone emitted!
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "ephemeral.txt", "contents": "123456"})),
+    )
+    .unwrap();
+    assert_eq!(ov.total_bytes(), 6);
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "ephemeral.txt"})),
+    )
+    .unwrap();
+    assert_eq!(ov.total_bytes(), 0);
+    assert!(ov.manifest().entries.is_empty());
+    assert!(ov.diff().unwrap().is_empty());
+
+    // 2. Delete base file -> Tombstone + Deleted diff -> recreate with new bytes -> Modified diff!
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "sub/base.txt"})),
+    )
+    .unwrap();
+    assert!(matches!(
+        ov.manifest().entries.get("sub/base.txt"),
+        Some(OverlayEntry::Tombstone)
+    ));
+    assert_eq!(
+        ov.diff().unwrap(),
+        vec![OverlayDiffEntry::Deleted {
+            path: "sub/base.txt".to_string()
+        }]
+    );
+
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "sub/base.txt", "contents": "reborn"})),
+    )
+    .unwrap();
+    assert_eq!(
+        ov.handle_fs(
+            "read_to_string",
+            &TineJsonValue::from_serde_json(json!({"path": "sub/base.txt"}))
+        )
+        .unwrap()
+        .as_str(),
+        Some("reborn")
+    );
+    assert!(matches!(
+        ov.diff().unwrap().as_slice(),
+        [OverlayDiffEntry::Modified { path, len: 6, .. }] if path == "sub/base.txt"
+    ));
+
+    // 3. Delete base file `flat.txt`, create dir at `flat.txt`, write child under `flat.txt/child.txt`
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "flat.txt"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "create_dir_all",
+        &TineJsonValue::from_serde_json(json!({"path": "flat.txt"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "flat.txt/child.txt", "contents": "ok"})),
+    )
+    .unwrap();
+    assert_eq!(
+        ov.handle_fs(
+            "read_to_string",
+            &TineJsonValue::from_serde_json(json!({"path": "flat.txt/child.txt"}))
+        )
+        .unwrap()
+        .as_str(),
+        Some("ok")
+    );
+}
+
+#[test]
+fn fs_blob_store_deduplication_and_tamper_detection() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    let store_dir = tmp.path().join("blobs");
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let store = Arc::new(FsBlobStore::new(store_dir.clone()));
+    let mut ov = OverlayFs::new(&base_dir, store.clone(), 1024 * 1024, 128, true).unwrap();
+
+    let payload = "identical-content-across-files";
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "a.txt", "contents": payload})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "dir/b.txt", "contents": payload})),
+    )
+    .unwrap();
+
+    let manifest = ov.manifest();
+    let hash_a = match &manifest.entries["a.txt"] {
+        OverlayEntry::File { hash, .. } => hash.clone(),
+        other => panic!("expected file entry, got {other:?}"),
+    };
+    let hash_b = match &manifest.entries["dir/b.txt"] {
+        OverlayEntry::File { hash, .. } => hash.clone(),
+        other => panic!("expected file entry, got {other:?}"),
+    };
+    assert_eq!(hash_a, hash_b);
+
+    // Verify only ONE sharded blob file exists in `store_dir`
+    let mut blob_files = Vec::new();
+    for shard in fs::read_dir(&store_dir).unwrap() {
+        let shard = shard.unwrap();
+        for f in fs::read_dir(shard.path()).unwrap() {
+            blob_files.push(f.unwrap().path());
+        }
+    }
+    assert_eq!(blob_files.len(), 1);
+    assert!(validate_blake3_hash(&hash_a).is_ok());
+    assert!(store.contains(&hash_a));
+
+    // Traversal hash rejected
+    assert!(matches!(
+        validate_blake3_hash("blake3:../etc/passwd"),
+        Err(TineError::InvalidInput(_))
+    ));
+    assert!(!store.contains("blake3:../etc/passwd"));
+
+    // Corrupt blob on disk -> get / from_manifest / commit reject!
+    fs::write(&blob_files[0], b"corrupted-payload").unwrap();
+    assert!(matches!(store.get(&hash_a), Err(TineError::Io(_))));
+    assert!(matches!(
+        OverlayFs::from_manifest(&base_dir, store.clone(), manifest.clone(), 1024 * 1024, 128, true),
+        Err(OverlayRestoreError::BlobMissing { path, hash, .. })
+            if path == "a.txt" && hash == hash_a
+    ));
+    let commit_dir = tmp.path().join("commit_out");
+    fs::create_dir_all(&commit_dir).unwrap();
+    assert!(matches!(
+        commit_manifest_to(store.as_ref(), &manifest, &commit_dir),
+        Err(TineError::Io(_))
+    ));
+}
+
+#[test]
+fn overlay_enforces_max_bytes_and_max_entries_before_writing_blobs() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    let store_dir = tmp.path().join("blobs");
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let store = Arc::new(FsBlobStore::new(store_dir));
+    let mut ov = OverlayFs::new(&base_dir, store.clone(), 16, 2, true).unwrap();
+
+    // 10-byte write fits (total 10/16, entries 1/2)
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "a.txt", "contents": "0123456789"})),
+    )
+    .unwrap();
+    assert_eq!(ov.total_bytes(), 10);
+
+    // 7-byte new write would push total to 17 > 16 -> Limit error AND blob NOT written!
+    let blocked_payload = b"1234567";
+    let blocked_hash = format!("{BLAKE3_PREFIX}{}", blake3::hash(blocked_payload).to_hex());
+    let err = ov
+        .handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": "b.txt", "contents": "1234567"})),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TineError::Limit(_)));
+    assert!(!store.contains(&blocked_hash));
+
+    // Overwriting a.txt with 16 bytes fits because old 10 bytes are reclaimed first!
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "a.txt", "contents": "0123456789abcdef"})),
+    )
+    .unwrap();
+    assert_eq!(ov.total_bytes(), 16);
+
+    // 0-byte b.txt fits (entries 2/2)
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "b.txt", "contents": ""})),
+    )
+    .unwrap();
+
+    // 3rd entry rejected by max_entries = 2
+    let err_entries = ov
+        .handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": "c.txt", "contents": ""})),
+        )
+        .unwrap_err();
+    assert!(matches!(err_entries, TineError::Limit(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn overlay_rejects_traversal_narrowed_escape_and_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(base_dir.join("src")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(base_dir.join("src/ok.txt"), "ok").unwrap();
+    fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+    symlink(&outside, base_dir.join("escape_link")).unwrap();
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&base_dir, store, 1024 * 1024, 128, true).unwrap();
+
+    // Traversal, absolute, NUL, drive prefix
+    for bad in ["../outside/secret.txt", "/etc/passwd", "a\0b", "C:foo"] {
+        assert!(matches!(
+            ov.handle_fs("read_to_string", &TineJsonValue::from_serde_json(json!({"path": bad}))),
+            Err(TineError::PermissionDenied(_) | TineError::InvalidInput(_))
+        ));
+    }
+
+    // Narrowed subdir escape
+    assert!(matches!(
+        ov.handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"root": "src", "path": "other.txt", "contents": "x"}))
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    // Symlink escape on read & write
+    assert!(matches!(
+        ov.handle_fs(
+            "read_to_string",
+            &TineJsonValue::from_serde_json(json!({"path": "escape_link/secret.txt"}))
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ov.handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": "escape_link/pwn.txt", "contents": "x"}))
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(!outside.join("pwn.txt").exists());
+}
+
+#[test]
+fn host_server_snapshot_restore_cross_server_and_overlay_commit() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let store_dir = tmp.path().join("blob_store");
+    let commit_target = tmp.path().join("committed_tree");
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    fs::create_dir_all(&commit_target).unwrap();
+    fs::write(repo_dir.join("config.json"), "{\"mode\":\"old\"}").unwrap();
+    fs::write(repo_dir.join("sub/keep.txt"), "keep").unwrap();
+    fs::write(repo_dir.join("drop.txt"), "drop-me").unwrap();
+    // Seed commit_target with matching initial files so we can verify commit deletes drop.txt & writes deltas
+    fs::create_dir_all(commit_target.join("sub")).unwrap();
+    fs::write(commit_target.join("config.json"), "{\"mode\":\"old\"}").unwrap();
+    fs::write(commit_target.join("sub/keep.txt"), "keep").unwrap();
+    fs::write(commit_target.join("drop.txt"), "drop-me").unwrap();
+
+    let orig_repo_hash = compute_tree_hash(&repo_dir).unwrap();
+
+    let source = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let orig = cx.work.read_to_string("config.json").await?;
+    cx.work.write("config.json", "{\"mode\":\"new\"}").await?;
+    cx.work.create_dir_all("out").await?;
+    cx.work.write("out/modified.txt", &format!("prev={orig}")).await?;
+    cx.work.remove_file("drop.txt").await?;
+
+    let child = cx.agents.spawn(Task::new("pause-after-writes")).await?;
+    let rep = cx.agents.wait(&child).await?;
+
+    let cfg_after = cx.work.read_to_string("config.json").await?;
+    let mod_after = cx.work.read_to_string("out/modified.txt").await?;
+    let drop_exists = cx.work.exists("drop.txt").await?;
+    let repo_cfg = cx.repo.read_to_string("config.json").await?;
+    println!("cfg={cfg_after}|mod={mod_after}|drop={drop_exists}|repo={repo_cfg}|rep={}", rep.summary);
+    Ok(())
+}
+"#;
+
+    // Server #1: start -> mutates overlay -> pauses at agents.spawn -> snapshot
+    let mut srv1 = HostServer::new(make_server_cfg(
+        tmp.path().join("fp1"),
+        Some(store_dir.clone()),
+    ));
+    let mut codec = FrameCodec::default();
+    let _welcome = srv1.handle_frame(&RawFrame::json(json!({"op": "hello"})));
+    let _ = &mut codec;
+
+    let r1 = srv1.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "s-ov-1",
+        "source": source,
+        "grant": {
+            "repo_dir": repo_dir,
+            "work_overlay": {
+                "max_bytes": 1048576,
+                "max_entries": 128,
+                "verify_base_hash": true
+            }
+        },
+        "limits": {}
+    })));
+    assert_eq!(r1[0].op(), Some("host_call"));
+    assert_eq!(r1[0].header["capability"], "agents");
+    assert_eq!(r1[0].header["method"], "spawn");
+
+    // Resume spawn -> waits at agents.wait
+    let r2 = srv1.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "s-ov-1",
+        "reply": { "ok": true, "value": { "id": "agent-99" } }
+    })));
+    assert_eq!(r2[0].op(), Some("host_call"));
+    assert_eq!(r2[0].header["method"], "wait");
+
+    // Snapshot! RawPayload stays pure tine_snap V2, work_overlay lives in header.
+    let snap = srv1.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "s-ov-1"
+    })));
+    assert_eq!(snap.len(), 1);
+    let snap_frame = &snap[0];
+    assert_eq!(snap_frame.op(), Some("snapshot"));
+    let meta = tine_snap::inspect(&snap_frame.payload).unwrap();
+    assert_eq!(meta.version, tine_snap::LATEST_VERSION);
+    let snap_manifest: OverlayManifest =
+        serde_json::from_value(snap_frame.header["work_overlay"].clone()).unwrap();
+    assert_eq!(snap_manifest.version, OVERLAY_MANIFEST_VERSION);
+    assert_eq!(snap_manifest.base_tree_hash, orig_repo_hash);
+
+    // Server #2 (fresh process simulation sharing `store_dir`): restore + resume + done + commit
+    let mut srv2 = HostServer::new(make_server_cfg(
+        tmp.path().join("fp2"),
+        Some(store_dir),
+    ));
+    let restored = srv2.handle_frame(&RawFrame::new(
+        json!({
+            "op": "restore",
+            "session_id": "s-ov-2",
+            "source": source,
+            "grant": {
+                "repo_dir": repo_dir,
+                "work_overlay": {
+                    "max_bytes": 1048576,
+                    "max_entries": 128,
+                    "verify_base_hash": true
+                }
+            },
+            "limits": {},
+            "clock_ms": snap_frame.header["clock_ms"],
+            "rng_state": snap_frame.header["rng_state"],
+            "replay_log": snap_frame.header["replay_log"],
+            "work_overlay": snap_manifest,
+        }),
+        snap_frame.payload.clone(),
+    ));
+    assert_eq!(restored[0].op(), Some("host_call"));
+    assert_eq!(restored[0].header["method"], "wait");
+
+    let done = srv2.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "s-ov-2",
+        "reply": {
+            "ok": true,
+            "value": {
+                "found": true,
+                "summary": "ok-from-agent",
+                "text": "done",
+                "status": "ok",
+                "ok": true,
+                "data": null
+            }
+        }
+    })));
+    assert_eq!(done[0].op(), Some("done"));
+    let stdout = done[0].header["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        "cfg={\"mode\":\"new\"}|mod=prev={\"mode\":\"old\"}|drop=false|repo={\"mode\":\"old\"}|rep=ok-from-agent\n"
+    );
+
+    let final_manifest: OverlayManifest =
+        serde_json::from_value(done[0].header["work_overlay"].clone()).unwrap();
+    let final_diff: Vec<OverlayDiffEntry> =
+        serde_json::from_value(done[0].header["work_overlay_diff"].clone()).unwrap();
+    assert_eq!(final_diff.len(), 4);
+
+    // Materialize via `overlay_commit`
+    let committed = srv2.handle_frame(&RawFrame::json(json!({
+        "op": "overlay_commit",
+        "manifest": final_manifest,
+        "target_dir": commit_target,
+    })));
+    assert_eq!(committed[0].op(), Some("overlay_committed"));
+    assert_eq!(committed[0].header["files_written"], 2);
+    assert_eq!(committed[0].header["files_removed"], 1);
+    assert_eq!(committed[0].header["dirs_created"], 1);
+
+    assert_eq!(
+        fs::read_to_string(commit_target.join("config.json")).unwrap(),
+        "{\"mode\":\"new\"}"
+    );
+    assert_eq!(
+        fs::read_to_string(commit_target.join("out/modified.txt")).unwrap(),
+        "prev={\"mode\":\"old\"}"
+    );
+    assert!(!commit_target.join("drop.txt").exists());
+    assert_eq!(
+        fs::read_to_string(commit_target.join("sub/keep.txt")).unwrap(),
+        "keep"
+    );
+
+    // Original repo_dir completely untouched!
+    assert_eq!(compute_tree_hash(&repo_dir).unwrap(), orig_repo_hash);
+}
+
+#[test]
+fn host_server_rejects_base_drift_and_missing_blobs_on_restore() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let store_dir = tmp.path().join("blob_store");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("a.txt"), "v1").unwrap();
+
+    let source = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    cx.work.write("a.txt", "v2-dirty").await?;
+    let _c = cx.agents.spawn(Task::new("pause")).await?;
+    Ok(())
+}
+"#;
+
+    let mut srv1 = HostServer::new(make_server_cfg(
+        tmp.path().join("fp1"),
+        Some(store_dir.clone()),
+    ));
+    let r1 = srv1.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "drift-1",
+        "source": source,
+        "grant": {
+            "repo_dir": repo_dir,
+            "work_overlay": {}
+        },
+        "limits": {}
+    })));
+    assert_eq!(r1[0].op(), Some("host_call"));
+
+    let snap = srv1.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "drift-1"
+    })));
+    let snap_frame = &snap[0];
+    let manifest: OverlayManifest =
+        serde_json::from_value(snap_frame.header["work_overlay"].clone()).unwrap();
+
+    // Case 1: Empty MemoryBlobStore server -> missing blob rejected!
+    let mut srv_no_blobs = HostServer::new(make_server_cfg(tmp.path().join("fp_empty"), None));
+    let missing_res = srv_no_blobs.handle_frame(&RawFrame::new(
+        json!({
+            "op": "restore",
+            "session_id": "missing-1",
+            "source": source,
+            "grant": { "repo_dir": repo_dir, "work_overlay": {} },
+            "limits": {},
+            "clock_ms": snap_frame.header["clock_ms"],
+            "rng_state": snap_frame.header["rng_state"],
+            "replay_log": snap_frame.header["replay_log"],
+            "work_overlay": manifest,
+        }),
+        snap_frame.payload.clone(),
+    ));
+    assert_eq!(missing_res[0].op(), Some("error"));
+    assert_eq!(missing_res[0].header["kind"], "overlay_blob_missing");
+
+    // Case 2: Mutate `repo_dir` while paused -> base drift rejected!
+    fs::write(repo_dir.join("a.txt"), "v1-changed-externally").unwrap();
+    let mut srv_drift = HostServer::new(make_server_cfg(
+        tmp.path().join("fp2"),
+        Some(store_dir.clone()),
+    ));
+    let drift_res = srv_drift.handle_frame(&RawFrame::new(
+        json!({
+            "op": "restore",
+            "session_id": "drift-2",
+            "source": source,
+            "grant": {
+                "repo_dir": repo_dir,
+                "work_overlay": { "verify_base_hash": true }
+            },
+            "limits": {},
+            "clock_ms": snap_frame.header["clock_ms"],
+            "rng_state": snap_frame.header["rng_state"],
+            "replay_log": snap_frame.header["replay_log"],
+            "work_overlay": snap_frame.header["work_overlay"],
+        }),
+        snap_frame.payload.clone(),
+    ));
+    assert_eq!(drift_res[0].op(), Some("error"));
+    assert_eq!(drift_res[0].header["kind"], "overlay_base_drift");
+
+    // Case 3: Opt-out `verify_base_hash: false` restores cleanly even after base drift!
+    let ok_res = srv_drift.handle_frame(&RawFrame::new(
+        json!({
+            "op": "restore",
+            "session_id": "drift-3",
+            "source": source,
+            "grant": {
+                "repo_dir": repo_dir,
+                "work_overlay": { "verify_base_hash": false }
+            },
+            "limits": {},
+            "clock_ms": snap_frame.header["clock_ms"],
+            "rng_state": snap_frame.header["rng_state"],
+            "replay_log": snap_frame.header["replay_log"],
+            "work_overlay": snap_frame.header["work_overlay"],
+        }),
+        snap_frame.payload.clone(),
+    ));
+    assert_eq!(ok_res[0].op(), Some("host_call"));
+
+    // Verify normal (non-overlay) snapshot & done omit overlay headers completely
+    let mut no_ov_map = BTreeMap::new();
+    no_ov_map.insert("x", 1);
+    let _ = no_ov_map;
+}
+
+#[test]
+fn host_server_without_overlay_omits_overlay_headers() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let mut srv = HostServer::new(make_server_cfg(tmp.path().join("fp"), None));
+
+    let source = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _c = cx.agents.spawn(Task::new("pause")).await?;
+    Ok(())
+}
+"#;
+    let hc = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "no-ov",
+        "source": source,
+        "grant": { "repo_dir": repo_dir },
+        "limits": {}
+    })));
+    assert_eq!(hc[0].op(), Some("host_call"));
+
+    let snap = srv.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "no-ov"
+    })));
+    assert!(snap[0].header.get("work_overlay").is_none());
+
+    let done = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "no-ov",
+        "reply": { "ok": true, "value": { "id": "c1" } }
+    })));
+    assert_eq!(done[0].op(), Some("done"));
+    assert!(done[0].header.get("work_overlay").is_none());
+    assert!(done[0].header.get("work_overlay_diff").is_none());
+}

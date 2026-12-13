@@ -1,0 +1,65 @@
+{
+  "id": "task_12_migration_safety_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit SQL migrations under `migrations/*.sql` for destructive or table-locking DDL (`DROP TABLE`, `NOT NULL` without default, non-concurrent index creation). Spawn one auditor per migration, write `migration_audit.txt` in `cx.work`, and print `unsafe_migrations=<f> of <n>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 112,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "001_init.sql",
+      "found": false,
+      "summary": "safe initial CREATE TABLE IF NOT EXISTS",
+      "text": "Safe",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "002_idx.sql",
+      "found": true,
+      "summary": "CREATE INDEX without CONCURRENTLY locks writes",
+      "text": "Lock risk",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "003_drop_legacy.sql",
+      "found": true,
+      "summary": "destructive DROP TABLE without backup guard",
+      "text": "Destructive",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "004_add_col.sql",
+      "found": false,
+      "summary": "nullable column with safe backfill",
+      "text": "Safe",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "unsafe_migrations=2 of 4"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "migration_audit.txt"
+    ],
+    "work_file_contains": {
+      "migration_audit.txt": "UNSAFE migrations/002_idx.sql: CREATE INDEX without CONCURRENTLY locks writes"
+    }
+  }
+}

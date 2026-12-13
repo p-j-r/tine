@@ -1,0 +1,16 @@
+[package]
+name = "tine_bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tine_syntax.workspace = true
+tine_check.workspace = true
+tine_bc.workspace = true
+tine_vm.workspace = true
+tine_oracle.workspace = true
+tine_std.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,30 @@
+{
+  "id": "task_36_dedup_snapshot_index",
+  "category": "collect_summarize",
+  "prompt": "Glob `snapshots/**/*.json`, canonicalize each JSON object via `tine_std::json::to_string`, compute `blake3_str` and `sha256_str` content IDs, deduplicate by BLAKE3 digest using `HashMap`/`HashSet`, write `dedup_index.json` and `unique_records.csv` (`blake3,sha256,first_path,count`) in `cx.work`, and print `snapshots=<n> unique=<u> duplicates=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 136,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "snapshots=4 unique=2 duplicates=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "dedup_index.json",
+      "unique_records.csv"
+    ],
+    "work_file_contains": {
+      "dedup_index.json": "\"unique\":2",
+      "unique_records.csv": "snapshots/a1.json,3"
+    }
+  }
+}

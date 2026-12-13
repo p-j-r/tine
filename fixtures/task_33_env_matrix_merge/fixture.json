@@ -1,0 +1,28 @@
+{
+  "id": "task_33_env_matrix_merge",
+  "category": "collect_summarize",
+  "prompt": "Read `env/defaults.csv` (`key,value`) and `overrides/prod.json`. Merge keys into a deterministic sorted map, keeping only keys matching `^[A-Z][A-Z0-9_]*$` (counting invalid keys). Compute `sha256_str` of the canonical JSON `env` object, write `merged_env.json` in `cx.work`, and print `keys=<n> invalid=<i> sha256_prefix=<first12>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 133,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "keys=3 invalid=1 sha256_prefix="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "merged_env.json"
+    ],
+    "work_file_contains": {
+      "merged_env.json": "\"LOG_LEVEL\":\"warn\""
+    }
+  }
+}

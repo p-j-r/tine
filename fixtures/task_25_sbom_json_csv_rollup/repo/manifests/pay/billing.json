@@ -1,0 +1,1 @@
+{"package":"billing-svc","version":"1.4.0","deps":["rust_decimal","serde","tokio"]}

@@ -1,0 +1,1 @@
+{"service":"checkout","baseline_p99_ms":100,"canary_p99_ms":160,"baseline_err_bps":5,"canary_err_bps":15}

@@ -1,0 +1,528 @@
+use std::time::Instant;
+use tine_check::{CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider};
+
+fn lib_opts() -> CheckOptions {
+    CheckOptions {
+        require_entrypoint: false,
+    }
+}
+
+fn entry_opts() -> CheckOptions {
+    CheckOptions {
+        require_entrypoint: true,
+    }
+}
+
+fn assert_has_code(src: &str, expected_code: &str) {
+    let out = check_source(src, lib_opts());
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == expected_code),
+        "expected diagnostic {expected_code}, got:\n{}",
+        out.render("reject.rs")
+    );
+}
+
+fn assert_has_error(src: &str) {
+    let out = check_source(src, lib_opts());
+    assert!(
+        out.has_errors(),
+        "expected at least one error for:\n{src}"
+    );
+}
+
+#[test]
+fn t1_lint_rules_t0001_through_t0015() {
+    // T0001: unsafe block, unsafe fn, unsafe trait, unsafe impl, union
+    assert_has_code("fn f() { unsafe { let _x = 1; } }", "T0001");
+    assert_has_code("unsafe fn f() {}", "T0001");
+    assert_has_code("unsafe trait T {}", "T0001");
+    assert_has_code("struct S; unsafe trait T {} unsafe impl T for S {}", "T0001");
+    assert_has_code("union U { a: i32, b: f32 }", "T0001");
+
+    // T0002: explicit lifetime params and for<'a>
+    assert_has_code("fn f<'a>(s: &'a str) -> &'a str { s }", "T0002");
+    assert_has_code("struct S<'a> { x: &'a str }", "T0002");
+    assert_has_code("fn f(cb: for<'a> fn(&'a str)) { let _ = cb; }", "T0002");
+
+    // T0003: references inside struct or enum definitions
+    assert_has_code("struct Bad { s: &str }", "T0003");
+    assert_has_code("enum BadE { A(Vec<&str>) }", "T0003");
+
+    // T0004: raw pointers
+    assert_has_code("fn f(p: *const u8) { let _ = p; }", "T0004");
+    assert_has_code("fn f(p: *mut u8) { let _ = p; }", "T0004");
+    assert_has_code("fn f() { let x = 1; let _p = &raw const x; }", "T0004");
+    assert_has_code("fn f() { let mut x = 1; let _p = &raw mut x; }", "T0004");
+
+    // T0005: forbidden std & tine_std::fs paths with helpful replacements
+    let fs_out = check_source("fn f() { let _ = std::fs::read_to_string(\"x\"); }", lib_opts());
+    assert!(fs_out.diagnostics.iter().any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.repo")));
+    assert_has_code("fn f() { let _ = tine_std::fs::read_to_string(\"x\"); }", "T0005");
+    assert_has_code("use std::env;", "T0005");
+    assert_has_code("use std::time::Instant;", "T0005");
+    assert_has_code("use std::net::TcpStream;", "T0005");
+    assert_has_code("use std::process::Command;", "T0005");
+    assert_has_code("use std::thread;", "T0005");
+    assert_has_code("use std::sync::mpsc;", "T0005");
+    let hm_out = check_source("use std::collections::HashMap;", lib_opts());
+    assert!(hm_out.diagnostics.iter().any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("tine_std::collections::HashMap")));
+    assert_has_code("use std::collections::HashSet;", "T0005");
+    assert_has_code("use std::rc::Rc;", "T0005");
+    assert_has_code("use std::cell::RefCell;", "T0005");
+    assert_has_code("use std::ptr;", "T0005");
+
+    // T0006: Rc, Arc, RefCell, Cell, Mutex, RwLock, atomics
+    assert_has_code("fn f() { let _ = Rc::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = Arc::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = RefCell::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = Cell::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = Mutex::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = RwLock::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = AtomicUsize::new(0); }", "T0006");
+
+    // T0007: extern blocks, extern fn, extern crate, static mut
+    assert_has_code("extern \"C\" { fn puts(s: *const u8); }", "T0007");
+    assert_has_code("extern \"C\" fn f() {}", "T0007");
+    assert_has_code("extern crate serde;", "T0007");
+    assert_has_code("static mut COUNTER: i32 = 0;", "T0007");
+
+    // T0008: user macros and unknown macro calls
+    assert_has_code("macro_rules! my_mac { () => {} }", "T0008");
+    assert_has_code("fn f() { dbg!(42); }", "T0008");
+    assert_has_code("fn f() { eprint!(\"hi\"); }", "T0008");
+
+    // T0009: disallowed attributes
+    assert_has_code("#[derive(Serialize)] struct S { x: i32 }", "T0009");
+    assert_has_code("#[test] fn f() {}", "T0009");
+    assert_has_code("#[cfg(target_os = \"linux\")] fn f() {}", "T0009");
+
+    // T0010: external crate paths
+    assert_has_code("use serde::Deserialize;", "T0010");
+    assert_has_code("fn f() { let _ = tokio::spawn(1); }", "T0010");
+
+    // T0011: .await in closures, non-async fn, async blocks/closures, gen fn/blocks
+    assert_has_code("async fn f() { let v = vec![1]; let _ = v.iter().map(|x| foo(x).await); } async fn foo(_x: &i32) -> i32 { 1 }", "T0011");
+    assert_has_code("fn f() { let _ = bar().await; } async fn bar() -> i32 { 1 }", "T0011");
+    assert_has_code("async fn f() { let _ = async { 1 }; }", "T0011");
+    assert_has_code("async fn f() { let _ = async || 1; }", "T0011");
+    assert_has_code("gen fn f() -> i32 { 1 }", "T0011");
+    assert_has_code("fn f() { let _ = gen { 1 }; }", "T0011");
+
+    // T0012: const generics & disallowed impl Trait
+    assert_has_code("struct Buf<const N: usize> { a: i32 }", "T0012");
+    assert_has_code("pub fn bad() -> impl Iterator<Item = i32> { vec![1].into_iter() }", "T0012");
+    assert_has_code("fn bad() -> impl std::fmt::Debug { 1 }", "T0012");
+
+    // T0013: returning references from free functions or by-value self methods
+    assert_has_code("fn bad(s: &str) -> &str { s }", "T0013");
+    assert_has_code("fn bad_opt(s: &str) -> Option<&str> { Some(s) }", "T0013");
+    assert_has_code("struct S { v: String } impl S { fn bad(self) -> &str { &self.v } }", "T0013");
+
+    // T0014 / T0015: unsupported modifiers / auto traits / external mod / ?Trait bounds
+    assert_has_code("auto trait A {}", "T0014");
+    assert_has_code("mod external_file;", "T0014");
+    assert_has_code("fn f<T: ?Sized>(_x: &T) {}", "T0015");
+}
+
+#[test]
+fn borrow_checker_t0201_through_t0205() {
+    // T0201: use after move
+    assert_has_code(
+        r#"
+fn take(s: String) { let _ = s; }
+fn f() {
+    let s = String::from("abc");
+    take(s);
+    let _ = s.len();
+}
+"#,
+        "T0201",
+    );
+
+    // T0201: use after move in loop iteration
+    assert_has_code(
+        r#"
+fn take(s: String) { let _ = s; }
+fn f() {
+    let s = String::from("abc");
+    for _ in 0..3 {
+        take(s);
+    }
+}
+"#,
+        "T0201",
+    );
+
+    // T0202: conflicting &mut borrow with active & borrow
+    assert_has_code(
+        r#"
+fn f() {
+    let mut v = vec![1, 2, 3];
+    let first = &v[0];
+    v.push(4);
+    println!("{first}");
+}
+"#,
+        "T0202",
+    );
+
+    // T0202: double mutable borrow
+    assert_has_code(
+        r#"
+fn f() {
+    let mut x = 10;
+    let a = &mut x;
+    let b = &mut x;
+    *a += 1;
+    *b += 1;
+}
+"#,
+        "T0202",
+    );
+
+    // T0203: borrow cannot outlive inner scope
+    assert_has_code(
+        r#"
+fn f() {
+    let r: &i32;
+    {
+        let x = 42;
+        r = &x;
+    }
+    println!("{r}");
+}
+"#,
+        "T0203",
+    );
+
+    // T0204: mutating immutable binding and mutating through &T
+    assert_has_code("fn f() { let x = 1; x = 2; }", "T0204");
+    assert_has_code("fn f(r: &i32) { *r = 2; }", "T0204");
+    assert_has_code("fn f() { let v = vec![1]; v.push(2); }", "T0204");
+
+    // T0205: Q2 &self method returning reference not rooted in self
+    assert_has_code(
+        r#"
+struct Holder { name: String }
+impl Holder {
+    fn bad(&self, other: &str) -> &str {
+        other
+    }
+}
+"#,
+        "T0205",
+    );
+    assert_has_code(
+        r#"
+struct Holder { name: String }
+impl Holder {
+    fn bad_local(&self) -> &str {
+        let local = String::from("x");
+        &local
+    }
+}
+"#,
+        "T0205",
+    );
+}
+
+#[test]
+fn exhaustiveness_and_refutability_errors() {
+    // Non-exhaustive bool
+    assert_has_code(
+        "fn f(b: bool) -> i32 { match b { true => 1 } }",
+        "T0120",
+    );
+    // Non-exhaustive Option
+    assert_has_code(
+        "fn f(o: Option<i32>) -> i32 { match o { Some(x) => x } }",
+        "T0120",
+    );
+    // Non-exhaustive Result
+    assert_has_code(
+        "fn f(r: std::result::Result<i32, i32>) -> i32 { match r { Ok(x) => x } }",
+        "T0120",
+    );
+    // Non-exhaustive enum
+    assert_has_code(
+        "enum E { A, B, C } fn f(e: E) -> i32 { match e { E::A => 1, E::B => 2 } }",
+        "T0120",
+    );
+    // Guarded arm does not count toward exhaustiveness
+    assert_has_code(
+        "fn f(b: bool) -> i32 { match b { true if true => 1, false => 0 } }",
+        "T0120",
+    );
+    // Refutable let binding
+    assert_has_code("fn f(o: Option<i32>) { let Some(x) = o; let _ = x; }", "T0121");
+}
+
+#[test]
+fn rustc_parity_type_and_format_rejections() {
+    // String + String rejected by rustc
+    assert_has_error("fn f() { let _ = String::from(\"a\") + String::from(\"b\"); }");
+    // &str + &str rejected by rustc
+    assert_has_error("fn f() { let _ = \"a\" + \"b\"; }");
+    // Indexing str by integer rejected by rustc
+    assert_has_error("fn f(s: &str) { let _ = s[0]; }");
+    // Negating unsigned integer rejected by rustc
+    assert_has_error("fn f() { let x: u32 = -1; let _ = x; }");
+    // Overflowing u8 literal rejected by rustc
+    assert_has_error("fn f() { let x: u8 = 300; let _ = x; }");
+    // Passing String where &str expected rejected by rustc
+    assert_has_error("fn takes_str(_s: &str) {} fn f() { takes_str(String::from(\"a\")); }");
+    // Non-diverging let ... else rejected by rustc
+    assert_has_error("fn f(o: Option<i32>) -> i32 { let Some(x) = o else { 0 }; x }");
+    // Missing variable in format capture
+    assert_has_code("fn f() { println!(\"{missing}\"); }", "T0112");
+    // Non-Debug struct in {:?}
+    assert_has_error("struct NoDbg { x: i32 } fn f() { let v = NoDbg { x: 1 }; println!(\"{v:?}\"); }");
+    // Copy without Clone
+    assert_has_code("#[derive(Copy)] struct S { x: i32 }", "T0108");
+    // Eq on f64 field
+    assert_has_error("#[derive(PartialEq, Eq)] struct S { x: f64 }");
+    // Non-object-safe dyn Trait
+    assert_has_code("trait Bad { fn make() -> Self; } fn f(_x: Box<dyn Bad>) {}", "T0109");
+    // 2-arg Result when tine_std::prelude::* shadows std Result
+    assert_has_error("use tine_std::prelude::*; fn f() -> Result<i32, String> { Ok(1) }");
+}
+
+#[test]
+fn entrypoint_validation_and_module_provider_errors() {
+    let out = check_source("use tine_std::prelude::*; pub fn helper() {}", entry_opts());
+    assert!(out.diagnostics.iter().any(|d| d.code == "T0130"));
+
+    let out_sync = check_source("use tine_std::prelude::*; pub fn run(_cx: Cx) -> Result<()> { Ok(()) }", entry_opts());
+    assert!(out_sync.diagnostics.iter().any(|d| d.code == "T0130"));
+
+    // Missing lib module
+    let out_missing = check_source("use lib::missing::foo; fn main_like() { foo(); }", lib_opts());
+    assert!(out_missing.diagnostics.iter().any(|d| d.code == "T0103"));
+
+    // Lint error inside lib module propagates cleanly
+    let provider = MemoryModuleProvider::new().with_module("bad", "pub fn boom() { unsafe { let _ = 1; } }");
+    let out_lib_err = check_source_with_provider(
+        "use lib::bad::boom; fn call_it() { boom(); }",
+        &provider,
+        lib_opts(),
+    );
+    assert!(out_lib_err.diagnostics.iter().any(|d| d.code == "T0001"));
+}
+
+#[test]
+fn deterministic_diagnostic_sorting_and_rendering() {
+    let src = "fn f() {\n    let a = *const u8;\n    unsafe { let x = 1; }\n}\nfn g<'a>(x: &'a str) -> &'a str { x }\n";
+    let bad = "fn f() {\n    let _p: *const u8 = 0 as *const u8;\n    unsafe { let _ = 1; }\n}\nfn g<'a>(s: &'a str) -> &'a str { s }\n";
+    let _ = src;
+    let out1 = check_source(bad, lib_opts());
+    let out2 = check_source(bad, lib_opts());
+    assert_eq!(out1.diagnostics, out2.diagnostics);
+    let rendered = out1.render("sample.rs");
+    assert!(rendered.contains("error[T0004]:"));
+    assert!(rendered.contains(" --> sample.rs:"));
+    assert!(rendered.contains("  = help: "));
+    // Verify sorted by (span.start, span.end, code)
+    for w in out1.diagnostics.windows(2) {
+        assert!(
+            (w[0].span.start, w[0].span.end, &w[0].code)
+                <= (w[1].span.start, w[1].span.end, &w[1].code)
+        );
+    }
+}
+
+#[test]
+fn performance_200_line_program_under_10ms() {
+    // Build a realistic ~220-line Tine program exercising structs, enums, traits, generics,
+    // closures, iterators, cx capabilities, json, regex, diff, path, hash, and pure helpers.
+    let mut src = String::from(
+        r#"use tine_std::prelude::*;
+use tine_std::diff::DiffTag;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Finding {
+    file: String,
+    line_num: usize,
+    severity: Severity,
+    message: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Severity {
+    Low,
+    Medium,
+    High,
+}
+
+trait Scorable {
+    fn weight(&self) -> i64;
+}
+
+impl Scorable for Severity {
+    fn weight(&self) -> i64 {
+        match self {
+            Severity::Low => 1,
+            Severity::Medium => 5,
+            Severity::High => 20,
+        }
+    }
+}
+
+impl Finding {
+    fn file_name(&self) -> &str {
+        &self.file
+    }
+
+    fn summary_line(&self) -> String {
+        format!("[{:?}] {}:{}: {}", self.severity, self.file, self.line_num, self.message)
+    }
+}
+
+fn non_empty_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+}
+
+fn score_findings(findings: Vec<Finding>) -> i64 {
+    findings.iter().map(|f| f.severity.weight()).sum()
+}
+
+fn dedup_sorted<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+    let mut set: BTreeSet<T> = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if set.insert(item.clone()) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+"#,
+    );
+
+    src.push_str(
+        r#"
+#[derive(Clone, Debug)]
+struct AuditPolicy {
+    min_severity: i64,
+    max_findings: usize,
+    include_sha: bool,
+}
+
+impl AuditPolicy {
+    fn strict() -> Self {
+        Self {
+            min_severity: 5,
+            max_findings: 100,
+            include_sha: true,
+        }
+    }
+
+    fn allows(&self, sev: &Severity) -> bool {
+        sev.weight() >= self.min_severity
+    }
+}
+
+fn format_policy_line(pol: &AuditPolicy, total: i64) -> String {
+    if pol.include_sha {
+        format!("min={} cap={} total={total}", pol.min_severity, pol.max_findings)
+    } else {
+        format!("total={total}")
+    }
+}
+"#,
+    );
+
+    // Pad with realistic helper functions and checks to exceed 200 lines cleanly.
+    for i in 0..9 {
+        src.push_str(&format!(
+            r#"
+fn helper_compute_{i}(vals: &[i64], bias: i64) -> i64 {{
+    let mut acc = bias;
+    for v in vals {{
+        acc += *v;
+    }}
+    acc
+}}
+"#
+        ));
+    }
+
+    src.push_str(
+        r#"
+pub async fn run(cx: Cx) -> Result<()> {
+    let files: Vec<String> = cx.repo.glob("src/**/*.rs").await?;
+    let re = Regex::new(r"(SELECT|INSERT|UPDATE|DELETE)\s+")?;
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut handles = Vec::new();
+
+    for f in &files {
+        let norm = tine_std::path::normalize(f)?;
+        let text = cx.repo.read_to_string(&norm).await?;
+        let digest = tine_std::hash::sha256_str(&text);
+        let mut line_no = 0usize;
+        for line in non_empty_lines(&text) {
+            line_no += 1;
+            if re.is_match(line) {
+                findings.push(Finding {
+                    file: norm.clone(),
+                    line_num: line_no,
+                    severity: Severity::High,
+                    message: format!("query match (sha={})", &digest[..8]),
+                });
+            }
+        }
+        let cap = cx.repo.file(&norm).await?.read_only();
+        let task = Task::new(format!("Inspect {norm}")).budget_microusd(100_000).grant(cap);
+        handles.push(cx.agents.spawn(task).await?);
+    }
+
+    let reports = join_all(handles).await;
+    for rep in &reports {
+        if let Ok(r) = rep {
+            println!("report={}", r.summary());
+        }
+    }
+
+    let lines = tine_std::diff::diff_lines("a\nb\n", "a\nc\n");
+    let mut changes = 0usize;
+    for dl in &lines {
+        if dl.tag != DiffTag::Equal {
+            changes += 1;
+        }
+    }
+
+    let _dedup = dedup_sorted(&files);
+    let pol = AuditPolicy::strict();
+    let kept = findings.iter().filter(|f| pol.allows(&f.severity)).count();
+    let total_score = score_findings(findings);
+    let _p_line = format_policy_line(&pol, total_score);
+    let h0 = helper_compute_0(&[1, 2, 3], 10);
+    let _out = format!("score={total_score} kept={kept} changes={changes} h0={h0}");
+    cx.work.write("audit.txt", &_out).await?;
+    Ok(())
+}
+"#,
+    );
+
+    assert!(src.lines().count() >= 200, "test program must be >= 200 lines");
+
+    // Warm up OnceLock builtin registry once (simulating persistent checker/CLI process)
+    let warm = check_source(&src, entry_opts());
+    assert!(!warm.has_errors(), "{}", warm.render("perf.rs"));
+
+    let runs = 5;
+    let start = Instant::now();
+    for _ in 0..runs {
+        let out = check_source(&src, entry_opts());
+        assert!(!out.has_errors());
+        assert!(!out.program.functions.is_empty());
+    }
+    let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / (runs as f64);
+    eprintln!(
+        "200+ line ({} lines) check_source avg: {avg_ms:.2} ms",
+        src.lines().count()
+    );
+    assert!(
+        avg_ms < 10.0,
+        "checking a 200+ line program took {avg_ms:.2} ms (limit: 10.0 ms)"
+    );
+}

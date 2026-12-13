@@ -1,0 +1,28 @@
+{
+  "id": "task_48_prime_sieve_checksum",
+  "category": "pure_compute",
+  "prompt": "Read `config/sieve_params.json` (`limit`, `modulus`, `window`) and `config/tag.txt`. Run a pure Sieve of Eratosthenes helper up to `limit` to count primes, count twin prime pairs `(p, p+2)`, and compute a rolling modular window checksum (`acc = (acc * 131 + window_sum) % modulus`). Write `sieve_report.json` in `cx.work`, and print `primes=<p> twin_primes=<t> checksum=<c>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 148,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "primes=5133 twin_primes=705 checksum="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "sieve_report.json"
+    ],
+    "work_file_contains": {
+      "sieve_report.json": "\"primes\":5133"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "id": "task_45_graph_shortest_paths",
+  "category": "pure_compute",
+  "prompt": "Read `graph/edges.csv` (`src,dst,weight`) and `graph/queries.csv` (`src,dst`). Call a pure helper function (no `.await`, no `cx`, no `println!`, owned arguments & return) to compute all-pairs shortest paths via Floyd-Warshall (with 10 relaxation sweeps) and answer each query (`-1` if unreachable). Write `graph_paths.json` in `cx.work`, and print `queries=<q> reachable=<r> sum_dist=<s>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 145,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "queries=6 reachable=5 sum_dist="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "graph_paths.json"
+    ],
+    "work_file_contains": {
+      "graph_paths.json": "\"reachable\":5"
+    }
+  }
+}

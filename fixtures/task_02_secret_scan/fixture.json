@@ -1,0 +1,73 @@
+{
+  "id": "task_02_secret_scan",
+  "category": "fanout_audit",
+  "prompt": "Glob files under `config/**/*` and `src/**/*`, spawn a read-only audit agent (`budget_microusd = 300000`) for each unique file path to check for hardcoded credentials, write pretty-printed JSON to `findings.json` in `cx.work`, and print `flagged=<n> total=<m>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 102,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "config/prod.env",
+      "found": true,
+      "summary": "hardcoded stripe live key",
+      "text": "Found sk_live token in config/prod.env",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "critical"
+      }
+    },
+    {
+      "prompt_contains": "config/dev.env",
+      "found": false,
+      "summary": "uses env placeholder",
+      "text": "Clean",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "none"
+      }
+    },
+    {
+      "prompt_contains": "src/client.rs",
+      "found": true,
+      "summary": "embedded AWS access key constant",
+      "text": "Found AKIA key literal",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "high"
+      }
+    },
+    {
+      "prompt_contains": "src/main.rs",
+      "found": false,
+      "summary": "reads secrets from vault handle",
+      "text": "Clean",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "none"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "flagged=2 total=4"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "findings.json"
+    ],
+    "work_file_contains": {
+      "findings.json": "\"flagged_count\": 2"
+    }
+  }
+}

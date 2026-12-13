@@ -1,0 +1,28 @@
+{
+  "id": "task_46_hash_chain_verify",
+  "category": "pure_compute",
+  "prompt": "Read `chain/blocks.json` (`seed`, `rounds`, `blocks`) and `chain/policy.json` (`pow_prefix`). Call a pure helper function that runs `rounds` SHA-256 stretching steps per block to verify every `expected_hash` and searches upward from nonce 0 for the lowest PoW nonce where `sha256_str(\"{tip}:{nonce}\")` starts with `pow_prefix`. Write `chain_audit.json` in `cx.work` and print `valid=<bool> pow_nonce=<n> tip_prefix=<first12>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 146,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "valid=true pow_nonce="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "chain_audit.json"
+    ],
+    "work_file_contains": {
+      "chain_audit.json": "\"all_valid\":true"
+    }
+  }
+}

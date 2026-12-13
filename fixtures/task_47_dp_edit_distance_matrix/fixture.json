@@ -1,0 +1,28 @@
+{
+  "id": "task_47_dp_edit_distance_matrix",
+  "category": "pure_compute",
+  "prompt": "Read `corpus/targets.txt` and `corpus/candidates.txt`. Call a pure Levenshtein edit-distance DP helper over all `(target, candidate)` pairs (evaluated across 3 scale passes for pure compute profiling) to select the minimum-distance candidate per target (tie-breaking lexicographically). Write `alignment_scores.csv` (`target,best_candidate,distance`) in `cx.work`, and print `targets=<t> total_dist=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 147,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "targets=5 total_dist="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "alignment_scores.csv"
+    ],
+    "work_file_contains": {
+      "alignment_scores.csv": "auth_verify_jwt_signature_expiration_and_issuer_claims_v2,auth_verify_jwt_signature_expiration_and_issuer_v2,7"
+    }
+  }
+}

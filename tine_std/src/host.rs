@@ -1,0 +1,1500 @@
+use crate::collections::BTreeMap;
+use crate::error::{Result, TineError};
+use crate::json::Value;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+/// A host call issued by `cx` capabilities or replayed by the `test-host` oracle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostRequest {
+    pub capability: String,
+    pub method: String,
+    pub args: Value,
+}
+
+/// Recorded host-call event for deterministic replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostCallRecord {
+    pub capability: String,
+    pub method: String,
+    pub args: Value,
+    pub result: std::result::Result<Value, TineError>,
+}
+
+/// Ordered sequence of recorded host calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostCallLog {
+    pub records: Vec<HostCallRecord>,
+}
+
+/// Backend trait bridging `cx` capability methods to either `SimHost` or `ReplayHost`.
+pub trait HostBackend: Send + Sync {
+    fn call(&self, req: HostRequest) -> Result<Value>;
+}
+
+/// Tiny single-threaded executor used by the `rustc` oracle and `sim` runners.
+pub fn block_on<F: Future>(fut: F) -> F::Output {
+    fn noop_raw_waker() -> RawWaker {
+        fn no_op(_: *const ()) {}
+        fn clone(data: *const ()) -> RawWaker {
+            RawWaker::new(data, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+
+    let waker = unsafe_free_waker(noop_raw_waker());
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = Box::pin(fut);
+    loop {
+        match Pin::as_mut(&mut pinned).poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => {}
+        }
+    }
+}
+
+fn unsafe_free_waker(raw: RawWaker) -> Waker {
+    // Wait: `Waker::from_raw` is unsafe in std! Let's use `std::task::Wake` + `Arc` so we stay `#![forbid(unsafe_code)]`!
+    let _ = raw;
+    struct NoopWake;
+    impl std::task::Wake for NoopWake {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    Waker::from(std::sync::Arc::new(NoopWake))
+}
+
+/// Deterministic test-host backend that replays a recorded [`HostCallLog`].
+pub struct ReplayHost {
+    records: Vec<HostCallRecord>,
+    cursor: Mutex<usize>,
+}
+
+impl ReplayHost {
+    pub fn new(log: HostCallLog) -> Self {
+        Self {
+            records: log.records,
+            cursor: Mutex::new(0),
+        }
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        let idx = *self.cursor.lock().expect("cursor lock");
+        idx == self.records.len()
+    }
+
+    pub fn remaining(&self) -> usize {
+        let idx = *self.cursor.lock().expect("cursor lock");
+        self.records.len().saturating_sub(idx)
+    }
+}
+
+impl HostBackend for ReplayHost {
+    fn call(&self, req: HostRequest) -> Result<Value> {
+        let mut idx = self.cursor.lock().expect("cursor lock");
+        let rec = self.records.get(*idx).ok_or_else(|| {
+            TineError::Host(format!(
+                "replay log exhausted at call {}.{}",
+                req.capability, req.method
+            ))
+        })?;
+        if rec.capability != req.capability || rec.method != req.method || rec.args != req.args {
+            return Err(TineError::Host(format!(
+                "replay mismatch at index {}: expected {}.{}({}), got {}.{}({})",
+                *idx,
+                rec.capability,
+                rec.method,
+                crate::json::to_string(&rec.args),
+                req.capability,
+                req.method,
+                crate::json::to_string(&req.args),
+            )));
+        }
+        *idx += 1;
+        rec.result.clone()
+    }
+}
+
+/// Fixture definition for `sim` backend and `tine_bench`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimFixture {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default = "default_clock_seed")]
+    pub clock_seed: u64,
+    #[serde(default = "default_rand_seed")]
+    pub rand_seed: u64,
+    #[serde(default)]
+    pub agents: Vec<AgentReplyRule>,
+    #[serde(default)]
+    pub judge: Vec<JudgeReplyRule>,
+    #[serde(default)]
+    pub exec: Vec<ExecReplyRule>,
+    #[serde(default)]
+    pub transcript_initial: String,
+    #[serde(default = "default_true")]
+    pub transcript_accept_propose: bool,
+    #[serde(default = "default_true")]
+    pub allow_exec: bool,
+    #[serde(default)]
+    pub vc: SimVcFixture,
+}
+
+impl Default for SimFixture {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            category: String::new(),
+            prompt: String::new(),
+            clock_seed: default_clock_seed(),
+            rand_seed: default_rand_seed(),
+            agents: Vec::new(),
+            judge: Vec::new(),
+            exec: Vec::new(),
+            transcript_initial: String::new(),
+            transcript_accept_propose: true,
+            allow_exec: true,
+            vc: SimVcFixture::default(),
+        }
+    }
+}
+
+/// Fixture repository state for simulated `cx.vc` server calls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimVcFixture {
+    #[serde(default)]
+    pub repos: BTreeMap<String, SimVcRepo>,
+}
+
+/// Single repository definition inside [`SimVcFixture`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimVcRepo {
+    /// Map of revision selector (`"main@tip"`, `"main@1"`, `"rev:..."`, etc.) -> `{ rel_path -> contents }`.
+    #[serde(default)]
+    pub revisions: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub log: Vec<crate::cx::LogEntry>,
+    #[serde(default)]
+    pub blame: BTreeMap<String, Vec<crate::cx::BlameLine>>,
+    #[serde(default)]
+    pub findings: BTreeMap<String, Vec<crate::cx::Diagnostic>>,
+    #[serde(default)]
+    pub statuses: BTreeMap<String, crate::cx::ChangeStatus>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, crate::cx::CheckRun>,
+    #[serde(default)]
+    pub submits: BTreeMap<String, crate::cx::SubmitStatus>,
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+}
+
+fn default_clock_seed() -> u64 {
+    1_700_000_000_000
+}
+
+fn default_rand_seed() -> u64 {
+    0x7469_6e65_7261_6e64
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentReplyRule {
+    #[serde(default)]
+    pub prompt_contains: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "default_ok_status")]
+    pub status: String,
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default = "default_null")]
+    pub data: Value,
+}
+
+fn default_ok_status() -> String {
+    "ok".to_string()
+}
+
+fn default_null() -> Value {
+    Value::Null
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeReplyRule {
+    #[serde(default)]
+    pub state_contains: String,
+    #[serde(default)]
+    pub question_contains: String,
+    #[serde(default)]
+    pub answer: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecReplyRule {
+    #[serde(default)]
+    pub cmd_contains: String,
+    #[serde(default)]
+    pub exit_code: i32,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+}
+
+#[cfg(feature = "sim")]
+pub use sim_impl::SimHost;
+
+#[cfg(feature = "sim")]
+mod sim_impl {
+    use super::*;
+    use crate::path;
+    use globset::Glob;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    /// Simulation host serving `cx.repo` from a fixture directory, `cx.work` from a fresh
+    /// temporary copy, scripted replies for `agents`/`judge`/`exec`/`transcript`, and
+    /// deterministic seeded `clock`/`rand`.
+    pub struct SimHost {
+        repo_root: PathBuf,
+        work_dir: TempDir,
+        work_root: PathBuf,
+        fixture: SimFixture,
+        clock_ms: Mutex<u64>,
+        rng_state: Mutex<u64>,
+        next_agent_id: Mutex<u64>,
+        spawned: Mutex<BTreeMap<String, String>>,
+        agent_messages: Mutex<BTreeMap<String, Vec<String>>>,
+        transcript: Mutex<String>,
+        vc_state: Mutex<SimVcFixture>,
+        log: Mutex<Vec<HostCallRecord>>,
+    }
+
+    impl SimHost {
+        pub fn new(repo_dir: impl AsRef<Path>, fixture: SimFixture) -> Result<Self> {
+            let repo_root = fs::canonicalize(repo_dir.as_ref())?;
+            let work_dir = TempDir::new()?;
+            let work_root = fs::canonicalize(work_dir.path())?;
+            let clock_ms = fixture.clock_seed;
+            let rng_state = fixture.rand_seed;
+            let transcript = fixture.transcript_initial.clone();
+            let vc_state = fixture.vc.clone();
+            Ok(Self {
+                repo_root,
+                work_dir,
+                work_root,
+                fixture,
+                clock_ms: Mutex::new(clock_ms),
+                rng_state: Mutex::new(rng_state),
+                next_agent_id: Mutex::new(1),
+                spawned: Mutex::new(BTreeMap::new()),
+                agent_messages: Mutex::new(BTreeMap::new()),
+                transcript: Mutex::new(transcript),
+                vc_state: Mutex::new(vc_state),
+                log: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn work_path(&self) -> &Path {
+            self.work_dir.path()
+        }
+
+        pub fn repo_path(&self) -> &Path {
+            &self.repo_root
+        }
+
+        pub fn allow_exec(&self) -> bool {
+            self.fixture.allow_exec
+        }
+
+        pub fn take_log(&self) -> HostCallLog {
+            let records = self.log.lock().expect("log lock").clone();
+            HostCallLog { records }
+        }
+
+        fn next_rand_u64(&self) -> u64 {
+            let mut state = self.rng_state.lock().expect("rng lock");
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn resolve_confined(base: &Path, root_rel: &str, rel_path: &str) -> Result<PathBuf> {
+            let norm_root = path::normalize(root_rel)?;
+            let norm_path = path::normalize(rel_path)?;
+            if norm_root != "."
+                && norm_path != norm_root
+                && !norm_path.starts_with(&format!("{norm_root}/"))
+            {
+                return Err(TineError::PermissionDenied(format!(
+                    "path '{norm_path}' escapes narrowed directory '{norm_root}'"
+                )));
+            }
+            let joined = if norm_path == "." {
+                base.to_path_buf()
+            } else {
+                base.join(&norm_path)
+            };
+            // Verify existing parent or full target does not escape via symlink
+            if joined.exists() {
+                let canon = fs::canonicalize(&joined)?;
+                if !canon.starts_with(base) {
+                    return Err(TineError::PermissionDenied(
+                        "symlink escapes capability root".into(),
+                    ));
+                }
+            } else if let Some(parent) = find_existing_ancestor(&joined) {
+                let canon = fs::canonicalize(parent)?;
+                if !canon.starts_with(base) {
+                    return Err(TineError::PermissionDenied(
+                        "parent symlink escapes capability root".into(),
+                    ));
+                }
+            }
+            Ok(joined)
+        }
+
+        fn handle_fs(&self, base: &Path, writable: bool, method: &str, args: &Value) -> Result<Value> {
+            let root = args["root"].as_str().unwrap_or(".");
+            match method {
+                "glob" => {
+                    let pattern = args["pattern"].as_str().unwrap_or("*");
+                    let norm_root = path::normalize(root)?;
+                    let glob = Glob::new(pattern)
+                        .map_err(|e| TineError::InvalidInput(e.to_string()))?
+                        .compile_matcher();
+                    let mut matches = Vec::new();
+                    collect_files(base, base, &mut matches)?;
+                    matches.sort();
+                    let filtered: Vec<Value> = matches
+                        .into_iter()
+                        .filter(|rel| {
+                            (norm_root == "."
+                                || rel == &norm_root
+                                || rel.starts_with(&format!("{norm_root}/")))
+                                && glob.is_match(rel)
+                        })
+                        .map(Value::String)
+                        .collect();
+                    Ok(Value::Array(filtered))
+                }
+                "read_to_string" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    let s = fs::read_to_string(target)?;
+                    Ok(Value::String(s))
+                }
+                "read" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    let bytes = fs::read(target)?;
+                    Ok(Value::Array(
+                        bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+                    ))
+                }
+                "metadata" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    let meta = fs::metadata(target)?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("is_file".to_string(), Value::Bool(meta.is_file()));
+                    obj.insert("is_dir".to_string(), Value::Bool(meta.is_dir()));
+                    obj.insert("len".to_string(), Value::Int(meta.len() as i64));
+                    Ok(Value::Object(obj))
+                }
+                "exists" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    Ok(Value::Bool(target.exists()))
+                }
+                "read_dir" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    let mut entries = Vec::new();
+                    for entry in fs::read_dir(&target)? {
+                        let entry = entry?;
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let rel = entry
+                            .path()
+                            .strip_prefix(base)
+                            .unwrap_or(&entry.path())
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let ft = entry.file_type()?;
+                        let mut obj = BTreeMap::new();
+                        obj.insert("name".to_string(), Value::String(name));
+                        obj.insert("path".to_string(), Value::String(rel));
+                        obj.insert("is_file".to_string(), Value::Bool(ft.is_file()));
+                        obj.insert("is_dir".to_string(), Value::Bool(ft.is_dir()));
+                        entries.push((entry.file_name().to_string_lossy().into_owned(), Value::Object(obj)));
+                    }
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(Value::Array(entries.into_iter().map(|(_, v)| v).collect()))
+                }
+                "file" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let _ = Self::resolve_confined(base, root, p)?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("path".to_string(), Value::String(path::normalize(p)?));
+                    obj.insert("writable".to_string(), Value::Bool(writable));
+                    Ok(Value::Object(obj))
+                }
+                "subdir" => {
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    if !target.is_dir() {
+                        return Err(TineError::NotFound(format!("directory not found: {p}")));
+                    }
+                    let mut obj = BTreeMap::new();
+                    obj.insert("root".to_string(), Value::String(path::normalize(p)?));
+                    obj.insert("writable".to_string(), Value::Bool(writable));
+                    Ok(Value::Object(obj))
+                }
+                "write" => {
+                    if !writable {
+                        return Err(TineError::PermissionDenied("read-only capability".into()));
+                    }
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let contents = args["contents"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing contents".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(target, contents)?;
+                    Ok(Value::Null)
+                }
+                "write_bytes" => {
+                    if !writable {
+                        return Err(TineError::PermissionDenied("read-only capability".into()));
+                    }
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let arr = args["bytes"]
+                        .as_array()
+                        .ok_or_else(|| TineError::InvalidInput("missing bytes".into()))?;
+                    let mut bytes = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let b = v
+                            .as_u64()
+                            .and_then(|u| u8::try_from(u).ok())
+                            .ok_or_else(|| TineError::InvalidInput("invalid byte".into()))?;
+                        bytes.push(b);
+                    }
+                    let target = Self::resolve_confined(base, root, p)?;
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(target, bytes)?;
+                    Ok(Value::Null)
+                }
+                "create_dir_all" => {
+                    if !writable {
+                        return Err(TineError::PermissionDenied("read-only capability".into()));
+                    }
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    fs::create_dir_all(target)?;
+                    Ok(Value::Null)
+                }
+                "remove_file" => {
+                    if !writable {
+                        return Err(TineError::PermissionDenied("read-only capability".into()));
+                    }
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let target = Self::resolve_confined(base, root, p)?;
+                    fs::remove_file(target)?;
+                    Ok(Value::Null)
+                }
+                "rename" => {
+                    if !writable {
+                        return Err(TineError::PermissionDenied("read-only capability".into()));
+                    }
+                    let from = args["from"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing from".into()))?;
+                    let to = args["to"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing to".into()))?;
+                    let t_from = Self::resolve_confined(base, root, from)?;
+                    let t_to = Self::resolve_confined(base, root, to)?;
+                    if let Some(parent) = t_to.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::rename(t_from, t_to)?;
+                    Ok(Value::Null)
+                }
+                _ => Err(TineError::Host(format!("unknown fs method: {method}"))),
+            }
+        }
+
+        fn reply_for_agent(&self, prompt: &str) -> Result<Value> {
+            for rule in &self.fixture.agents {
+                if rule.prompt_contains.is_empty() || prompt.contains(&rule.prompt_contains) {
+                    let mut m = BTreeMap::new();
+                    m.insert("found".to_string(), Value::Bool(rule.found));
+                    m.insert("summary".to_string(), Value::String(rule.summary.clone()));
+                    m.insert("text".to_string(), Value::String(rule.text.clone()));
+                    m.insert("status".to_string(), Value::String(rule.status.clone()));
+                    m.insert("ok".to_string(), Value::Bool(rule.ok));
+                    m.insert("data".to_string(), rule.data.clone());
+                    return Ok(Value::Object(m));
+                }
+            }
+            Err(TineError::Host(format!(
+                "no scripted reply in fixture for spawned agent prompt: {prompt}"
+            )))
+        }
+
+        fn dispatch(&self, req: &HostRequest) -> Result<Value> {
+            match req.capability.as_str() {
+                "repo" => self.handle_fs(&self.repo_root, false, &req.method, &req.args),
+                "work" => self.handle_fs(&self.work_root, true, &req.method, &req.args),
+                "agents" => match req.method.as_str() {
+                    "spawn" => {
+                        let prompt = req.args["prompt"]
+                            .as_str()
+                            .ok_or_else(|| TineError::InvalidInput("missing prompt".into()))?
+                            .to_string();
+                        let mut id_gen = self.next_agent_id.lock().expect("id lock");
+                        let id = format!("agent-{}", *id_gen);
+                        *id_gen += 1;
+                        self.spawned.lock().expect("spawned lock").insert(id.clone(), prompt);
+                        let mut obj = BTreeMap::new();
+                        obj.insert("id".to_string(), Value::String(id));
+                        Ok(Value::Object(obj))
+                    }
+                    "send" => {
+                        let id = req.args["id"]
+                            .as_str()
+                            .ok_or_else(|| TineError::InvalidInput("missing agent id".into()))?
+                            .to_string();
+                        let msg = req.args["message"]
+                            .as_str()
+                            .ok_or_else(|| TineError::InvalidInput("missing message".into()))?
+                            .to_string();
+                        self.agent_messages
+                            .lock()
+                            .expect("msg lock")
+                            .entry(id)
+                            .or_default()
+                            .push(msg);
+                        Ok(Value::Null)
+                    }
+                    "wait" => {
+                        let id = req.args["id"]
+                            .as_str()
+                            .ok_or_else(|| TineError::InvalidInput("missing agent id".into()))?;
+                        let prompt = self
+                            .spawned
+                            .lock()
+                            .expect("spawned lock")
+                            .get(id)
+                            .cloned()
+                            .ok_or_else(|| TineError::NotFound(format!("unknown agent {id}")))?;
+                        self.reply_for_agent(&prompt)
+                    }
+                    "join_all" => {
+                        let ids = req.args["ids"]
+                            .as_array()
+                            .ok_or_else(|| TineError::InvalidInput("missing ids".into()))?;
+                        let mut out = Vec::with_capacity(ids.len());
+                        for id_val in ids {
+                            let id = id_val.as_str().unwrap_or("");
+                            let prompt = self
+                                .spawned
+                                .lock()
+                                .expect("spawned lock")
+                                .get(id)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    TineError::NotFound(format!("unknown agent {id}"))
+                                })?;
+                            let report = self.reply_for_agent(&prompt)?;
+                            let mut item = BTreeMap::new();
+                            item.insert("ok".to_string(), Value::Bool(true));
+                            item.insert("report".to_string(), report);
+                            out.push(Value::Object(item));
+                        }
+                        Ok(Value::Array(out))
+                    }
+                    "join_any" => {
+                        let ids = req.args["ids"]
+                            .as_array()
+                            .ok_or_else(|| TineError::InvalidInput("missing ids".into()))?;
+                        if ids.is_empty() {
+                            return Err(TineError::InvalidInput("empty ids in join_any".into()));
+                        }
+                        let id = ids[0].as_str().unwrap_or("");
+                        let prompt = self
+                            .spawned
+                            .lock()
+                            .expect("spawned lock")
+                            .get(id)
+                            .cloned()
+                            .ok_or_else(|| TineError::NotFound(format!("unknown agent {id}")))?;
+                        let report = self.reply_for_agent(&prompt)?;
+                        let mut obj = BTreeMap::new();
+                        obj.insert("index".to_string(), Value::Int(0));
+                        obj.insert("report".to_string(), report);
+                        Ok(Value::Object(obj))
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown agents method: {}",
+                        req.method
+                    ))),
+                },
+                "judge" => match req.method.as_str() {
+                    "ask" => {
+                        let state = req.args["state"].as_str().unwrap_or("");
+                        let questions = req.args["questions"]
+                            .as_array()
+                            .ok_or_else(|| TineError::InvalidInput("missing questions".into()))?;
+                        let mut verdicts = Vec::with_capacity(questions.len());
+                        for qv in questions {
+                            let q = qv.as_str().unwrap_or("");
+                            let matched = self.fixture.judge.iter().find(|r| {
+                                (r.state_contains.is_empty() || state.contains(&r.state_contains))
+                                    && (r.question_contains.is_empty()
+                                        || q.contains(&r.question_contains))
+                            });
+                            let rule = matched.ok_or_else(|| {
+                                TineError::Host(format!(
+                                    "no scripted judge reply for question: {q}"
+                                ))
+                            })?;
+                            let mut vobj = BTreeMap::new();
+                            vobj.insert("question".to_string(), Value::String(q.to_string()));
+                            vobj.insert("answer".to_string(), Value::Bool(rule.answer));
+                            vobj.insert("reason".to_string(), Value::String(rule.reason.clone()));
+                            verdicts.push(Value::Object(vobj));
+                        }
+                        let mut obj = BTreeMap::new();
+                        obj.insert("verdicts".to_string(), Value::Array(verdicts));
+                        Ok(Value::Object(obj))
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown judge method: {}",
+                        req.method
+                    ))),
+                },
+                "exec" => match req.method.as_str() {
+                    "run" => {
+                        if !self.fixture.allow_exec {
+                            return Err(TineError::PermissionDenied(
+                                "exec is not permitted in this grant".into(),
+                            ));
+                        }
+                        let cmd = req.args["cmd"].as_str().unwrap_or("");
+                        let rule = self
+                            .fixture
+                            .exec
+                            .iter()
+                            .find(|r| r.cmd_contains.is_empty() || cmd.contains(&r.cmd_contains))
+                            .ok_or_else(|| {
+                                TineError::Host(format!("no scripted exec reply for cmd: {cmd}"))
+                            })?;
+                        let mut obj = BTreeMap::new();
+                        obj.insert("exit_code".to_string(), Value::Int(rule.exit_code as i64));
+                        obj.insert("stdout".to_string(), Value::String(rule.stdout.clone()));
+                        obj.insert("stderr".to_string(), Value::String(rule.stderr.clone()));
+                        Ok(Value::Object(obj))
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown exec method: {}",
+                        req.method
+                    ))),
+                },
+                "transcript" => match req.method.as_str() {
+                    "read" => Ok(Value::String(
+                        self.transcript.lock().expect("transcript lock").clone(),
+                    )),
+                    "propose" => {
+                        let new_json = req.args["new_json"].as_str().unwrap_or("").to_string();
+                        if self.fixture.transcript_accept_propose {
+                            *self.transcript.lock().expect("transcript lock") = new_json;
+                            Ok(Value::Bool(true))
+                        } else {
+                            Ok(Value::Bool(false))
+                        }
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown transcript method: {}",
+                        req.method
+                    ))),
+                },
+                "clock" => match req.method.as_str() {
+                    "now" => {
+                        let mut c = self.clock_ms.lock().expect("clock lock");
+                        let val = *c;
+                        *c = c.wrapping_add(1);
+                        Ok(Value::Int(val as i64))
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown clock method: {}",
+                        req.method
+                    ))),
+                },
+                "rand" => match req.method.as_str() {
+                    "u64" => Ok(Value::String(self.next_rand_u64().to_string())),
+                    "range" => {
+                        let low = req.args["low"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| req.args["low"].as_u64())
+                            .ok_or_else(|| TineError::InvalidInput("missing low".into()))?;
+                        let high = req.args["high"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| req.args["high"].as_u64())
+                            .ok_or_else(|| TineError::InvalidInput("missing high".into()))?;
+                        if low >= high {
+                            return Err(TineError::InvalidInput("invalid rand range".into()));
+                        }
+                        let span = high - low;
+                        let val = low + (self.next_rand_u64() % span);
+                        Ok(Value::String(val.to_string()))
+                    }
+                    _ => Err(TineError::Host(format!(
+                        "unknown rand method: {}",
+                        req.method
+                    ))),
+                },
+                "vc" => self.handle_vc(&req.method, &req.args),
+                other => Err(TineError::Host(format!("unknown capability: {other}"))),
+            }
+        }
+
+        fn handle_vc(&self, method: &str, args: &Value) -> Result<Value> {
+            let repo_name = args["repo"]
+                .as_str()
+                .ok_or_else(|| TineError::InvalidInput("missing vc repo".into()))?;
+            let mut vc = self.vc_state.lock().expect("vc lock");
+            let Some(repo_data) = vc.repos.get_mut(repo_name) else {
+                return Err(TineError::from_grove_code(
+                    "not_found",
+                    format!("repository not found: {repo_name}"),
+                ));
+            };
+
+            match method {
+                "repo" => {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("repo".to_string(), Value::String(repo_name.to_string()));
+                    obj.insert("writable".to_string(), Value::Bool(true));
+                    Ok(Value::Object(obj))
+                }
+                "at" => {
+                    let rev = args["rev"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing vc rev".into()))?;
+                    if !repo_data.revisions.contains_key(rev) {
+                        return Err(TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found in `{repo_name}`"),
+                        ));
+                    }
+                    let writable = args["writable"].as_bool().unwrap_or(true);
+                    let mut obj = BTreeMap::new();
+                    obj.insert("rev".to_string(), Value::String(rev.to_string()));
+                    obj.insert("writable".to_string(), Value::Bool(writable));
+                    Ok(Value::Object(obj))
+                }
+                "subdir" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found in `{repo_name}`"),
+                        )
+                    })?;
+                    let p = args["path"].as_str().unwrap_or(".");
+                    let norm = path::normalize(p)?;
+                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        return Err(TineError::from_grove_code(
+                            "acl_denied",
+                            format!("access denied to directory `{norm}`"),
+                        ));
+                    }
+                    if norm != "." {
+                        let prefix = format!("{norm}/");
+                        if !files.keys().any(|k| k.starts_with(&prefix)) {
+                            return Err(TineError::from_grove_code(
+                                "not_found",
+                                format!("directory not found: {norm}"),
+                            ));
+                        }
+                    }
+                    let writable = args["writable"].as_bool().unwrap_or(true);
+                    let mut obj = BTreeMap::new();
+                    obj.insert("root".to_string(), Value::String(norm));
+                    obj.insert("writable".to_string(), Value::Bool(writable));
+                    Ok(Value::Object(obj))
+                }
+                "read" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let norm = vc_confine_path(&root, p)?;
+                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        return Err(TineError::from_grove_code(
+                            "acl_denied",
+                            format!("access denied to `{norm}`"),
+                        ));
+                    }
+                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found"),
+                        )
+                    })?;
+                    let content = files.get(&norm).ok_or_else(|| {
+                        TineError::from_grove_code("not_found", format!("file not found: {norm}"))
+                    })?;
+                    Ok(Value::Array(
+                        content.as_bytes().iter().map(|b| Value::Int(*b as i64)).collect(),
+                    ))
+                }
+                "list" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let p = args["path"].as_str().unwrap_or(".");
+                    let norm = vc_confine_path(&root, p)?;
+                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        return Err(TineError::from_grove_code(
+                            "acl_denied",
+                            format!("access denied to `{norm}`"),
+                        ));
+                    }
+                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found"),
+                        )
+                    })?;
+                    let prefix = if norm == "." {
+                        String::new()
+                    } else {
+                        format!("{norm}/")
+                    };
+                    let mut children: BTreeMap<String, (&str, u64)> = BTreeMap::new();
+                    for (fpath, content) in files {
+                        if vc_path_denied(&repo_data.deny_paths, fpath) {
+                            continue;
+                        }
+                        if let Some(rest) = fpath.strip_prefix(&prefix) {
+                            if let Some((dir_name, _)) = rest.split_once('/') {
+                                children.entry(dir_name.to_string()).or_insert(("dir", 0));
+                            } else {
+                                children.insert(rest.to_string(), ("file", content.len() as u64));
+                            }
+                        }
+                    }
+                    if norm != "." && children.is_empty() {
+                        return Err(TineError::from_grove_code(
+                            "not_found",
+                            format!("directory not found: {norm}"),
+                        ));
+                    }
+                    let out = children
+                        .into_iter()
+                        .map(|(name, (kind, size))| {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("name".to_string(), Value::String(name));
+                            obj.insert("kind".to_string(), Value::String(kind.to_string()));
+                            obj.insert("size".to_string(), Value::Int(size as i64));
+                            Value::Object(obj)
+                        })
+                        .collect();
+                    Ok(Value::Array(out))
+                }
+                "stat" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let norm = vc_confine_path(&root, p)?;
+                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        return Err(TineError::from_grove_code(
+                            "acl_denied",
+                            format!("access denied to `{norm}`"),
+                        ));
+                    }
+                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found"),
+                        )
+                    })?;
+                    let mut obj = BTreeMap::new();
+                    if let Some(content) = files.get(&norm) {
+                        obj.insert("kind".to_string(), Value::String("file".to_string()));
+                        obj.insert("size".to_string(), Value::Int(content.len() as i64));
+                        obj.insert("executable".to_string(), Value::Bool(false));
+                        Ok(Value::Object(obj))
+                    } else if norm == "."
+                        || files.keys().any(|k| k.starts_with(&format!("{norm}/")))
+                    {
+                        obj.insert("kind".to_string(), Value::String("dir".to_string()));
+                        obj.insert("size".to_string(), Value::Int(0));
+                        obj.insert("executable".to_string(), Value::Bool(false));
+                        Ok(Value::Object(obj))
+                    } else {
+                        Err(TineError::from_grove_code(
+                            "not_found",
+                            format!("path not found: {norm}"),
+                        ))
+                    }
+                }
+                "diff" => {
+                    let a = args["a"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing rev a".into()))?;
+                    let b = args["b"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing rev b".into()))?;
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let tree_a = repo_data.revisions.get(a).ok_or_else(|| {
+                        TineError::from_grove_code("not_found", format!("revision `{a}` not found"))
+                    })?;
+                    let tree_b = repo_data.revisions.get(b).ok_or_else(|| {
+                        TineError::from_grove_code("not_found", format!("revision `{b}` not found"))
+                    })?;
+                    let mut all_paths: std::collections::BTreeSet<&str> =
+                        std::collections::BTreeSet::new();
+                    for k in tree_a.keys().chain(tree_b.keys()) {
+                        if vc_under_root(&root, k) && !vc_path_denied(&repo_data.deny_paths, k) {
+                            all_paths.insert(k.as_str());
+                        }
+                    }
+                    let mut out = String::new();
+                    for p in all_paths {
+                        let ca = tree_a.get(p).map(String::as_str).unwrap_or("");
+                        let cb = tree_b.get(p).map(String::as_str).unwrap_or("");
+                        if ca != cb {
+                            let body = crate::diff::unified_diff(
+                                ca,
+                                cb,
+                                &format!("a/{p}"),
+                                &format!("b/{p}"),
+                            );
+                            out.push_str(&body);
+                        }
+                    }
+                    Ok(Value::String(out))
+                }
+                "search" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let regex_str = args["regex"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing regex".into()))?;
+                    let re = crate::regex::Regex::new(regex_str)?;
+                    let filter_paths: Option<Vec<String>> = match &args["paths"] {
+                        Value::Null => None,
+                        Value::Array(arr) => {
+                            let mut ps = Vec::with_capacity(arr.len());
+                            for v in arr {
+                                let raw = v.as_str().ok_or_else(|| {
+                                    TineError::InvalidInput("expected string path".into())
+                                })?;
+                                let norm = vc_confine_path(&root, raw)?;
+                                if vc_path_denied(&repo_data.deny_paths, &norm) {
+                                    return Err(TineError::from_grove_code(
+                                        "acl_denied",
+                                        format!("access denied to `{norm}`"),
+                                    ));
+                                }
+                                ps.push(norm);
+                            }
+                            Some(ps)
+                        }
+                        _ => {
+                            return Err(TineError::InvalidInput("paths must be array or null".into()));
+                        }
+                    };
+                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("revision `{rev}` not found"),
+                        )
+                    })?;
+                    let mut hits = Vec::new();
+                    for (fpath, content) in files {
+                        if !vc_under_root(&root, fpath)
+                            || vc_path_denied(&repo_data.deny_paths, fpath)
+                        {
+                            continue;
+                        }
+                        if let Some(ref fps) = filter_paths
+                            && !fps.iter().any(|fp| vc_under_root(fp, fpath))
+                        {
+                            continue;
+                        }
+                        for (idx, line) in content.lines().enumerate() {
+                            if re.is_match(line) {
+                                let mut obj = BTreeMap::new();
+                                obj.insert("path".to_string(), Value::String(fpath.clone()));
+                                obj.insert(
+                                    "line_no".to_string(),
+                                    Value::Int((idx + 1) as i64),
+                                );
+                                obj.insert("text".to_string(), Value::String(line.to_string()));
+                                hits.push(Value::Object(obj));
+                            }
+                        }
+                    }
+                    Ok(Value::Array(hits))
+                }
+                "log" => {
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    if let Some(raw_p) = args["path"].as_str() {
+                        let norm = vc_confine_path(&root, raw_p)?;
+                        if vc_path_denied(&repo_data.deny_paths, &norm) {
+                            return Err(TineError::from_grove_code(
+                                "acl_denied",
+                                format!("access denied to `{norm}`"),
+                            ));
+                        }
+                    }
+                    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+                    let entries = repo_data
+                        .log
+                        .iter()
+                        .take(limit)
+                        .map(|e| {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("seq".to_string(), Value::Int(e.seq as i64));
+                            obj.insert("rev".to_string(), Value::String(e.rev.clone()));
+                            obj.insert("by".to_string(), Value::String(e.by.clone()));
+                            obj.insert("desc".to_string(), Value::String(e.desc.clone()));
+                            obj.insert("ts".to_string(), Value::Int(e.ts as i64));
+                            Value::Object(obj)
+                        })
+                        .collect();
+                    Ok(Value::Array(entries))
+                }
+                "blame" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let p = args["path"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
+                    let norm = vc_confine_path(&root, p)?;
+                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        return Err(TineError::from_grove_code(
+                            "acl_denied",
+                            format!("access denied to `{norm}`"),
+                        ));
+                    }
+                    let out = if let Some(lines) = repo_data.blame.get(&norm) {
+                        lines
+                            .iter()
+                            .map(|b| {
+                                let mut obj = BTreeMap::new();
+                                obj.insert("line_no".to_string(), Value::Int(b.line_no as i64));
+                                obj.insert("main_seq".to_string(), Value::Int(b.main_seq as i64));
+                                obj.insert("rev".to_string(), Value::String(b.rev.clone()));
+                                obj.insert("by".to_string(), Value::String(b.by.clone()));
+                                Value::Object(obj)
+                            })
+                            .collect()
+                    } else {
+                        let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                            TineError::from_grove_code(
+                                "not_found",
+                                format!("revision `{rev}` not found"),
+                            )
+                        })?;
+                        let content = files.get(&norm).ok_or_else(|| {
+                            TineError::from_grove_code(
+                                "not_found",
+                                format!("file not found: {norm}"),
+                            )
+                        })?;
+                        content
+                            .lines()
+                            .enumerate()
+                            .map(|(i, _)| {
+                                let mut obj = BTreeMap::new();
+                                obj.insert("line_no".to_string(), Value::Int((i + 1) as i64));
+                                obj.insert("main_seq".to_string(), Value::Int(1));
+                                obj.insert("rev".to_string(), Value::String(rev.to_string()));
+                                obj.insert("by".to_string(), Value::String("operator".to_string()));
+                                Value::Object(obj)
+                            })
+                            .collect()
+                    };
+                    Ok(Value::Array(out))
+                }
+                "findings" => {
+                    let change_id = args["change_id"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
+                    let diags = repo_data
+                        .findings
+                        .get(change_id)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|d| !vc_path_denied(&repo_data.deny_paths, &d.path))
+                                .map(|d| {
+                                    let mut obj = BTreeMap::new();
+                                    obj.insert("path".to_string(), Value::String(d.path.clone()));
+                                    obj.insert(
+                                        "start_line".to_string(),
+                                        Value::Int(d.start_line as i64),
+                                    );
+                                    obj.insert(
+                                        "end_line".to_string(),
+                                        Value::Int(d.end_line as i64),
+                                    );
+                                    obj.insert(
+                                        "severity".to_string(),
+                                        Value::String(d.severity.clone()),
+                                    );
+                                    obj.insert(
+                                        "rule_id".to_string(),
+                                        Value::String(d.rule_id.clone()),
+                                    );
+                                    obj.insert(
+                                        "message".to_string(),
+                                        Value::String(d.message.clone()),
+                                    );
+                                    Value::Object(obj)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(Value::Array(diags))
+                }
+                "status" => {
+                    let change_id = args["change_id"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
+                    let st = repo_data.statuses.get(change_id).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("change `{change_id}` not found"),
+                        )
+                    })?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("status".to_string(), Value::String(st.status.clone()));
+                    obj.insert("rev_id".to_string(), Value::String(st.rev_id.clone()));
+                    obj.insert(
+                        "conflicts".to_string(),
+                        Value::Array(st.conflicts.iter().cloned().map(Value::String).collect()),
+                    );
+                    Ok(Value::Object(obj))
+                }
+                "commit" => {
+                    if !args["writable"].as_bool().unwrap_or(false) {
+                        return Err(TineError::from_grove_code(
+                            "grant_denied",
+                            "cannot commit using a read-only vc handle",
+                        ));
+                    }
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    let base_rev = args["base_rev"].as_str().unwrap_or("main@tip");
+                    let change_id_in = args["change_id"].as_str().unwrap_or("");
+                    let expected_change_rev = args["expected_change_rev"].as_str().unwrap_or("");
+                    let desc = args["description"].as_str().unwrap_or("").to_string();
+                    if !expected_change_rev.is_empty() && !change_id_in.is_empty() {
+                        let existing = repo_data.statuses.get(change_id_in).ok_or_else(|| {
+                            TineError::from_grove_code(
+                                "not_found",
+                                format!("change `{change_id_in}` not found"),
+                            )
+                        })?;
+                        if existing.rev_id != expected_change_rev {
+                            return Err(TineError::from_grove_code(
+                                "cas_mismatch",
+                                format!(
+                                    "expected change rev `{expected_change_rev}`, current is `{}`",
+                                    existing.rev_id
+                                ),
+                            ));
+                        }
+                    }
+                    let mut tree = repo_data
+                        .revisions
+                        .get(base_rev)
+                        .cloned()
+                        .ok_or_else(|| {
+                            TineError::from_grove_code(
+                                "not_found",
+                                format!("base revision `{base_rev}` not found"),
+                            )
+                        })?;
+                    let edits = args["edits"]
+                        .as_array()
+                        .ok_or_else(|| TineError::InvalidInput("missing edits".into()))?;
+                    for edit in edits {
+                        let p = edit["path"]
+                            .as_str()
+                            .ok_or_else(|| TineError::InvalidInput("missing edit path".into()))?;
+                        let norm = vc_confine_path(&root, p)?;
+                        if path::is_protected_vc_path(&norm)
+                            || vc_path_denied(&repo_data.deny_paths, &norm)
+                        {
+                            return Err(TineError::from_grove_code(
+                                "acl_denied",
+                                format!("cannot modify protected or denied path `{norm}`"),
+                            ));
+                        }
+                        if edit["content"].is_null() {
+                            tree.remove(&norm);
+                        } else {
+                            let arr = edit["content"].as_array().ok_or_else(|| {
+                                TineError::InvalidInput("edit content must be bytes or null".into())
+                            })?;
+                            let mut bytes = Vec::with_capacity(arr.len());
+                            for v in arr {
+                                let b = v
+                                    .as_u64()
+                                    .and_then(|u| u8::try_from(u).ok())
+                                    .ok_or_else(|| {
+                                        TineError::InvalidInput("invalid byte in edit".into())
+                                    })?;
+                                bytes.push(b);
+                            }
+                            let text = String::from_utf8(bytes)
+                                .map_err(|e| TineError::InvalidInput(e.to_string()))?;
+                            tree.insert(norm, text);
+                        }
+                    }
+                    let next_num = repo_data.log.len() as u64 + 1;
+                    let out_change_id = if change_id_in.is_empty() {
+                        format!("change:sim-{next_num}")
+                    } else {
+                        change_id_in.to_string()
+                    };
+                    let new_rev_id = format!("rev:sim-{next_num}");
+                    repo_data.revisions.insert(new_rev_id.clone(), tree);
+                    repo_data.statuses.insert(
+                        out_change_id.clone(),
+                        crate::cx::ChangeStatus {
+                            status: "open".to_string(),
+                            rev_id: new_rev_id.clone(),
+                            conflicts: Vec::new(),
+                        },
+                    );
+                    repo_data.log.push(crate::cx::LogEntry {
+                        seq: next_num,
+                        rev: new_rev_id.clone(),
+                        by: "operator".to_string(),
+                        desc,
+                        ts: 1_700_000_000_000 + next_num,
+                    });
+                    let mut obj = BTreeMap::new();
+                    obj.insert("change_id".to_string(), Value::String(out_change_id));
+                    obj.insert("rev_id".to_string(), Value::String(new_rev_id));
+                    Ok(Value::Object(obj))
+                }
+                "check" => {
+                    let change_id = args["change_id"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
+                    let run = if let Some(c) = repo_data.checks.get(change_id) {
+                        c.clone()
+                    } else if repo_data.statuses.contains_key(change_id) {
+                        crate::cx::CheckRun {
+                            passed: true,
+                            action_result_ids: vec!["chk-sim-1".to_string()],
+                        }
+                    } else {
+                        return Err(TineError::from_grove_code(
+                            "not_found",
+                            format!("change `{change_id}` not found"),
+                        ));
+                    };
+                    let mut obj = BTreeMap::new();
+                    obj.insert("passed".to_string(), Value::Bool(run.passed));
+                    obj.insert(
+                        "action_result_ids".to_string(),
+                        Value::Array(
+                            run.action_result_ids
+                                .into_iter()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    );
+                    Ok(Value::Object(obj))
+                }
+                "submit" => {
+                    if !args["writable"].as_bool().unwrap_or(false) {
+                        return Err(TineError::from_grove_code(
+                            "grant_denied",
+                            "cannot submit using a read-only vc handle",
+                        ));
+                    }
+                    let change_id = args["change_id"]
+                        .as_str()
+                        .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
+                    let expected_rev = args["expected_rev"].as_str().unwrap_or("");
+                    let status = repo_data.statuses.get(change_id).ok_or_else(|| {
+                        TineError::from_grove_code(
+                            "not_found",
+                            format!("change `{change_id}` not found"),
+                        )
+                    })?;
+                    if !expected_rev.is_empty() && status.rev_id != expected_rev {
+                        return Err(TineError::from_grove_code(
+                            "cas_mismatch",
+                            format!(
+                                "expected change rev `{expected_rev}`, current is `{}`",
+                                status.rev_id
+                            ),
+                        ));
+                    }
+                    let sub = if let Some(s) = repo_data.submits.get(change_id) {
+                        s.clone()
+                    } else {
+                        let main_seq = repo_data.log.len() as u64;
+                        crate::cx::SubmitStatus {
+                            state: "landed".to_string(),
+                            main_seq: Some(main_seq),
+                        }
+                    };
+                    if sub.state == "landed"
+                        && let Some(rev_tree) = repo_data.revisions.get(&status.rev_id).cloned()
+                    {
+                        repo_data.revisions.insert("main@tip".to_string(), rev_tree);
+                        if let Some(st) = repo_data.statuses.get_mut(change_id) {
+                            st.status = "landed".to_string();
+                        }
+                    }
+                    let mut obj = BTreeMap::new();
+                    obj.insert("state".to_string(), Value::String(sub.state));
+                    if let Some(seq) = sub.main_seq {
+                        obj.insert("main_seq".to_string(), Value::Int(seq as i64));
+                    } else {
+                        obj.insert("main_seq".to_string(), Value::Null);
+                    }
+                    Ok(Value::Object(obj))
+                }
+                other => Err(TineError::Host(format!("unknown vc method: {other}"))),
+            }
+        }
+    }
+
+    fn vc_under_root(root: &str, rel_path: &str) -> bool {
+        root == "." || rel_path == root || rel_path.starts_with(&format!("{root}/"))
+    }
+
+    fn vc_confine_path(root: &str, rel_path: &str) -> Result<String> {
+        let norm_root = path::normalize(root)?;
+        let norm_path = path::normalize(rel_path)?;
+        if !vc_under_root(&norm_root, &norm_path) {
+            return Err(TineError::PermissionDenied(format!(
+                "path '{norm_path}' escapes narrowed directory '{norm_root}'"
+            )));
+        }
+        Ok(norm_path)
+    }
+
+    fn vc_path_denied(deny_paths: &[String], norm_path: &str) -> bool {
+        for pat in deny_paths {
+            let clean = pat.trim_end_matches('/');
+            if norm_path == clean
+                || norm_path.starts_with(&format!("{clean}/"))
+                || path::glob_match(pat, norm_path).unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    impl HostBackend for SimHost {
+        fn call(&self, req: HostRequest) -> Result<Value> {
+            let res = self.dispatch(&req);
+            self.log.lock().expect("log lock").push(HostCallRecord {
+                capability: req.capability,
+                method: req.method,
+                args: req.args,
+                result: res.clone(),
+            });
+            res
+        }
+    }
+
+    fn find_existing_ancestor(p: &Path) -> Option<&Path> {
+        let mut cur = p.parent();
+        while let Some(dir) = cur {
+            if dir.exists() {
+                return Some(dir);
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                let canon = fs::canonicalize(&path)?;
+                if !canon.starts_with(root) {
+                    continue;
+                }
+            }
+            if ft.is_dir() {
+                collect_files(root, &path, out)?;
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+}

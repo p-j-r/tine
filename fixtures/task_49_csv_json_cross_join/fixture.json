@@ -1,0 +1,29 @@
+{
+  "id": "task_49_csv_json_cross_join",
+  "category": "pure_compute",
+  "prompt": "Read `data/users.csv` (`user_id,tier,base_score`) and `data/events.json` (`[{segment, weight}]`). Call a pure helper function that performs a full relational cross-join between users and events plus 25 deterministic smoothing sweeps, and sorts users by `(score DESC, user_id ASC)`. Write `ranked_users.csv` and `top_5.json` in `cx.work`, and print `users=<n> top_user=<u> top_score=<s>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 149,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "users=30 top_user="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "ranked_users.csv",
+      "top_5.json"
+    ],
+    "work_file_contains": {
+      "top_5.json": "\"top_5\""
+    }
+  }
+}

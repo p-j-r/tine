@@ -1,0 +1,56 @@
+{
+  "id": "task_07_xss_template_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit HTML templates matching `templates/*.html` for XSS sinks (unescaped triple-mustache or inline handlers). Spawn an agent with profile `security` per template, write `xss_report.txt` in `cx.work`, and print `templates=<n> xss_risks=<f>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 107,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "templates/comment.html",
+      "found": true,
+      "summary": "unescaped {{{comment.body}}} output",
+      "text": "Stored XSS",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "templates/profile.html",
+      "found": false,
+      "summary": "all fields auto-escaped",
+      "text": "Safe",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "templates/search.html",
+      "found": true,
+      "summary": "inline onclick reflects query param",
+      "text": "Reflected XSS",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "templates=3 xss_risks=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "xss_report.txt"
+    ],
+    "work_file_contains": {
+      "xss_report.txt": "RISK templates/comment.html: unescaped {{{comment.body}}} output"
+    }
+  }
+}

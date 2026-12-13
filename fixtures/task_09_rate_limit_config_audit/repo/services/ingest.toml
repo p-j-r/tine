@@ -1,0 +1,2 @@
+rate_limit_rpm = 0
+timeout_ms = 5000

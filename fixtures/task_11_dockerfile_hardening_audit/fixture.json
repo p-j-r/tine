@@ -1,0 +1,62 @@
+{
+  "id": "task_11_dockerfile_hardening_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit container definitions matching `containers/*/Dockerfile` for root execution, unpinned base images, or `curl | sh` installers. Spawn one agent per Dockerfile, write `container_audit.json` in `cx.work`, and print `dockerfiles_flagged=<f> of <n>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 111,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "containers/api/Dockerfile",
+      "found": false,
+      "summary": "pinned digest and non-root USER 10001",
+      "text": "Hardened",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "checks_failed": 0
+      }
+    },
+    {
+      "prompt_contains": "containers/etl/Dockerfile",
+      "found": true,
+      "summary": "runs as root and executes curl | sh",
+      "text": "2 failures",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "checks_failed": 2
+      }
+    },
+    {
+      "prompt_contains": "containers/proxy/Dockerfile",
+      "found": true,
+      "summary": "uses unpinned ubuntu:latest tag",
+      "text": "1 failure",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "checks_failed": 1
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "dockerfiles_flagged=2 of 3"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "container_audit.json"
+    ],
+    "work_file_contains": {
+      "container_audit.json": "\"total_failed_checks\":3"
+    }
+  }
+}

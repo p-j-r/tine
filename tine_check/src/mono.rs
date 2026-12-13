@@ -1,0 +1,2291 @@
+use std::collections::{BTreeMap, BTreeSet};
+use tine_syntax::Span;
+
+use crate::borrow::borrow_check_program;
+use crate::diag::Diagnostic;
+use crate::exhaust::{check_match_exhaustiveness, is_irrefutable};
+use crate::hir::*;
+use crate::infer::*;
+use crate::resolve::{ModuleId, RawStructKind, ResolvedTraitTarget};
+use crate::types::{
+    InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId, is_checked_ty_copy,
+    is_checked_ty_owned_serializable,
+};
+
+const MAX_MONO_DEPTH: usize = 64;
+
+pub fn monomorphize_and_verify(
+    mut inferred: InferredProgram,
+    require_entrypoint: bool,
+    diags: &mut Vec<Diagnostic>,
+) -> CheckedProgram {
+    let mut mono = Monomorphizer {
+        inferred: &mut inferred,
+        diags,
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
+        vtables: Vec::new(),
+        functions: Vec::new(),
+        closures: Vec::new(),
+        consts: Vec::new(),
+        struct_map: BTreeMap::new(),
+        enum_map: BTreeMap::new(),
+        trait_map: BTreeMap::new(),
+        vtable_map: BTreeMap::new(),
+        fn_map: BTreeMap::new(),
+        const_map: BTreeMap::new(),
+        worklist: Vec::new(),
+        mono_depth: 0,
+    };
+
+    mono.init_traits();
+    mono.init_consts();
+    mono.enqueue_non_generic_fns();
+    mono.drain_worklist();
+
+    // Also validate any uncalled generic functions polymorphically (exhaustiveness + borrow)
+    let uncalled_generic_fns = mono.lower_uncalled_generic_templates();
+
+    let mut program = CheckedProgram {
+        structs: mono.structs,
+        enums: mono.enums,
+        traits: mono.traits,
+        vtables: mono.vtables,
+        functions: mono.functions,
+        closures: mono.closures,
+        consts: mono.consts,
+        entry_fn: None,
+    };
+
+    // Exhaustiveness & refutability checking across concrete functions & closures
+    check_exhaustiveness_program(&program, diags);
+    // And across uncalled generic templates
+    if !uncalled_generic_fns.is_empty() {
+        let mut temp_prog = CheckedProgram {
+            structs: program.structs.clone(),
+            enums: program.enums.clone(),
+            traits: program.traits.clone(),
+            vtables: program.vtables.clone(),
+            functions: uncalled_generic_fns,
+            closures: program.closures.clone(),
+            consts: Vec::new(),
+            entry_fn: None,
+        };
+        check_exhaustiveness_program(&temp_prog, diags);
+        borrow_check_program(&temp_prog, diags);
+        let _ = &mut temp_prog;
+    }
+
+    // Local borrow checking (T0201–T0205)
+    borrow_check_program(&program, diags);
+
+    // Entrypoint check
+    if require_entrypoint {
+        program.entry_fn = verify_entrypoint(&inferred, &program, diags);
+    } else {
+        program.entry_fn = find_entrypoint_id(&inferred, &program);
+    }
+
+    // T7 Transitive Purity Analysis
+    compute_transitive_purity(&mut program);
+
+    program
+}
+
+enum MonoWorkItem {
+    Fn {
+        raw_id: RawFnId,
+        type_args: Vec<CheckedTy>,
+        out_id: FnId,
+        self_ty: Option<CheckedTy>,
+    },
+}
+
+struct Monomorphizer<'a> {
+    inferred: &'a mut InferredProgram,
+    diags: &'a mut Vec<Diagnostic>,
+    structs: Vec<CheckedStruct>,
+    enums: Vec<CheckedEnum>,
+    traits: Vec<CheckedTrait>,
+    vtables: Vec<CheckedVtable>,
+    functions: Vec<CheckedFn>,
+    closures: Vec<CheckedClosure>,
+    consts: Vec<CheckedConst>,
+    struct_map: BTreeMap<(RawStructId, Vec<CheckedTy>), StructId>,
+    enum_map: BTreeMap<(RawEnumId, Vec<CheckedTy>), EnumId>,
+    trait_map: BTreeMap<RawTraitId, TraitId>,
+    vtable_map: BTreeMap<(RawTraitId, CheckedTy), VtableId>,
+    fn_map: BTreeMap<(RawFnId, Vec<CheckedTy>, Option<CheckedTy>), FnId>,
+    const_map: BTreeMap<crate::resolve::RawConstId, ConstId>,
+    worklist: Vec<MonoWorkItem>,
+    mono_depth: usize,
+}
+
+#[derive(Clone)]
+struct SubstCtx {
+    generics: Vec<CheckedTy>,
+    self_ty: Option<CheckedTy>,
+    opaque_mode: bool,
+}
+
+impl<'a> Monomorphizer<'a> {
+    fn init_traits(&mut self) {
+        let count = self.inferred.raw.traits.len();
+        for i in 0..count {
+            let rtr = self.inferred.raw.traits[i].clone();
+            let tid = TraitId(self.traits.len());
+            self.trait_map.insert(rtr.id, tid);
+            let dummy_subst = SubstCtx {
+                generics: Vec::new(),
+                self_ty: None,
+                opaque_mode: true,
+            };
+            let methods = rtr
+                .methods
+                .iter()
+                .map(|m| CheckedTraitMethodSig {
+                    name: m.name.clone(),
+                    receiver: to_method_recv(m.receiver),
+                    params: m
+                        .params
+                        .iter()
+                        .map(|(_, t)| self.lower_ty(t, &dummy_subst, m.span))
+                        .collect(),
+                    ret_ty: self.lower_ty(&m.ret_ty, &dummy_subst, m.span),
+                })
+                .collect();
+            self.traits.push(CheckedTrait {
+                id: tid,
+                name: rtr.qual_name.clone(),
+                methods,
+                is_object_safe: rtr.is_object_safe,
+                span: rtr.span,
+            });
+        }
+    }
+
+    fn init_consts(&mut self) {
+        let cids: Vec<_> = self.inferred.raw.consts.iter().map(|c| c.id).collect();
+        let subst = SubstCtx {
+            generics: Vec::new(),
+            self_ty: None,
+            opaque_mode: false,
+        };
+        for rcid in cids {
+            let rc = self.inferred.raw.consts[rcid.0].clone();
+            let cty = self.lower_ty(&rc.ty, &subst, rc.span);
+            let val = if let Some(expr) = self.inferred.const_exprs.get(&rcid).cloned() {
+                let mut vmap = BTreeMap::new();
+                self.lower_expr(&expr, &subst, &mut vmap)
+            } else {
+                CheckedExpr {
+                    kind: CheckedExprKind::Lit(CheckedLit::Bool(false)),
+                    ty: cty.clone(),
+                    span: rc.span,
+                }
+            };
+            let cid = ConstId(self.consts.len());
+            self.const_map.insert(rcid, cid);
+            self.consts.push(CheckedConst {
+                id: cid,
+                name: rc.qual_name,
+                ty: cty,
+                value: val,
+                span: rc.span,
+            });
+        }
+    }
+
+    fn enqueue_non_generic_fns(&mut self) {
+        let fids: Vec<_> = self.inferred.raw.fns.iter().map(|f| f.id).collect();
+        let subst = SubstCtx {
+            generics: Vec::new(),
+            self_ty: None,
+            opaque_mode: false,
+        };
+        for fid in fids {
+            let (has_body, has_gp, owner_self_ty, span) = {
+                let f = &self.inferred.raw.fns[fid.0];
+                (
+                    f.body.is_some(),
+                    !f.generic_params.is_empty(),
+                    f.owner_self_ty.clone(),
+                    f.span,
+                )
+            };
+            if !has_body || has_gp {
+                continue;
+            }
+            if matches!(owner_self_ty, Some(InferTy::SelfTy)) {
+                // Trait default template; instantiated per concrete impl
+                continue;
+            }
+            let owner_self = owner_self_ty.map(|t| self.lower_ty(&t, &subst, span));
+            let _ = self.get_or_enqueue_fn(fid, Vec::new(), owner_self);
+        }
+    }
+
+    fn get_or_enqueue_fn(
+        &mut self,
+        raw_id: RawFnId,
+        type_args: Vec<CheckedTy>,
+        self_ty: Option<CheckedTy>,
+    ) -> FnId {
+        let key = (raw_id, type_args.clone(), self_ty.clone());
+        if let Some(&id) = self.fn_map.get(&key) {
+            return id;
+        }
+        let f = &self.inferred.raw.fns[raw_id.0];
+        let out_id = FnId(self.functions.len());
+        let name = if type_args.is_empty() {
+            f.qual_name.clone()
+        } else {
+            format!("{}<{}>", f.qual_name, format_checked_tys(&type_args))
+        };
+        self.functions.push(CheckedFn {
+            id: out_id,
+            name,
+            is_pub: f.is_pub,
+            is_async: f.is_async,
+            is_pure_fastpath_eligible: false,
+            params: Vec::new(),
+            ret_ty: CheckedTy::Unit,
+            locals: Vec::new(),
+            body: CheckedBlock {
+                label: None,
+                stmts: Vec::new(),
+                tail_expr: None,
+                ty: CheckedTy::Unit,
+                span: f.span,
+            },
+            span: f.span,
+        });
+        self.fn_map.insert(key, out_id);
+        self.worklist.push(MonoWorkItem::Fn {
+            raw_id,
+            type_args,
+            out_id,
+            self_ty,
+        });
+        out_id
+    }
+
+    fn drain_worklist(&mut self) {
+        let mut processed = 0usize;
+        while let Some(item) = self.worklist.pop() {
+            processed += 1;
+            if processed > 10_000 {
+                self.diags.push(Diagnostic::new(
+                    "T0105",
+                    "monomorphization instantiation limit exceeded (possible infinite generic recursion)",
+                    Span::dummy(),
+                ));
+                break;
+            }
+            match item {
+                MonoWorkItem::Fn {
+                    raw_id,
+                    type_args,
+                    out_id,
+                    self_ty,
+                } => {
+                    let (owner_self_ty, f_span) = {
+                        let f = &self.inferred.raw.fns[raw_id.0];
+                        (f.owner_self_ty.clone(), f.span)
+                    };
+                    let effective_self = self_ty.or_else(|| {
+                        owner_self_ty.as_ref().map(|t| {
+                            let s = SubstCtx {
+                                generics: type_args.clone(),
+                                self_ty: None,
+                                opaque_mode: false,
+                            };
+                            self.lower_ty(t, &s, f_span)
+                        })
+                    });
+                    let subst = SubstCtx {
+                        generics: type_args,
+                        self_ty: effective_self,
+                        opaque_mode: false,
+                    };
+                    let checked_fn = self.lower_fn_body(raw_id, out_id, &subst);
+                    self.functions[out_id.0] = checked_fn;
+                }
+            }
+        }
+    }
+
+    fn lower_uncalled_generic_templates(&mut self) -> Vec<CheckedFn> {
+        let mut instantiated: BTreeSet<RawFnId> = BTreeSet::new();
+        for (raw_id, _, _) in self.fn_map.keys() {
+            instantiated.insert(*raw_id);
+        }
+        let mut out = Vec::new();
+        let num_fns = self.inferred.raw.fns.len();
+        for idx in 0..num_fns {
+            let (fid, generics, owner_self_ty, f_span) = {
+                let f = &self.inferred.raw.fns[idx];
+                if f.body.is_none()
+                    || f.generic_params.is_empty()
+                    || instantiated.contains(&f.id)
+                    || matches!(f.owner_self_ty, Some(InferTy::SelfTy))
+                {
+                    continue;
+                }
+                let generics: Vec<CheckedTy> = f
+                    .generic_params
+                    .iter()
+                    .map(|g| {
+                        let is_copy = g.bounds.iter().any(|b| {
+                            matches!(
+                                b.trait_target,
+                                ResolvedTraitTarget::Builtin(crate::types::BuiltinTrait::Copy)
+                            )
+                        });
+                        CheckedTy::OpaqueParam {
+                            name: g.name.clone(),
+                            is_copy,
+                        }
+                    })
+                    .collect();
+                (f.id, generics, f.owner_self_ty.clone(), f.span)
+            };
+            let subst = SubstCtx {
+                generics: generics.clone(),
+                self_ty: owner_self_ty.as_ref().map(|t| {
+                    let s = SubstCtx {
+                        generics: generics.clone(),
+                        self_ty: None,
+                        opaque_mode: true,
+                    };
+                    self.lower_ty(t, &s, f_span)
+                }),
+                opaque_mode: true,
+            };
+            out.push(self.lower_fn_body(fid, FnId(0), &subst));
+        }
+        out
+    }
+
+    fn lower_fn_body(&mut self, raw_id: RawFnId, out_id: FnId, subst: &SubstCtx) -> CheckedFn {
+        let (qual_name, is_pub, is_async, f_span, keep_body) = {
+            let f = &self.inferred.raw.fns[raw_id.0];
+            (
+                f.qual_name.clone(),
+                f.is_pub,
+                f.is_async,
+                f.span,
+                !f.generic_params.is_empty() || f.owner_self_ty.is_some(),
+            )
+        };
+        let body_inf = self
+            .inferred
+            .fn_bodies
+            .remove(&raw_id)
+            .expect("function body should exist in InferredProgram");
+        let mut var_map = BTreeMap::new();
+        let mut next_var = 0usize;
+
+        let mut params = Vec::with_capacity(body_inf.params.len());
+        for (raw_vid, pname, pty, is_mut, ppat, pspan) in &body_inf.params {
+            let vid = *var_map.entry(*raw_vid).or_insert_with(|| {
+                let id = VarId(next_var);
+                next_var += 1;
+                id
+            });
+            let cty = self.lower_ty(pty, subst, *pspan);
+            let cpat = self.lower_pat(ppat, subst, &mut var_map, &mut next_var);
+            params.push(CheckedParam {
+                var_id: vid,
+                name: pname.clone(),
+                ty: cty,
+                is_mut: *is_mut,
+                pat: cpat,
+                span: *pspan,
+            });
+        }
+
+        let mut locals = Vec::with_capacity(body_inf.locals.len());
+        for l in &body_inf.locals {
+            let vid = *var_map.entry(l.id).or_insert_with(|| {
+                let id = VarId(next_var);
+                next_var += 1;
+                id
+            });
+            let cty = self.lower_ty(&l.ty, subst, l.span);
+            locals.push(CheckedLocal {
+                id: vid,
+                name: l.name.clone(),
+                ty: cty,
+                is_mut: l.is_mut,
+                span: l.span,
+            });
+        }
+
+        let ret_ty = self.lower_ty(&body_inf.ret_ty, subst, f_span);
+        let body = self.lower_block(&body_inf.body, subst, &mut var_map, &mut next_var);
+        // Append any new VarIds created inside pattern bindings during lowering
+        for (&raw_vid, &mapped_vid) in &var_map {
+            if !locals.iter().any(|l| l.id == mapped_vid)
+                && !params.iter().any(|p| p.var_id == mapped_vid)
+                && let Some(orig) = body_inf.locals.iter().find(|l| l.id == raw_vid)
+            {
+                locals.push(CheckedLocal {
+                    id: mapped_vid,
+                    name: orig.name.clone(),
+                    ty: self.lower_ty(&orig.ty, subst, orig.span),
+                    is_mut: orig.is_mut,
+                    span: orig.span,
+                });
+            }
+        }
+
+        if keep_body {
+            self.inferred.fn_bodies.insert(raw_id, body_inf);
+        }
+
+        let name = if subst.generics.is_empty() {
+            qual_name
+        } else {
+            format!("{}<{}>", qual_name, format_checked_tys(&subst.generics))
+        };
+
+        CheckedFn {
+            id: out_id,
+            name,
+            is_pub,
+            is_async,
+            is_pure_fastpath_eligible: false,
+            params,
+            ret_ty,
+            locals,
+            body,
+            span: f_span,
+        }
+    }
+
+    fn mono_struct(&mut self, sid: RawStructId, args: Vec<CheckedTy>, span: Span) -> StructId {
+        let key = (sid, args.clone());
+        if let Some(&id) = self.struct_map.get(&key) {
+            return id;
+        }
+        let sdef = self.inferred.raw.structs[sid.0].clone();
+        let id = StructId(self.structs.len());
+        let name = if args.is_empty() {
+            sdef.qual_name.clone()
+        } else {
+            format!("{}<{}>", sdef.qual_name, format_checked_tys(&args))
+        };
+        // Insert placeholder first for recursive structs (e.g. `Box<Node>`)
+        self.structs.push(CheckedStruct {
+            id,
+            name: name.clone(),
+            kind: CheckedStructKind::Unit,
+            derives: sdef.derives.clone(),
+            is_copy: false,
+            span: sdef.span,
+        });
+        self.struct_map.insert(key, id);
+
+        if self.mono_depth < MAX_MONO_DEPTH {
+            self.mono_depth += 1;
+            let subst = SubstCtx {
+                generics: args,
+                self_ty: Some(CheckedTy::Struct(id)),
+                opaque_mode: false,
+            };
+            let kind = match &sdef.kind {
+                RawStructKind::Named(fields) => CheckedStructKind::Named(
+                    fields
+                        .iter()
+                        .map(|f| CheckedField {
+                            name: f.name.clone(),
+                            ty: self.lower_ty(&f.ty, &subst, f.span),
+                            is_pub: f.is_pub,
+                            span: f.span,
+                        })
+                        .collect(),
+                ),
+                RawStructKind::Tuple(elems) => CheckedStructKind::Tuple(
+                    elems
+                        .iter()
+                        .map(|t| self.lower_ty(t, &subst, span))
+                        .collect(),
+                ),
+                RawStructKind::Unit => CheckedStructKind::Unit,
+            };
+            let is_copy = sdef.derives.contains(&DeriveKind::Copy)
+                && match &kind {
+                    CheckedStructKind::Named(fields) => fields
+                        .iter()
+                        .all(|f| is_checked_ty_copy(&f.ty, &self.structs, &self.enums)),
+                    CheckedStructKind::Tuple(elems) => elems
+                        .iter()
+                        .all(|t| is_checked_ty_copy(t, &self.structs, &self.enums)),
+                    CheckedStructKind::Unit => true,
+                };
+            self.structs[id.0] = CheckedStruct {
+                id,
+                name,
+                kind,
+                derives: sdef.derives,
+                is_copy,
+                span: sdef.span,
+            };
+            self.mono_depth -= 1;
+        }
+        id
+    }
+
+    fn mono_enum(&mut self, eid: RawEnumId, args: Vec<CheckedTy>, span: Span) -> EnumId {
+        let key = (eid, args.clone());
+        if let Some(&id) = self.enum_map.get(&key) {
+            return id;
+        }
+        let edef = self.inferred.raw.enums[eid.0].clone();
+        let id = EnumId(self.enums.len());
+        let name = if args.is_empty() {
+            edef.qual_name.clone()
+        } else {
+            format!("{}<{}>", edef.qual_name, format_checked_tys(&args))
+        };
+        self.enums.push(CheckedEnum {
+            id,
+            name: name.clone(),
+            variants: Vec::new(),
+            derives: edef.derives.clone(),
+            is_copy: false,
+            span: edef.span,
+        });
+        self.enum_map.insert(key, id);
+
+        if self.mono_depth < MAX_MONO_DEPTH {
+            self.mono_depth += 1;
+            let subst = SubstCtx {
+                generics: args,
+                self_ty: Some(CheckedTy::Enum(id)),
+                opaque_mode: false,
+            };
+            let variants: Vec<CheckedVariant> = edef
+                .variants
+                .iter()
+                .map(|v| {
+                    let kind = match &v.kind {
+                        RawStructKind::Named(fields) => CheckedStructKind::Named(
+                            fields
+                                .iter()
+                                .map(|f| CheckedField {
+                                    name: f.name.clone(),
+                                    ty: self.lower_ty(&f.ty, &subst, f.span),
+                                    is_pub: f.is_pub,
+                                    span: f.span,
+                                })
+                                .collect(),
+                        ),
+                        RawStructKind::Tuple(elems) => CheckedStructKind::Tuple(
+                            elems
+                                .iter()
+                                .map(|t| self.lower_ty(t, &subst, span))
+                                .collect(),
+                        ),
+                        RawStructKind::Unit => CheckedStructKind::Unit,
+                    };
+                    CheckedVariant {
+                        name: v.name.clone(),
+                        kind,
+                        discriminant: v.discriminant,
+                        span: v.span,
+                    }
+                })
+                .collect();
+            let is_copy = edef.derives.contains(&DeriveKind::Copy)
+                && variants.iter().all(|v| match &v.kind {
+                    CheckedStructKind::Named(fields) => fields
+                        .iter()
+                        .all(|f| is_checked_ty_copy(&f.ty, &self.structs, &self.enums)),
+                    CheckedStructKind::Tuple(elems) => elems
+                        .iter()
+                        .all(|t| is_checked_ty_copy(t, &self.structs, &self.enums)),
+                    CheckedStructKind::Unit => true,
+                });
+            self.enums[id.0] = CheckedEnum {
+                id,
+                name,
+                variants,
+                derives: edef.derives,
+                is_copy,
+                span: edef.span,
+            };
+            self.mono_depth -= 1;
+        }
+        id
+    }
+
+    fn get_or_enqueue_vtable(&mut self, rtid: RawTraitId, concrete_ty: CheckedTy) -> VtableId {
+        let key = (rtid, concrete_ty.clone());
+        if let Some(&id) = self.vtable_map.get(&key) {
+            return id;
+        }
+        let tid = self.trait_map[&rtid];
+        let vid = VtableId(self.vtables.len());
+        self.vtable_map.insert(key, vid);
+
+        let rtrait = self.inferred.raw.traits[rtid.0].clone();
+        let mut method_fn_ids = Vec::new();
+        let matching_impl = self
+            .inferred
+            .raw
+            .trait_impls
+            .iter()
+            .find(|imp| {
+                imp.trait_target == ResolvedTraitTarget::User(rtid)
+                    && self.checked_matches_raw(&concrete_ty, &imp.self_ty)
+            })
+            .cloned();
+
+        if let Some(imp) = matching_impl {
+            let owner_args = match &concrete_ty {
+                CheckedTy::Struct(_) | CheckedTy::Enum(_) => Vec::new(),
+                _ => Vec::new(),
+            };
+            for m in &rtrait.methods {
+                if let Some(&fid) = imp.methods.get(&m.name) {
+                    let fn_id = self.get_or_enqueue_fn(fid, owner_args.clone(), Some(concrete_ty.clone()));
+                    method_fn_ids.push(fn_id);
+                }
+            }
+        }
+
+        self.vtables.push(CheckedVtable {
+            id: vid,
+            trait_id: tid,
+            concrete_ty,
+            methods: method_fn_ids,
+        });
+        vid
+    }
+
+    fn checked_matches_raw(&self, concrete: &CheckedTy, raw: &InferTy) -> bool {
+        match (concrete, raw) {
+            (CheckedTy::Struct(sid), InferTy::Struct { id: rsid, .. }) => {
+                self.struct_map
+                    .iter()
+                    .any(|((k_sid, _), v_id)| k_sid == rsid && v_id == sid)
+            }
+            (CheckedTy::Enum(eid), InferTy::Enum { id: reid, .. }) => {
+                self.enum_map
+                    .iter()
+                    .any(|((k_eid, _), v_id)| k_eid == reid && v_id == eid)
+            }
+            (CheckedTy::Bool, InferTy::Bool)
+            | (CheckedTy::I32, InferTy::I32)
+            | (CheckedTy::I64, InferTy::I64)
+            | (CheckedTy::String, InferTy::String) => true,
+            _ => false,
+        }
+    }
+
+    fn lower_ty(&mut self, ty: &InferTy, subst: &SubstCtx, span: Span) -> CheckedTy {
+        let resolved = self.inferred.tcx.resolve_deep(ty);
+        match resolved {
+            InferTy::GenericParam { index, name } => {
+                if let Some(t) = subst.generics.get(index) {
+                    t.clone()
+                } else {
+                    CheckedTy::OpaqueParam {
+                        name,
+                        is_copy: false,
+                    }
+                }
+            }
+            InferTy::SelfTy => subst.self_ty.clone().unwrap_or(CheckedTy::Unit),
+            InferTy::Bool => CheckedTy::Bool,
+            InferTy::Char => CheckedTy::Char,
+            InferTy::I32 | InferTy::IntVar(_) => CheckedTy::I32,
+            InferTy::I64 => CheckedTy::I64,
+            InferTy::U8 => CheckedTy::U8,
+            InferTy::U32 => CheckedTy::U32,
+            InferTy::U64 => CheckedTy::U64,
+            InferTy::Usize => CheckedTy::Usize,
+            InferTy::F64 | InferTy::FloatVar(_) => CheckedTy::F64,
+            InferTy::Unit | InferTy::TyVar(_) | InferTy::Error => CheckedTy::Unit,
+            InferTy::Never => CheckedTy::Never,
+            InferTy::Str => CheckedTy::Str,
+            InferTy::String => CheckedTy::String,
+            InferTy::Slice(t) => CheckedTy::Slice(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Array { elem, len } => CheckedTy::Array {
+                elem: Box::new(self.lower_ty(&elem, subst, span)),
+                len,
+            },
+            InferTy::Ref { is_mut, inner } => CheckedTy::Ref {
+                is_mut,
+                inner: Box::new(self.lower_ty(&inner, subst, span)),
+            },
+            InferTy::Tuple(elems) => CheckedTy::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.lower_ty(e, subst, span))
+                    .collect(),
+            ),
+            InferTy::Vec(t) => CheckedTy::Vec(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Option(t) => CheckedTy::Option(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Result { ok, err } => CheckedTy::Result {
+                ok: Box::new(self.lower_ty(&ok, subst, span)),
+                err: Box::new(self.lower_ty(&err, subst, span)),
+            },
+            InferTy::Box(t) => CheckedTy::Box(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::BTreeMap { key, val } => CheckedTy::BTreeMap {
+                key: Box::new(self.lower_ty(&key, subst, span)),
+                val: Box::new(self.lower_ty(&val, subst, span)),
+            },
+            InferTy::BTreeSet(t) => CheckedTy::BTreeSet(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::HashMap { key, val } => CheckedTy::HashMap {
+                key: Box::new(self.lower_ty(&key, subst, span)),
+                val: Box::new(self.lower_ty(&val, subst, span)),
+            },
+            InferTy::HashSet(t) => CheckedTy::HashSet(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::MapEntry { key, val, is_btree } => CheckedTy::MapEntry {
+                key: Box::new(self.lower_ty(&key, subst, span)),
+                val: Box::new(self.lower_ty(&val, subst, span)),
+                is_btree,
+            },
+            InferTy::Range(t) => CheckedTy::Range(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::RangeInclusive(t) => {
+                CheckedTy::RangeInclusive(Box::new(self.lower_ty(&t, subst, span)))
+            }
+            InferTy::Ordering => CheckedTy::Ordering,
+            InferTy::Cap(c) => CheckedTy::Cap(c),
+            InferTy::TineError => CheckedTy::TineError,
+            InferTy::JsonValue => CheckedTy::JsonValue,
+            InferTy::Regex => CheckedTy::Regex,
+            InferTy::RegexMatch => CheckedTy::RegexMatch,
+            InferTy::Captures => CheckedTy::Captures,
+            InferTy::DiffLine => CheckedTy::DiffLine,
+            InferTy::DiffTag => CheckedTy::DiffTag,
+            InferTy::Struct { id, args } => {
+                let cargs: Vec<CheckedTy> = args
+                    .iter()
+                    .map(|a| self.lower_ty(a, subst, span))
+                    .collect();
+                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    CheckedTy::Struct(StructId(id.0))
+                } else {
+                    CheckedTy::Struct(self.mono_struct(id, cargs, span))
+                }
+            }
+            InferTy::Enum { id, args } => {
+                let cargs: Vec<CheckedTy> = args
+                    .iter()
+                    .map(|a| self.lower_ty(a, subst, span))
+                    .collect();
+                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    CheckedTy::Enum(EnumId(id.0))
+                } else {
+                    CheckedTy::Enum(self.mono_enum(id, cargs, span))
+                }
+            }
+            InferTy::DynTrait { id, .. } => CheckedTy::DynTrait(self.trait_map[&id]),
+            InferTy::FnDef { params, ret, .. }
+            | InferTy::BuiltinFnDef { params, ret, .. }
+            | InferTy::FnPtr { params, ret } => CheckedTy::FnPtr {
+                params: params
+                    .iter()
+                    .map(|p| self.lower_ty(p, subst, span))
+                    .collect(),
+                ret: Box::new(self.lower_ty(&ret, subst, span)),
+            },
+            InferTy::Closure { id, params, ret, .. } => CheckedTy::Closure {
+                id: ClosureId(id.0),
+                params: params
+                    .iter()
+                    .map(|p| self.lower_ty(p, subst, span))
+                    .collect(),
+                ret: Box::new(self.lower_ty(&ret, subst, span)),
+            },
+            InferTy::Iterator { item, kind, .. } => CheckedTy::Iterator {
+                item: Box::new(self.lower_ty(&item, subst, span)),
+                kind,
+            },
+            InferTy::ImplIter { item, .. } => CheckedTy::Iterator {
+                item: Box::new(self.lower_ty(&item, subst, span)),
+                kind: IterKind::OpaqueFnIter,
+            },
+            InferTy::Future(t) => CheckedTy::Future(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::ImplInto(t) => self.lower_ty(&t, subst, span),
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        block: &InferredBlock,
+        subst: &SubstCtx,
+        var_map: &mut BTreeMap<usize, VarId>,
+        next_var: &mut usize,
+    ) -> CheckedBlock {
+        let stmts = block
+            .stmts
+            .iter()
+            .map(|s| match s {
+                InferredStmt::Let {
+                    pat,
+                    ty,
+                    init,
+                    else_branch,
+                    span,
+                } => CheckedStmt::Let(CheckedLetStmt {
+                    pat: self.lower_pat(pat, subst, var_map, next_var),
+                    ty: self.lower_ty(ty, subst, *span),
+                    init: init
+                        .as_ref()
+                        .map(|e| self.lower_expr(e, subst, var_map)),
+                    else_branch: else_branch
+                        .as_ref()
+                        .map(|b| self.lower_block(b, subst, var_map, next_var)),
+                    span: *span,
+                }),
+                InferredStmt::Expr { expr, has_semi } => CheckedStmt::Expr {
+                    expr: self.lower_expr(expr, subst, var_map),
+                    has_semi: *has_semi,
+                },
+            })
+            .collect();
+        let tail_expr = block
+            .tail_expr
+            .as_ref()
+            .map(|t| Box::new(self.lower_expr(t, subst, var_map)));
+        CheckedBlock {
+            label: block.label.clone(),
+            stmts,
+            tail_expr,
+            ty: self.lower_ty(&block.ty, subst, block.span),
+            span: block.span,
+        }
+    }
+
+    fn lower_pat(
+        &mut self,
+        pat: &InferredPat,
+        subst: &SubstCtx,
+        var_map: &mut BTreeMap<usize, VarId>,
+        next_var: &mut usize,
+    ) -> CheckedPat {
+        let ty = self.lower_ty(&pat.ty, subst, pat.span);
+        let kind = match &pat.kind {
+            InferredPatKind::Wildcard => CheckedPatKind::Wildcard,
+            InferredPatKind::Rest => CheckedPatKind::Rest,
+            InferredPatKind::Binding {
+                var_id,
+                name,
+                is_mut,
+                by_ref,
+                subpat,
+            } => {
+                let vid = *var_map.entry(*var_id).or_insert_with(|| {
+                    let id = VarId(*next_var);
+                    *next_var += 1;
+                    id
+                });
+                CheckedPatKind::Binding {
+                    var_id: vid,
+                    name: name.clone(),
+                    is_mut: *is_mut,
+                    by_ref: *by_ref,
+                    subpat: subpat
+                        .as_ref()
+                        .map(|sp| Box::new(self.lower_pat(sp, subst, var_map, next_var))),
+                }
+            }
+            InferredPatKind::Lit { lit } => CheckedPatKind::Lit {
+                lit: lower_lit(lit, &ty),
+            },
+            InferredPatKind::Tuple(elems) => CheckedPatKind::Tuple(
+                elems
+                    .iter()
+                    .map(|p| self.lower_pat(p, subst, var_map, next_var))
+                    .collect(),
+            ),
+            InferredPatKind::Slice(elems) => CheckedPatKind::Slice(
+                elems
+                    .iter()
+                    .map(|p| self.lower_pat(p, subst, var_map, next_var))
+                    .collect(),
+            ),
+            InferredPatKind::Struct {
+                struct_id,
+                fields,
+                has_rest,
+            } => {
+                let c_sid = match &ty {
+                    CheckedTy::Struct(id) => *id,
+                    _ => self.mono_struct(*struct_id, Vec::new(), pat.span),
+                };
+                CheckedPatKind::Struct {
+                    struct_id: c_sid,
+                    fields: fields
+                        .iter()
+                        .map(|(i, p)| (*i, self.lower_pat(p, subst, var_map, next_var)))
+                        .collect(),
+                    has_rest: *has_rest,
+                }
+            }
+            InferredPatKind::CapStruct {
+                cap_type,
+                fields,
+                has_rest,
+            } => CheckedPatKind::CapStruct {
+                cap_type: *cap_type,
+                fields: fields
+                    .iter()
+                    .map(|(n, p)| (n.clone(), self.lower_pat(p, subst, var_map, next_var)))
+                    .collect(),
+                has_rest: *has_rest,
+            },
+            InferredPatKind::EnumVariant {
+                enum_id,
+                variant_idx,
+                fields,
+                has_rest,
+            } => {
+                let c_eid = match &ty {
+                    CheckedTy::Enum(id) => *id,
+                    _ => self.mono_enum(*enum_id, Vec::new(), pat.span),
+                };
+                CheckedPatKind::EnumVariant {
+                    enum_id: c_eid,
+                    variant_idx: *variant_idx,
+                    fields: fields
+                        .iter()
+                        .map(|(i, p)| (*i, self.lower_pat(p, subst, var_map, next_var)))
+                        .collect(),
+                    has_rest: *has_rest,
+                }
+            }
+            InferredPatKind::BuiltinVariant {
+                kind,
+                fields,
+                has_rest,
+            } => CheckedPatKind::BuiltinVariant {
+                kind: kind.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(n, p)| (n.clone(), self.lower_pat(p, subst, var_map, next_var)))
+                    .collect(),
+                has_rest: *has_rest,
+            },
+            InferredPatKind::Or(alts) => CheckedPatKind::Or(
+                alts.iter()
+                    .map(|p| self.lower_pat(p, subst, var_map, next_var))
+                    .collect(),
+            ),
+            InferredPatKind::Range {
+                start,
+                end,
+                inclusive,
+            } => CheckedPatKind::Range {
+                start: start
+                    .as_ref()
+                    .map(|p| Box::new(self.lower_pat(p, subst, var_map, next_var))),
+                end: end
+                    .as_ref()
+                    .map(|p| Box::new(self.lower_pat(p, subst, var_map, next_var))),
+                inclusive: *inclusive,
+            },
+            InferredPatKind::Ref { is_mut, pat: inner } => CheckedPatKind::Ref {
+                is_mut: *is_mut,
+                pat: Box::new(self.lower_pat(inner, subst, var_map, next_var)),
+            },
+        };
+        CheckedPat {
+            kind,
+            ty,
+            span: pat.span,
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &InferredExpr,
+        subst: &SubstCtx,
+        var_map: &mut BTreeMap<usize, VarId>,
+    ) -> CheckedExpr {
+        let ty = self.lower_ty(&expr.ty, subst, expr.span);
+        let kind = match &expr.kind {
+            InferredExprKind::Lit(l) => CheckedExprKind::Lit(lower_lit(l, &ty)),
+            InferredExprKind::Var(vid) => {
+                let mapped = *var_map.get(vid).unwrap_or(&VarId(*vid));
+                CheckedExprKind::Var(mapped)
+            }
+            InferredExprKind::Const(cid) => CheckedExprKind::Const(self.const_map[cid]),
+            InferredExprKind::FnRef { fn_id, type_args } => {
+                let cargs: Vec<CheckedTy> = type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect();
+                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    CheckedExprKind::FnRef(FnId(fn_id.0))
+                } else {
+                    CheckedExprKind::FnRef(self.get_or_enqueue_fn(*fn_id, cargs, None))
+                }
+            }
+            InferredExprKind::BuiltinFnRef { path, type_args } => CheckedExprKind::BuiltinFnRef {
+                path: path.clone(),
+                type_args: type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect(),
+            },
+            InferredExprKind::Tuple(elems) => CheckedExprKind::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.lower_expr(e, subst, var_map))
+                    .collect(),
+            ),
+            InferredExprKind::Array(elems) => CheckedExprKind::Array(
+                elems
+                    .iter()
+                    .map(|e| self.lower_expr(e, subst, var_map))
+                    .collect(),
+            ),
+            InferredExprKind::ArrayRepeat { value, count } => CheckedExprKind::ArrayRepeat {
+                value: Box::new(self.lower_expr(value, subst, var_map)),
+                count: *count,
+            },
+            InferredExprKind::StructLit {
+                struct_id,
+                type_args,
+                fields,
+                rest,
+            } => {
+                let cargs: Vec<CheckedTy> = type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect();
+                let c_sid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    StructId(struct_id.0)
+                } else {
+                    self.mono_struct(*struct_id, cargs, expr.span)
+                };
+                CheckedExprKind::StructLit {
+                    struct_id: c_sid,
+                    fields: fields
+                        .iter()
+                        .map(|(i, e)| (*i, self.lower_expr(e, subst, var_map)))
+                        .collect(),
+                    rest: rest
+                        .as_ref()
+                        .map(|r| Box::new(self.lower_expr(r, subst, var_map))),
+                }
+            }
+            InferredExprKind::CapStructLit { cap_type, fields } => CheckedExprKind::CapStructLit {
+                cap_type: *cap_type,
+                fields: fields
+                    .iter()
+                    .map(|(n, e)| (n.clone(), self.lower_expr(e, subst, var_map)))
+                    .collect(),
+            },
+            InferredExprKind::EnumVariantLit {
+                enum_id,
+                type_args,
+                variant_idx,
+                fields,
+            } => {
+                let cargs: Vec<CheckedTy> = type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect();
+                let c_eid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    EnumId(enum_id.0)
+                } else {
+                    self.mono_enum(*enum_id, cargs, expr.span)
+                };
+                CheckedExprKind::EnumVariantLit {
+                    enum_id: c_eid,
+                    variant_idx: *variant_idx,
+                    fields: fields
+                        .iter()
+                        .map(|(i, e)| (*i, self.lower_expr(e, subst, var_map)))
+                        .collect(),
+                }
+            }
+            InferredExprKind::BuiltinVariantLit { kind, fields } => {
+                CheckedExprKind::BuiltinVariantLit {
+                    kind: kind.clone(),
+                    fields: fields
+                        .iter()
+                        .map(|(n, e)| (n.clone(), self.lower_expr(e, subst, var_map)))
+                        .collect(),
+                }
+            }
+            InferredExprKind::Field {
+                base,
+                field_name,
+                field_idx,
+            } => CheckedExprKind::Field {
+                base: Box::new(self.lower_expr(base, subst, var_map)),
+                field_name: field_name.clone(),
+                field_idx: *field_idx,
+            },
+            InferredExprKind::Index { base, index, kind } => CheckedExprKind::Index {
+                base: Box::new(self.lower_expr(base, subst, var_map)),
+                index: Box::new(self.lower_expr(index, subst, var_map)),
+                kind: *kind,
+            },
+            InferredExprKind::Unary { op, expr: inner } => CheckedExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.lower_expr(inner, subst, var_map)),
+            },
+            InferredExprKind::Ref { is_mut, expr: inner } => CheckedExprKind::Ref {
+                is_mut: *is_mut,
+                expr: Box::new(self.lower_expr(inner, subst, var_map)),
+            },
+            InferredExprKind::AutoRef { is_mut, expr: inner } => CheckedExprKind::AutoRef {
+                is_mut: *is_mut,
+                expr: Box::new(self.lower_expr(inner, subst, var_map)),
+            },
+            InferredExprKind::AutoDeref(inner) => {
+                CheckedExprKind::AutoDeref(Box::new(self.lower_expr(inner, subst, var_map)))
+            }
+            InferredExprKind::Unsize { expr: inner, kind } => {
+                let ckind = match kind {
+                    InferredUnsize::BoxToDyn {
+                        trait_id,
+                        concrete_ty,
+                    } => {
+                        let cty = self.lower_ty(concrete_ty, subst, expr.span);
+                        let vid = if subst.opaque_mode {
+                            VtableId(0)
+                        } else {
+                            self.get_or_enqueue_vtable(*trait_id, cty)
+                        };
+                        UnsizeKind::BoxToDyn { vtable_id: vid }
+                    }
+                    InferredUnsize::ArrayToSlice => UnsizeKind::ArrayToSlice,
+                    InferredUnsize::DerefStr => UnsizeKind::DerefStr,
+                    InferredUnsize::DerefSlice => UnsizeKind::DerefSlice,
+                    InferredUnsize::RefMutToRef => UnsizeKind::RefMutToRef,
+                };
+                CheckedExprKind::Unsize {
+                    expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                    kind: ckind,
+                }
+            }
+            InferredExprKind::Binary { op, lhs, rhs } => CheckedExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.lower_expr(lhs, subst, var_map)),
+                rhs: Box::new(self.lower_expr(rhs, subst, var_map)),
+            },
+            InferredExprKind::Assign { target, op, value } => CheckedExprKind::Assign {
+                target: Box::new(self.lower_expr(target, subst, var_map)),
+                op: *op,
+                value: Box::new(self.lower_expr(value, subst, var_map)),
+            },
+            InferredExprKind::Cast {
+                expr: inner,
+                target_ty,
+            } => CheckedExprKind::Cast {
+                expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                target_ty: self.lower_ty(target_ty, subst, expr.span),
+            },
+            InferredExprKind::Try { expr: inner, kind } => CheckedExprKind::Try {
+                expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                kind: *kind,
+            },
+            InferredExprKind::Await(inner) => {
+                CheckedExprKind::Await(Box::new(self.lower_expr(inner, subst, var_map)))
+            }
+            InferredExprKind::CallFn {
+                fn_id,
+                type_args,
+                args,
+            } => {
+                let cargs: Vec<CheckedTy> = type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect();
+                let mono_fid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
+                    FnId(fn_id.0)
+                } else {
+                    self.get_or_enqueue_fn(*fn_id, cargs, None)
+                };
+                CheckedExprKind::CallFn {
+                    fn_id: mono_fid,
+                    args: args
+                        .iter()
+                        .map(|a| self.lower_expr(a, subst, var_map))
+                        .collect(),
+                }
+            }
+            InferredExprKind::CallBuiltin {
+                path,
+                args,
+                type_args,
+            } => CheckedExprKind::CallBuiltin {
+                path: path.clone(),
+                args: args
+                    .iter()
+                    .map(|a| self.lower_expr(a, subst, var_map))
+                    .collect(),
+                type_args: type_args
+                    .iter()
+                    .map(|t| self.lower_ty(t, subst, expr.span))
+                    .collect(),
+            },
+            InferredExprKind::CallMethod {
+                receiver,
+                receiver_kind,
+                target,
+                args,
+            } => {
+                let recv_out = self.lower_expr(receiver, subst, var_map);
+                let args_out: Vec<CheckedExpr> = args
+                    .iter()
+                    .map(|a| self.lower_expr(a, subst, var_map))
+                    .collect();
+                let ctarget = match target {
+                    InferredMethodTarget::Fn { fn_id, type_args } => {
+                        let cargs: Vec<CheckedTy> = type_args
+                            .iter()
+                            .map(|t| self.lower_ty(t, subst, expr.span))
+                            .collect();
+                        if subst.opaque_mode
+                            && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. }))
+                        {
+                            MethodTarget::Fn(FnId(fn_id.0))
+                        } else {
+                            let recv_self = peel_ref_checked(&recv_out.ty);
+                            MethodTarget::Fn(self.get_or_enqueue_fn(*fn_id, cargs, Some(recv_self)))
+                        }
+                    }
+                    InferredMethodTarget::TraitMethod {
+                        trait_id,
+                        method_idx,
+                        ..
+                    } => MethodTarget::TraitDyn {
+                        trait_id: self.trait_map[trait_id],
+                        method_idx: *method_idx,
+                    },
+                    InferredMethodTarget::GenericBoundMethod {
+                        param_index,
+                        trait_target,
+                        method_name,
+                    } => {
+                        if let Some(concrete) = subst.generics.get(*param_index).cloned()
+                            && !matches!(concrete, CheckedTy::OpaqueParam { .. })
+                            && let ResolvedTraitTarget::User(rtid) = trait_target
+                        {
+                            let vid = self.get_or_enqueue_vtable(*rtid, concrete);
+                            let rtrait = &self.inferred.raw.traits[rtid.0];
+                            let midx = rtrait
+                                .methods
+                                .iter()
+                                .position(|m| m.name == *method_name)
+                                .unwrap_or(0);
+                            if let Some(&fn_id) = self.vtables[vid.0].methods.get(midx) {
+                                MethodTarget::Fn(fn_id)
+                            } else {
+                                MethodTarget::TraitDyn {
+                                    trait_id: self.trait_map[rtid],
+                                    method_idx: midx,
+                                }
+                            }
+                        } else {
+                            MethodTarget::Builtin {
+                                owner: "GenericBound".to_string(),
+                                method: method_name.clone(),
+                                type_args: Vec::new(),
+                            }
+                        }
+                    }
+                    InferredMethodTarget::CapMethod {
+                        cap_type,
+                        method,
+                        is_async,
+                        host_method,
+                    } => MethodTarget::CapMethod {
+                        cap_type: cap_type.clone(),
+                        method: method.clone(),
+                        is_async: *is_async,
+                        host_method: host_method.clone(),
+                    },
+                    InferredMethodTarget::Builtin {
+                        owner,
+                        method,
+                        type_args,
+                    } => MethodTarget::Builtin {
+                        owner: owner.clone(),
+                        method: method.clone(),
+                        type_args: type_args
+                            .iter()
+                            .map(|t| self.lower_ty(t, subst, expr.span))
+                            .collect(),
+                    },
+                };
+                CheckedExprKind::CallMethod {
+                    receiver: Box::new(recv_out),
+                    receiver_kind: *receiver_kind,
+                    target: ctarget,
+                    args: args_out,
+                }
+            }
+            InferredExprKind::CallClosure { callee, args } => CheckedExprKind::CallClosure {
+                callee: Box::new(self.lower_expr(callee, subst, var_map)),
+                args: args
+                    .iter()
+                    .map(|a| self.lower_expr(a, subst, var_map))
+                    .collect(),
+            },
+            InferredExprKind::Closure(rcid) => {
+                let cid = self.lower_closure(*rcid, subst, var_map);
+                CheckedExprKind::Closure(cid)
+            }
+            InferredExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => CheckedExprKind::Range {
+                start: start
+                    .as_ref()
+                    .map(|s| Box::new(self.lower_expr(s, subst, var_map))),
+                end: end
+                    .as_ref()
+                    .map(|e| Box::new(self.lower_expr(e, subst, var_map))),
+                inclusive: *inclusive,
+            },
+            InferredExprKind::Block(b) => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::Block(self.lower_block(b, subst, var_map, &mut next_var))
+            }
+            InferredExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::If {
+                    cond: Box::new(self.lower_expr(cond, subst, var_map)),
+                    then_branch: self.lower_block(then_branch, subst, var_map, &mut next_var),
+                    else_branch: else_branch
+                        .as_ref()
+                        .map(|eb| Box::new(self.lower_expr(eb, subst, var_map))),
+                }
+            }
+            InferredExprKind::IfLet {
+                pat,
+                scrutinee,
+                then_branch,
+                else_branch,
+            } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                let scrut_out = self.lower_expr(scrutinee, subst, var_map);
+                let pat_out = self.lower_pat(pat, subst, var_map, &mut next_var);
+                CheckedExprKind::IfLet {
+                    pat: pat_out,
+                    scrutinee: Box::new(scrut_out),
+                    then_branch: self.lower_block(then_branch, subst, var_map, &mut next_var),
+                    else_branch: else_branch
+                        .as_ref()
+                        .map(|eb| Box::new(self.lower_expr(eb, subst, var_map))),
+                }
+            }
+            InferredExprKind::Match { scrutinee, arms } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                let scrut_out = self.lower_expr(scrutinee, subst, var_map);
+                let arms_out = arms
+                    .iter()
+                    .map(|a| CheckedMatchArm {
+                        pat: self.lower_pat(&a.pat, subst, var_map, &mut next_var),
+                        guard: a
+                            .guard
+                            .as_ref()
+                            .map(|g| self.lower_expr(g, subst, var_map)),
+                        body: self.lower_expr(&a.body, subst, var_map),
+                        span: a.span,
+                    })
+                    .collect();
+                CheckedExprKind::Match {
+                    scrutinee: Box::new(scrut_out),
+                    arms: arms_out,
+                }
+            }
+            InferredExprKind::Loop { label, body } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::Loop {
+                    label: label.clone(),
+                    body: self.lower_block(body, subst, var_map, &mut next_var),
+                }
+            }
+            InferredExprKind::While { label, cond, body } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::While {
+                    label: label.clone(),
+                    cond: Box::new(self.lower_expr(cond, subst, var_map)),
+                    body: self.lower_block(body, subst, var_map, &mut next_var),
+                }
+            }
+            InferredExprKind::WhileLet {
+                label,
+                pat,
+                scrutinee,
+                body,
+            } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                let scrut_out = self.lower_expr(scrutinee, subst, var_map);
+                let pat_out = self.lower_pat(pat, subst, var_map, &mut next_var);
+                CheckedExprKind::WhileLet {
+                    label: label.clone(),
+                    pat: pat_out,
+                    scrutinee: Box::new(scrut_out),
+                    body: self.lower_block(body, subst, var_map, &mut next_var),
+                }
+            }
+            InferredExprKind::For {
+                label,
+                pat,
+                iter,
+                body,
+            } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                let iter_out = self.lower_expr(iter, subst, var_map);
+                let pat_out = self.lower_pat(pat, subst, var_map, &mut next_var);
+                CheckedExprKind::For {
+                    label: label.clone(),
+                    pat: pat_out,
+                    iter: Box::new(iter_out),
+                    body: self.lower_block(body, subst, var_map, &mut next_var),
+                }
+            }
+            InferredExprKind::Break { label, value } => CheckedExprKind::Break {
+                label: label.clone(),
+                value: value
+                    .as_ref()
+                    .map(|v| Box::new(self.lower_expr(v, subst, var_map))),
+            },
+            InferredExprKind::Continue { label } => CheckedExprKind::Continue {
+                label: label.clone(),
+            },
+            InferredExprKind::Return { value } => CheckedExprKind::Return {
+                value: value
+                    .as_ref()
+                    .map(|v| Box::new(self.lower_expr(v, subst, var_map))),
+            },
+            InferredExprKind::VecLit(elems) => CheckedExprKind::VecLit(
+                elems
+                    .iter()
+                    .map(|e| self.lower_expr(e, subst, var_map))
+                    .collect(),
+            ),
+            InferredExprKind::VecRepeat { value, count } => CheckedExprKind::VecRepeat {
+                value: Box::new(self.lower_expr(value, subst, var_map)),
+                count: Box::new(self.lower_expr(count, subst, var_map)),
+            },
+            InferredExprKind::Matches { expr: e, pat, guard } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::Matches {
+                    expr: Box::new(self.lower_expr(e, subst, var_map)),
+                    pat: self.lower_pat(pat, subst, var_map, &mut next_var),
+                    guard: guard
+                        .as_ref()
+                        .map(|g| Box::new(self.lower_expr(g, subst, var_map))),
+                }
+            }
+            InferredExprKind::FormatCall {
+                kind,
+                writer,
+                template,
+                args,
+            } => CheckedExprKind::FormatCall {
+                kind: *kind,
+                writer: writer
+                    .as_ref()
+                    .map(|w| Box::new(self.lower_expr(w, subst, var_map))),
+                template: template.clone(),
+                args: self.lower_format_args(args, subst, var_map),
+            },
+            InferredExprKind::Assert { cond, message } => CheckedExprKind::Assert {
+                cond: Box::new(self.lower_expr(cond, subst, var_map)),
+                message: message
+                    .as_ref()
+                    .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
+            },
+            InferredExprKind::AssertEq {
+                negate,
+                left,
+                right,
+                message,
+            } => CheckedExprKind::AssertEq {
+                negate: *negate,
+                left: Box::new(self.lower_expr(left, subst, var_map)),
+                right: Box::new(self.lower_expr(right, subst, var_map)),
+                message: message
+                    .as_ref()
+                    .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
+            },
+            InferredExprKind::Panic { kind, message } => CheckedExprKind::Panic {
+                kind: *kind,
+                message: message
+                    .as_ref()
+                    .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
+            },
+        };
+        CheckedExpr {
+            kind,
+            ty,
+            span: expr.span,
+        }
+    }
+
+    fn lower_format_args(
+        &mut self,
+        args: &[InferredFormatArg],
+        subst: &SubstCtx,
+        var_map: &mut BTreeMap<usize, VarId>,
+    ) -> Vec<CheckedFormatArg> {
+        args.iter()
+            .map(|a| CheckedFormatArg {
+                name: a.name.clone(),
+                expr: self.lower_expr(&a.expr, subst, var_map),
+                is_captured: a.is_captured,
+                spec: a.spec.clone(),
+            })
+            .collect()
+    }
+
+    fn lower_closure(
+        &mut self,
+        rcid: RawClosureId,
+        subst: &SubstCtx,
+        outer_var_map: &mut BTreeMap<usize, VarId>,
+    ) -> ClosureId {
+        let rcl = self.inferred.closures[rcid.0].clone();
+        let mut inner_var_map = BTreeMap::new();
+        let mut next_var = 0usize;
+
+        let captures: Vec<CheckedCapture> = rcl
+            .captures
+            .iter()
+            .map(|c| {
+                let outer_vid = *outer_var_map.get(&c.outer_var).unwrap_or(&VarId(c.outer_var));
+                let inner_vid = *inner_var_map.entry(c.inner_var).or_insert_with(|| {
+                    let id = VarId(next_var);
+                    next_var += 1;
+                    id
+                });
+                let cty = self.lower_ty(&c.ty, subst, c.span);
+                let mode = if c.is_by_value {
+                    CaptureMode::ByValue
+                } else if c.is_mut_borrow {
+                    CaptureMode::ByRefMut
+                } else {
+                    CaptureMode::ByRef
+                };
+                CheckedCapture {
+                    outer_var: outer_vid,
+                    inner_var: inner_vid,
+                    name: c.name.clone(),
+                    ty: cty,
+                    mode,
+                    span: c.span,
+                }
+            })
+            .collect();
+
+        let params: Vec<CheckedParam> = rcl
+            .params
+            .iter()
+            .map(|(raw_vid, pname, pty, is_mut, ppat, pspan)| {
+                let vid = *inner_var_map.entry(*raw_vid).or_insert_with(|| {
+                    let id = VarId(next_var);
+                    next_var += 1;
+                    id
+                });
+                let cty = self.lower_ty(pty, subst, *pspan);
+                let cpat = self.lower_pat(ppat, subst, &mut inner_var_map, &mut next_var);
+                CheckedParam {
+                    var_id: vid,
+                    name: pname.clone(),
+                    ty: cty,
+                    is_mut: *is_mut,
+                    pat: cpat,
+                    span: *pspan,
+                }
+            })
+            .collect();
+
+        let mut locals: Vec<CheckedLocal> = rcl
+            .locals
+            .iter()
+            .map(|l| {
+                let vid = *inner_var_map.entry(l.id).or_insert_with(|| {
+                    let id = VarId(next_var);
+                    next_var += 1;
+                    id
+                });
+                CheckedLocal {
+                    id: vid,
+                    name: l.name.clone(),
+                    ty: self.lower_ty(&l.ty, subst, l.span),
+                    is_mut: l.is_mut,
+                    span: l.span,
+                }
+            })
+            .collect();
+
+        let ret_ty = self.lower_ty(&rcl.ret_ty, subst, rcl.span);
+        let body = self.lower_expr(&rcl.body, subst, &mut inner_var_map);
+        for (&raw_vid, &mapped_vid) in &inner_var_map {
+            if !locals.iter().any(|l| l.id == mapped_vid)
+                && !params.iter().any(|p| p.var_id == mapped_vid)
+                && !captures.iter().any(|c| c.inner_var == mapped_vid)
+                && let Some(orig) = rcl.locals.iter().find(|l| l.id == raw_vid)
+            {
+                locals.push(CheckedLocal {
+                    id: mapped_vid,
+                    name: orig.name.clone(),
+                    ty: self.lower_ty(&orig.ty, subst, orig.span),
+                    is_mut: orig.is_mut,
+                    span: orig.span,
+                });
+            }
+        }
+
+        let cid = ClosureId(self.closures.len());
+        self.closures.push(CheckedClosure {
+            id: cid,
+            kind: rcl.kind,
+            is_move: rcl.is_move,
+            captures,
+            params,
+            ret_ty,
+            locals,
+            body,
+            span: rcl.span,
+        });
+        cid
+    }
+}
+
+fn lower_lit(lit: &InferredLit, ty: &CheckedTy) -> CheckedLit {
+    match lit {
+        InferredLit::Bool(b) => CheckedLit::Bool(*b),
+        InferredLit::Char(c) => CheckedLit::Char(*c),
+        InferredLit::Int { val, .. } => CheckedLit::Int {
+            val: *val,
+            ty: ty.clone(),
+        },
+        InferredLit::Float(f) => CheckedLit::Float(*f),
+        InferredLit::Str(s) => CheckedLit::Str(s.clone()),
+        InferredLit::Byte(b) => CheckedLit::Byte(*b),
+        InferredLit::ByteStr(bs) => CheckedLit::ByteStr(bs.clone()),
+    }
+}
+
+fn to_method_recv(rk: crate::generated_caps::ReceiverKind) -> MethodReceiverKind {
+    match rk {
+        crate::generated_caps::ReceiverKind::None => MethodReceiverKind::None,
+        crate::generated_caps::ReceiverKind::Value => MethodReceiverKind::Value,
+        crate::generated_caps::ReceiverKind::Ref => MethodReceiverKind::Ref,
+        crate::generated_caps::ReceiverKind::RefMut => MethodReceiverKind::RefMut,
+    }
+}
+
+fn peel_ref_checked(ty: &CheckedTy) -> CheckedTy {
+    let mut cur = ty;
+    while let CheckedTy::Ref { inner, .. } | CheckedTy::Box(inner) = cur {
+        cur = inner;
+    }
+    cur.clone()
+}
+
+fn format_checked_tys(tys: &[CheckedTy]) -> String {
+    tys.iter()
+        .map(|t| format!("{t:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn check_exhaustiveness_program(program: &CheckedProgram, diags: &mut Vec<Diagnostic>) {
+    for f in &program.functions {
+        for p in &f.params {
+            if !is_irrefutable(&p.pat, &program.structs, &program.enums) {
+                diags.push(Diagnostic::new(
+                    "T0121",
+                    "refutable pattern in function parameter",
+                    p.span,
+                ));
+            }
+        }
+        check_exhaust_block(&f.body, program, diags);
+    }
+    for c in &program.closures {
+        for p in &c.params {
+            if !is_irrefutable(&p.pat, &program.structs, &program.enums) {
+                diags.push(Diagnostic::new(
+                    "T0121",
+                    "refutable pattern in closure parameter",
+                    p.span,
+                ));
+            }
+        }
+        check_exhaust_expr(&c.body, program, diags);
+    }
+}
+
+fn check_exhaust_block(block: &CheckedBlock, program: &CheckedProgram, diags: &mut Vec<Diagnostic>) {
+    for stmt in &block.stmts {
+        match stmt {
+            CheckedStmt::Let(ls) => {
+                if ls.else_branch.is_none()
+                    && !is_irrefutable(&ls.pat, &program.structs, &program.enums)
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            "T0121",
+                            "refutable pattern in local `let` binding",
+                            ls.pat.span,
+                        )
+                        .with_help("use `if let`, `match`, or `let ... else { ... }`"),
+                    );
+                }
+                if let Some(init) = &ls.init {
+                    check_exhaust_expr(init, program, diags);
+                }
+                if let Some(eb) = &ls.else_branch {
+                    check_exhaust_block(eb, program, diags);
+                }
+            }
+            CheckedStmt::Expr { expr, .. } => check_exhaust_expr(expr, program, diags),
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        check_exhaust_expr(tail, program, diags);
+    }
+}
+
+fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut Vec<Diagnostic>) {
+    match &expr.kind {
+        CheckedExprKind::Match { scrutinee, arms } => {
+            check_exhaust_expr(scrutinee, program, diags);
+            check_match_exhaustiveness(
+                &scrutinee.ty,
+                arms,
+                &program.structs,
+                &program.enums,
+                expr.span,
+                diags,
+            );
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    check_exhaust_expr(g, program, diags);
+                }
+                check_exhaust_expr(&arm.body, program, diags);
+            }
+        }
+        CheckedExprKind::For { pat, iter, body, .. } => {
+            if !is_irrefutable(pat, &program.structs, &program.enums) {
+                diags.push(Diagnostic::new(
+                    "T0121",
+                    "refutable pattern in `for` loop binding",
+                    pat.span,
+                ));
+            }
+            check_exhaust_expr(iter, program, diags);
+            check_exhaust_block(body, program, diags);
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::Loop { body: b, .. } => {
+            check_exhaust_block(b, program, diags);
+        }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            check_exhaust_expr(cond, program, diags);
+            check_exhaust_block(then_branch, program, diags);
+            if let Some(eb) = else_branch {
+                check_exhaust_expr(eb, program, diags);
+            }
+        }
+        CheckedExprKind::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            check_exhaust_expr(scrutinee, program, diags);
+            check_exhaust_block(then_branch, program, diags);
+            if let Some(eb) = else_branch {
+                check_exhaust_expr(eb, program, diags);
+            }
+        }
+        CheckedExprKind::While { cond, body, .. } => {
+            check_exhaust_expr(cond, program, diags);
+            check_exhaust_block(body, program, diags);
+        }
+        CheckedExprKind::WhileLet {
+            scrutinee, body, ..
+        } => {
+            check_exhaust_expr(scrutinee, program, diags);
+            check_exhaust_block(body, program, diags);
+        }
+        CheckedExprKind::Tuple(es) | CheckedExprKind::Array(es) | CheckedExprKind::VecLit(es) => {
+            for e in es {
+                check_exhaust_expr(e, program, diags);
+            }
+        }
+        CheckedExprKind::CallFn { args, .. } | CheckedExprKind::CallBuiltin { args, .. } => {
+            for a in args {
+                check_exhaust_expr(a, program, diags);
+            }
+        }
+        CheckedExprKind::CallMethod { receiver, args, .. } => {
+            check_exhaust_expr(receiver, program, diags);
+            for a in args {
+                check_exhaust_expr(a, program, diags);
+            }
+        }
+        CheckedExprKind::CallClosure { callee, args } => {
+            check_exhaust_expr(callee, program, diags);
+            for a in args {
+                check_exhaust_expr(a, program, diags);
+            }
+        }
+        CheckedExprKind::Field { base, .. }
+        | CheckedExprKind::Unary { expr: base, .. }
+        | CheckedExprKind::Ref { expr: base, .. }
+        | CheckedExprKind::AutoRef { expr: base, .. }
+        | CheckedExprKind::AutoDeref(base)
+        | CheckedExprKind::Unsize { expr: base, .. }
+        | CheckedExprKind::Cast { expr: base, .. }
+        | CheckedExprKind::Try { expr: base, .. }
+        | CheckedExprKind::Await(base) => check_exhaust_expr(base, program, diags),
+        CheckedExprKind::Binary { lhs, rhs, .. } => {
+            check_exhaust_expr(lhs, program, diags);
+            check_exhaust_expr(rhs, program, diags);
+        }
+        CheckedExprKind::Assign { target, value, .. } => {
+            check_exhaust_expr(target, program, diags);
+            check_exhaust_expr(value, program, diags);
+        }
+        CheckedExprKind::Index { base, index, .. } => {
+            check_exhaust_expr(base, program, diags);
+            check_exhaust_expr(index, program, diags);
+        }
+        CheckedExprKind::Break { value: Some(v), .. }
+        | CheckedExprKind::Return { value: Some(v) } => check_exhaust_expr(v, program, diags),
+        _ => {}
+    }
+}
+
+fn find_entrypoint_id(inferred: &InferredProgram, program: &CheckedProgram) -> Option<FnId> {
+    let raw_fid = inferred.raw.modules[ModuleId(0).0].fns.get("run").map(|(id, _)| *id)?;
+    program
+        .functions
+        .iter()
+        .find(|f| f.name == "run" && f.span == inferred.raw.fns[raw_fid.0].span)
+        .map(|f| f.id)
+}
+
+fn verify_entrypoint(
+    inferred: &InferredProgram,
+    program: &CheckedProgram,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<FnId> {
+    let Some(fid) = find_entrypoint_id(inferred, program) else {
+        diags.push(
+            Diagnostic::new(
+                "T0130",
+                "missing required entrypoint `pub async fn run(cx: Cx) -> Result<()>`",
+                Span::dummy(),
+            )
+            .with_help("define `pub async fn run(cx: Cx) -> Result<()>` at crate root"),
+        );
+        return None;
+    };
+    let f = &program.functions[fid.0];
+    let raw_f = inferred
+        .raw
+        .fns
+        .iter()
+        .find(|rf| rf.module_id == ModuleId(0) && rf.name == "run")
+        .unwrap();
+
+    let expected_ret = CheckedTy::Result {
+        ok: Box::new(CheckedTy::Unit),
+        err: Box::new(CheckedTy::TineError),
+    };
+    let sig_ok = f.is_pub
+        && f.is_async
+        && raw_f.generic_params.is_empty()
+        && f.params.len() == 1
+        && f.params[0].ty == CheckedTy::Cap(CapTyKind::Cx)
+        && f.ret_ty == expected_ret;
+
+    if !sig_ok {
+        diags.push(
+            Diagnostic::new(
+                "T0130",
+                "entrypoint `run` must have exact signature `pub async fn run(cx: Cx) -> Result<()>`",
+                f.span,
+            )
+            .with_help("update `run` to `pub async fn run(cx: Cx) -> Result<()>`"),
+        );
+    }
+    Some(fid)
+}
+
+fn compute_transitive_purity(program: &mut CheckedProgram) {
+    let n = program.functions.len();
+    let mut locally_pure = vec![false; n];
+    let mut callees: Vec<BTreeSet<FnId>> = vec![BTreeSet::new(); n];
+
+    for (idx, f) in program.functions.iter().enumerate() {
+        let mut uses_impure = f.is_async;
+        for p in &f.params {
+            if p.ty.contains_cap_handle() {
+                uses_impure = true;
+            }
+        }
+        if f.ret_ty.contains_cap_handle() {
+            uses_impure = true;
+        }
+        for l in &f.locals {
+            if l.ty.contains_cap_handle() {
+                uses_impure = true;
+            }
+        }
+        let mut fn_callees = BTreeSet::new();
+        scan_block_purity(
+            &f.body,
+            &program.closures,
+            &program.vtables,
+            &mut uses_impure,
+            &mut fn_callees,
+        );
+        locally_pure[idx] = !uses_impure;
+        callees[idx] = fn_callees;
+    }
+
+    let mut trans_pure = locally_pure.clone();
+    loop {
+        let mut changed = false;
+        for idx in 0..n {
+            if !trans_pure[idx] {
+                continue;
+            }
+            for &callee in &callees[idx] {
+                if !trans_pure[callee.0] {
+                    trans_pure[idx] = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let structs = &program.structs;
+    let enums = &program.enums;
+    for (idx, f) in program.functions.iter_mut().enumerate() {
+        let owned_io = f
+            .params
+            .iter()
+            .all(|p| is_checked_ty_owned_serializable(&p.ty, structs, enums))
+            && is_checked_ty_owned_serializable(&f.ret_ty, structs, enums);
+        f.is_pure_fastpath_eligible = trans_pure[idx] && owned_io;
+    }
+}
+
+fn scan_block_purity(
+    block: &CheckedBlock,
+    closures: &[CheckedClosure],
+    vtables: &[CheckedVtable],
+    uses_impure: &mut bool,
+    callees: &mut BTreeSet<FnId>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            CheckedStmt::Let(ls) => {
+                if ls.ty.contains_cap_handle() {
+                    *uses_impure = true;
+                }
+                if let Some(init) = &ls.init {
+                    scan_expr_purity(init, closures, vtables, uses_impure, callees);
+                }
+                if let Some(eb) = &ls.else_branch {
+                    scan_block_purity(eb, closures, vtables, uses_impure, callees);
+                }
+            }
+            CheckedStmt::Expr { expr, .. } => {
+                scan_expr_purity(expr, closures, vtables, uses_impure, callees);
+            }
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        scan_expr_purity(tail, closures, vtables, uses_impure, callees);
+    }
+}
+
+fn scan_expr_purity(
+    expr: &CheckedExpr,
+    closures: &[CheckedClosure],
+    vtables: &[CheckedVtable],
+    uses_impure: &mut bool,
+    callees: &mut BTreeSet<FnId>,
+) {
+    if expr.ty.contains_cap_handle() {
+        *uses_impure = true;
+    }
+    match &expr.kind {
+        CheckedExprKind::Await(_) => {
+            *uses_impure = true;
+        }
+        CheckedExprKind::FormatCall {
+            kind: FormatMacroKind::Println | FormatMacroKind::Eprintln | FormatMacroKind::Print,
+            writer,
+            args,
+            ..
+        } => {
+            *uses_impure = true;
+            if let Some(w) = writer {
+                scan_expr_purity(w, closures, vtables, uses_impure, callees);
+            }
+            for a in args {
+                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::FormatCall { writer, args, .. } => {
+            if let Some(w) = writer {
+                scan_expr_purity(w, closures, vtables, uses_impure, callees);
+            }
+            for a in args {
+                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::FnRef(fid) => {
+            callees.insert(*fid);
+        }
+        CheckedExprKind::CallFn { fn_id, args } => {
+            callees.insert(*fn_id);
+            for a in args {
+                scan_expr_purity(a, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::CallBuiltin { path, args, .. } => {
+            if path.starts_with("tine_std::cx::") {
+                *uses_impure = true;
+            }
+            for a in args {
+                scan_expr_purity(a, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::CallMethod {
+            receiver,
+            target,
+            args,
+            ..
+        } => {
+            scan_expr_purity(receiver, closures, vtables, uses_impure, callees);
+            match target {
+                MethodTarget::Fn(fid) => {
+                    callees.insert(*fid);
+                }
+                MethodTarget::TraitDyn { trait_id, method_idx } => {
+                    for vt in vtables {
+                        if vt.trait_id == *trait_id
+                            && let Some(&fid) = vt.methods.get(*method_idx)
+                        {
+                            callees.insert(fid);
+                        }
+                    }
+                }
+                MethodTarget::CapMethod {
+                    cap_type, is_async, ..
+                } => {
+                    if *is_async
+                        || CapTyKind::from_name(cap_type).is_some_and(|c| c.is_capability_handle())
+                    {
+                        *uses_impure = true;
+                    }
+                }
+                MethodTarget::Builtin { .. } => {}
+            }
+            for a in args {
+                scan_expr_purity(a, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Closure(cid) => {
+            if let Some(cl) = closures.get(cid.0) {
+                for cap in &cl.captures {
+                    if cap.ty.contains_cap_handle() {
+                        *uses_impure = true;
+                    }
+                }
+                scan_expr_purity(&cl.body, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::CallClosure { callee, args } => {
+            scan_expr_purity(callee, closures, vtables, uses_impure, callees);
+            for a in args {
+                scan_expr_purity(a, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Tuple(es) | CheckedExprKind::Array(es) | CheckedExprKind::VecLit(es) => {
+            for e in es {
+                scan_expr_purity(e, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::ArrayRepeat { value, .. } => {
+            scan_expr_purity(value, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::VecRepeat { value, count } => {
+            scan_expr_purity(value, closures, vtables, uses_impure, callees);
+            scan_expr_purity(count, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::StructLit { fields, rest, .. } => {
+            for (_, v) in fields {
+                scan_expr_purity(v, closures, vtables, uses_impure, callees);
+            }
+            if let Some(r) = rest {
+                scan_expr_purity(r, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::CapStructLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_expr_purity(v, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::EnumVariantLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_expr_purity(v, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::BuiltinVariantLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_expr_purity(v, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Field { base, .. }
+        | CheckedExprKind::Unary { expr: base, .. }
+        | CheckedExprKind::Ref { expr: base, .. }
+        | CheckedExprKind::AutoRef { expr: base, .. }
+        | CheckedExprKind::AutoDeref(base)
+        | CheckedExprKind::Unsize { expr: base, .. }
+        | CheckedExprKind::Cast { expr: base, .. }
+        | CheckedExprKind::Try { expr: base, .. } => {
+            scan_expr_purity(base, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Index { base, index, .. } => {
+            scan_expr_purity(base, closures, vtables, uses_impure, callees);
+            scan_expr_purity(index, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Binary { lhs, rhs, .. } => {
+            scan_expr_purity(lhs, closures, vtables, uses_impure, callees);
+            scan_expr_purity(rhs, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Assign { target, value, .. } => {
+            scan_expr_purity(target, closures, vtables, uses_impure, callees);
+            scan_expr_purity(value, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                scan_expr_purity(s, closures, vtables, uses_impure, callees);
+            }
+            if let Some(e) = end {
+                scan_expr_purity(e, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::Loop { body: b, .. } => {
+            scan_block_purity(b, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
+            scan_block_purity(then_branch, closures, vtables, uses_impure, callees);
+            if let Some(eb) = else_branch {
+                scan_expr_purity(eb, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
+            scan_block_purity(then_branch, closures, vtables, uses_impure, callees);
+            if let Some(eb) = else_branch {
+                scan_expr_purity(eb, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Match { scrutinee, arms } => {
+            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_expr_purity(g, closures, vtables, uses_impure, callees);
+                }
+                scan_expr_purity(&arm.body, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::While { cond, body, .. } => {
+            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
+            scan_block_purity(body, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::WhileLet {
+            scrutinee, body, ..
+        } => {
+            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
+            scan_block_purity(body, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::For { iter, body, .. } => {
+            scan_expr_purity(iter, closures, vtables, uses_impure, callees);
+            scan_block_purity(body, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Break { value: Some(v), .. }
+        | CheckedExprKind::Return { value: Some(v) } => {
+            scan_expr_purity(v, closures, vtables, uses_impure, callees);
+        }
+        CheckedExprKind::Matches { expr: e, guard, .. } => {
+            scan_expr_purity(e, closures, vtables, uses_impure, callees);
+            if let Some(g) = guard {
+                scan_expr_purity(g, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::Assert { cond, message } => {
+            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
+            if let Some((_, args)) = message {
+                for a in args {
+                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+                }
+            }
+        }
+        CheckedExprKind::AssertEq {
+            left,
+            right,
+            message,
+            ..
+        } => {
+            scan_expr_purity(left, closures, vtables, uses_impure, callees);
+            scan_expr_purity(right, closures, vtables, uses_impure, callees);
+            if let Some((_, args)) = message {
+                for a in args {
+                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+                }
+            }
+        }
+        CheckedExprKind::Panic {
+            message: Some((_, args)),
+            ..
+        } => {
+            for a in args {
+                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+            }
+        }
+        _ => {}
+    }
+}

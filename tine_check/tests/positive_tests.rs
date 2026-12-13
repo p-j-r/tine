@@ -1,0 +1,550 @@
+use std::fs;
+use std::path::PathBuf;
+use tine_check::{CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider};
+
+fn ok_opts() -> CheckOptions {
+    CheckOptions {
+        require_entrypoint: true,
+    }
+}
+
+fn lib_opts() -> CheckOptions {
+    CheckOptions {
+        require_entrypoint: false,
+    }
+}
+
+fn assert_ok(src: &str, opts: CheckOptions) -> tine_check::CheckOutput {
+    let out = check_source(src, opts);
+    assert!(
+        !out.has_errors(),
+        "expected no errors, got:\n{}",
+        out.render("test.rs")
+    );
+    out
+}
+
+#[test]
+fn check_all_50_fixture_solutions() {
+    let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("fixtures");
+    let mut entries: Vec<_> = fs::read_dir(&fixtures_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    assert_eq!(entries.len(), 50, "expected 50 fixture directories");
+
+    for entry in entries {
+        let sol_path = entry.path().join("solution.rs");
+        if !sol_path.exists() {
+            continue;
+        }
+        let src = fs::read_to_string(&sol_path).unwrap();
+        let out = check_source(&src, ok_opts());
+        assert!(
+            !out.has_errors(),
+            "fixture {} failed tine_check:\n{}",
+            entry.file_name().to_string_lossy(),
+            out.render(&sol_path.display().to_string())
+        );
+        assert!(
+            out.program.entry_fn.is_some(),
+            "fixture {} missing entry_fn",
+            entry.file_name().to_string_lossy()
+        );
+    }
+}
+
+#[test]
+fn q2_self_getters_and_projections() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Clone)]
+pub struct AuditItem {
+    path: String,
+    summary: String,
+    tags: Vec<String>,
+    note: Option<String>,
+}
+
+impl AuditItem {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn label(&self) -> &str {
+        if self.summary.is_empty() {
+            "empty"
+        } else {
+            &self.summary
+        }
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    pub fn first_tag(&self) -> Option<&str> {
+        self.tags.first().map(|s| s.as_str())
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    pub fn path_mut(&mut self) -> &mut String {
+        &mut self.path
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        tine_std::path::file_name(&self.path)
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut item = AuditItem {
+        path: String::from("src/db.rs"),
+        summary: String::from("ok"),
+        tags: vec![String::from("sql")],
+        note: Some(String::from("checked")),
+    };
+    assert_eq!(item.path(), "src/db.rs");
+    assert_eq!(item.label(), "ok");
+    assert_eq!(item.tags().len(), 1);
+    assert_eq!(item.first_tag(), Some("sql"));
+    assert_eq!(item.note(), Some("checked"));
+    assert_eq!(item.file_name(), Some("db.rs"));
+    item.path_mut().push_str(".bak");
+    cx.work.write("out.txt", item.path()).await?;
+    Ok(())
+}
+"#;
+    assert_ok(src, ok_opts());
+}
+
+#[test]
+fn q3_private_impl_iterator_helpers() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn clean_lines(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+}
+
+fn owned_upper(items: &[String]) -> impl Iterator<Item = String> {
+    items.iter().map(|s| s.to_uppercase())
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let txt = "// comment\n  alpha  \n\n  beta  \n";
+    let collected: Vec<&str> = clean_lines(txt).collect();
+    assert_eq!(collected.len(), 2);
+
+    let owned: Vec<String> = collected.iter().map(|s| s.to_string()).collect();
+    let uppers: Vec<String> = owned_upper(&owned).collect();
+    assert_eq!(uppers[0], "ALPHA");
+    Ok(())
+}
+"#;
+    assert_ok(src, ok_opts());
+}
+
+#[test]
+fn box_dyn_trait_and_default_methods() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub trait Rule {
+    fn id(&self) -> &str;
+    fn check(&self, line: &str) -> bool;
+    fn severity(&self) -> i32 {
+        1
+    }
+}
+
+pub struct SqlRule {
+    pub name: String,
+}
+
+impl Rule for SqlRule {
+    fn id(&self) -> &str {
+        &self.name
+    }
+
+    fn check(&self, line: &str) -> bool {
+        line.contains("SELECT")
+    }
+}
+
+pub struct SecretRule;
+
+impl Rule for SecretRule {
+    fn id(&self) -> &str {
+        "secret"
+    }
+
+    fn check(&self, line: &str) -> bool {
+        line.contains("API_KEY")
+    }
+
+    fn severity(&self) -> i32 {
+        3
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let rules: Vec<Box<dyn Rule>> = vec![
+        Box::new(SqlRule { name: String::from("sql") }),
+        Box::new(SecretRule),
+    ];
+    let mut score = 0i32;
+    for r in &rules {
+        if r.check("SELECT * FROM users API_KEY") {
+            score += r.severity();
+        }
+        println!("rule={} sev={}", r.id(), r.severity());
+    }
+    assert_eq!(score, 4);
+    Ok(())
+}
+"#;
+    assert_ok(src, ok_opts());
+}
+
+#[test]
+fn generics_derives_closures_iterators_and_control_flow() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+struct Coord {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+
+    fn swap(self) -> Pair<B, A> {
+        Pair {
+            first: self.second,
+            second: self.first,
+        }
+    }
+}
+
+fn first_or<T: Clone>(slice: &[T], fallback: T) -> T {
+    match slice.first() {
+        Some(v) => v.clone(),
+        None => fallback,
+    }
+}
+
+fn apply_twice<F: Fn(i32) -> i32>(x: i32, f: F) -> i32 {
+    f(f(x))
+}
+
+mod helpers {
+    pub fn double(v: i32) -> i32 {
+        v * 2
+    }
+}
+
+#[allow(dead_code)]
+fn test_all() -> Result<()> {
+    let c = Coord::default();
+    let mut set: HashSet<Coord> = HashSet::new();
+    set.insert(c);
+    assert!(set.contains(&Coord { x: 0, y: 0 }));
+
+    let p = Pair::new(1i32, String::from("hi"));
+    let swapped = p.swap();
+    assert_eq!(swapped.first, "hi");
+
+    let e: Either<i32, String> = Either::Left(42);
+    let msg = match e {
+        Either::Left(n) if n > 10 => format!("big {n}"),
+        Either::Left(n) => format!("small {n}"),
+        Either::Right(s) => s,
+    };
+    assert_eq!(msg, "big 42");
+
+    let Some(first_ch) = msg.chars().next() else {
+        return Err(TineError::Custom("empty".to_string()));
+    };
+    assert_eq!(first_ch, 'b');
+
+    let found = 'outer: {
+        for i in (0..10).rev() {
+            if i == 5 {
+                break 'outer i * 10;
+            }
+        }
+        0
+    };
+    assert_eq!(found, 50);
+
+    let nums = vec![1, 2, 3, 4, 5];
+    let sum_sq: i32 = nums
+        .iter()
+        .copied()
+        .filter(|x| *x % 2 == 1)
+        .map(|x| x * x)
+        .sum();
+    assert_eq!(sum_sq, 35);
+
+    let doubled = apply_twice(3, |v| helpers::double(v));
+    assert_eq!(doubled, 12);
+
+    let f_val = first_or(&nums, 99);
+    assert_eq!(f_val, 1);
+
+    let mut counts: HashMap<String, i32> = HashMap::new();
+    *counts.entry(String::from("a")).or_insert(0) += 1;
+    counts.entry(String::from("b")).and_modify(|v| *v += 10).or_insert(5);
+    assert_eq!(counts["a"], 1);
+    assert_eq!(counts["b"], 5);
+
+    let mut pk = nums.iter().copied().peekable();
+    let _p0 = pk.peek();
+    let _n0 = pk.next();
+
+    let zipped: Vec<(usize, i32)> = vec![10, 20]
+        .into_iter()
+        .chain(vec![30].into_iter())
+        .enumerate()
+        .take(3)
+        .skip(0)
+        .collect::<Vec<_>>();
+    assert_eq!(zipped.len(), 3);
+
+    let folded = [1, 2, 3].into_iter().fold(0i32, |acc, x| acc + x);
+    assert_eq!(folded, 6);
+    assert!(matches!(Some(4), Some(x) if x > 2));
+    Ok(())
+}
+"#;
+    assert_ok(src, lib_opts());
+}
+
+#[test]
+fn t7_module_provider_and_purity_analysis() {
+    let mut provider = MemoryModuleProvider::new();
+    provider.insert(
+        "helper",
+        r#"
+pub fn helper_slice(s: &str) -> usize {
+    s.lines().count()
+}
+
+pub fn pure_score(input: String) -> i64 {
+    (helper_slice(&input) as i64) * 10
+}
+
+pub fn noisy_score(input: String) -> i64 {
+    println!("input len = {}", input.len());
+    (helper_slice(&input) as i64) * 10
+}
+"#,
+    );
+
+    let main_src = r#"
+use tine_std::prelude::*;
+use lib::helper::{pure_score, noisy_score, helper_slice};
+
+fn pure_owned(s: String) -> i64 {
+    pure_score(s) + 1
+}
+
+fn pure_takes_ref(s: &str) -> usize {
+    helper_slice(s)
+}
+
+fn impure_calls_noisy(s: String) -> i64 {
+    noisy_score(s)
+}
+
+fn impure_uses_println(s: String) -> usize {
+    println!("{s}");
+    s.len()
+}
+
+fn impure_takes_dir(_d: Dir) -> bool {
+    true
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let text = cx.repo.read_to_string("a.txt").await?;
+    let a = pure_owned(text.clone());
+    let b = pure_takes_ref(&text);
+    let c = impure_calls_noisy(text.clone());
+    let d = impure_uses_println(text);
+    let e = impure_takes_dir(cx.repo.read_only());
+    println!("{a} {b} {c} {d} {e}");
+    Ok(())
+}
+"#;
+
+    let out = check_source_with_provider(main_src, &provider, ok_opts());
+    assert!(
+        !out.has_errors(),
+        "unexpected errors:\n{}",
+        out.render("main.rs")
+    );
+
+    let is_pure = |name: &str| -> bool {
+        out.program
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fn {name}"))
+            .is_pure_fastpath_eligible
+    };
+
+    assert!(is_pure("pure_owned"), "pure_owned should be fastpath-eligible");
+    assert!(
+        is_pure("lib::helper::pure_score"),
+        "lib::helper::pure_score should be fastpath-eligible"
+    );
+    assert!(
+        !is_pure("pure_takes_ref"),
+        "fn taking &str should not be fastpath-eligible"
+    );
+    assert!(
+        !is_pure("lib::helper::helper_slice"),
+        "fn taking &str should not be fastpath-eligible"
+    );
+    assert!(
+        !is_pure("impure_calls_noisy"),
+        "transitive callee calling println! should disqualify caller"
+    );
+    assert!(
+        !is_pure("impure_uses_println"),
+        "fn calling println! should not be fastpath-eligible"
+    );
+    assert!(
+        !is_pure("impure_takes_dir"),
+        "fn taking Dir capability should not be fastpath-eligible"
+    );
+    assert!(
+        !is_pure("run"),
+        "async entrypoint taking Cx should not be fastpath-eligible"
+    );
+}
+
+#[test]
+fn inline_format_captures_and_specs() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug)]
+struct Item {
+    id: i32,
+}
+
+fn fmt_test() -> String {
+    let name = "tine";
+    let count = 7usize;
+    let item = Item { id: 9 };
+    let mut buf = String::new();
+    let _ = writeln!(&mut buf, "name={name}, count={}, item={item:?}, hex={count:x}", count + 1);
+    format!("{name}:{count}:{item:#?}:{}", 123)
+}
+"#;
+    let out = assert_ok(src, lib_opts());
+    assert!(!out.program.functions.is_empty());
+}
+
+#[test]
+fn tine_std_full_surface_and_all_14_macros() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Clone, Debug, Display, PartialEq, Eq)]
+enum Status {
+    Ready,
+    Done,
+}
+
+#[derive(Clone, Debug, Display, PartialEq)]
+struct Summary {
+    label: String,
+    count: i64,
+}
+
+fn all_14_macros_and_std() -> Result<()> {
+    let st = Status::Ready;
+    let sum = Summary {
+        label: format!("{st}"),
+        count: 3,
+    };
+    let mut payload: BTreeMap<String, i64> = BTreeMap::new();
+    payload.insert(sum.label.clone(), sum.count);
+    let val = tine_std::json::to_json(&payload);
+    let pretty = tine_std::json::to_string_pretty(&val);
+    let _compact = tine_std::json::to_json_string(&payload);
+    let back: BTreeMap<String, i64> = tine_std::json::from_json(&val)?;
+    let back2: BTreeMap<String, i64> = tine_std::json::from_json_str(&pretty)?;
+    assert_eq!(back, back2);
+    assert_ne!(st, Status::Done);
+    assert!(matches!(st, Status::Ready));
+
+    let patch = tine_std::diff::unified_diff("a.txt", "b.txt", "a\n", "b\n");
+    let _patched = tine_std::diff::apply_patch("a\n", &patch)?;
+    let _m = tine_std::path::glob_match("src/**/*.rs", "src/lib.rs");
+    let _b1 = tine_std::hash::blake3(b"abc");
+    let _b2 = tine_std::hash::blake3_str("abc");
+    let _s1 = tine_std::hash::sha256(b"abc");
+
+    let mut out = String::new();
+    let _ = write!(&mut out, "{sum}");
+    let _ = writeln!(&mut out, " done");
+    let items = vec![1, 2, 3];
+    print!("count={}", items.len());
+    println!("ready={out}");
+    eprintln!("stderr note");
+    if false {
+        unreachable!("unreachable branch");
+    }
+    if false {
+        todo!("future work");
+    }
+    if false {
+        panic!("explicit panic");
+    }
+    Ok(())
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    all_14_macros_and_std()?;
+    let handles = vec![
+        cx.agents.spawn(Task::new("a")).await?,
+        cx.agents.spawn(Task::new("b")).await?,
+    ];
+    let (_idx, _first_res, _rest) = join_any(handles).await?;
+    Ok(())
+}
+"#;
+    assert_ok(src, ok_opts());
+}

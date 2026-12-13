@@ -1,0 +1,1308 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use tine_oracle::{
+    DifferentialReport, ExecutionOutcome, OracleOptions, run_differential, run_differential_sim,
+    run_differential_with_options, verify_entrypoint_rejection_parity, verify_rejection_parity,
+};
+use tine_std::TineError;
+use tine_std::host::{
+    AgentReplyRule, HostCallLog, HostCallRecord, SimFixture, SimVcFixture, SimVcRepo,
+};
+use tine_std::json::Value as JsonValue;
+
+#[derive(Debug, Deserialize)]
+struct FixtureFile {
+    #[serde(flatten)]
+    sim: SimFixture,
+    checker: CheckerSpec,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckerSpec {
+    #[serde(default)]
+    stdout_contains: Vec<String>,
+    #[serde(default)]
+    stdout_not_contains: Vec<String>,
+    #[serde(default)]
+    work_files_exist: Vec<String>,
+    #[serde(default)]
+    work_file_contains: BTreeMap<String, serde_json::Value>,
+}
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("fixtures")
+}
+
+fn collect_task_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .expect("read fixtures dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("task_"))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn assert_ok_differential(label: &str, src: &str) -> DifferentialReport {
+    let report = run_differential(src, HostCallLog::default())
+        .unwrap_or_else(|e| panic!("{label}: differential run failed:\n{e}"));
+    assert_eq!(
+        report.vm.outcome,
+        ExecutionOutcome::Ok,
+        "{label}: expected Ok, got {:?}",
+        report.vm.outcome
+    );
+    assert!(report.vm.fuel_used > 0, "{label}: fuel_used must be > 0");
+    report
+}
+
+fn assert_panic_differential(label: &str, src: &str, expected_substr: &str) {
+    let report = run_differential(src, HostCallLog::default())
+        .unwrap_or_else(|e| panic!("{label}: differential panic run failed:\n{e}"));
+    match (&report.vm.outcome, &report.rustc.outcome) {
+        (ExecutionOutcome::Panic(vm_msg), ExecutionOutcome::Panic(rc_msg)) => {
+            assert!(
+                vm_msg.contains(expected_substr),
+                "{label}: VM panic `{vm_msg}` did not contain `{expected_substr}`"
+            );
+            assert!(
+                rc_msg.contains(expected_substr),
+                "{label}: rustc panic `{rc_msg}` did not contain `{expected_substr}`"
+            );
+        }
+        other => panic!("{label}: expected Panic on both sides, got {other:?}"),
+    }
+}
+
+fn assert_err_differential(label: &str, src: &str, check_err: impl FnOnce(&TineError) -> bool) {
+    let report = run_differential(src, HostCallLog::default())
+        .unwrap_or_else(|e| panic!("{label}: differential err run failed:\n{e}"));
+    match &report.vm.outcome {
+        ExecutionOutcome::Err(err) => {
+            assert!(
+                check_err(err),
+                "{label}: unexpected TineError variant/message: {err:?}"
+            );
+        }
+        other => panic!("{label}: expected Err(TineError), got {other:?}"),
+    }
+}
+
+fn wrap_run(body: &str) -> String {
+    format!(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> {{\n    let _ = cx;\n{body}\n    Ok(())\n}}\n"
+    )
+}
+
+#[test]
+fn targeted_arithmetic_checked_and_overflow_panics() {
+    // 1. Checked / saturating / wrapping / normal signed & unsigned arithmetic
+    let ok_src = wrap_run(
+        r#"
+    let a = 200u8.checked_add(100);
+    let b = 200u8.saturating_add(100);
+    let c = 200u8.wrapping_add(100);
+    let d = 5u8.checked_sub(10);
+    let e = (-42i64).abs();
+    let f = (-17i32) / 5i32;
+    let g = (-17i32) % 5i32;
+    let h = 1u64 << 63;
+    let k = h >> 60;
+    let fl = (1.5f64 + 2.25f64) * 4.0f64 - 3.0f64 / 2.0f64;
+    println!("a={a:?} b={b} c={c} d={d:?} e={e} f={f} g={g} h={h} k={k} fl={fl:.2}");
+"#,
+    );
+    assert_ok_differential("arith_checked_and_methods", &ok_src);
+
+    // 2..9 Overflow / div-zero / shift / negate panics
+    for (idx, (name, expr, needle)) in [
+        (
+            "add_overflow",
+            "let x: i32 = i32::MAX; let y: i32 = 1; let _ = x + y;",
+            "attempt to add with overflow",
+        ),
+        (
+            "sub_overflow",
+            "let x: u32 = 0; let y: u32 = 1; let _ = x - y;",
+            "attempt to subtract with overflow",
+        ),
+        (
+            "mul_overflow",
+            "let x: u8 = 200; let y: u8 = 2; let _ = x * y;",
+            "attempt to multiply with overflow",
+        ),
+        (
+            "div_zero",
+            "let x: i64 = 10; let y: i64 = 0; let _ = x / y;",
+            "attempt to divide by zero",
+        ),
+        (
+            "div_overflow",
+            "let x: i32 = i32::MIN; let y: i32 = -1; let _ = x / y;",
+            "attempt to divide with overflow",
+        ),
+        (
+            "rem_zero",
+            "let x: i64 = 10; let y: i64 = 0; let _ = x % y;",
+            "divisor of zero",
+        ),
+        (
+            "neg_overflow",
+            "let x: i64 = i64::MIN; let _ = -x;",
+            "attempt to negate with overflow",
+        ),
+        (
+            "shl_overflow",
+            "let x: u32 = 1; let s: u32 = 32; let _ = x << s;",
+            "attempt to shift left with overflow",
+        ),
+        (
+            "shr_overflow",
+            "let x: u32 = 8; let s: u32 = 32; let _ = x >> s;",
+            "attempt to shift right with overflow",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = wrap_run(expr);
+        assert_panic_differential(&format!("arith_panic_{idx}_{name}"), &src, needle);
+    }
+}
+
+#[test]
+fn targeted_as_casts_and_utf8_strings() {
+    // 10. `as` casts
+    let casts_src = wrap_run(
+        r#"
+    let neg: i32 = -1;
+    let u8v = neg as u8;
+    let u32v = neg as u32;
+    let i64v = neg as i64;
+    let trunc = 300u32 as u8;
+    let wrap_i32 = 4294967295u32 as i32;
+    let sat_pos = 1e30 as i32;
+    let sat_neg = -1e30 as u32;
+    let nan_val = (0.0 / 0.0) as i64;
+    let b_u8 = true as u8;
+    let ch = 65u8 as char;
+    let ch_u32 = ch as u32;
+    println!("{u8v}:{u32v}:{i64v}:{trunc}:{wrap_i32}:{sat_pos}:{sat_neg}:{nan_val}:{b_u8}:{ch}:{ch_u32}");
+"#,
+    );
+    assert_ok_differential("as_casts", &casts_src);
+
+    // 11. Valid UTF-8 slicing and string operations
+    let str_src = wrap_run(
+        r#"
+    let s = "héllo🚀world";
+    let slice1 = &s[0..3];
+    let slice2 = &s[3..6];
+    let slice3 = &s[6..10];
+    let chars: Vec<char> = s.chars().collect();
+    let bytes_len = s.len();
+    let starts = s.starts_with("hé");
+    let ends = s.ends_with("world");
+    let parts: Vec<&str> = "a,b,,c".split(',').collect();
+    let replaced = "foo bar foo".replace("foo", "baz");
+    println!("{slice1}|{slice2}|{slice3}|{}|{bytes_len}|{starts}|{ends}|{parts:?}|{replaced}", chars.len());
+"#,
+    );
+    assert_ok_differential("utf8_valid", &str_src);
+
+    // 12. UTF-8 char boundary panic
+    let boundary_panic = wrap_run(
+        r#"
+    let s = "héllo";
+    let _ = &s[1..2];
+"#,
+    );
+    assert_panic_differential("utf8_char_boundary_panic", &boundary_panic, "not a char boundary");
+
+    // 13. String slice out of bounds panic
+    let str_oob = wrap_run(
+        r#"
+    let s = "abc";
+    let _ = &s[0..10];
+"#,
+    );
+    assert_panic_differential("utf8_oob_panic", &str_oob, "10");
+}
+
+#[test]
+fn targeted_collections_and_deterministic_hashing() {
+    // 14. Vec, slices, arrays, BTreeMap, BTreeSet
+    let coll_src = wrap_run(
+        r#"
+    let mut v = vec![5i32, 1, 4, 1, 3];
+    v.push(2);
+    let popped = v.pop();
+    v.sort();
+    v.dedup();
+    let arr: [i32; 4] = [10, 20, 30, 40];
+    let sl: &[i32] = &arr[1usize..3usize];
+
+    let mut bm: BTreeMap<String, i32> = BTreeMap::new();
+    bm.insert("beta".to_string(), 2);
+    bm.insert("alpha".to_string(), 1);
+    *bm.entry("gamma".to_string()).or_insert(0) += 7;
+    bm.remove("beta");
+
+    let mut bs: BTreeSet<i32> = BTreeSet::new();
+    bs.insert(30);
+    bs.insert(10);
+    bs.insert(20);
+    bs.remove(&10);
+    println!("v={v:?} pop={popped:?} sl={sl:?} bm={bm:?} bs={bs:?}");
+"#,
+    );
+    assert_ok_differential("vec_slice_array_btree", &coll_src);
+
+    // 15. Vec index out of bounds panic
+    let vec_oob = wrap_run(
+        r#"
+    let v = vec![10, 20];
+    let _ = v[5];
+"#,
+    );
+    assert_panic_differential("vec_oob_panic", &vec_oob, "index out of bounds: the len is 2 but the index is 5");
+
+    // 16. Deterministic HashMap and HashSet iteration order across insert/update/remove/resize
+    let hash_det = wrap_run(
+        r#"
+    let mut map: HashMap<String, i32> = HashMap::new();
+    for i in 0..24 {
+        map.insert(format!("k{i:02}"), i * 10);
+    }
+    // Update existing keys and remove some to exercise tombstones + swap_remove + rehash
+    map.insert("k03".to_string(), 999);
+    map.insert("k11".to_string(), -7);
+    let _ = map.remove("k00");
+    let _ = map.remove("k05");
+    let _ = map.remove("k12");
+    let _ = map.remove("k19");
+    *map.entry("k05".to_string()).or_insert(55) += 5;
+    map.entry("k03".to_string()).and_modify(|v| *v += 1);
+    for (k, v) in &map {
+        println!("M:{k}={v}");
+    }
+
+    let mut set: HashSet<i32> = HashSet::new();
+    for i in 0..20 {
+        set.insert(i * 3);
+    }
+    set.remove(&6);
+    set.remove(&21);
+    set.remove(&45);
+    set.insert(6);
+    set.insert(100);
+    for val in &set {
+        println!("S:{val}");
+    }
+"#,
+    );
+    assert_ok_differential("deterministic_hashmap_hashset_iteration", &hash_det);
+}
+
+#[test]
+fn targeted_types_derives_traits_and_patterns() {
+    // 17. Structs, tuple structs, unit structs, enums with data, nested match w/ guards, Or, @
+    let adt_src = r#"
+use tine_std::prelude::*;
+
+struct Marker;
+struct Wrapper(i32, String);
+struct Node {
+    label: String,
+    val: i32,
+}
+
+enum Expr {
+    Empty,
+    Num(i32),
+    Pair { left: i32, right: i32 },
+    Wrapped(Wrapper),
+}
+
+fn describe(e: &Expr) -> String {
+    match e {
+        Expr::Empty => "empty".to_string(),
+        Expr::Num(n @ 1..=5) | Expr::Num(n @ 10..=12) if *n % 2 == 0 => format!("even_band:{n}"),
+        Expr::Num(n) => format!("num:{n}"),
+        Expr::Pair { left: a @ 1..=10, right: b } if *b > *a => format!("asc:{a}:{b}"),
+        Expr::Pair { left, right } => format!("pair:{left}:{right}"),
+        Expr::Wrapped(Wrapper(code, text)) => format!("wrap:{code}:{text}"),
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _m = Marker;
+    let n = Node { label: "ok".to_string(), val: 9 };
+    let items = vec![
+        Expr::Empty,
+        Expr::Num(4),
+        Expr::Num(3),
+        Expr::Num(12),
+        Expr::Pair { left: 3, right: 8 },
+        Expr::Pair { left: 9, right: 2 },
+        Expr::Wrapped(Wrapper(n.val, n.label)),
+    ];
+    for it in &items {
+        println!("{}", describe(it));
+    }
+    let _ = cx;
+    Ok(())
+}
+"#;
+    assert_ok_differential("structs_enums_nested_match", adt_src);
+
+    // 18. #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    let derive_src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+struct Record {
+    tier: u8,
+    name: String,
+    active: bool,
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let d = Record::default();
+    let r1 = Record { tier: 2, name: "alpha".to_string(), active: true };
+    let r2 = r1.clone();
+    assert_eq!(r1, r2);
+    assert!(d < r1);
+
+    let mut ordered: BTreeSet<Record> = BTreeSet::new();
+    ordered.insert(r1.clone());
+    ordered.insert(d.clone());
+    ordered.insert(Record { tier: 1, name: "zeta".to_string(), active: false });
+
+    let mut hashed: HashMap<Record, i32> = HashMap::new();
+    hashed.insert(r1.clone(), 100);
+    hashed.insert(d.clone(), 200);
+
+    for item in &ordered {
+        println!("ORD:{item:?} H={:?}", hashed.get(item));
+    }
+    Ok(())
+}
+"#;
+    assert_ok_differential("derives_all_8_traits", derive_src);
+
+    // 19. User traits with default methods + Box<dyn Trait> dynamic dispatch
+    let trait_src = r#"
+use tine_std::prelude::*;
+
+trait Scorer {
+    fn tag(&self) -> &str;
+    fn base_score(&self) -> i32;
+    fn default_bonus(&self) -> i32 {
+        10
+    }
+}
+
+struct FastScorer {
+    label: String,
+    pts: i32,
+}
+
+impl Scorer for FastScorer {
+    fn tag(&self) -> &str {
+        &self.label
+    }
+    fn base_score(&self) -> i32 {
+        self.pts
+    }
+}
+
+struct CustomScorer;
+
+impl Scorer for CustomScorer {
+    fn tag(&self) -> &str {
+        "custom"
+    }
+    fn base_score(&self) -> i32 {
+        5
+    }
+    fn default_bonus(&self) -> i32 {
+        100
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let scorers: Vec<Box<dyn Scorer>> = vec![
+        Box::new(FastScorer { label: "fast".to_string(), pts: 7 }),
+        Box::new(CustomScorer),
+    ];
+    for s in &scorers {
+        println!("{}:{}:{}", s.tag(), s.base_score(), s.default_bonus());
+    }
+    Ok(())
+}
+"#;
+    assert_ok_differential("user_traits_default_and_box_dyn", trait_src);
+}
+
+#[test]
+fn targeted_closures_and_all_iterator_adapters() {
+    // 20. Closures (Fn, FnMut, FnOnce) and captures (&, &mut, move)
+    let closures_src = r#"
+use tine_std::prelude::*;
+
+fn apply_fn<F: Fn(i32) -> i32>(x: i32, f: F) -> i32 {
+    f(x) + f(x + 1)
+}
+
+fn apply_fn_mut<F: FnMut(i32)>(items: &[i32], mut f: F) {
+    for x in items {
+        f(*x);
+    }
+}
+
+fn apply_fn_once<F: FnOnce() -> String>(f: F) -> String {
+    f()
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let bias = 10i32;
+    let fn_res = apply_fn(5, |v| v * 2 + bias);
+
+    let mut acc = 0i32;
+    let vals = vec![1, 2, 3, 4];
+    apply_fn_mut(&vals, |v| {
+        acc += v * 2;
+    });
+
+    let owned = String::from("moved-payload");
+    let once_res = apply_fn_once(move || format!("{owned}:{fn_res}:{acc}"));
+    println!("{once_res}");
+    Ok(())
+}
+"#;
+    assert_ok_differential("closures_fn_fnmut_fnonce", closures_src);
+
+    // 21. Iterator adapters part 1: map, filter, filter_map, flat_map, enumerate, zip, chain, take, skip, rev, peekable, collect
+    let iter1_src = wrap_run(
+        r#"
+    let base = vec![1i32, 2, 3, 4, 5, 6];
+    let mapped: Vec<i32> = base
+        .iter()
+        .copied()
+        .filter(|x| *x % 2 == 0)
+        .map(|x| x * 10)
+        .collect();
+
+    let fm: Vec<i32> = vec!["10", "bad", "25", "x"]
+        .into_iter()
+        .filter_map(|s| s.parse::<i32>().ok())
+        .collect();
+
+    let flat: Vec<i32> = vec![1, 3]
+        .into_iter()
+        .flat_map(|n| vec![n, n + 1])
+        .collect();
+
+    let chained: Vec<(usize, i32)> = vec![100, 200]
+        .into_iter()
+        .chain(vec![300, 400, 500].into_iter())
+        .skip(1)
+        .take(3)
+        .enumerate()
+        .collect();
+
+    let reversed: Vec<i32> = vec![10, 20, 30].into_iter().rev().collect();
+
+    let zipped: Vec<(i32, &str)> = vec![1, 2, 3]
+        .into_iter()
+        .zip(vec!["a", "b"].into_iter())
+        .collect();
+
+    let mut pk = vec![7, 8, 9].into_iter().peekable();
+    let p1 = pk.peek().copied();
+    let n1 = pk.next();
+    let p2 = pk.peek().copied();
+    let rest: Vec<i32> = pk.collect();
+
+    println!("mapped={mapped:?} fm={fm:?} flat={flat:?} chained={chained:?} rev={reversed:?} zipped={zipped:?} p1={p1:?} n1={n1:?} p2={p2:?} rest={rest:?}");
+"#,
+    );
+    assert_ok_differential("iterators_transform_adapters", &iter1_src);
+
+    // 22. Iterator adapters part 2: fold, sum, count, min, max, min_by_key, max_by_key, any, all, find, position
+    let iter2_src = wrap_run(
+        r#"
+    let nums = vec![5i32, -2, 9, 1, 4];
+    let folded = nums.iter().copied().fold(100i32, |acc, x| acc + x);
+    let summed: i32 = nums.iter().copied().sum();
+    let cnt = nums.iter().filter(|x| **x > 2).count();
+    let mn = nums.iter().copied().min();
+    let mx = nums.iter().copied().max();
+    let empty: Vec<i32> = Vec::new();
+    let empty_min = empty.iter().copied().min();
+
+    let words = vec!["pear", "fig", "banana", "kiwi"];
+    let min_k = words.iter().copied().min_by_key(|w| w.len());
+    let max_k = words.iter().copied().max_by_key(|w| w.len());
+
+    let has_neg = nums.iter().any(|x| *x < 0);
+    let all_lt_10 = nums.iter().all(|x| *x < 10);
+    let found = nums.iter().copied().find(|x| *x > 6);
+    let not_found = nums.iter().copied().find(|x| *x > 100);
+    let pos = nums.iter().position(|x| *x == 1);
+    let no_pos = nums.iter().position(|x| *x == 999);
+
+    println!("fold={folded} sum={summed} cnt={cnt} mn={mn:?} mx={mx:?} empty={empty_min:?} mink={min_k:?} maxk={max_k:?} any={has_neg} all={all_lt_10} found={found:?} nf={not_found:?} pos={pos:?} np={no_pos:?}");
+"#,
+    );
+    assert_ok_differential("iterators_consumers", &iter2_src);
+}
+
+#[test]
+fn targeted_control_flow_and_try_operator() {
+    // 23. if let, while let, let ... else, labelled break 'lbl val, ? on Option & Result
+    let cf_src = r#"
+use tine_std::prelude::*;
+
+fn lookup_sum(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    let x = a?;
+    let y = b?;
+    Some(x + y)
+}
+
+fn parse_pair(raw: &str) -> Result<(i32, i32)> {
+    let Some((l, r)) = raw.split_once(':') else {
+        return Err(TineError::InvalidInput("missing colon".to_string()));
+    };
+    let lv = l.parse::<i32>().map_err(|_| TineError::InvalidInput("bad left".to_string()))?;
+    let rv = r.parse::<i32>().map_err(|_| TineError::InvalidInput("bad right".to_string()))?;
+    Ok((lv, rv))
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let mut stack = vec![1, 2, 3];
+    let mut popped = Vec::new();
+    while let Some(top) = stack.pop() {
+        if let 2 = top {
+            popped.push(top * 10);
+        } else {
+            popped.push(top);
+        }
+    }
+
+    let found = 'outer: {
+        let mut r = 0;
+        for i in 1..=5 {
+            for j in 1..=5 {
+                if i * j == 12 {
+                    break 'outer i * 100 + j;
+                }
+                r += 1;
+            }
+        }
+        r
+    };
+
+    let opt1 = lookup_sum(Some(10), Some(32));
+    let opt2 = lookup_sum(Some(10), None);
+    let pair = parse_pair("12:34")?;
+    println!("popped={popped:?} found={found} opt1={opt1:?} opt2={opt2:?} pair={pair:?}");
+    Ok(())
+}
+"#;
+    assert_ok_differential("control_flow_and_try_ok", cf_src);
+
+    // 24. Returning Err(TineError) via ?
+    let cf_err = r#"
+use tine_std::prelude::*;
+
+fn fail_now() -> Result<i32> {
+    Err(TineError::InvalidInput("bad input payload".to_string()))
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    println!("before error");
+    eprintln!("stderr note before error");
+    let _ = fail_now()?;
+    println!("unreachable");
+    Ok(())
+}
+"#;
+    assert_err_differential("control_flow_try_err", cf_err, |e| {
+        e == &TineError::InvalidInput("bad input payload".to_string())
+    });
+}
+
+#[test]
+fn targeted_tine_std_modules_and_errors() {
+    // 25. tine_std::json & Err(TineError::Json)
+    let json_src = wrap_run(
+        r##"
+    let val = tine_std::json::parse(r#"{"z": 1, "a": [true, "hi", 2.5]}"#)?;
+    let compact = tine_std::json::to_string(&val);
+    let pretty = tine_std::json::to_string_pretty(&val);
+    let mut map: BTreeMap<String, i64> = BTreeMap::new();
+    map.insert("x".to_string(), 7);
+    map.insert("y".to_string(), 9);
+    let j = to_json(&map);
+    let back: BTreeMap<String, i64> = from_json(&j)?;
+    let s = to_json_string(&back);
+    let back2: BTreeMap<String, i64> = from_json_str(&s)?;
+    println!("compact={compact}\npretty={pretty}\nback={back2:?}");
+"##,
+    );
+    assert_ok_differential("tine_std_json", &json_src);
+
+    let json_err = wrap_run(
+        r#"
+    let _ = tine_std::json::parse("{not_json")?;
+"#,
+    );
+    assert_err_differential("tine_std_json_err", &json_err, |e| {
+        matches!(e, TineError::Json(_))
+    });
+
+    // 26. tine_std regex, diff, path, csv, hash
+    let std_src = wrap_run(
+        r#"
+    let re = Regex::new(r"([a-z]+)-(\d+)")?;
+    let m_ok = re.is_match("item-42");
+    let caps = re.captures("id: item-42!").expect("caps");
+    let g0 = caps.as_str(0).unwrap_or("");
+    let g1 = caps.as_str(1).unwrap_or("");
+    let g2 = caps.as_str(2).unwrap_or("");
+    let rep = re.replace_all("a-1 b-2", "$1=$2");
+    let spl = re.split("x;a-1;y");
+
+    let old = "line1\nline2\nline3\n";
+    let new = "line1\nchanged\nline3\nline4\n";
+    let dl = tine_std::diff::diff_lines(old, new);
+    let udiff = tine_std::diff::unified_diff(old, new, "a.txt", "b.txt");
+    let patched = tine_std::diff::apply_patch(old, &udiff)?;
+    assert_eq!(patched, new);
+
+    let np = tine_std::path::normalize("./src//sub/../lib.rs")?;
+    let jp = tine_std::path::join("src", "mod/a.rs")?;
+    let par = tine_std::path::parent(&jp);
+    let fname = tine_std::path::file_name(&jp);
+    let fstem = tine_std::path::file_stem(&jp);
+    let fext = tine_std::path::extension(&jp);
+    let gm = tine_std::path::glob_match("src/**/*.rs", &jp)?;
+
+    let csv_raw = "k,v\na,1\nb,2\n";
+    let rows = tine_std::csv::parse(csv_raw)?;
+    let hdr = tine_std::csv::parse_with_headers(csv_raw)?;
+    let csv_out = tine_std::csv::to_csv(&rows)?;
+
+    let s256 = tine_std::hash::sha256_str("tine");
+    let b3 = tine_std::hash::blake3_str("tine");
+    let b3_bytes = tine_std::hash::blake3(b"tine");
+
+    println!("re={m_ok}:{g0}:{g1}:{g2}:{rep}:{spl:?}");
+    println!("diff_len={} udiff_len={}", dl.len(), udiff.len());
+    println!("path={np}|{jp}|{par:?}|{fname:?}|{fstem:?}|{fext:?}|{gm}");
+    println!("csv={hdr:?}|{}", csv_out.trim());
+    println!("hash={s256}|{b3}|{b3_bytes}");
+"#,
+    );
+    assert_ok_differential("tine_std_regex_diff_path_csv_hash", &std_src);
+
+    // 27. Invalid regex returns Err(TineError::Regex)
+    let regex_err = wrap_run(
+        r#"
+    let _ = Regex::new("[unclosed")?;
+"#,
+    );
+    assert_err_differential("tine_std_regex_err", &regex_err, |e| {
+        matches!(e, TineError::Regex(_))
+    });
+}
+
+#[test]
+fn targeted_all_14_builtin_macros() {
+    // 28. All non-panicking macros: println!, eprintln!, print!, format!, write!, writeln!, vec!, assert!, assert_eq!, assert_ne!, matches!
+    let macros_ok = wrap_run(
+        r#"
+    let mut buf = String::new();
+    let _ = write!(&mut buf, "hello {}", "tine");
+    let _ = writeln!(&mut buf, " #{}", 1);
+    let f = format!("buf={buf:?}");
+    let v = vec![10, 20, 30];
+    assert!(v.len() == 3);
+    assert!(v[0] == 10, "check {}", 0);
+    assert_eq!(v[1], 20);
+    assert_ne!(v[2], 99);
+    let is_ok = matches!(Some(42), Some(x) if x > 40);
+    print!("P:{is_ok}:");
+    println!("{f}");
+    eprintln!("E:warn:{}", v.len());
+"#,
+    );
+    let rep = assert_ok_differential("macros_non_panicking", &macros_ok);
+    assert!(rep.vm.stderr.contains("E:warn:3\n"));
+
+    // 29..35 Panicking macros: assert!, assert!(msg), assert_eq!, assert_ne!, panic!, unreachable!, todo!
+    assert_panic_differential(
+        "macro_panic_assert",
+        &wrap_run("assert!(1 == 2);"),
+        "assertion failed",
+    );
+    assert_panic_differential(
+        "macro_panic_assert_custom",
+        &wrap_run(r#"assert!(1 == 2, "bad val {}", 7);"#),
+        "bad val 7",
+    );
+    assert_panic_differential(
+        "macro_panic_assert_eq",
+        &wrap_run("assert_eq!(10, 20);"),
+        "assertion `left == right` failed",
+    );
+    assert_panic_differential(
+        "macro_panic_assert_ne",
+        &wrap_run("assert_ne!(5, 5);"),
+        "assertion `left != right` failed",
+    );
+    assert_panic_differential(
+        "macro_panic_explicit_with_stdout_stderr",
+        &wrap_run(
+            r#"
+    print!("partial-stdout");
+    eprintln!("diag-before-panic");
+    panic!("boom {}", 99);
+"#,
+        ),
+        "boom 99",
+    );
+    assert_panic_differential(
+        "macro_panic_unreachable",
+        &wrap_run(r#"unreachable!("bad state");"#),
+        "internal error: entered unreachable code: bad state",
+    );
+    assert_panic_differential(
+        "macro_panic_todo",
+        &wrap_run(r#"todo!("implement later");"#),
+        "not yet implemented: implement later",
+    );
+}
+
+#[test]
+fn targeted_host_call_log_replay_and_allow_exec() {
+    // 36. Replay differential test exercising clock, rand.u64, rand.shuffle, transcript, agents, repo, and denied exec
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let exec_err = cx.exec.run("echo hi", 5).await;
+    assert!(exec_err.is_err());
+
+    let txt = cx.repo.read_to_string("notes.txt").await?;
+    let t = cx.clock.now().await?;
+    let r = cx.rand.u64().await?;
+    let mut items = vec![10i64, 20, 30];
+    cx.rand.shuffle(&mut items).await?;
+    let cur = cx.transcript.read().await?;
+    let accepted = cx.transcript.propose("{\"v\":2}".to_string()).await?;
+    let h = cx.agents.spawn(Task::new("check")).await?;
+    cx.agents.send(&h, "go".to_string()).await?;
+    let rep = cx.agents.wait(&h).await?;
+
+    println!("{txt}|{t}|{r}|{items:?}|{cur}|{accepted}|{}", rep.summary());
+    Ok(())
+}
+"#;
+
+    let mut read_args = BTreeMap::new();
+    read_args.insert("path".to_string(), JsonValue::String("notes.txt".into()));
+    read_args.insert("root".to_string(), JsonValue::String(".".into()));
+
+    let mut rand_args_1 = BTreeMap::new();
+    rand_args_1.insert("high".to_string(), JsonValue::String("3".into()));
+    rand_args_1.insert("low".to_string(), JsonValue::String("0".into()));
+
+    let mut rand_args_2 = BTreeMap::new();
+    rand_args_2.insert("high".to_string(), JsonValue::String("2".into()));
+    rand_args_2.insert("low".to_string(), JsonValue::String("0".into()));
+
+    let mut prop_args = BTreeMap::new();
+    prop_args.insert("new_json".to_string(), JsonValue::String("{\"v\":2}".into()));
+
+    let mut spawn_args = BTreeMap::new();
+    spawn_args.insert("grants".to_string(), JsonValue::Array(Vec::new()));
+    spawn_args.insert("prompt".to_string(), JsonValue::String("check".into()));
+
+    let mut spawn_ret = BTreeMap::new();
+    spawn_ret.insert("id".to_string(), JsonValue::String("agent-1".into()));
+
+    let mut send_args = BTreeMap::new();
+    send_args.insert("id".to_string(), JsonValue::String("agent-1".into()));
+    send_args.insert("message".to_string(), JsonValue::String("go".into()));
+
+    let mut wait_args = BTreeMap::new();
+    wait_args.insert("id".to_string(), JsonValue::String("agent-1".into()));
+
+    let mut wait_ret = BTreeMap::new();
+    wait_ret.insert("data".to_string(), JsonValue::Null);
+    wait_ret.insert("found".to_string(), JsonValue::Bool(true));
+    wait_ret.insert("ok".to_string(), JsonValue::Bool(true));
+    wait_ret.insert("status".to_string(), JsonValue::String("ok".into()));
+    wait_ret.insert("summary".to_string(), JsonValue::String("done".into()));
+    wait_ret.insert("text".to_string(), JsonValue::String("all clear".into()));
+
+    let log = HostCallLog {
+        records: vec![
+            HostCallRecord {
+                capability: "repo".into(),
+                method: "read_to_string".into(),
+                args: JsonValue::Object(read_args),
+                result: Ok(JsonValue::String("hello-repo".into())),
+            },
+            HostCallRecord {
+                capability: "clock".into(),
+                method: "now".into(),
+                args: JsonValue::Object(BTreeMap::new()),
+                result: Ok(JsonValue::Int(1_700_000_000_001)),
+            },
+            HostCallRecord {
+                capability: "rand".into(),
+                method: "u64".into(),
+                args: JsonValue::Object(BTreeMap::new()),
+                result: Ok(JsonValue::String("123456789".into())),
+            },
+            HostCallRecord {
+                capability: "rand".into(),
+                method: "range".into(),
+                args: JsonValue::Object(rand_args_1),
+                result: Ok(JsonValue::String("0".into())),
+            },
+            HostCallRecord {
+                capability: "rand".into(),
+                method: "range".into(),
+                args: JsonValue::Object(rand_args_2),
+                result: Ok(JsonValue::String("1".into())),
+            },
+            HostCallRecord {
+                capability: "transcript".into(),
+                method: "read".into(),
+                args: JsonValue::Object(BTreeMap::new()),
+                result: Ok(JsonValue::String("{\"v\":1}".into())),
+            },
+            HostCallRecord {
+                capability: "transcript".into(),
+                method: "propose".into(),
+                args: JsonValue::Object(prop_args),
+                result: Ok(JsonValue::Bool(true)),
+            },
+            HostCallRecord {
+                capability: "agents".into(),
+                method: "spawn".into(),
+                args: JsonValue::Object(spawn_args),
+                result: Ok(JsonValue::Object(spawn_ret)),
+            },
+            HostCallRecord {
+                capability: "agents".into(),
+                method: "send".into(),
+                args: JsonValue::Object(send_args),
+                result: Ok(JsonValue::Null),
+            },
+            HostCallRecord {
+                capability: "agents".into(),
+                method: "wait".into(),
+                args: JsonValue::Object(wait_args),
+                result: Ok(JsonValue::Object(wait_ret)),
+            },
+        ],
+    };
+
+    let report = run_differential_with_options(
+        src,
+        log.clone(),
+        OracleOptions {
+            allow_exec: false,
+            ..OracleOptions::default()
+        },
+    )
+    .expect("host replay differential parity");
+    assert_eq!(report.vm.host_log, log);
+    assert_eq!(
+        report.vm.stdout,
+        "hello-repo|1700000000001|123456789|[30, 20, 10]|{\"v\":1}|true|done\n"
+    );
+}
+
+fn verify_fixture_range(start: usize, end: usize) {
+    let root = fixtures_dir();
+    let dirs = collect_task_dirs(&root);
+    assert_eq!(dirs.len(), 50, "expected 50 fixtures in {root:?}");
+
+    for dir in &dirs[start..end] {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<unknown>");
+        let fixture_raw = fs::read_to_string(dir.join("fixture.json"))
+            .unwrap_or_else(|e| panic!("{name}: read fixture.json: {e}"));
+        let manifest: FixtureFile = serde_json::from_str(&fixture_raw)
+            .unwrap_or_else(|e| panic!("{name}: parse fixture.json: {e}"));
+        let src = fs::read_to_string(dir.join("solution.rs"))
+            .unwrap_or_else(|e| panic!("{name}: read solution.rs: {e}"));
+
+        let report = run_differential_sim(&src, &dir.join("repo"), manifest.sim)
+            .unwrap_or_else(|e| panic!("{name}: differential oracle failed:\n{e}"));
+
+        assert_eq!(
+            report.vm.outcome,
+            ExecutionOutcome::Ok,
+            "{name}: expected Ok(()), got {:?}",
+            report.vm.outcome
+        );
+        assert!(report.vm.fuel_used > 0, "{name}: fuel_used must be > 0");
+        assert!(report.vm.peak_memory > 0, "{name}: peak_memory must be > 0");
+        assert!(!report.vm.host_log.records.is_empty(), "{name}: expected non-empty host log");
+
+        for needle in &manifest.checker.stdout_contains {
+            assert!(
+                report.vm.stdout.contains(needle),
+                "{name}: stdout missing `{needle}`\nstdout:\n{}",
+                report.vm.stdout
+            );
+        }
+        for forbidden in &manifest.checker.stdout_not_contains {
+            assert!(
+                !report.vm.stdout.contains(forbidden),
+                "{name}: stdout contained `{forbidden}`\nstdout:\n{}",
+                report.vm.stdout
+            );
+        }
+        for rel_file in &manifest.checker.work_files_exist {
+            assert!(
+                report.work_files.contains_key(rel_file),
+                "{name}: missing work file `{rel_file}` (have {:?})",
+                report.work_files.keys().collect::<Vec<_>>()
+            );
+        }
+        for (rel_file, expected) in &manifest.checker.work_file_contains {
+            let bytes = report
+                .work_files
+                .get(rel_file)
+                .unwrap_or_else(|| panic!("{name}: missing work file `{rel_file}`"));
+            let contents = String::from_utf8_lossy(bytes);
+            match expected {
+                serde_json::Value::String(s) => assert!(
+                    contents.contains(s),
+                    "{name}: `{rel_file}` missing `{s}`\ncontents:\n{contents}"
+                ),
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        let s = item.as_str().expect("string in work_file_contains array");
+                        assert!(
+                            contents.contains(s),
+                            "{name}: `{rel_file}` missing `{s}`\ncontents:\n{contents}"
+                        );
+                    }
+                }
+                other => panic!("{name}: unexpected work_file_contains schema {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn fixtures_01_to_12_fanout_audit_differential() {
+    verify_fixture_range(0, 12);
+}
+
+#[test]
+fn fixtures_13_to_24_triage_differential() {
+    verify_fixture_range(12, 24);
+}
+
+#[test]
+fn fixtures_25_to_36_collect_summarize_differential() {
+    verify_fixture_range(24, 36);
+}
+
+#[test]
+fn fixtures_37_to_44_coordination_differential() {
+    verify_fixture_range(36, 44);
+}
+
+#[test]
+fn fixtures_45_to_50_pure_compute_differential() {
+    verify_fixture_range(44, 50);
+}
+
+#[test]
+fn rejection_parity_rustc_invalid_programs_rejected_by_tine_check() {
+    let invalid_snippets = [
+        // Type mismatch in let binding
+        "pub fn bad() { let x: i32 = \"hello\"; let _ = x; }",
+        // Return type mismatch
+        "pub fn bad() -> i32 { true }",
+        // Non-exhaustive match
+        "pub enum E { A, B } pub fn bad(e: E) -> i32 { match e { E::A => 1 } }",
+        // Use after move
+        "fn take(s: String) { let _ = s; } pub fn bad() { let s = String::from(\"x\"); take(s); let _ = s.len(); }",
+        // Simultaneous mutable and immutable borrow
+        "pub fn bad() { let mut v = vec![1, 2]; let r = &v[0]; v.push(3); let _ = *r; }",
+        // Mutating immutable binding
+        "pub fn bad() { let x = 5; x = 6; let _ = x; }",
+        // Unresolved identifier
+        "pub fn bad() -> i32 { nonexistent_var }",
+        // Wrong function arity
+        "fn add(a: i32, b: i32) -> i32 { a + b } pub fn bad() -> i32 { add(1) }",
+        // Question mark in non-Result/Option function
+        "use tine_std::prelude::*; pub fn bad() -> i32 { let r: Result<i32> = Ok(1); let v = r?; v }",
+        // Syntax error (unclosed paren)
+        "pub fn bad( { let x = 1; }",
+        // Unknown struct field
+        "pub struct S { pub a: i32 } pub fn bad(s: S) -> i32 { s.missing }",
+        // Calling non-existent method
+        "pub fn bad() { let x = 5i32; let _ = x.no_such_method(); }",
+    ];
+
+    for (idx, src) in invalid_snippets.iter().enumerate() {
+        let rep = verify_rejection_parity(src)
+            .unwrap_or_else(|e| panic!("rejection parity #{idx} failed:\n{e}\nsrc:\n{src}"));
+        assert!(!rep.rustc_stderr.is_empty(), "expected rustc stderr for #{idx}");
+        assert!(!rep.tine_diagnostics.is_empty(), "expected tine diagnostics for #{idx}");
+    }
+
+    // Also test entrypoint-level rejection parity (missing/wrong signature run)
+    let bad_entry = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> i32 {
+    let _ = cx;
+    42
+}
+"#;
+    let rep = verify_entrypoint_rejection_parity(bad_entry)
+        .expect("entrypoint rejection parity should reject bad run return type");
+    assert!(!rep.tine_diagnostics.is_empty());
+}
+
+#[test]
+fn targeted_cx_vc_differential_parity() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let ro_repo = cx.vc.repo("billing").await?.read_only();
+    let ro_tree = ro_repo.at("main@tip").await?;
+    let hits = ro_tree.search(r"execute\(.*format!", None).await?;
+    let mut grants_n = 0usize;
+    let mut handles = Vec::new();
+    for h in &hits {
+        let dir = h.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let grant = ro_tree.subdir(dir).await?.read_only();
+        let task = Task::new(format!("audit {}:{}", h.path, h.line_no))
+            .budget_microusd(100_000)
+            .grant(grant);
+        handles.push(cx.agents.spawn(task).await?);
+        grants_n += 1;
+    }
+    let reports = join_all(handles).await;
+    let ro_commit_denied = matches!(
+        ro_tree.commit(CommitReq {
+            base_rev: "main@tip".to_string(),
+            change_id: "chg-ro".to_string(),
+            expected_change_rev: "".to_string(),
+            edits: vec![VcEdit { path: "src/db/query.rs".to_string(), content: Some(b"x".to_vec()) }],
+            description: "should fail".to_string(),
+        }).await,
+        Err(TineError::PermissionDenied(_))
+    );
+
+    let rw_tree = cx.vc.repo("billing").await?.at("main@tip").await?;
+    let sub = rw_tree.subdir("src/db").await?;
+    let bytes = sub.read("query.rs").await?;
+    let entries = sub.list("").await?;
+    let meta = sub.stat("query.rs").await?;
+    let diff = rw_tree.diff("main@1", "main@tip").await?;
+    let log = rw_tree.log(Some("src/db/query.rs"), 5).await?;
+    let blame = rw_tree.blame("src/db/query.rs").await?;
+    let findings = rw_tree.findings("chg-1").await?;
+    let acl_err = matches!(
+        rw_tree.read("src/secret/key.txt").await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let protected_err = matches!(
+        rw_tree.commit(CommitReq {
+            base_rev: "main@tip".to_string(),
+            change_id: "chg-1".to_string(),
+            expected_change_rev: "".to_string(),
+            edits: vec![VcEdit { path: ".grove/rules".to_string(), content: Some(b"no".to_vec()) }],
+            description: "protected".to_string(),
+        }).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let rev_ref = rw_tree.commit(CommitReq {
+        base_rev: "main@tip".to_string(),
+        change_id: "chg-1".to_string(),
+        expected_change_rev: "rev:0".to_string(),
+        edits: vec![VcEdit { path: "src/db/query.rs".to_string(), content: Some(b"execute_safe()".to_vec()) }],
+        description: "safe query".to_string(),
+    }).await?;
+    let cas_err = matches!(
+        rw_tree.commit(CommitReq {
+            base_rev: "main@tip".to_string(),
+            change_id: "chg-1".to_string(),
+            expected_change_rev: "rev:stale".to_string(),
+            edits: vec![VcEdit { path: "src/db/query.rs".to_string(), content: Some(b"other".to_vec()) }],
+            description: "stale cas".to_string(),
+        }).await,
+        Err(TineError::Conflict(_))
+    );
+    let st = rw_tree.status("chg-1").await?;
+    let chk = rw_tree.check("chg-1", true).await?;
+    let sub_st = rw_tree.submit(&rev_ref.change_id, &rev_ref.rev_id, false).await?;
+
+    println!(
+        "grants={};rep={};ro={};len={};entries={};kind={};diff={};log={};blame={};find={};acl={};prot={};cas={};st={};chk={};sub={}:{:?}",
+        grants_n,
+        reports.iter().filter(|r| matches!(r, Ok(x) if x.found())).count(),
+        ro_commit_denied,
+        bytes.len(),
+        entries.len(),
+        meta.kind,
+        diff.contains("execute_safe") || diff.contains("format!"),
+        log.len(),
+        blame.len(),
+        findings.len(),
+        acl_err,
+        protected_err,
+        cas_err,
+        st.status,
+        chk.passed,
+        sub_st.state,
+        sub_st.main_seq
+    );
+    Ok(())
+}
+"#;
+
+    let mut rev1 = BTreeMap::new();
+    rev1.insert("src/db/query.rs".to_string(), "db.execute(q)\n".to_string());
+    let mut tip = BTreeMap::new();
+    tip.insert(
+        "src/db/query.rs".to_string(),
+        "db.execute(format!(\"SELECT *\", id))\n".to_string(),
+    );
+    tip.insert(
+        "src/secret/key.txt".to_string(),
+        "top-secret\n".to_string(),
+    );
+
+    let mut revisions = BTreeMap::new();
+    revisions.insert("main@1".to_string(), rev1);
+    revisions.insert("main@tip".to_string(), tip);
+
+    let mut blame = BTreeMap::new();
+    blame.insert(
+        "src/db/query.rs".to_string(),
+        vec![tine_std::cx::BlameLine {
+            line_no: 1,
+            main_seq: 2,
+            rev: "rev:2".to_string(),
+            by: "alice".to_string(),
+        }],
+    );
+    let mut findings = BTreeMap::new();
+    findings.insert(
+        "chg-1".to_string(),
+        vec![tine_std::cx::Diagnostic {
+            path: "src/db/query.rs".to_string(),
+            start_line: 1,
+            end_line: 1,
+            severity: "high".to_string(),
+            rule_id: "SQLI01".to_string(),
+            message: "unsanitized format!".to_string(),
+        }],
+    );
+    let mut statuses = BTreeMap::new();
+    statuses.insert(
+        "chg-1".to_string(),
+        tine_std::cx::ChangeStatus {
+            status: "open".to_string(),
+            rev_id: "rev:0".to_string(),
+            conflicts: vec![],
+        },
+    );
+    let mut checks = BTreeMap::new();
+    checks.insert(
+        "chg-1".to_string(),
+        tine_std::cx::CheckRun {
+            passed: true,
+            action_result_ids: vec!["chk-1".to_string()],
+        },
+    );
+    let mut submits = BTreeMap::new();
+    submits.insert(
+        "chg-1".to_string(),
+        tine_std::cx::SubmitStatus {
+            state: "landed".to_string(),
+            main_seq: Some(77),
+        },
+    );
+
+    let mut vc_repos = BTreeMap::new();
+    vc_repos.insert(
+        "billing".to_string(),
+        SimVcRepo {
+            revisions,
+            log: vec![tine_std::cx::LogEntry {
+                seq: 2,
+                rev: "rev:2".to_string(),
+                by: "alice".to_string(),
+                desc: "add query".to_string(),
+                ts: 1_700_000_000,
+            }],
+            blame,
+            findings,
+            statuses,
+            checks,
+            submits,
+            deny_paths: vec!["src/secret".to_string()],
+        },
+    );
+
+    let fixture = SimFixture {
+        agents: vec![AgentReplyRule {
+            prompt_contains: "audit".to_string(),
+            found: true,
+            summary: "confirmed".to_string(),
+            text: "ok".to_string(),
+            status: "ok".to_string(),
+            ok: true,
+            data: JsonValue::Null,
+        }],
+        vc: SimVcFixture { repos: vc_repos },
+        ..SimFixture::default()
+    };
+
+    let report = run_differential_sim(src, tmp.path(), fixture)
+        .expect("cx.vc differential parity must succeed");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(
+        report.vm.stdout,
+        "grants=1;rep=1;ro=true;len=36;entries=1;kind=file;diff=true;log=1;blame=1;find=1;acl=true;prot=true;cas=true;st=open;chk=true;sub=landed:Some(77)\n"
+    );
+}

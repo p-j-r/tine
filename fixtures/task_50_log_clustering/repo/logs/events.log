@@ -1,0 +1,180 @@
+INFO request_id=1000 user_id=50 status=200 latency=12ms
+WARN cache_miss key=0xabcd0001 shard=1
+ERROR db_timeout conn=2 elapsed=502ms
+INFO auth_ok session=0xdead0003 role=admin
+WARN retry_queue job=904 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1006 user_id=56 status=200 latency=13ms
+WARN cache_miss key=0xabcd0007 shard=3
+ERROR db_timeout conn=8 elapsed=508ms
+INFO auth_ok session=0xdead0009 role=admin
+WARN retry_queue job=910 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1012 user_id=53 status=200 latency=14ms
+WARN cache_miss key=0xabcd000d shard=1
+ERROR db_timeout conn=2 elapsed=514ms
+INFO auth_ok session=0xdead000f role=admin
+WARN retry_queue job=916 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1018 user_id=50 status=200 latency=15ms
+WARN cache_miss key=0xabcd0013 shard=3
+ERROR db_timeout conn=8 elapsed=500ms
+INFO auth_ok session=0xdead0015 role=admin
+WARN retry_queue job=922 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1024 user_id=56 status=200 latency=16ms
+WARN cache_miss key=0xabcd0019 shard=1
+ERROR db_timeout conn=2 elapsed=506ms
+INFO auth_ok session=0xdead001b role=admin
+WARN retry_queue job=928 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1030 user_id=53 status=200 latency=12ms
+WARN cache_miss key=0xabcd001f shard=3
+ERROR db_timeout conn=8 elapsed=512ms
+INFO auth_ok session=0xdead0021 role=admin
+WARN retry_queue job=934 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1036 user_id=50 status=200 latency=13ms
+WARN cache_miss key=0xabcd0025 shard=1
+ERROR db_timeout conn=2 elapsed=518ms
+INFO auth_ok session=0xdead0027 role=admin
+WARN retry_queue job=940 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1042 user_id=56 status=200 latency=14ms
+WARN cache_miss key=0xabcd002b shard=3
+ERROR db_timeout conn=8 elapsed=504ms
+INFO auth_ok session=0xdead002d role=admin
+WARN retry_queue job=946 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1048 user_id=53 status=200 latency=15ms
+WARN cache_miss key=0xabcd0031 shard=1
+ERROR db_timeout conn=2 elapsed=510ms
+INFO auth_ok session=0xdead0033 role=admin
+WARN retry_queue job=952 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1054 user_id=50 status=200 latency=16ms
+WARN cache_miss key=0xabcd0037 shard=3
+ERROR db_timeout conn=8 elapsed=516ms
+INFO auth_ok session=0xdead0039 role=admin
+WARN retry_queue job=958 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1060 user_id=56 status=200 latency=12ms
+WARN cache_miss key=0xabcd003d shard=1
+ERROR db_timeout conn=2 elapsed=502ms
+INFO auth_ok session=0xdead003f role=admin
+WARN retry_queue job=964 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1066 user_id=53 status=200 latency=13ms
+WARN cache_miss key=0xabcd0043 shard=3
+ERROR db_timeout conn=8 elapsed=508ms
+INFO auth_ok session=0xdead0045 role=admin
+WARN retry_queue job=970 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1072 user_id=50 status=200 latency=14ms
+WARN cache_miss key=0xabcd0049 shard=1
+ERROR db_timeout conn=2 elapsed=514ms
+INFO auth_ok session=0xdead004b role=admin
+WARN retry_queue job=976 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1078 user_id=56 status=200 latency=15ms
+WARN cache_miss key=0xabcd004f shard=3
+ERROR db_timeout conn=8 elapsed=500ms
+INFO auth_ok session=0xdead0051 role=admin
+WARN retry_queue job=982 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1084 user_id=53 status=200 latency=16ms
+WARN cache_miss key=0xabcd0055 shard=1
+ERROR db_timeout conn=2 elapsed=506ms
+INFO auth_ok session=0xdead0057 role=admin
+WARN retry_queue job=988 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1090 user_id=50 status=200 latency=12ms
+WARN cache_miss key=0xabcd005b shard=3
+ERROR db_timeout conn=8 elapsed=512ms
+INFO auth_ok session=0xdead005d role=admin
+WARN retry_queue job=994 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1096 user_id=56 status=200 latency=13ms
+WARN cache_miss key=0xabcd0061 shard=1
+ERROR db_timeout conn=2 elapsed=518ms
+INFO auth_ok session=0xdead0063 role=admin
+WARN retry_queue job=1000 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1102 user_id=53 status=200 latency=14ms
+WARN cache_miss key=0xabcd0067 shard=3
+ERROR db_timeout conn=8 elapsed=504ms
+INFO auth_ok session=0xdead0069 role=admin
+WARN retry_queue job=1006 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1108 user_id=50 status=200 latency=15ms
+WARN cache_miss key=0xabcd006d shard=1
+ERROR db_timeout conn=2 elapsed=510ms
+INFO auth_ok session=0xdead006f role=admin
+WARN retry_queue job=1012 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1114 user_id=56 status=200 latency=16ms
+WARN cache_miss key=0xabcd0073 shard=3
+ERROR db_timeout conn=8 elapsed=516ms
+INFO auth_ok session=0xdead0075 role=admin
+WARN retry_queue job=1018 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1120 user_id=53 status=200 latency=12ms
+WARN cache_miss key=0xabcd0079 shard=1
+ERROR db_timeout conn=2 elapsed=502ms
+INFO auth_ok session=0xdead007b role=admin
+WARN retry_queue job=1024 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1126 user_id=50 status=200 latency=13ms
+WARN cache_miss key=0xabcd007f shard=3
+ERROR db_timeout conn=8 elapsed=508ms
+INFO auth_ok session=0xdead0081 role=admin
+WARN retry_queue job=1030 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1132 user_id=56 status=200 latency=14ms
+WARN cache_miss key=0xabcd0085 shard=1
+ERROR db_timeout conn=2 elapsed=514ms
+INFO auth_ok session=0xdead0087 role=admin
+WARN retry_queue job=1036 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1138 user_id=53 status=200 latency=15ms
+WARN cache_miss key=0xabcd008b shard=3
+ERROR db_timeout conn=8 elapsed=500ms
+INFO auth_ok session=0xdead008d role=admin
+WARN retry_queue job=1042 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1144 user_id=50 status=200 latency=16ms
+WARN cache_miss key=0xabcd0091 shard=1
+ERROR db_timeout conn=2 elapsed=506ms
+INFO auth_ok session=0xdead0093 role=admin
+WARN retry_queue job=1048 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1150 user_id=56 status=200 latency=12ms
+WARN cache_miss key=0xabcd0097 shard=3
+ERROR db_timeout conn=8 elapsed=512ms
+INFO auth_ok session=0xdead0099 role=admin
+WARN retry_queue job=1054 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1156 user_id=53 status=200 latency=13ms
+WARN cache_miss key=0xabcd009d shard=1
+ERROR db_timeout conn=2 elapsed=518ms
+INFO auth_ok session=0xdead009f role=admin
+WARN retry_queue job=1060 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1162 user_id=50 status=200 latency=14ms
+WARN cache_miss key=0xabcd00a3 shard=3
+ERROR db_timeout conn=8 elapsed=504ms
+INFO auth_ok session=0xdead00a5 role=admin
+WARN retry_queue job=1066 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503
+INFO request_id=1168 user_id=56 status=200 latency=15ms
+WARN cache_miss key=0xabcd00a9 shard=1
+ERROR db_timeout conn=2 elapsed=510ms
+INFO auth_ok session=0xdead00ab role=admin
+WARN retry_queue job=1072 attempt=2
+ERROR upstream_502 upstream=pay_2 code=501
+INFO request_id=1174 user_id=53 status=200 latency=16ms
+WARN cache_miss key=0xabcd00af shard=3
+ERROR db_timeout conn=8 elapsed=516ms
+INFO auth_ok session=0xdead00b1 role=admin
+WARN retry_queue job=1078 attempt=2
+ERROR upstream_502 upstream=pay_2 code=503

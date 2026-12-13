@@ -1,0 +1,47 @@
+{
+  "id": "task_20_flake_test_triage",
+  "category": "triage",
+  "prompt": "Read nightly CI test run histories under `test_history/*.json`. Compute `(passes, fails)` per test name, identify flaky tests (`passes > 0 && fails > 0`) vs solid failures (`passes == 0 && fails > 0`), spawn a diagnosis agent per flaky test, write `flaky_tests.txt` in `cx.work`, and print `tests=<n> flaky=<f> solid_fail=<s>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 120,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "test_cache_ttl",
+      "found": true,
+      "summary": "clock race with 10ms expiry window",
+      "text": "Use mock clock",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "test_ws_reconnect",
+      "found": true,
+      "summary": "ephemeral port reuse collision",
+      "text": "Bind port 0",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "tests=4 flaky=2 solid_fail=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "flaky_tests.txt"
+    ],
+    "work_file_contains": {
+      "flaky_tests.txt": "FLAKY test_cache_ttl (pass=2 fail=1): clock race with 10ms expiry window"
+    }
+  }
+}

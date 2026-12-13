@@ -1,0 +1,30 @@
+{
+  "id": "task_32_schema_drift_detector",
+  "category": "collect_summarize",
+  "prompt": "Glob `schemas/v1/*.json`, pair each with `schemas/v2/<filename>`, canonicalize both via `tine_std::json::to_string_pretty`, hash canonical text with `tine_std::hash::blake3_str`, generate `unified_diff` for drifted schemas, write `schema_drift.json` and `schema.patch` in `cx.work`, and print `schemas=<n> drifted=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 132,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "schemas=2 drifted=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "schema_drift.json",
+      "schema.patch"
+    ],
+    "work_file_contains": {
+      "schema_drift.json": "\"drifted\":1",
+      "schema.patch": "+  \"currency\": \"string\""
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "id": "task_15_pr_review_routing",
+  "category": "triage",
+  "prompt": "Read PR metadata files under `prs/*.json`. If any changed file ends with `.sql`, route directly to `database`; otherwise spawn a routing agent to pick the reviewer group (`security`, `frontend`, `core`). Write `pr_routing.json` in `cx.work` and print `prs=<n> database=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 115,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "PR-402",
+      "found": true,
+      "summary": "touches CSP headers and token verifier",
+      "text": "Route to security",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "reviewer": "security"
+      }
+    },
+    {
+      "prompt_contains": "PR-403",
+      "found": true,
+      "summary": "updates React table styling",
+      "text": "Route to frontend",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "reviewer": "frontend"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "prs=3 database=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "pr_routing.json"
+    ],
+    "work_file_contains": {
+      "pr_routing.json": "\"reviewer\":\"security\""
+    }
+  }
+}

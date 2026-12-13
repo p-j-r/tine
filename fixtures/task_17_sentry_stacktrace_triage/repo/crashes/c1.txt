@@ -1,0 +1,3 @@
+Exception: NullPointerException
+  at parse_header (http.rs:44)
+  at handle (server.rs:90)

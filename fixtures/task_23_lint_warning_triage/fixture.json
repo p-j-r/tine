@@ -1,0 +1,38 @@
+{
+  "id": "task_23_lint_warning_triage",
+  "category": "triage",
+  "prompt": "Parse `lint/clippy_output.txt` with `Regex` (`^(warning|error)\\[(W\\d+|E\\d+)\\]:\\s+([^\\s:]+)`) and map codes using `lint/rules.json` (`correctness`, `auto_fixable`, `style`). Spawn a triage agent for each `correctness` entry, write `lint_triage.csv` (`code,file,bucket,note`) in `cx.work`, and print `warnings=<n> correctness=<c>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 123,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "E0102",
+      "found": true,
+      "summary": "integer division truncates discount percentage",
+      "text": "Fix order of ops",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "warnings=3 correctness=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "lint_triage.csv"
+    ],
+    "work_file_contains": {
+      "lint_triage.csv": "E0102,src/pricing.rs,correctness,integer division truncates discount percentage"
+    }
+  }
+}

@@ -1,0 +1,5 @@
+file,covered,total
+src/auth/jwt.rs,45,50
+src/auth/session.rs,45,50
+src/billing/invoice.rs,30,100
+tests/helper.rs,10,10

@@ -1,0 +1,30 @@
+{
+  "id": "task_25_sbom_json_csv_rollup",
+  "category": "collect_summarize",
+  "prompt": "Glob `manifests/**/*.json`, normalize each path with `tine_std::path::normalize`, parse JSON `{package, version, deps}`, count how many manifests depend on each dependency, write `sbom_summary.csv` (`package,version,stem,dep_count`) and `sbom_rollup.json` in `cx.work`, and print `packages=<p> unique_deps=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 125,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "packages=3 unique_deps=4"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "sbom_summary.csv",
+      "sbom_rollup.json"
+    ],
+    "work_file_contains": {
+      "sbom_summary.csv": "billing-svc,1.4.0,billing,3",
+      "sbom_rollup.json": "\"serde\":3"
+    }
+  }
+}

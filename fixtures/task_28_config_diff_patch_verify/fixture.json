@@ -1,0 +1,31 @@
+{
+  "id": "task_28_config_diff_patch_verify",
+  "category": "collect_summarize",
+  "prompt": "Glob `base/*.conf`, pair each file with `target/<filename>`, compute `unified_diff` and line-level `Insert`/`Delete` counts via `tine_std::diff`, verify `apply_patch` reproduces `target` identically, write the patched config to `applied/<filename>` and summary to `diff_report.json` in `cx.work`, and print `files=<n> insertions=<i> deletions=<d>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 128,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "files=2 insertions=2 deletions=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "applied/app.conf",
+      "applied/cache.conf",
+      "diff_report.json"
+    ],
+    "work_file_contains": {
+      "applied/app.conf": "workers=8",
+      "diff_report.json": "\"all_verified\":true"
+    }
+  }
+}

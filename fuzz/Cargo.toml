@@ -1,0 +1,63 @@
+[package]
+name = "tine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+blake3 = "1.8.9"
+libfuzzer-sys = "0.4"
+tine_bc = { path = "../tine_bc" }
+tine_check = { path = "../tine_check" }
+tine_host = { path = "../tine_host" }
+tine_snap = { path = "../tine_snap" }
+tine_std = { path = "../tine_std" }
+tine_syntax = { path = "../tine_syntax" }
+tine_vm = { path = "../tine_vm" }
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_checker"
+path = "fuzz_targets/fuzz_checker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bc"
+path = "fuzz_targets/fuzz_bc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vm"
+path = "fuzz_targets/fuzz_vm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_snap"
+path = "fuzz_targets/fuzz_snap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_frame"
+path = "fuzz_targets/fuzz_frame.rs"
+test = false
+doc = false
+bench = false

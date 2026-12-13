@@ -1,0 +1,23 @@
+[package]
+name = "tine_std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sim"]
+sim = ["dep:tempfile"]
+test-host = []
+vm = []
+
+[dependencies]
+blake3.workspace = true
+sha2.workspace = true
+hex.workspace = true
+regex.workspace = true
+similar.workspace = true
+csv.workspace = true
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = { workspace = true, optional = true }

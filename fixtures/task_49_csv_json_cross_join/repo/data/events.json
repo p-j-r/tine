@@ -1,0 +1,162 @@
+[
+  {
+    "segment": "starter",
+    "weight": 8
+  },
+  {
+    "segment": "pro",
+    "weight": 13
+  },
+  {
+    "segment": "enterprise",
+    "weight": 5
+  },
+  {
+    "segment": "starter",
+    "weight": 10
+  },
+  {
+    "segment": "pro",
+    "weight": 15
+  },
+  {
+    "segment": "enterprise",
+    "weight": 7
+  },
+  {
+    "segment": "starter",
+    "weight": 12
+  },
+  {
+    "segment": "pro",
+    "weight": 4
+  },
+  {
+    "segment": "enterprise",
+    "weight": 9
+  },
+  {
+    "segment": "starter",
+    "weight": 14
+  },
+  {
+    "segment": "pro",
+    "weight": 6
+  },
+  {
+    "segment": "enterprise",
+    "weight": 11
+  },
+  {
+    "segment": "starter",
+    "weight": 3
+  },
+  {
+    "segment": "pro",
+    "weight": 8
+  },
+  {
+    "segment": "enterprise",
+    "weight": 13
+  },
+  {
+    "segment": "starter",
+    "weight": 5
+  },
+  {
+    "segment": "pro",
+    "weight": 10
+  },
+  {
+    "segment": "enterprise",
+    "weight": 15
+  },
+  {
+    "segment": "starter",
+    "weight": 7
+  },
+  {
+    "segment": "pro",
+    "weight": 12
+  },
+  {
+    "segment": "enterprise",
+    "weight": 4
+  },
+  {
+    "segment": "starter",
+    "weight": 9
+  },
+  {
+    "segment": "pro",
+    "weight": 14
+  },
+  {
+    "segment": "enterprise",
+    "weight": 6
+  },
+  {
+    "segment": "starter",
+    "weight": 11
+  },
+  {
+    "segment": "pro",
+    "weight": 3
+  },
+  {
+    "segment": "enterprise",
+    "weight": 8
+  },
+  {
+    "segment": "starter",
+    "weight": 13
+  },
+  {
+    "segment": "pro",
+    "weight": 5
+  },
+  {
+    "segment": "enterprise",
+    "weight": 10
+  },
+  {
+    "segment": "starter",
+    "weight": 15
+  },
+  {
+    "segment": "pro",
+    "weight": 7
+  },
+  {
+    "segment": "enterprise",
+    "weight": 12
+  },
+  {
+    "segment": "starter",
+    "weight": 4
+  },
+  {
+    "segment": "pro",
+    "weight": 9
+  },
+  {
+    "segment": "enterprise",
+    "weight": 14
+  },
+  {
+    "segment": "starter",
+    "weight": 6
+  },
+  {
+    "segment": "pro",
+    "weight": 11
+  },
+  {
+    "segment": "enterprise",
+    "weight": 3
+  },
+  {
+    "segment": "starter",
+    "weight": 8
+  }
+]

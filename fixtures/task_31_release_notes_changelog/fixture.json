@@ -1,0 +1,28 @@
+{
+  "id": "task_31_release_notes_changelog",
+  "category": "collect_summarize",
+  "prompt": "Parse `commits/log.json` using `Regex` `^(feat|fix|perf)\\(([^)]+)\\):\\s+(.+)\\s+\\(#(\\d+)\\)$`, and diff `tags/prev_manifest.txt` vs `tags/curr_manifest.txt` using `tine_std::diff::diff_lines`. Write `RELEASE_NOTES.md` in `cx.work`, and print `features=<f> fixes=<x> manifest_changes=<c>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 131,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "features=2 fixes=1 manifest_changes=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "RELEASE_NOTES.md"
+    ],
+    "work_file_contains": {
+      "RELEASE_NOTES.md": "- **auth**: add webauthn passkey support (#412)"
+    }
+  }
+}

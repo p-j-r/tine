@@ -1,0 +1,10 @@
+# Target & build artifacts
+/target/
+**/target/
+Cargo.lock
+
+# Temporary & scratch test artifacts
+*.tmp
+.DS_Store
+/fuzz/corpus/
+/fuzz/artifacts/

@@ -1,0 +1,62 @@
+{
+  "id": "task_06_iac_terraform_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit Terraform files under `infra/*.tf` for wildcard IAM actions and public `0.0.0.0/0` ingress rules. Spawn an auditor agent per file, write `iac_findings.json` in `cx.work`, and print `tf_files=<n> violations=<v>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 106,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "infra/iam.tf",
+      "found": true,
+      "summary": "wildcard s3:* action granted to role",
+      "text": "IAM wildcard",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rule": "IAM_WILDCARD"
+      }
+    },
+    {
+      "prompt_contains": "infra/sg.tf",
+      "found": true,
+      "summary": "ssh port 22 open to 0.0.0.0/0",
+      "text": "Open SSH",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rule": "PUBLIC_SSH"
+      }
+    },
+    {
+      "prompt_contains": "infra/vpc.tf",
+      "found": false,
+      "summary": "private subnets and flow logs enabled",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "rule": "NONE"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "tf_files=3 violations=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "iac_findings.json"
+    ],
+    "work_file_contains": {
+      "iac_findings.json": "\"rule\":\"PUBLIC_SSH\""
+    }
+  }
+}

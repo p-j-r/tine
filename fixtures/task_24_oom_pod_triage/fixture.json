@@ -1,0 +1,38 @@
+{
+  "id": "task_24_oom_pod_triage",
+  "category": "triage",
+  "prompt": "Glob `k8s_events/*.json` and read `pod_limits/limits.json`. Count pods with `reason == \"OOMKilled\"`, mark those with `restarts >= 3` as urgent, spawn a right-sizing agent per urgent OOM pod, write `oom_triage.txt` in `cx.work`, and print `oom_pods=<o> urgent=<u>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 124,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "ingestor-7b",
+      "found": true,
+      "summary": "raise memory limit from 512Mi to 1024Mi",
+      "text": "Bump limit",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "oom_pods=2 urgent=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "oom_triage.txt"
+    ],
+    "work_file_contains": {
+      "oom_triage.txt": "URGENT ingestor-7b (limit=512Mi restarts=5): raise memory limit from 512Mi to 1024Mi"
+    }
+  }
+}

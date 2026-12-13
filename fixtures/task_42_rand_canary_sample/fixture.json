@@ -1,0 +1,38 @@
+{
+  "id": "task_42_rand_canary_sample",
+  "category": "coordination",
+  "prompt": "Narrow `cx.repo.subdir(\"shards\")`, list shard filenames via `read_dir(\".\")`, deterministically shuffle them with `cx.rand.shuffle`, pick a probe port with `cx.rand.range(8000, 9000)` and timestamp with `cx.clock.now()`, spawn probe agents for the first 2 shuffled shards (passing narrowed `FileCap`), await `join_all`, write `canary_plan.json` in `cx.work`, and print `port=<port> selected=<s0>,<s1>`.",
+  "clock_seed": 1700000020000,
+  "rand_seed": 4242,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "shard_",
+      "found": true,
+      "summary": "canary probe healthy",
+      "text": "200 OK",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "port="
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "canary_plan.json"
+    ],
+    "work_file_contains": {
+      "canary_plan.json": "\"timestamp_ms\":1700000020000"
+    }
+  }
+}

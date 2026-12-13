@@ -1,0 +1,51 @@
+{
+  "id": "task_19_cve_alert_triage",
+  "category": "triage",
+  "prompt": "Read `alerts/dependabot.json` and `repo_sbom.json`. Cross-reference each CVE's `package` against the SBOM `scope` (`runtime` vs `dev`). Spawn a remediation agent for `runtime` CVEs with severity `critical` or `high`, write `cve_triage.json` in `cx.work`, and print `actionable=<a> ignored=<i>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 119,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "CVE-2026-1001",
+      "found": true,
+      "summary": "upgrade openssl-sys to 0.9.104",
+      "text": "Patched upstream",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "fix_version": "0.9.104"
+      }
+    },
+    {
+      "prompt_contains": "CVE-2026-1003",
+      "found": true,
+      "summary": "upgrade h2 to 0.4.7",
+      "text": "HTTP/2 reset fix",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "fix_version": "0.4.7"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "actionable=2 ignored=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "cve_triage.json"
+    ],
+    "work_file_contains": {
+      "cve_triage.json": "\"fix_version\":\"0.9.104\""
+    }
+  }
+}

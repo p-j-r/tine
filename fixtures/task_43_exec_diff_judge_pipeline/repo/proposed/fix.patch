@@ -1,0 +1,5 @@
+--- proposed/base.rs
++++ proposed/base.rs
+@@ -1 +1 @@
+-pub fn safe_div(a: i64, b: i64) -> i64 { a / b }
++pub fn safe_div(a: i64, b: i64) -> i64 { if b == 0 { 0 } else { a / b } }

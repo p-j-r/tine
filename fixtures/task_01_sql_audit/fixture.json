@@ -1,0 +1,58 @@
+{
+  "id": "task_01_sql_audit",
+  "category": "fanout_audit",
+  "prompt": "Glob all Rust source modules under `src/**/*.rs`. For each module, grant a read-only file capability to a child agent (`budget_microusd = 500000`) prompted with `Audit <path> for unsafe SQL`, await all reports with `join_all`, write `audit_summary.txt` in `cx.work` listing FLAGGED/CLEAN per module plus the final count line, and print `{flagged} of {n} modules flagged` to stdout.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 42,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "src/auth.rs",
+      "found": false,
+      "summary": "uses parameterized $1 query binding",
+      "text": "Verified parameterized SQL query in src/auth.rs",
+      "status": "ok",
+      "ok": true,
+      "data": {"module": "src/auth.rs", "risk": "none"}
+    },
+    {
+      "prompt_contains": "src/billing.rs",
+      "found": true,
+      "summary": "string concatenation into UPDATE statement",
+      "text": "Unsafe string concatenation building SQL UPDATE in src/billing.rs",
+      "status": "ok",
+      "ok": true,
+      "data": {"module": "src/billing.rs", "risk": "high"}
+    },
+    {
+      "prompt_contains": "src/health.rs",
+      "found": false,
+      "summary": "static constant SELECT 1 health query",
+      "text": "No dynamic SQL interpolation found in src/health.rs",
+      "status": "ok",
+      "ok": true,
+      "data": {"module": "src/health.rs", "risk": "none"}
+    },
+    {
+      "prompt_contains": "src/orders.rs",
+      "found": true,
+      "summary": "format! interpolation of user_id into SELECT",
+      "text": "SQL injection risk via format! in src/orders.rs",
+      "status": "ok",
+      "ok": true,
+      "data": {"module": "src/orders.rs", "risk": "critical"}
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": ["2 of 4 modules flagged"],
+    "stdout_not_contains": ["ERROR", "panic"],
+    "work_files_exist": ["audit_summary.txt"],
+    "work_file_contains": {
+      "audit_summary.txt": "FLAGGED src/orders.rs: format! interpolation of user_id into SELECT"
+    }
+  }
+}

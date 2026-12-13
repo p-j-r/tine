@@ -1,0 +1,2 @@
+max_downtime=0s
+max_lock_wait_ms=250

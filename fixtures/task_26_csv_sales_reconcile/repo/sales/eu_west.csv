@@ -1,0 +1,4 @@
+sku,qty,unit_cents
+SKU-A,2,1000
+SKU-B,-1,2000
+SKU-C,5,1000

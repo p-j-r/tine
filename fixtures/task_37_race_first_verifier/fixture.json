@@ -1,0 +1,62 @@
+{
+  "id": "task_37_race_first_verifier",
+  "category": "coordination",
+  "prompt": "Narrow `cx.repo.subdir(\"mirrors\")` to read-only, enumerate mirror files via `read_dir(\".\")`, spawn one verification agent per mirror with its narrowed `FileCap`, await the first finished verifier with `join_any`, drain the remaining handles with `join_all`, write `race_result.json` in `cx.work`, and print `first=<summary> total_ok=<k>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 137,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "eu.json",
+      "found": true,
+      "summary": "eu-mirror checksum ok",
+      "text": "verified",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "region": "eu"
+      }
+    },
+    {
+      "prompt_contains": "us.json",
+      "found": true,
+      "summary": "us-mirror checksum ok",
+      "text": "verified",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "region": "us"
+      }
+    },
+    {
+      "prompt_contains": "ap.json",
+      "found": true,
+      "summary": "ap-mirror checksum ok",
+      "text": "verified",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "region": "ap"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "first=ap-mirror checksum ok total_ok=3"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "race_result.json"
+    ],
+    "work_file_contains": {
+      "race_result.json": "\"first_summary\":\"ap-mirror checksum ok\""
+    }
+  }
+}

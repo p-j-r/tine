@@ -1,0 +1,41 @@
+{
+  "id": "task_39_judge_gated_release",
+  "category": "coordination",
+  "prompt": "Narrow `cx.repo.subdir(\"release\")`, read `manifest.json` and `changelog.md`, call `cx.judge.ask` with 2 release-gate questions, record `cx.clock.now()`, write `release_gate.json` in `cx.work`, and print `approved=<all_yes> ts=<now>`.",
+  "clock_seed": 1700000005000,
+  "rand_seed": 139,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [
+    {
+      "state_contains": "v2.4.0",
+      "question_contains": "tests passing",
+      "answer": true,
+      "reason": "all 420 tests green"
+    },
+    {
+      "state_contains": "v2.4.0",
+      "question_contains": "changelog complete",
+      "answer": true,
+      "reason": "migration notes documented"
+    }
+  ],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "approved=true ts=1700000005000"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "release_gate.json"
+    ],
+    "work_file_contains": {
+      "release_gate.json": "\"approved\":true"
+    }
+  }
+}

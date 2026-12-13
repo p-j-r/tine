@@ -1,0 +1,73 @@
+{
+  "id": "task_03_authz_middleware_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit all route modules under `routes/**/*.rs` for missing RBAC authorization middleware. Spawn a child agent per file with a read-only grant, inspect `rep.found()` and `rep.data()[\"severity\"]`, write a markdown report `authz_report.md` in `cx.work`, and print `routes=<n> flagged=<f> critical=<c>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 103,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "routes/admin.rs",
+      "found": true,
+      "summary": "delete_tenant lacks require_admin guard",
+      "text": "Missing admin role check",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "critical"
+      }
+    },
+    {
+      "prompt_contains": "routes/billing.rs",
+      "found": true,
+      "summary": "export_invoices missing tenant_scope check",
+      "text": "IDOR risk",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "high"
+      }
+    },
+    {
+      "prompt_contains": "routes/public.rs",
+      "found": false,
+      "summary": "public health endpoint intentionally unauthenticated",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "none"
+      }
+    },
+    {
+      "prompt_contains": "routes/users.rs",
+      "found": false,
+      "summary": "protected by RequireAuth extractor",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "severity": "none"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "routes=4 flagged=2 critical=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "authz_report.md"
+    ],
+    "work_file_contains": {
+      "authz_report.md": "| routes/admin.rs | critical | delete_tenant lacks require_admin guard |"
+    }
+  }
+}

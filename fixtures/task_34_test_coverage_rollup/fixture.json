@@ -1,0 +1,30 @@
+{
+  "id": "task_34_test_coverage_rollup",
+  "category": "collect_summarize",
+  "prompt": "Read `coverage/report.csv` (`file,covered,total`). Filter rows matching `src/**/*.rs` via `tine_std::path::glob_match`, extract `parent` and `file_stem`, aggregate covered/total lines per parent directory, compute integer percentage `(covered * 100) / total`, write `coverage_summary.csv` and `low_coverage.json` (dirs with pct < 80), and print `dirs=<d> below_80=<b>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 134,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "dirs=2 below_80=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "coverage_summary.csv",
+      "low_coverage.json"
+    ],
+    "work_file_contains": {
+      "coverage_summary.csv": "src/auth,90,100,90",
+      "low_coverage.json": "\"src/billing\""
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "id": "task_13_incident_log_triage",
+  "category": "triage",
+  "prompt": "Glob `logs/*.log`, match line prefixes `^(PANIC|ERROR|WARN|INFO)\\s+` with `Regex`, count lines per severity, spawn a triage agent (`budget_microusd = 300000`) ONLY for logs that contain at least one `PANIC` or `ERROR`, write `triage_summary.json` in `cx.work`, and print `panic=<p> error=<e> escalated=<k>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 113,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "logs/checkout.log",
+      "found": true,
+      "summary": "redis connection pool exhausted causing panic",
+      "text": "Page on-call storage",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "team": "payments-core"
+      }
+    },
+    {
+      "prompt_contains": "logs/gateway.log",
+      "found": true,
+      "summary": "upstream TLS handshake timeout",
+      "text": "Page edge-net",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "team": "edge-net"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "panic=1 error=3 escalated=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "PANIC"
+    ],
+    "work_files_exist": [
+      "triage_summary.json"
+    ],
+    "work_file_contains": {
+      "triage_summary.json": "\"team\":\"payments-core\""
+    }
+  }
+}

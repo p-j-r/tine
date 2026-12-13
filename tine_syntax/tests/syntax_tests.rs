@@ -1,0 +1,1091 @@
+use tine_syntax::{
+    SourceMap, Span,
+    ast::{
+        BinOp, ExternDef, FnParam, GenericArg, GenericParam, Item, MacroArgs, MacroDelimiter, Pat,
+        PathArgs, Stmt, StructKind, Ty, UseTreeKind, Visibility, WherePredKind,
+    },
+    parse, parse_expr, parse_expr_list, parse_pat, parse_ty,
+};
+
+#[test]
+fn parses_sql_audit_program_from_spec() {
+    let src = r#"use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let modules: Vec<String> = cx.repo.glob("src/**/*.rs").await?;
+    let mut handles = Vec::new();
+    for m in &modules {
+        let grant = cx.repo.file(m).await?.read_only();
+        let task = Task::new(format!("Audit {m} for unsafe SQL"))
+            .budget_microusd(500_000)
+            .grant(grant);
+        handles.push(cx.agents.spawn(task).await?);   // owned AgentHandle; the child starts now
+    }
+    let reports = join_all(handles).await;            // Vec<Result<Report>>
+    let flagged = reports.iter().filter(|r| matches!(r, Ok(rep) if rep.found())).count();
+    println!("{flagged} of {} modules flagged", modules.len());
+    Ok(())
+}
+"#;
+
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    assert_eq!(out.program.items.len(), 2);
+
+    // 1. `use tine_std::prelude::*;`
+    let Item::Use(u) = &out.program.items[0] else {
+        panic!("expected Use item");
+    };
+    assert!(!u.is_pub);
+    assert_eq!(u.visibility, Visibility::Private);
+    assert!(matches!(u.tree.kind, UseTreeKind::Glob));
+    let flat = u.tree.flatten();
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].segments, vec!["tine_std", "prelude"]);
+    assert!(flat[0].is_glob);
+    assert_eq!(out.source_map.snippet(u.span), "use tine_std::prelude::*;");
+
+    // 2. `pub async fn run(cx: Cx) -> Result<()>`
+    let Item::Fn(f) = &out.program.items[1] else {
+        panic!("expected Fn item");
+    };
+    assert!(f.is_pub);
+    assert_eq!(f.visibility, Visibility::Public);
+    assert!(f.is_async);
+    assert!(!f.is_unsafe);
+    assert!(f.abi.is_none());
+    assert_eq!(f.name, "run");
+    assert_eq!(f.params.len(), 1);
+    match &f.params[0] {
+        FnParam::Typed(tp) => {
+            assert!(matches!(&tp.pat, Pat::Ident { name, is_mut: false, .. } if name == "cx"));
+            assert!(matches!(&tp.ty, Ty::Path(p) if p.as_ident() == Some("Cx")));
+        }
+        _ => panic!("expected typed param"),
+    }
+    let Some(Ty::Path(ret_p)) = &f.ret_ty else {
+        panic!("expected Result<()> return type");
+    };
+    assert_eq!(ret_p.segments[0].ident, "Result");
+    match &ret_p.segments[0].args {
+        Some(PathArgs::AngleBracketed { args, .. }) => {
+            assert_eq!(args.len(), 1);
+            assert!(matches!(args[0], GenericArg::Type(Ty::Unit(_))));
+        }
+        other => panic!("unexpected ret generic args: {other:?}"),
+    }
+
+    let body = f.body.as_ref().expect("fn body");
+    assert_eq!(body.stmts.len(), 6);
+    assert!(body.tail_expr.is_some());
+
+    // Check `for m in &modules` -> `format!("Audit {m} for unsafe SQL")`
+    let Stmt::Expr(for_expr, false) = &body.stmts[2] else {
+        panic!("expected for loop stmt, got {:?}", body.stmts[2]);
+    };
+    let tine_syntax::ast::Expr::For { body: for_body, .. } = for_expr else {
+        panic!("expected Expr::For");
+    };
+    let Stmt::Let(task_let) = &for_body.stmts[1] else {
+        panic!("expected task let");
+    };
+    // Verify `format!` inside `Task::new(...)`
+    let Some(tine_syntax::ast::Expr::MethodCall { receiver, .. }) = &task_let.init else {
+        panic!("expected method call chain");
+    };
+    let tine_syntax::ast::Expr::MethodCall { receiver, .. } = receiver.as_ref() else {
+        panic!("expected budget_microusd method call");
+    };
+    let tine_syntax::ast::Expr::Call { args, .. } = receiver.as_ref() else {
+        panic!("expected Task::new call");
+    };
+    let tine_syntax::ast::Expr::MacroCall(fmt_mc) = &args[0] else {
+        panic!("expected format! macro call");
+    };
+    assert_eq!(fmt_mc.macro_name(), Some("format"));
+    match &fmt_mc.args {
+        MacroArgs::Format {
+            writer: None,
+            template: Some(tpl),
+            args,
+            ..
+        } => {
+            assert_eq!(tpl, "Audit {m} for unsafe SQL");
+            assert!(args.is_empty());
+        }
+        other => panic!("unexpected format args: {other:?}"),
+    }
+
+    // Check `let flagged = reports.iter().filter(|r| matches!(r, Ok(rep) if rep.found())).count();`
+    let Stmt::Let(flagged_let) = &body.stmts[4] else {
+        panic!("expected flagged let");
+    };
+    let Some(tine_syntax::ast::Expr::MethodCall {
+        method: count_m,
+        receiver: filter_call,
+        ..
+    }) = &flagged_let.init
+    else {
+        panic!("expected .count()");
+    };
+    assert_eq!(count_m, "count");
+    let tine_syntax::ast::Expr::MethodCall {
+        method: filter_m,
+        args: filter_args,
+        ..
+    } = filter_call.as_ref()
+    else {
+        panic!("expected .filter(...)");
+    };
+    assert_eq!(filter_m, "filter");
+    let tine_syntax::ast::Expr::Closure { body: clos_body, .. } = &filter_args[0] else {
+        panic!("expected closure");
+    };
+    let tine_syntax::ast::Expr::MacroCall(matches_mc) = clos_body.as_ref() else {
+        panic!("expected matches! macro");
+    };
+    assert_eq!(matches_mc.macro_name(), Some("matches"));
+    match &matches_mc.args {
+        MacroArgs::Matches { expr, pat, guard } => {
+            assert!(matches!(expr.as_ref(), tine_syntax::ast::Expr::Path(p) if p.as_ident() == Some("r")));
+            assert!(matches!(
+                pat.as_ref(),
+                Pat::TupleStruct { path, elems, .. }
+                if path.as_ident() == Some("Ok") && elems.len() == 1
+            ));
+            let g = guard.as_ref().expect("expected if guard");
+            assert!(matches!(
+                g.as_ref(),
+                tine_syntax::ast::Expr::MethodCall { method, .. } if method == "found"
+            ));
+        }
+        other => panic!("unexpected matches args: {other:?}"),
+    }
+
+    // Check `println!("{flagged} of {} modules flagged", modules.len());`
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(println_mc), true) = &body.stmts[5] else {
+        panic!("expected println! expr stmt, got {:?}", body.stmts[5]);
+    };
+    assert_eq!(println_mc.macro_name(), Some("println"));
+    match &println_mc.args {
+        MacroArgs::Format {
+            writer: None,
+            template: Some(tpl),
+            args,
+            ..
+        } => {
+            assert_eq!(tpl, "{flagged} of {} modules flagged");
+            assert_eq!(args.len(), 1);
+            assert!(args[0].name.is_none());
+            assert!(matches!(
+                &args[0].value,
+                tine_syntax::ast::Expr::MethodCall { method, .. } if method == "len"
+            ));
+        }
+        other => panic!("unexpected println args: {other:?}"),
+    }
+}
+
+#[test]
+fn parses_all_subset_constructs_from_2_2() {
+    let src = r#"
+#![allow(unused)]
+
+use std::collections::{BTreeMap, BTreeSet as Set};
+use tine_std::prelude::{*, self};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    pub x: i64,
+    y: i64,
+}
+
+pub enum Msg {
+    Empty,
+    Pair(i32, String),
+    Named { id: u64, data: Vec<u8> },
+}
+
+pub trait Summarizable {
+    fn summary(&self) -> &str;
+    fn tag(&self) -> String {
+        format!("[{}]", self.summary())
+    }
+}
+
+impl Point {
+    pub fn new(x: i64, y: i64) -> Self {
+        Self { x, y }
+    }
+}
+
+pub mod helpers {
+    fn lines_of(s: &str) -> impl Iterator<Item = &str> {
+        s.lines()
+    }
+}
+
+#[allow(dead_code, clippy::needless_return)]
+fn exercises<T: Ord + Clone>(items: Vec<T>, flag: bool, cb: impl Fn(&T) -> bool) -> Result<i32, String>
+where
+    T: core::fmt::Debug,
+{
+    let pair: (i32, f64) = (10, 2.5);
+    let idx_val = pair.0 as i64;
+    let mut arr = [1, 2, 3];
+    let rep = [0u8; 4];
+    let slice: &[i32] = &arr[0..=1];
+    let full = &arr[..];
+    let open_end = &arr[1..];
+    let open_start = &arr[..2];
+    let open_incl = &arr[..=2];
+    let _ = (idx_val, rep, slice, full, open_end, open_start, open_incl);
+
+    let p = Point { x: 1, ..Point::new(2, 3) };
+    let Point { x, y: py } = p;
+    let sum = x + py;
+
+    let Ok(parsed) = "42".parse::<i32>() else {
+        return Err("bad int".to_owned());
+    };
+
+    let labeled = 'blk: {
+        if let Some(first) = items.first() && cb(first) {
+            break 'blk 100;
+        }
+        let mut i = 0;
+        'outer: loop {
+            while let Some(_) = items.get(i) {
+                i += 1;
+                if i > 2 {
+                    break 'outer;
+                } else {
+                    continue 'outer;
+                }
+            }
+            break;
+        }
+        0
+    };
+
+    let matched = match (parsed, flag) {
+        (n @ 1..=50, true) | (n @ 51..=100, false) if n % 2 == 0 => n,
+        (-1, _) => 0,
+        _ => -1,
+    };
+
+    let clos = move |a: i32, b| -> i32 {
+        let mut r = a;
+        r += b;
+        r -= 1;
+        r *= 2;
+        r /= 2;
+        r %= 10;
+        r &= 7;
+        r |= 1;
+        r ^= 2;
+        r <<= 1;
+        r >>= 1;
+        !r + (-r)
+    };
+
+    let boxed: Box<dyn Summarizable>;
+    let _ = (sum, labeled, matched, clos(1, 2), &mut arr);
+    let _ = items.iter().cloned().collect::<Vec<T>>();
+    Ok(parsed)
+}
+"#;
+
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    assert_eq!(out.program.attrs.len(), 1);
+    assert!(out.program.attrs[0].is_inner);
+    assert_eq!(out.program.attrs[0].name, "allow");
+    assert_eq!(
+        out.program.attrs[0].meta_list_items(),
+        Some(vec!["unused".to_owned()])
+    );
+
+    // Check `#[derive(Debug, Clone, PartialEq)]` on Point
+    let Item::Struct(point) = &out.program.items[2] else {
+        panic!("expected Struct Point");
+    };
+    assert_eq!(point.attrs[0].name, "derive");
+    assert_eq!(
+        point.attrs[0].meta_list_items(),
+        Some(vec![
+            "Debug".to_owned(),
+            "Clone".to_owned(),
+            "PartialEq".to_owned()
+        ])
+    );
+    match &point.kind {
+        StructKind::Named(fields) => {
+            assert_eq!(fields.len(), 2);
+            assert!(fields[0].is_pub);
+            assert!(!fields[1].is_pub);
+        }
+        _ => panic!("expected named struct"),
+    }
+
+    // Check `use` trees
+    let Item::Use(u1) = &out.program.items[0] else {
+        panic!("expected Use");
+    };
+    let flat1 = u1.tree.flatten();
+    assert_eq!(flat1.len(), 2);
+    assert_eq!(flat1[0].segments, vec!["std", "collections", "BTreeMap"]);
+    assert_eq!(flat1[0].alias, None);
+    assert_eq!(flat1[1].segments, vec!["std", "collections", "BTreeSet"]);
+    assert_eq!(flat1[1].alias.as_deref(), Some("Set"));
+
+    let Item::Use(u2) = &out.program.items[1] else {
+        panic!("expected Use");
+    };
+    let flat2 = u2.tree.flatten();
+    assert_eq!(flat2.len(), 2);
+    assert_eq!(flat2[0].segments, vec!["tine_std", "prelude"]);
+    assert!(flat2[0].is_glob);
+    assert_eq!(flat2[1].segments, vec!["tine_std", "prelude"]);
+    assert!(!flat2[1].is_glob);
+
+    // Check Trait & default method
+    let Item::Trait(tr) = &out.program.items[4] else {
+        panic!("expected Trait");
+    };
+    assert_eq!(tr.items.len(), 2);
+    let Item::Fn(m0) = &tr.items[0] else {
+        panic!("expected fn in trait");
+    };
+    assert!(m0.body.is_none());
+    assert!(matches!(m0.receiver(), Some(r) if r.is_ref && !r.is_mut));
+    let Item::Fn(m1) = &tr.items[1] else {
+        panic!("expected default fn in trait");
+    };
+    assert!(m1.body.is_some());
+
+    // Check Mod and `impl Iterator<Item = &str>`
+    let Item::Mod(m) = &out.program.items[6] else {
+        panic!("expected Mod");
+    };
+    let mod_items = m.items.as_ref().expect("inline mod");
+    let Item::Fn(lines_of) = &mod_items[0] else {
+        panic!("expected fn lines_of");
+    };
+    assert!(!lines_of.is_pub);
+    assert!(matches!(
+        &lines_of.ret_ty,
+        Some(Ty::ImplTrait { bounds, .. }) if bounds.len() == 1
+    ));
+
+    // Check `exercises` generic params, where clause, turbofish, and let-else
+    let Item::Fn(ex) = &out.program.items[7] else {
+        panic!("expected fn exercises");
+    };
+    assert_eq!(ex.attrs[0].name, "allow");
+    assert_eq!(
+        ex.attrs[0].meta_list_items(),
+        Some(vec![
+            "dead_code".to_owned(),
+            "clippy::needless_return".to_owned()
+        ])
+    );
+    assert_eq!(ex.generic_params.len(), 1);
+    assert!(matches!(&ex.generic_params[0], GenericParam::Type(tp) if tp.name == "T" && tp.bounds.len() == 2));
+    assert_eq!(ex.where_clause.len(), 1);
+    assert!(matches!(&ex.where_clause[0].kind, WherePredKind::Type { bounds, .. } if bounds.len() == 1));
+}
+
+#[test]
+fn preserves_all_forbidden_constructs_with_exact_spans() {
+    let src = r#"
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dangerous<'a, const N: usize>(p: *const u8, s: &'a str) -> &'a str {
+    let r = &raw const *p;
+    unsafe {
+        let _ = r;
+    }
+    s
+}
+
+struct BadRef<'a> {
+    inner: &'a i32,
+    raw: *mut f64,
+}
+
+static mut COUNTER: i32 = 0;
+
+extern "C" {
+    fn c_func(x: i32, ...);
+}
+
+extern crate alloc;
+
+macro_rules! my_mac {
+    ($x:expr) => { $x };
+}
+
+union MyUnion {
+    a: i32,
+    b: f32,
+}
+
+type FnSig = unsafe extern "C" fn(*const u8) -> !;
+"#;
+
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+
+    // 1. `pub unsafe extern "C" fn dangerous<'a, const N: usize>`
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected Fn");
+    };
+    assert_eq!(f.attrs[0].name, "unsafe");
+    assert_eq!(f.attrs[0].tokens_text, "(no_mangle)");
+    assert!(f.is_pub);
+    assert!(f.is_unsafe);
+    assert_eq!(f.abi.as_deref(), Some("C"));
+    assert_eq!(f.generic_params.len(), 2);
+    match &f.generic_params[0] {
+        GenericParam::Lifetime(lp) => {
+            assert_eq!(lp.name, "'a");
+            assert_eq!(out.source_map.snippet(lp.span), "'a");
+        }
+        other => panic!("expected Lifetime param, got {other:?}"),
+    }
+    match &f.generic_params[1] {
+        GenericParam::Const(cp) => {
+            assert_eq!(cp.name, "N");
+            assert_eq!(out.source_map.snippet(cp.span), "const N: usize");
+        }
+        other => panic!("expected Const param, got {other:?}"),
+    }
+    match &f.params[0] {
+        FnParam::Typed(tp) => {
+            assert!(matches!(tp.ty, Ty::RawPtr { is_mut: false, .. }));
+            assert_eq!(out.source_map.snippet(tp.ty.span()), "*const u8");
+        }
+        _ => panic!("expected raw ptr param"),
+    }
+    match &f.params[1] {
+        FnParam::Typed(tp) => {
+            assert!(matches!(
+                &tp.ty,
+                Ty::Ref {
+                    is_mut: false,
+                    lifetime: Some(lt),
+                    ..
+                } if lt == "'a"
+            ));
+        }
+        _ => panic!("expected lifetime ref param"),
+    }
+
+    let body = f.body.as_ref().unwrap();
+    let Stmt::Let(let_raw) = &body.stmts[0] else {
+        panic!("expected let r");
+    };
+    assert!(matches!(
+        let_raw.init,
+        Some(tine_syntax::ast::Expr::RawRef { is_mut: false, .. })
+    ));
+    let Stmt::Expr(tine_syntax::ast::Expr::Block(unsafe_blk), false) = &body.stmts[1] else {
+        panic!("expected unsafe block");
+    };
+    assert!(unsafe_blk.is_unsafe);
+    assert!(out.source_map.snippet(unsafe_blk.span).starts_with("unsafe {"));
+
+    // 2. `struct BadRef<'a>` with `&'a i32` and `*mut f64`
+    let Item::Struct(bad_ref) = &out.program.items[1] else {
+        panic!("expected Struct BadRef");
+    };
+    assert!(matches!(&bad_ref.generic_params[0], GenericParam::Lifetime(lp) if lp.name == "'a"));
+    if let StructKind::Named(fields) = &bad_ref.kind {
+        assert!(matches!(&fields[0].ty, Ty::Ref { lifetime: Some(lt), .. } if lt == "'a"));
+        assert!(matches!(&fields[1].ty, Ty::RawPtr { is_mut: true, .. }));
+    } else {
+        panic!("expected named fields");
+    }
+
+    // 3. `static mut COUNTER: i32 = 0;`
+    let Item::Static(st) = &out.program.items[2] else {
+        panic!("expected Static");
+    };
+    assert!(st.is_mut);
+    assert_eq!(st.name, "COUNTER");
+    assert_eq!(
+        out.source_map.snippet(st.span),
+        "static mut COUNTER: i32 = 0;"
+    );
+
+    // 4. `extern "C" { ... }`
+    let Item::Extern(ExternDef::Block { abi, items, span, .. }) = &out.program.items[3] else {
+        panic!("expected Extern::Block");
+    };
+    assert_eq!(abi.as_deref(), Some("C"));
+    assert_eq!(items.len(), 1);
+    assert!(out.source_map.snippet(*span).starts_with("extern \"C\""));
+
+    // 5. `extern crate alloc;`
+    let Item::Extern(ExternDef::Crate { name, .. }) = &out.program.items[4] else {
+        panic!("expected Extern::Crate");
+    };
+    assert_eq!(name, "alloc");
+
+    // 6. `macro_rules! my_mac`
+    let Item::MacroRules(mr) = &out.program.items[5] else {
+        panic!("expected MacroRules");
+    };
+    assert_eq!(mr.name, "my_mac");
+    assert!(!mr.is_macro_2);
+    assert_eq!(out.source_map.snippet(mr.name_span), "my_mac");
+
+    // 7. `union MyUnion`
+    let Item::Union(u) = &out.program.items[6] else {
+        panic!("expected Union");
+    };
+    assert_eq!(u.name, "MyUnion");
+
+    // 8. `type FnSig = unsafe extern "C" fn(*const u8) -> !;`
+    let Item::TypeAlias(ta) = &out.program.items[7] else {
+        panic!("expected TypeAlias");
+    };
+    assert!(matches!(
+        &ta.ty,
+        Some(Ty::FnPtr {
+            is_unsafe: true,
+            abi: Some(abi),
+            ret: Some(ret),
+            ..
+        }) if abi == "C" && matches!(ret.as_ref(), Ty::Never(_))
+    ));
+}
+
+#[test]
+fn recovers_from_multiple_syntax_errors_without_panicking() {
+    let src = r#"
+fn first_broken( {
+    let x = ;
+}
+
+fn valid_middle() -> i32 {
+    1 + 2
+}
+
+fn second_broken() {
+    let y = 1 + ;
+    let z = "unterminated;
+}
+"#;
+    let out = parse(src);
+    assert!(
+        out.errors.len() >= 3,
+        "expected multiple syntax errors, got: {:?}",
+        out.errors
+    );
+    // All 3 functions should still appear in the recovered AST!
+    assert_eq!(out.program.items.len(), 3);
+    assert!(matches!(&out.program.items[1], Item::Fn(f) if f.name == "valid_middle"));
+
+    for err in &out.errors {
+        assert!(err.span.end >= err.span.start);
+        assert!(err.span.end as usize <= src.len());
+    }
+}
+
+#[test]
+fn parses_all_builtin_and_unknown_macros_with_exact_spans() {
+    let src = r#"
+fn macros(mut buf: String, x: Option<i32>) {
+    let v1 = vec![1, 2, 3,];
+    let v2 = vec![0; 10];
+    let v3: Vec<i32> = vec![];
+    let m1 = matches!(x, Some(n) if n > 0);
+    let m2 = matches!(foo::<i32, String>(), Ok(_),);
+    let m3 = matches!(1 < 2, true);
+    let m4 = matches!(x as Option<i32>, Some(1 | 2));
+    println!("a = {}, b = {b}", 1 + 2, b = 3);
+    println!();
+    eprintln!("err: {v1:?}");
+    print!("no newline");
+    let s = format!("x={x}", x = 42);
+    write!(buf, "hi {}", 7);
+    writeln!(buf);
+    assert!(1 < 2);
+    assert!(1 < 2, "failed: {}", 9);
+    assert_eq!(1, 1);
+    assert_ne!(1, 2, "not eq: {v}", v = 5);
+    let _ = (v2, v3, m1, m2, m3, m4, s);
+    custom_macro!(a b c);
+    if true {
+        todo!("later");
+    } else if false {
+        unreachable!("nope {}", 0);
+    } else {
+        panic!("boom");
+    }
+}
+"#;
+
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected fn");
+    };
+    let body = f.body.as_ref().unwrap();
+
+    // Check `vec![1, 2, 3,]`
+    let Stmt::Let(l_v1) = &body.stmts[0] else {
+        panic!("expected v1");
+    };
+    let Some(tine_syntax::ast::Expr::MacroCall(mc_v1)) = &l_v1.init else {
+        panic!("expected vec!");
+    };
+    assert_eq!(mc_v1.delimiter, MacroDelimiter::Bracket);
+    assert!(matches!(&mc_v1.args, MacroArgs::Exprs(e) if e.len() == 3));
+    if let MacroArgs::Exprs(exprs) = &mc_v1.args {
+        assert_eq!(out.source_map.snippet(exprs[0].span()), "1");
+        assert_eq!(out.source_map.snippet(exprs[2].span()), "3");
+    }
+
+    // Check `vec![0; 10]`
+    let Stmt::Let(l_v2) = &body.stmts[1] else {
+        panic!("expected v2");
+    };
+    let Some(tine_syntax::ast::Expr::MacroCall(mc_v2)) = &l_v2.init else {
+        panic!("expected vec! repeat");
+    };
+    match &mc_v2.args {
+        MacroArgs::Repeat { value, count } => {
+            assert_eq!(out.source_map.snippet(value.span()), "0");
+            assert_eq!(out.source_map.snippet(count.span()), "10");
+        }
+        other => panic!("expected Repeat, got {other:?}"),
+    }
+
+    // Check `vec![]`
+    let Stmt::Let(l_v3) = &body.stmts[2] else {
+        panic!("expected v3");
+    };
+    let Some(tine_syntax::ast::Expr::MacroCall(mc_v3)) = &l_v3.init else {
+        panic!("expected empty vec!");
+    };
+    assert!(matches!(&mc_v3.args, MacroArgs::Exprs(e) if e.is_empty()));
+
+    // Check `matches!(foo::<i32, String>(), Ok(_),)`
+    let Stmt::Let(l_m2) = &body.stmts[4] else {
+        panic!("expected m2");
+    };
+    let Some(tine_syntax::ast::Expr::MacroCall(mc_m2)) = &l_m2.init else {
+        panic!("expected matches!");
+    };
+    match &mc_m2.args {
+        MacroArgs::Matches { expr, pat, guard } => {
+            assert_eq!(out.source_map.snippet(expr.span()), "foo::<i32, String>()");
+            assert_eq!(out.source_map.snippet(pat.span()), "Ok(_)");
+            assert!(guard.is_none());
+        }
+        other => panic!("expected Matches, got {other:?}"),
+    }
+
+    // Check `matches!(1 < 2, true)`
+    let Stmt::Let(l_m3) = &body.stmts[5] else {
+        panic!("expected m3");
+    };
+    let Some(tine_syntax::ast::Expr::MacroCall(mc_m3)) = &l_m3.init else {
+        panic!("expected m3 macro");
+    };
+    assert!(matches!(&mc_m3.args, MacroArgs::Matches { .. }));
+
+    // Check `println!("a = {}, b = {b}", 1 + 2, b = 3);`
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(mc_pr), true) = &body.stmts[7] else {
+        panic!("expected println! stmt");
+    };
+    match &mc_pr.args {
+        MacroArgs::Format {
+            writer: None,
+            template: Some(tpl),
+            args,
+            ..
+        } => {
+            assert_eq!(tpl, "a = {}, b = {b}");
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[0].name, None);
+            assert_eq!(out.source_map.snippet(args[0].value.span()), "1 + 2");
+            assert_eq!(args[1].name.as_deref(), Some("b"));
+            assert_eq!(out.source_map.snippet(args[1].value.span()), "3");
+        }
+        other => panic!("unexpected println args: {other:?}"),
+    }
+
+    // Check `write!(buf, "hi {}", 7)` and `writeln!(buf)`
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(mc_wr), true) = &body.stmts[12] else {
+        panic!("expected write!");
+    };
+    match &mc_wr.args {
+        MacroArgs::Format {
+            writer: Some(w),
+            template: Some(tpl),
+            args,
+            ..
+        } => {
+            assert_eq!(out.source_map.snippet(w.span()), "buf");
+            assert_eq!(tpl, "hi {}");
+            assert_eq!(args.len(), 1);
+        }
+        other => panic!("unexpected write! args: {other:?}"),
+    }
+
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(mc_wrl), true) = &body.stmts[13] else {
+        panic!("expected writeln!");
+    };
+    assert!(matches!(
+        &mc_wrl.args,
+        MacroArgs::Format {
+            writer: Some(_),
+            template: None,
+            template_expr: None,
+            args,
+            ..
+        } if args.is_empty()
+    ));
+
+    // Check `assert_ne!(1, 2, "not eq: {v}", v = 5)`
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(mc_ane), true) = &body.stmts[17] else {
+        panic!("expected assert_ne!");
+    };
+    match &mc_ane.args {
+        MacroArgs::AssertEq {
+            left,
+            right,
+            template: Some(tpl),
+            args,
+            ..
+        } => {
+            assert_eq!(out.source_map.snippet(left.span()), "1");
+            assert_eq!(out.source_map.snippet(right.span()), "2");
+            assert_eq!(tpl, "not eq: {v}");
+            assert_eq!(args.len(), 1);
+            assert_eq!(args[0].name.as_deref(), Some("v"));
+        }
+        other => panic!("unexpected assert_ne! args: {other:?}"),
+    }
+
+    // Check `custom_macro!(a b c)`
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(mc_cust), true) = &body.stmts[19] else {
+        panic!("expected custom_macro!");
+    };
+    assert_eq!(mc_cust.macro_name(), Some("custom_macro"));
+    assert_eq!(mc_cust.args, MacroArgs::Raw("a b c".to_owned()));
+}
+
+#[test]
+fn parses_macro_with_comments_and_nested_macros() {
+    let src = r#"
+fn f() {
+    let x = vec![
+        1, // comment one
+        2, // comment two
+    ];
+    println!("nested: {:?}", vec![10, 20]);
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected fn");
+    };
+    let body = f.body.as_ref().unwrap();
+    let Stmt::Expr(tine_syntax::ast::Expr::MacroCall(pr), true) = &body.stmts[1] else {
+        panic!("expected println!");
+    };
+    let MacroArgs::Format { args, .. } = &pr.args else {
+        panic!("expected format args");
+    };
+    let tine_syntax::ast::Expr::MacroCall(inner_vec) = &args[0].value else {
+        panic!("expected nested vec!");
+    };
+    let MacroArgs::Exprs(elems) = &inner_vec.args else {
+        panic!("expected vec! exprs");
+    };
+    // Verify nested macro span maps back to exact top-level source offsets!
+    assert_eq!(out.source_map.snippet(elems[0].span()), "10");
+    assert_eq!(out.source_map.snippet(elems[1].span()), "20");
+}
+
+#[test]
+fn macro_tail_expr_without_semicolon_and_errors_inside_macros() {
+    let valid_tail = "fn f() { println!(\"tail\") }";
+    let out_tail = parse(valid_tail);
+    assert!(out_tail.errors.is_empty(), "{:?}", out_tail.errors);
+    let Item::Fn(f) = &out_tail.program.items[0] else {
+        panic!("expected fn");
+    };
+    let body = f.body.as_ref().unwrap();
+    assert!(body.tail_expr.is_some(), "tail_expr should be populated");
+    assert!(matches!(
+        body.tail_expr.as_deref(),
+        Some(tine_syntax::ast::Expr::MacroCall(mc)) if mc.macro_name() == Some("println")
+    ));
+
+    let bad_macro = "fn f() { let v = vec![1 +, 2]; let m = matches!(x); }";
+    let out_bad = parse(bad_macro);
+    assert!(
+        out_bad.errors.len() >= 2,
+        "expected errors inside macros, got {:?}",
+        out_bad.errors
+    );
+}
+
+#[test]
+fn source_map_line_col_and_utf8_snippets() {
+    let src = "fn α() {\r\n    let s = \"🦀\";\n    return;\n}";
+    let sm = SourceMap::new(src);
+    assert_eq!(sm.line_count(), 4);
+    assert_eq!(sm.line_text(1), Some("fn α() {"));
+    assert_eq!(sm.line_text(2), Some("    let s = \"🦀\";"));
+    assert_eq!(sm.line_text(3), Some("    return;"));
+    assert_eq!(sm.line_text(4), Some("}"));
+    assert_eq!(sm.line_text(0), None);
+    assert_eq!(sm.line_text(5), None);
+
+    let crab_offset = src.find('🦀').unwrap() as u32;
+    let lc = sm.line_col(crab_offset);
+    assert_eq!(lc.line, 2);
+    assert_eq!(lc.col, 14); // 4 spaces + "let s = \"" (9) + 1 = 14
+    // Stepping inside multi-byte UTF-8 char shouldn't panic:
+    let _ = sm.line_col(crab_offset + 2);
+    assert_eq!(sm.snippet(Span::new(crab_offset, crab_offset + 4)), "🦀");
+}
+
+#[test]
+fn serde_round_trip_including_large_int_literals() {
+    let src = r#"
+pub fn big() -> u128 {
+    let a = 340282366920938463463374607431768211455u128;
+    let b = 3.14_f64;
+    let _ = b;
+    a
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let json = serde_json::to_string(&out).expect("serialize ParseOutput");
+    let decoded: tine_syntax::ParseOutput =
+        serde_json::from_str(&json).expect("deserialize ParseOutput");
+    assert_eq!(out, decoded);
+}
+
+#[test]
+fn fragment_helper_parsers_work_without_ra_ap_syntax() {
+    let (expr, errs) = parse_expr("a + b * 2");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(
+        expr,
+        Some(tine_syntax::ast::Expr::Binary { op: BinOp::Add, .. })
+    ));
+
+    let (exprs, errs) = parse_expr_list("1, x + 2, \"hi\"");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(exprs.len(), 3);
+
+    let (pat, errs) = parse_pat("Ok(Some(v)) | Err(v)");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(pat, Some(Pat::Or { .. })));
+
+    let (ty, errs) = parse_ty("Vec<Option<&str>>");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(ty, Some(Ty::Path(_))));
+}
+
+#[test]
+fn fuzz_resilience_on_arbitrary_malformed_inputs() {
+    let weird_inputs = [
+        "",
+        "   \n\t ",
+        "// just a comment",
+        "fn",
+        "fn () { let x: = ; }",
+        "if { 1 }",
+        "match { => }",
+        "use a::{;",
+        "impl Foo for",
+        "struct S { f: }",
+        "T: ~const",
+        "\"unterminated",
+        "'",
+        "123.0e",
+        "vec![",
+        "matches!(",
+        "matches!(x, )",
+        "assert!()",
+        "assert_eq!(1)",
+        "write!()",
+        "#[123]",
+        "gen fn g() { yield 1; }",
+        "fn a() { _ = 1; }",
+    ];
+    for input in weird_inputs {
+        let out = parse(input);
+        let _ = serde_json::to_string(&out).expect("must serialize even broken ASTs");
+    }
+    // Check `_ = 1;` and `gen fn g()` specifically:
+    let out_under = parse("fn a() { _ = 1; }");
+    assert!(out_under.errors.is_empty(), "{:?}", out_under.errors);
+    let Item::Fn(fa) = &out_under.program.items[0] else {
+        panic!("expected fn");
+    };
+    let Stmt::Expr(tine_syntax::ast::Expr::Binary { lhs, .. }, true) =
+        &fa.body.as_ref().unwrap().stmts[0]
+    else {
+        panic!("expected assign to _");
+    };
+    assert!(matches!(lhs.as_ref(), tine_syntax::ast::Expr::Underscore(_)));
+
+    let out_gen = parse("gen fn g() {}");
+    assert!(out_gen.errors.is_empty(), "{:?}", out_gen.errors);
+    assert!(matches!(&out_gen.program.items[0], Item::Fn(f) if f.is_gen_fn));
+}
+
+#[test]
+fn comprehensive_edge_cases_ranges_patterns_types_use_trees_and_nested_items() {
+    let src = r#"
+use ::core::option::Option;
+use crate::a::{self, b as c, sub::{X, Y::*}};
+use {m1::A, m2::B as _};
+
+fn complex<'a>(
+    f1: fn(i32, &str) -> bool,
+    f2: for<'b> fn(&'b str) -> &'b str,
+    one_tup: (i32,),
+    unit: (),
+    arr: [u8; 4],
+    slc: &[u8],
+    cap: impl Iterator<Item = String> + use<'a>,
+) {
+    fn local_helper() {}
+    if true {
+        local_helper();
+    }
+    let _ = (f1, f2, one_tup, unit, arr, slc, cap);
+
+    let r1 = ..;
+    let r2 = 1..;
+    let r3 = ..5;
+    let r4 = ..=5;
+    let r5 = 1..5;
+    let r6 = 1..=5;
+    let _ = (r1, r2, r3, r4, r5, r6);
+
+    let x: i32 = -5;
+    match x {
+        -10..=-1 => {}
+        0 => {}
+        1.. => {}
+    }
+
+    let c = 'a';
+    let _ = match c {
+        'a'..='z' => true,
+        _ => false,
+    };
+
+    let s = [1, 2, 3, 4];
+    match s {
+        [] => {}
+        [head, tail @ ..] => {
+            let _ = (head, tail);
+        }
+    }
+
+    let nested_m = matches!(Some(4), Some(y) if y > 0 && matches!(y, 1..=10));
+    let nested_v = vec![vec![1, 2], vec![3, 4]];
+    let paren_v = vec!(10, 20);
+    let brace_v = vec!{30, 40};
+    let _ = (nested_m, nested_v, paren_v, brace_v);
+
+    let opt: Option<i32> = Some(1);
+    let Some(val): Option<i32> = opt else {
+        return;
+    };
+    let _ = val;
+
+    let tup = (1, 2, 3);
+    let (first, ..) = tup;
+    let _ = tup.0 + first;
+    let _ = <Vec<i32> as IntoIterator>::into_iter(vec![1]);
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+
+    // Check `use` trees
+    let Item::Use(u0) = &out.program.items[0] else {
+        panic!("expected use 0");
+    };
+    let f0 = u0.tree.flatten();
+    assert!(f0[0].leading_colon);
+    assert_eq!(f0[0].segments, vec!["core", "option", "Option"]);
+
+    let Item::Use(u1) = &out.program.items[1] else {
+        panic!("expected use 1");
+    };
+    let f1 = u1.tree.flatten();
+    assert_eq!(f1.len(), 4);
+    assert_eq!(f1[0].segments, vec!["crate", "a"]);
+    assert_eq!(f1[1].segments, vec!["crate", "a", "b"]);
+    assert_eq!(f1[1].alias.as_deref(), Some("c"));
+    assert_eq!(f1[2].segments, vec!["crate", "a", "sub", "X"]);
+    assert_eq!(f1[3].segments, vec!["crate", "a", "sub", "Y"]);
+    assert!(f1[3].is_glob);
+
+    let Item::Use(u2) = &out.program.items[2] else {
+        panic!("expected use 2");
+    };
+    let f2 = u2.tree.flatten();
+    assert_eq!(f2.len(), 2);
+    assert_eq!(f2[0].segments, vec!["m1", "A"]);
+    assert_eq!(f2[1].segments, vec!["m2", "B"]);
+    assert_eq!(f2[1].alias.as_deref(), Some("_"));
+
+    // Check complex fn types & local item & block-like stmt without semi
+    let Item::Fn(f) = &out.program.items[3] else {
+        panic!("expected fn complex");
+    };
+    assert!(matches!(
+        &f.params[0],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::FnPtr { params, ret: Some(_), .. } if params.len() == 2)
+    ));
+    assert!(matches!(
+        &f.params[1],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::For { lifetimes, .. } if lifetimes.len() == 1)
+    ));
+    assert!(matches!(
+        &f.params[2],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::Tuple { elems, .. } if elems.len() == 1)
+    ));
+    assert!(matches!(
+        &f.params[3],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::Unit(_))
+    ));
+    assert!(matches!(
+        &f.params[4],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::Array { len: Some(_), .. })
+    ));
+    assert!(matches!(
+        &f.params[5],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Slice { .. }))
+    ));
+    assert!(matches!(
+        &f.params[6],
+        FnParam::Typed(tp) if matches!(&tp.ty, Ty::ImplTrait { bounds, .. } if bounds.len() == 2)
+    ));
+
+    let body = f.body.as_ref().unwrap();
+    assert!(matches!(&body.stmts[0], Stmt::Item(it) if matches!(it.as_ref(), Item::Fn(lf) if lf.name == "local_helper")));
+    assert!(matches!(
+        &body.stmts[1],
+        Stmt::Expr(tine_syntax::ast::Expr::If { .. }, false)
+    ));
+}
+

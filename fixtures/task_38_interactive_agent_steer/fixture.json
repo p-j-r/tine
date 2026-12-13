@@ -1,0 +1,38 @@
+{
+  "id": "task_38_interactive_agent_steer",
+  "category": "coordination",
+  "prompt": "Obtain a read-only `FileCap` for `spec/requirements.txt`, spawn a planner agent with that grant, read `spec/constraints.txt` and send its text to the running agent via `cx.agents.send`, await completion via `cx.agents.wait`, write `steered_result.txt` in `cx.work`, and print `status=<status> ok=<ok>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 138,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "spec/requirements.txt",
+      "found": true,
+      "summary": "plan updated for zero-downtime migration",
+      "text": "Applied constraint max_downtime=0s",
+      "status": "steered_ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "status=steered_ok ok=true"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "steered_result.txt"
+    ],
+    "work_file_contains": {
+      "steered_result.txt": "Applied constraint max_downtime=0s"
+    }
+  }
+}

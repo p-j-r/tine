@@ -1,0 +1,1 @@
+[{"sha":"a1b2c3","message":"feat(auth): add webauthn passkey support (#412)"},{"sha":"d4e5f6","message":"fix(sql): escape identifier quotes (#415)"},{"sha":"998877","message":"feat(cli): emit json summary flag (#419)"}]

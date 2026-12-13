@@ -1,0 +1,3 @@
+warning[W0012]: src/utils.rs:14 unused import
+error[E0102]: src/pricing.rs:88 suspicious integer division
+warning[W0045]: src/api.rs:21 redundant clone

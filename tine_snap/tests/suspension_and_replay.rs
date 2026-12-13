@@ -1,0 +1,488 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use tempfile::TempDir;
+use tine_bc::{BcModule, compile_program};
+use tine_check::{CheckOptions, check_source};
+use tine_std::TineError;
+use tine_std::host::{
+    AgentReplyRule, HostBackend, HostCallLog, ReplayHost, SimFixture, SimHost,
+};
+use tine_std::json::Value as JsonValue;
+use tine_vm::{HeapObj, Value, Vm, VmLimits, VmOutcome, VmSnapshotData};
+
+use tine_snap::{
+    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, decode_latest, encode_v1,
+    encode_v2, inspect, migrate_to_latest, migrate_v1_to_v2, read_replay_jsonl, restore_vm,
+    sign_snapshot, snapshot_vm, verify_snapshot, write_replay_jsonl,
+};
+
+fn compile_tine(src: &str) -> BcModule {
+    let check_out = check_source(
+        src,
+        CheckOptions {
+            require_entrypoint: true,
+        },
+    );
+    assert!(
+        !check_out.has_errors(),
+        "tine_check failed:\n{}",
+        check_out.render("<test>")
+    );
+    compile_program(&check_out.program).expect("compile_program should succeed")
+}
+
+fn assert_ok_unit(vm: &Vm<'_>, outcome: VmOutcome) {
+    match outcome {
+        VmOutcome::Finished(Value::Heap(hid)) => match vm.heap.get(hid).expect("heap") {
+            HeapObj::Result(Ok(Value::Unit)) => {}
+            other => panic!("expected Ok(()), got {other:?}\nstdout:\n{}", vm.stdout),
+        },
+        other => panic!("expected Finished(Ok(())), got {other:?}\nstdout:\n{}", vm.stdout),
+    }
+}
+
+fn collect_work_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read work dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, fs::read(&p).expect("read work file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn make_multi_step_repo() -> (TempDir, SimFixture) {
+    let repo_dir = TempDir::new().expect("create repo tempdir");
+    fs::create_dir_all(repo_dir.path().join("routes")).expect("mkdir routes");
+    fs::write(
+        repo_dir.path().join("routes/alpha.rs"),
+        "pub fn alpha() -> i64 { 10 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("routes/beta.rs"),
+        "pub fn beta() -> i64 { 20 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("manifest.json"),
+        "{\"service\":\"auth\",\"version\":3}",
+    )
+    .unwrap();
+
+    let fixture = SimFixture {
+        id: "snap_multi_step".to_string(),
+        category: "snapshot_test".to_string(),
+        clock_seed: 1_700_000_000_123,
+        rand_seed: 42_4242,
+        allow_exec: false,
+        agents: vec![
+            AgentReplyRule {
+                prompt_contains: "alpha.rs".to_string(),
+                found: true,
+                summary: "alpha checked".to_string(),
+                text: "ok-alpha".to_string(),
+                status: "ok".to_string(),
+                ok: true,
+                data: JsonValue::Int(101),
+            },
+            AgentReplyRule {
+                prompt_contains: "beta.rs".to_string(),
+                found: false,
+                summary: "beta clean".to_string(),
+                text: "ok-beta".to_string(),
+                status: "ok".to_string(),
+                ok: true,
+                data: JsonValue::Int(202),
+            },
+        ],
+        ..SimFixture::default()
+    };
+
+    (repo_dir, fixture)
+}
+
+const MULTI_STEP_SRC: &str = r#"
+use tine_std::prelude::*;
+use tine_std::json;
+use tine_std::regex::Regex;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let files = cx.repo.glob("routes/*.rs").await?;
+    let manifest_raw = cx.repo.read_to_string("manifest.json").await?;
+    let manifest = json::parse(&manifest_raw)?;
+    let svc = manifest["service"].as_str().unwrap_or("unknown").to_string();
+    let re = Regex::new(r"pub fn (\w+)")?;
+
+    let mut handles = Vec::new();
+    let mut map: HashMap<String, i64> = HashMap::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for (idx, path) in files.iter().enumerate() {
+        let body = cx.repo.read_to_string(path).await?;
+        if let Some(cap) = re.captures(&body) {
+            if let Some(fn_name) = cap.as_str(1) {
+                names.insert(fn_name.to_string());
+            }
+        }
+        map.insert(path.clone(), body.len() as i64);
+        let task = Task::new(format!("Inspect {path} #{idx}")).budget_microusd(100_000);
+        handles.push(cx.agents.spawn(task).await?);
+    }
+
+    let reports = join_all(handles).await;
+    let t0 = cx.clock.now().await?;
+    let r0 = cx.rand.u64().await?;
+    let t1 = cx.clock.now().await?;
+
+    let mut summary = format!("svc={svc} names={} t0={t0} t1={t1} r0={r0}\n", names.len());
+    for (i, res) in reports.iter().enumerate() {
+        if let Ok(rep) = res {
+            let score = rep.data().as_i64().unwrap_or(-1);
+            let bytes = map.get(&files[i]).copied().unwrap_or(0);
+            summary.push_str(&format!(
+                "{}|{}|found={}|score={}|bytes={}\n",
+                files[i],
+                rep.summary(),
+                rep.found(),
+                score,
+                bytes
+            ));
+        }
+    }
+
+    cx.work.write("audit.txt", &summary).await?;
+    print!("{summary}");
+    Ok(())
+}
+"#;
+
+#[test]
+fn suspension_point_roundtrip_at_every_step() {
+    let (repo_dir, fixture) = make_multi_step_repo();
+    let module = compile_tine(MULTI_STEP_SRC);
+    let limits = VmLimits::default();
+
+    // 1. Uninterrupted baseline execution
+    let host_base = SimHost::new(repo_dir.path(), fixture.clone()).expect("SimHost base");
+    let mut vm_base = Vm::new(module.clone(), false, limits.clone()).expect("Vm base");
+    let base_out = vm_base.run_with_backend(&host_base);
+    assert_ok_unit(&vm_base, base_out);
+
+    let expected_stdout = vm_base.stdout.clone();
+    let expected_fuel = vm_base.fuel_used;
+    let expected_fn_stats = vm_base.fn_fuel_stats.clone();
+    let expected_log = host_base.take_log();
+    let expected_work = collect_work_files(host_base.work_path());
+    assert!(
+        expected_log.records.len() >= 9,
+        "expected >= 9 host calls, got {}",
+        expected_log.records.len()
+    );
+    assert!(expected_work.contains_key("audit.txt"));
+
+    // 2. Snapshot + authenticate + inspect + restore into a fresh VM at EVERY suspension point
+    let host_step = SimHost::new(repo_dir.path(), fixture).expect("SimHost stepped");
+    let secret = b"brain-hmac-secret-test-key";
+    let mut vm = Vm::new(module.clone(), false, limits).expect("Vm stepped");
+    let mut outcome = vm.run();
+    let mut suspension_count = 0usize;
+
+    loop {
+        match outcome {
+            VmOutcome::HostCall(req) => {
+                suspension_count += 1;
+
+                let snap_bytes = snapshot_vm(&vm).expect("snapshot_vm");
+                let tag = sign_snapshot(secret, &snap_bytes);
+                assert!(verify_snapshot(secret, &snap_bytes, &tag));
+
+                let meta = inspect(&snap_bytes).expect("inspect");
+                assert_eq!(meta.magic, *b"TINE");
+                assert_eq!(meta.version, VERSION_V2);
+                assert_eq!(meta.bytecode_hash, module.blake3_hash());
+                assert_eq!(meta.fuel_used, vm.fuel_used);
+                assert_eq!(meta.heap_bytes, vm.heap.used_bytes);
+                assert_eq!(meta.frame_count, vm.frames.len());
+                assert!(!meta.finished);
+                let pending_meta = meta.pending_host_call.expect("pending host call meta");
+                assert_eq!(pending_meta.capability, req.capability);
+                assert_eq!(pending_meta.method, req.method);
+
+                let mut fresh_vm = restore_vm(&snap_bytes, module.clone()).expect("restore_vm");
+                assert_eq!(
+                    VmSnapshotData::from_vm(&vm),
+                    VmSnapshotData::from_vm(&fresh_vm),
+                    "restored VM state diverged at suspension #{suspension_count}"
+                );
+
+                let reply = host_step.call(req.to_host_request());
+                outcome = fresh_vm.resume(reply);
+                vm = fresh_vm;
+            }
+            other => {
+                assert_ok_unit(&vm, other);
+                break;
+            }
+        }
+    }
+
+    assert_eq!(suspension_count, expected_log.records.len());
+    assert_eq!(vm.stdout, expected_stdout);
+    assert_eq!(vm.fuel_used, expected_fuel);
+    assert_eq!(vm.fn_fuel_stats, expected_fn_stats);
+    assert_eq!(host_step.take_log(), expected_log);
+    assert_eq!(collect_work_files(host_step.work_path()), expected_work);
+
+    // 3. Finished snapshot round-trip
+    let finished_snap = snapshot_vm(&vm).expect("snapshot finished VM");
+    let finished_meta = inspect(&finished_snap).expect("inspect finished");
+    assert!(finished_meta.finished);
+    assert!(finished_meta.pending_host_call.is_none());
+    let restored_finished = restore_vm(&finished_snap, module).expect("restore finished");
+    assert_eq!(restored_finished.stdout, expected_stdout);
+    assert_eq!(restored_finished.fuel_used, expected_fuel);
+    assert!(restored_finished.finished);
+}
+
+#[test]
+fn speculative_branching_three_independent_replies() {
+    let src = r#"
+    use tine_std::prelude::*;
+    pub async fn run(cx: Cx) -> Result<()> {
+        let prefix = cx.repo.read_to_string("prefix.txt").await?;
+        match cx.rand.u64().await {
+            Ok(n) => {
+                if n % 2 == 0 {
+                    let t = cx.clock.now().await?;
+                    print!("{prefix}:even:{n}:{t}");
+                } else {
+                    print!("{prefix}:odd:{n}");
+                }
+            }
+            Err(_) => {
+                print!("{prefix}:rand-err");
+            }
+        }
+        Ok(())
+    }
+    "#;
+    let module = compile_tine(src);
+    let mut vm = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+
+    // Step 1: repo.read_to_string("prefix.txt")
+    match vm.run() {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "repo");
+            assert_eq!(req.method, "read_to_string");
+        }
+        other => panic!("expected repo.read_to_string, got {other:?}"),
+    }
+
+    // Step 2: suspends at rand.u64
+    match vm.resume(Ok(JsonValue::String("branch".to_string()))) {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "rand");
+            assert_eq!(req.method, "u64");
+        }
+        other => panic!("expected rand.u64, got {other:?}"),
+    }
+
+    // Snapshot right before branching on rand.u64 reply
+    let branch_snap = snapshot_vm(&vm).expect("snapshot at branch point");
+    let mut branch_a = restore_vm(&branch_snap, module.clone()).expect("restore A");
+    let mut branch_b = restore_vm(&branch_snap, module.clone()).expect("restore B");
+    let mut branch_c = restore_vm(&branch_snap, module).expect("restore C");
+
+    // Branch A: even number -> suspends again on clock.now, then finishes
+    match branch_a.resume(Ok(JsonValue::String("42".to_string()))) {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "clock");
+            assert_eq!(req.method, "now");
+        }
+        other => panic!("branch A expected clock.now, got {other:?}"),
+    }
+    let out_a = branch_a.resume(Ok(JsonValue::Int(777)));
+    assert_ok_unit(&branch_a, out_a);
+    assert_eq!(branch_a.stdout, "branch:even:42:777");
+
+    // Branch B: odd number -> finishes directly without calling clock.now
+    let out_b = branch_b.resume(Ok(JsonValue::String("43".to_string())));
+    assert_ok_unit(&branch_b, out_b);
+    assert_eq!(branch_b.stdout, "branch:odd:43");
+
+    // Branch C: host error -> takes Err arm cleanly
+    let out_c = branch_c.resume(Err(TineError::Host("entropy unavailable".into())));
+    assert_ok_unit(&branch_c, out_c);
+    assert_eq!(branch_c.stdout, "branch:rand-err");
+
+    // Verify independent divergence in stdout, fuel, and host call counters
+    assert_ne!(branch_a.stdout, branch_b.stdout);
+    assert_ne!(branch_b.stdout, branch_c.stdout);
+    assert_eq!(branch_a.host_calls_used, 3);
+    assert_eq!(branch_b.host_calls_used, 2);
+    assert_eq!(branch_c.host_calls_used, 2);
+    assert!(branch_a.fuel_used > branch_b.fuel_used);
+}
+
+#[test]
+fn v1_to_v2_migration_and_resumption() {
+    let src = r#"
+    use tine_std::prelude::*;
+    fn helper(x: i64) -> i64 { x * 3 + 1 }
+    pub async fn run(cx: Cx) -> Result<()> {
+        let a = cx.clock.now().await?;
+        let b = cx.rand.u64().await?;
+        print!("{}|{}", helper(a as i64), b);
+        Ok(())
+    }
+    "#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+
+    // Suspend at clock.now
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    // Encode a real V1 snapshot fixture
+    let snap_data = VmSnapshotData::from_vm(&vm_ref);
+    let v1_bytes = encode_v1(&snap_data).expect("encode_v1");
+
+    // Inspect reports version 1
+    let meta_v1 = inspect(&v1_bytes).expect("inspect V1");
+    assert_eq!(meta_v1.version, VERSION_V1);
+    assert_eq!(meta_v1.bytecode_hash, module.blake3_hash());
+    assert_eq!(
+        meta_v1.pending_host_call.as_ref().map(|p| p.capability.as_str()),
+        Some("clock")
+    );
+
+    // decode_latest rejects V1
+    assert_eq!(
+        decode_latest(&v1_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V1))
+    );
+
+    // migrate_to_latest upgrades V1 -> V2
+    let v2_bytes = migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest");
+    let meta_v2 = inspect(&v2_bytes).expect("inspect migrated V2");
+    assert_eq!(meta_v2.version, LATEST_VERSION);
+
+    // migrate_to_latest on V2 is a validated no-op
+    let v2_noop = migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate V2 noop");
+    assert_eq!(v2_noop, v2_bytes);
+
+    // migrate_v1_to_v2 rejects an already-V2 snapshot
+    assert_eq!(
+        migrate_v1_to_v2(&v2_bytes, module.functions.len()),
+        Err(SnapError::UnsupportedVersion(VERSION_V2))
+    );
+
+    // Both migrated V2 and direct V1 restore cleanly and resume identically to reference
+    let mut vm_from_v2 = restore_vm(&v2_bytes, module.clone()).expect("restore migrated V2");
+    let mut vm_from_v1 = restore_vm(&v1_bytes, module).expect("restore V1 directly");
+
+    for v in [&mut vm_ref, &mut vm_from_v2, &mut vm_from_v1] {
+        let mid = v.resume(Ok(JsonValue::Int(10)));
+        assert!(matches!(mid, VmOutcome::HostCall(ref r) if r.capability == "rand"));
+        let fin = v.resume(Ok(JsonValue::String("99".to_string())));
+        assert_ok_unit(v, fin);
+    }
+
+    assert_eq!(vm_from_v2.stdout, "31|99");
+    assert_eq!(vm_from_v1.stdout, vm_ref.stdout);
+    assert_eq!(vm_from_v2.stdout, vm_ref.stdout);
+    assert_eq!(vm_from_v2.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_from_v1.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_from_v2.fn_fuel_stats, vm_ref.fn_fuel_stats);
+}
+
+#[test]
+fn replay_jsonl_roundtrip_and_bit_exact_vm_replay() {
+    let (repo_dir, fixture) = make_multi_step_repo();
+    let module = compile_tine(MULTI_STEP_SRC);
+
+    // Record live SimHost run
+    let sim_host = SimHost::new(repo_dir.path(), fixture).expect("SimHost");
+    let mut vm_live = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let live_out = vm_live.run_with_backend(&sim_host);
+    assert_ok_unit(&vm_live, live_out);
+
+    let log: HostCallLog = sim_host.take_log();
+    let jsonl = write_replay_jsonl(&log).expect("write_replay_jsonl");
+    assert_eq!(jsonl.lines().count(), log.records.len());
+
+    // JSONL round-trip preserves exact HostCallLog and canonical formatting
+    let parsed_log = read_replay_jsonl(&format!("\n{jsonl}\n")).expect("read_replay_jsonl");
+    assert_eq!(parsed_log, log);
+    let jsonl_again = write_replay_jsonl(&parsed_log).expect("re-write jsonl");
+    assert_eq!(jsonl_again, jsonl);
+
+    // 1. Replay via tine_std::host::ReplayHost
+    let replay_host = ReplayHost::new(parsed_log.clone());
+    let mut vm_replay_host = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let replay_out = vm_replay_host.run_with_backend(&replay_host);
+    assert_ok_unit(&vm_replay_host, replay_out);
+    assert!(replay_host.is_exhausted());
+    assert_eq!(vm_replay_host.stdout, vm_live.stdout);
+    assert_eq!(vm_replay_host.fuel_used, vm_live.fuel_used);
+    assert_eq!(vm_replay_host.fn_fuel_stats, vm_live.fn_fuel_stats);
+
+    // 2. Replay via ReplaySession with mid-execution snapshot + restore
+    let session = ReplaySession::from_jsonl(&jsonl).expect("ReplaySession::from_jsonl");
+    let mut vm_sess = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+
+    // Step through first 4 host calls
+    for _ in 0..4 {
+        let out = session.step_vm(&mut vm_sess).expect("step_vm");
+        assert!(matches!(out, VmOutcome::HostCall(_)));
+    }
+    let mid_snap = encode_v2(&VmSnapshotData::from_vm(&vm_sess)).expect("encode mid snap");
+    let mut vm_resumed = restore_vm(&mid_snap, module).expect("restore mid replay");
+
+    let sess_out = session.run_vm(&mut vm_resumed).expect("run_vm");
+    assert_ok_unit(&vm_resumed, sess_out);
+    assert!(session.is_exhausted());
+    assert_eq!(vm_resumed.stdout, vm_live.stdout);
+    assert_eq!(vm_resumed.fuel_used, vm_live.fuel_used);
+    assert_eq!(vm_resumed.fn_fuel_stats, vm_live.fn_fuel_stats);
+
+    // 2b. Replay via ReplaySession as HostBackend (`vm.run_with_backend(&session_backend)`)
+    let session_backend = ReplaySession::from_jsonl(&jsonl).expect("ReplaySession backend");
+    let mut vm_backend = Vm::new(compile_tine(MULTI_STEP_SRC), false, VmLimits::default()).unwrap();
+    let backend_out = vm_backend.run_with_backend(&session_backend);
+    assert_ok_unit(&vm_backend, backend_out);
+    assert!(session_backend.is_exhausted());
+    assert_eq!(vm_backend.stdout, vm_live.stdout);
+    assert_eq!(vm_backend.fuel_used, vm_live.fuel_used);
+
+    // 3. Mismatch and exhaustion errors in ReplaySession
+    assert!(matches!(
+        read_replay_jsonl("not valid json\n"),
+        Err(SnapError::Replay(_))
+    ));
+    let mut bad_log = parsed_log;
+    bad_log.records[0].method = "wrong_method".to_string();
+    let bad_session = ReplaySession::new(bad_log);
+    let mut vm_bad = Vm::new(compile_tine(MULTI_STEP_SRC), false, VmLimits::default()).unwrap();
+    assert!(matches!(
+        bad_session.run_vm(&mut vm_bad),
+        Err(SnapError::Replay(_))
+    ));
+}

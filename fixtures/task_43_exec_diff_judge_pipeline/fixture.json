@@ -1,0 +1,50 @@
+{
+  "id": "task_43_exec_diff_judge_pipeline",
+  "category": "coordination",
+  "prompt": "Narrow `cx.repo.subdir(\"proposed\")`, apply `fix.patch` to `base.rs` via `tine_std::diff::apply_patch` and write `patched/lib.rs` in `cx.work`. Run `tine-lint check` and `cargo test --smoke` via `cx.exec.run`, consult `cx.judge.ask` on patch & test status, write `pipeline_verdict.json` in `cx.work`, and print `lint_ok=<bool> tests_ok=<bool> verdict=<all_yes>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 143,
+  "allow_exec": true,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [
+    {
+      "state_contains": "lint_ok=true tests_ok=true",
+      "question_contains": "patch verified",
+      "answer": true,
+      "reason": "lint and smoke tests succeeded"
+    }
+  ],
+  "exec": [
+    {
+      "cmd_contains": "tine-lint",
+      "exit_code": 0,
+      "stdout": "0 warnings",
+      "stderr": ""
+    },
+    {
+      "cmd_contains": "cargo test --smoke",
+      "exit_code": 0,
+      "stdout": "4 passed",
+      "stderr": ""
+    }
+  ],
+  "checker": {
+    "stdout_contains": [
+      "lint_ok=true tests_ok=true verdict=true"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "patched/lib.rs",
+      "pipeline_verdict.json"
+    ],
+    "work_file_contains": {
+      "patched/lib.rs": "pub fn safe_div(a: i64, b: i64) -> i64 { if b == 0 { 0 } else { a / b } }",
+      "pipeline_verdict.json": "\"verdict\":true"
+    }
+  }
+}

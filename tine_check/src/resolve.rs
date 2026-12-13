@@ -1,0 +1,3469 @@
+use std::collections::{BTreeMap, BTreeSet};
+use tine_syntax::ast::*;
+use tine_syntax::{SourceMap, Span};
+
+use crate::diag::Diagnostic;
+use crate::generated_caps::ReceiverKind;
+use crate::hir::{CapTyKind, DeriveKind};
+use crate::lint::lint_program_with_lib_exports;
+use crate::modules::ModuleProvider;
+use crate::types::{
+    BuiltinTrait, InferTy, RawEnumId, RawFnId, RawStructId, RawTraitId, builtins,
+    substitute_infer_ty,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct ModuleId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct RawTypeAliasId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct RawConstId(pub usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedTypeTarget {
+    Struct(RawStructId),
+    Enum(RawEnumId),
+    TypeAlias(RawTypeAliasId),
+    Builtin(BuiltinTypeTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinTypeTarget {
+    Bool,
+    Char,
+    I32,
+    I64,
+    U8,
+    U32,
+    U64,
+    Usize,
+    F64,
+    Str,
+    String,
+    Vec,
+    Option,
+    Result,
+    TineResultAlias,
+    Box,
+    BTreeMap,
+    BTreeSet,
+    HashMap,
+    HashSet,
+    Ordering,
+    TineError,
+    JsonValue,
+    Regex,
+    RegexMatch,
+    Captures,
+    DiffLine,
+    DiffTag,
+    Cap(CapTyKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedValueTarget {
+    Fn(RawFnId),
+    Const(RawConstId),
+    BuiltinFn(String),
+    StructCtor(RawStructId),
+    EnumVariant {
+        enum_id: RawEnumId,
+        variant_idx: usize,
+    },
+    BuiltinVariant {
+        kind: BuiltinVariantRef,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BuiltinVariantRef {
+    Some,
+    None,
+    Ok,
+    Err,
+    OrderingLess,
+    OrderingEqual,
+    OrderingGreater,
+    DiffTagEqual,
+    DiffTagDelete,
+    DiffTagInsert,
+    JsonNull,
+    JsonBool,
+    JsonInt,
+    JsonFloat,
+    JsonString,
+    JsonArray,
+    JsonObject,
+    GrantDir,
+    GrantFile,
+    GrantVc,
+    TineError(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedTraitTarget {
+    User(RawTraitId),
+    Builtin(BuiltinTrait),
+    FnTrait(crate::hir::ClosureKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedModTarget {
+    UserMod(ModuleId),
+    StdMod(String),
+    EnumType(RawEnumId),
+    BuiltinEnum(BuiltinTypeTarget),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleScope {
+    pub id: ModuleId,
+    pub crate_root: ModuleId,
+    pub parent: Option<ModuleId>,
+    pub name: String,
+    pub is_lib: bool,
+    pub has_prelude: bool,
+    pub submods: BTreeMap<String, (ModuleId, bool)>,
+    pub structs: BTreeMap<String, (RawStructId, bool)>,
+    pub enums: BTreeMap<String, (RawEnumId, bool)>,
+    pub traits: BTreeMap<String, (RawTraitId, bool)>,
+    pub type_aliases: BTreeMap<String, (RawTypeAliasId, bool)>,
+    pub fns: BTreeMap<String, (RawFnId, bool)>,
+    pub consts: BTreeMap<String, (RawConstId, bool)>,
+    pub imported_types: BTreeMap<String, (ResolvedTypeTarget, bool)>,
+    pub imported_values: BTreeMap<String, (ResolvedValueTarget, bool)>,
+    pub imported_traits: BTreeMap<String, (ResolvedTraitTarget, bool)>,
+    pub imported_mods: BTreeMap<String, (ResolvedModTarget, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawGenericParam {
+    pub name: String,
+    pub index: usize,
+    pub bounds: Vec<ResolvedTraitBound>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedTraitBound {
+    pub trait_target: ResolvedTraitTarget,
+    pub type_args: Vec<InferTy>,
+    pub assoc_item: Option<InferTy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawStructDef {
+    pub id: RawStructId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub qual_name: String,
+    pub is_pub: bool,
+    pub generic_params: Vec<RawGenericParam>,
+    pub kind: RawStructKind,
+    pub derives: Vec<DeriveKind>,
+    pub is_copy: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum RawStructKind {
+    Named(Vec<RawFieldDef>),
+    Tuple(Vec<InferTy>),
+    Unit,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFieldDef {
+    pub name: String,
+    pub ty: InferTy,
+    pub is_pub: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawEnumDef {
+    pub id: RawEnumId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub qual_name: String,
+    pub is_pub: bool,
+    pub generic_params: Vec<RawGenericParam>,
+    pub variants: Vec<RawVariantDef>,
+    pub derives: Vec<DeriveKind>,
+    pub is_copy: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawVariantDef {
+    pub name: String,
+    pub kind: RawStructKind,
+    pub discriminant: Option<i64>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTraitDef {
+    pub id: RawTraitId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub qual_name: String,
+    pub is_pub: bool,
+    pub generic_params: Vec<RawGenericParam>,
+    pub supertraits: Vec<ResolvedTraitBound>,
+    pub methods: Vec<RawTraitMethod>,
+    pub is_object_safe: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTraitMethod {
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub generic_params: Vec<RawGenericParam>,
+    pub params: Vec<(String, InferTy)>,
+    pub ret_ty: InferTy,
+    pub default_fn: Option<RawFnId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTypeAlias {
+    pub id: RawTypeAliasId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub is_pub: bool,
+    pub generic_params: Vec<RawGenericParam>,
+    pub raw_ty: Option<Ty>,
+    pub resolved_ty: Option<InferTy>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFnParam {
+    pub pat: Pat,
+    pub name: String,
+    pub ty: InferTy,
+    pub is_mut: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFnDef {
+    pub id: RawFnId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub qual_name: String,
+    pub is_pub: bool,
+    pub is_async: bool,
+    pub generic_params: Vec<RawGenericParam>,
+    pub receiver: ReceiverKind,
+    pub params: Vec<RawFnParam>,
+    pub ret_ty: InferTy,
+    pub impl_iter_ret: Option<(usize, InferTy)>,
+    pub body: Option<Block>,
+    pub owner_self_ty: Option<InferTy>,
+    pub impl_trait: Option<ResolvedTraitTarget>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawConstDef {
+    pub id: RawConstId,
+    pub module_id: ModuleId,
+    pub name: String,
+    pub qual_name: String,
+    pub is_pub: bool,
+    pub ty: InferTy,
+    pub value_expr: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum MethodOwnerKey {
+    Struct(RawStructId),
+    Enum(RawEnumId),
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTraitImpl {
+    pub module_id: ModuleId,
+    pub trait_target: ResolvedTraitTarget,
+    pub trait_args: Vec<InferTy>,
+    pub self_ty: InferTy,
+    pub generic_params: Vec<RawGenericParam>,
+    pub methods: BTreeMap<String, RawFnId>,
+    pub span: Span,
+}
+
+pub struct ResolvedProgram {
+    pub modules: Vec<ModuleScope>,
+    pub lib_roots: BTreeMap<String, ModuleId>,
+    pub structs: Vec<RawStructDef>,
+    pub enums: Vec<RawEnumDef>,
+    pub traits: Vec<RawTraitDef>,
+    pub type_aliases: Vec<RawTypeAlias>,
+    pub fns: Vec<RawFnDef>,
+    pub consts: Vec<RawConstDef>,
+    pub inherent_methods: BTreeMap<MethodOwnerKey, BTreeMap<String, RawFnId>>,
+    pub trait_impls: Vec<RawTraitImpl>,
+    pub next_impl_iter_id: usize,
+}
+
+struct LoadedLib {
+    name: String,
+    program: Program,
+    source_map: SourceMap,
+    import_span: Span,
+}
+
+pub fn load_and_resolve(
+    main_program: &Program,
+    provider: &dyn ModuleProvider,
+    diags: &mut Vec<Diagnostic>,
+) -> ResolvedProgram {
+    // 1. Recursively discover and load `lib::<mod>` modules.
+    let mut lib_requests: Vec<(String, Span)> = Vec::new();
+    collect_lib_refs_in_items(&main_program.items, &mut lib_requests);
+
+    let mut loaded_libs: BTreeMap<String, LoadedLib> = BTreeMap::new();
+    let mut failed_libs: BTreeSet<String> = BTreeSet::new();
+    let mut cursor = 0usize;
+
+    while cursor < lib_requests.len() {
+        let (mod_name, import_span) = lib_requests[cursor].clone();
+        cursor += 1;
+        if loaded_libs.contains_key(&mod_name) || failed_libs.contains(&mod_name) {
+            continue;
+        }
+        match provider.load_module(&mod_name) {
+            Ok(Some(src)) => {
+                let parsed = tine_syntax::parse(&src);
+                if parsed.has_errors() {
+                    for err in &parsed.errors {
+                        let lc = parsed.source_map.line_col(err.span.start);
+                        diags.push(
+                            Diagnostic::new(
+                                "T0000",
+                                format!("[lib::{mod_name}:{lc}] syntax error: {}", err.message),
+                                import_span,
+                            )
+                            .with_help("fix the syntax error in the shared library module"),
+                        );
+                    }
+                }
+                collect_lib_refs_in_items(&parsed.program.items, &mut lib_requests);
+                loaded_libs.insert(
+                    mod_name.clone(),
+                    LoadedLib {
+                        name: mod_name,
+                        program: parsed.program,
+                        source_map: parsed.source_map,
+                        import_span,
+                    },
+                );
+            }
+            Ok(None) => {
+                failed_libs.insert(mod_name.clone());
+                diags.push(
+                    Diagnostic::new(
+                        "T0103",
+                        format!("shared library module `lib::{mod_name}` not found"),
+                        import_span,
+                    )
+                    .with_help("ensure the ModuleProvider provides this module or check the module name"),
+                );
+            }
+            Err(err) => {
+                failed_libs.insert(mod_name.clone());
+                diags.push(
+                    Diagnostic::new(
+                        "T0102",
+                        format!("failed to load library module `lib::{mod_name}`: {err}"),
+                        import_span,
+                    ),
+                );
+            }
+        }
+    }
+
+    // Collect public item names from loaded libraries for T1 lint `lib::<mod>::*` support.
+    let mut lib_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (lib_name, lib) in &loaded_libs {
+        let mut names = Vec::new();
+        for item in &lib.program.items {
+            match item {
+                Item::Struct(s) if s.visibility.is_pub() => names.push(s.name.clone()),
+                Item::Enum(e) if e.visibility.is_pub() => names.push(e.name.clone()),
+                Item::Trait(t) if t.visibility.is_pub() => names.push(t.name.clone()),
+                Item::TypeAlias(t) if t.visibility.is_pub() => names.push(t.name.clone()),
+                Item::Mod(m) if m.visibility.is_pub() => names.push(m.name.clone()),
+                _ => {}
+            }
+        }
+        lib_exports.insert(lib_name.clone(), names);
+    }
+
+    // Run T1 lint on every loaded `lib::<mod>` and the main program.
+    for lib in loaded_libs.values() {
+        let mut lib_diags = Vec::new();
+        lint_program_with_lib_exports(&lib.program, &lib_exports, &mut lib_diags);
+        for d in lib_diags {
+            let lc = lib.source_map.line_col(d.span.start);
+            let mut mapped = Diagnostic::new(
+                d.code,
+                format!("[lib::{}:{lc}] {}", lib.name, d.message),
+                lib.import_span,
+            );
+            if let Some(h) = d.help {
+                mapped = mapped.with_help(h);
+            }
+            diags.push(mapped);
+        }
+    }
+    lint_program_with_lib_exports(main_program, &lib_exports, diags);
+
+    // 2. Build module hierarchy and allocate raw item IDs.
+    let mut res = ResolvedProgram {
+        modules: Vec::new(),
+        lib_roots: BTreeMap::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
+        type_aliases: Vec::new(),
+        fns: Vec::new(),
+        consts: Vec::new(),
+        inherent_methods: BTreeMap::new(),
+        trait_impls: Vec::new(),
+        next_impl_iter_id: 0,
+    };
+
+    let main_root = res.alloc_module(ModuleId(0), None, "crate".to_string(), false);
+    res.collect_module_items(main_root, &main_program.items, "crate", diags);
+
+    let mut lib_asts: Vec<(ModuleId, String, &Program)> = Vec::new();
+    for (lib_name, lib) in &loaded_libs {
+        let next_id = ModuleId(res.modules.len());
+        let lib_mod_id = res.alloc_module(next_id, None, lib_name.clone(), true);
+        res.lib_roots.insert(lib_name.clone(), lib_mod_id);
+        let prefix = format!("lib::{lib_name}");
+        res.collect_module_items(lib_mod_id, &lib.program.items, &prefix, diags);
+        lib_asts.push((lib_mod_id, prefix, &lib.program));
+    }
+
+    // 3. Resolve `use` declarations across modules (fixed-point for re-exports).
+    let mut use_decls: Vec<(ModuleId, &UseDecl)> = Vec::new();
+    collect_use_decls(main_root, &main_program.items, &res, &mut use_decls);
+    for (lib_mod_id, _, prog) in &lib_asts {
+        collect_use_decls(*lib_mod_id, &prog.items, &res, &mut use_decls);
+    }
+
+    let mut use_resolved = vec![false; use_decls.len()];
+    for _pass in 0..4 {
+        let mut changed = false;
+        for (idx, (mod_id, u)) in use_decls.iter().enumerate() {
+            if use_resolved[idx] {
+                continue;
+            }
+            if res.resolve_use_decl(*mod_id, u, false, diags) {
+                use_resolved[idx] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (idx, (mod_id, u)) in use_decls.iter().enumerate() {
+        if !use_resolved[idx] {
+            let _ = res.resolve_use_decl(*mod_id, u, true, diags);
+        }
+    }
+
+    // 4. Resolve item signatures (type aliases, structs, enums, traits, fns, consts, impls).
+    let mut mod_items_list: Vec<(ModuleId, &[Item])> = Vec::new();
+    collect_module_item_slices(main_root, &main_program.items, &res, &mut mod_items_list);
+    for (lib_mod_id, _, prog) in &lib_asts {
+        collect_module_item_slices(*lib_mod_id, &prog.items, &res, &mut mod_items_list);
+    }
+
+    // Resolve type aliases first
+    let mut ta_asts: Vec<(ModuleId, RawTypeAliasId, &TypeAliasDef)> = Vec::new();
+    for &(mod_id, items) in &mod_items_list {
+        for it in items {
+            if let Item::TypeAlias(ta) = it
+                && let Some(&(tid, _)) = res.modules[mod_id.0].type_aliases.get(&ta.name)
+            {
+                ta_asts.push((mod_id, tid, ta));
+            }
+        }
+    }
+    for _pass in 0..3 {
+        for &(mod_id, tid, ta) in &ta_asts {
+            let gp = res.resolve_generic_params(mod_id, &ta.generic_params, &[], None, diags);
+            res.type_aliases[tid.0].generic_params = gp.clone();
+            if let Some(ty) = &ta.ty {
+                let resolved = res.resolve_ty(mod_id, ty, &gp, None, diags);
+                res.type_aliases[tid.0].resolved_ty = Some(resolved);
+            }
+        }
+    }
+
+    // Resolve Structs & Enums
+    for &(mod_id, items) in &mod_items_list {
+        for it in items {
+            match it {
+                Item::Struct(s) => {
+                    if let Some(&(sid, _)) = res.modules[mod_id.0].structs.get(&s.name) {
+                        res.resolve_struct_sig(mod_id, sid, s, diags);
+                    }
+                }
+                Item::Enum(e) => {
+                    if let Some(&(eid, _)) = res.modules[mod_id.0].enums.get(&e.name) {
+                        res.resolve_enum_sig(mod_id, eid, e, diags);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Resolve Traits
+    for &(mod_id, items) in &mod_items_list {
+        for it in items {
+            if let Item::Trait(tr) = it
+                && let Some(&(tid, _)) = res.modules[mod_id.0].traits.get(&tr.name)
+            {
+                res.resolve_trait_sig(mod_id, tid, tr, diags);
+            }
+        }
+    }
+
+    // Resolve Free Fns & Consts
+    for &(mod_id, items) in &mod_items_list {
+        for it in items {
+            match it {
+                Item::Fn(f) => {
+                    if let Some(&(fid, _)) = res.modules[mod_id.0].fns.get(&f.name) {
+                        res.resolve_fn_sig(mod_id, fid, f, None, &[], None, diags);
+                    }
+                }
+                Item::Const(c) => {
+                    if let Some(&(cid, _)) = res.modules[mod_id.0].consts.get(&c.name) {
+                        let ty = res.resolve_ty(mod_id, &c.ty, &[], None, diags);
+                        res.consts[cid.0].ty = ty;
+                    }
+                }
+                Item::Static(s) => {
+                    if let Some(&(cid, _)) = res.modules[mod_id.0].consts.get(&s.name) {
+                        let ty = res.resolve_ty(mod_id, &s.ty, &[], None, diags);
+                        res.consts[cid.0].ty = ty;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Resolve Impl Blocks
+    for &(mod_id, items) in &mod_items_list {
+        for it in items {
+            if let Item::Impl(imp) = it {
+                res.resolve_impl_block(mod_id, imp, diags);
+            }
+        }
+    }
+
+    // Validate #[derive(...)] preconditions
+    res.validate_derives(diags);
+
+    res
+}
+
+impl ResolvedProgram {
+    fn alloc_module(
+        &mut self,
+        crate_root: ModuleId,
+        parent: Option<ModuleId>,
+        name: String,
+        is_lib: bool,
+    ) -> ModuleId {
+        let id = ModuleId(self.modules.len());
+        self.modules.push(ModuleScope {
+            id,
+            crate_root,
+            parent,
+            name,
+            is_lib,
+            has_prelude: false,
+            submods: BTreeMap::new(),
+            structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            type_aliases: BTreeMap::new(),
+            fns: BTreeMap::new(),
+            consts: BTreeMap::new(),
+            imported_types: BTreeMap::new(),
+            imported_values: BTreeMap::new(),
+            imported_traits: BTreeMap::new(),
+            imported_mods: BTreeMap::new(),
+        });
+        id
+    }
+
+    fn collect_module_items(
+        &mut self,
+        mod_id: ModuleId,
+        items: &[Item],
+        prefix: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let crate_root = self.modules[mod_id.0].crate_root;
+        for item in items {
+            match item {
+                Item::Struct(s) => {
+                    let id = RawStructId(self.structs.len());
+                    let derives = parse_derives(&s.attrs);
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        s.name.clone()
+                    } else {
+                        format!("{prefix}::{}", s.name)
+                    };
+                    self.structs.push(RawStructDef {
+                        id,
+                        module_id: mod_id,
+                        name: s.name.clone(),
+                        qual_name,
+                        is_pub: s.visibility.is_pub(),
+                        generic_params: Vec::new(),
+                        kind: RawStructKind::Unit,
+                        is_copy: derives.contains(&DeriveKind::Copy),
+                        derives,
+                        span: s.span,
+                    });
+                    if self.modules[mod_id.0]
+                        .structs
+                        .insert(s.name.clone(), (id, s.visibility.is_pub()))
+                        .is_some()
+                    {
+                        diags.push(Diagnostic::new(
+                            "T0100",
+                            format!("duplicate definition of struct `{}`", s.name),
+                            s.name_span,
+                        ));
+                    }
+                }
+                Item::Enum(e) => {
+                    let id = RawEnumId(self.enums.len());
+                    let derives = parse_derives(&e.attrs);
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        e.name.clone()
+                    } else {
+                        format!("{prefix}::{}", e.name)
+                    };
+                    self.enums.push(RawEnumDef {
+                        id,
+                        module_id: mod_id,
+                        name: e.name.clone(),
+                        qual_name,
+                        is_pub: e.visibility.is_pub(),
+                        generic_params: Vec::new(),
+                        variants: Vec::new(),
+                        is_copy: derives.contains(&DeriveKind::Copy),
+                        derives,
+                        span: e.span,
+                    });
+                    if self.modules[mod_id.0]
+                        .enums
+                        .insert(e.name.clone(), (id, e.visibility.is_pub()))
+                        .is_some()
+                    {
+                        diags.push(Diagnostic::new(
+                            "T0100",
+                            format!("duplicate definition of enum `{}`", e.name),
+                            e.name_span,
+                        ));
+                    }
+                }
+                Item::Trait(t) => {
+                    let id = RawTraitId(self.traits.len());
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        t.name.clone()
+                    } else {
+                        format!("{prefix}::{}", t.name)
+                    };
+                    self.traits.push(RawTraitDef {
+                        id,
+                        module_id: mod_id,
+                        name: t.name.clone(),
+                        qual_name,
+                        is_pub: t.visibility.is_pub(),
+                        generic_params: Vec::new(),
+                        supertraits: Vec::new(),
+                        methods: Vec::new(),
+                        is_object_safe: true,
+                        span: t.span,
+                    });
+                    if self.modules[mod_id.0]
+                        .traits
+                        .insert(t.name.clone(), (id, t.visibility.is_pub()))
+                        .is_some()
+                    {
+                        diags.push(Diagnostic::new(
+                            "T0100",
+                            format!("duplicate definition of trait `{}`", t.name),
+                            t.name_span,
+                        ));
+                    }
+                }
+                Item::TypeAlias(ta) => {
+                    let id = RawTypeAliasId(self.type_aliases.len());
+                    self.type_aliases.push(RawTypeAlias {
+                        id,
+                        module_id: mod_id,
+                        name: ta.name.clone(),
+                        is_pub: ta.visibility.is_pub(),
+                        generic_params: Vec::new(),
+                        raw_ty: ta.ty.clone(),
+                        resolved_ty: None,
+                        span: ta.span,
+                    });
+                    self.modules[mod_id.0]
+                        .type_aliases
+                        .insert(ta.name.clone(), (id, ta.visibility.is_pub()));
+                }
+                Item::Fn(f) => {
+                    let id = RawFnId(self.fns.len());
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}::{}", f.name)
+                    };
+                    self.fns.push(RawFnDef {
+                        id,
+                        module_id: mod_id,
+                        name: f.name.clone(),
+                        qual_name,
+                        is_pub: f.visibility.is_pub(),
+                        is_async: f.is_async,
+                        generic_params: Vec::new(),
+                        receiver: ReceiverKind::None,
+                        params: Vec::new(),
+                        ret_ty: InferTy::Unit,
+                        impl_iter_ret: None,
+                        body: f.body.clone(),
+                        owner_self_ty: None,
+                        impl_trait: None,
+                        span: f.span,
+                    });
+                    if self.modules[mod_id.0]
+                        .fns
+                        .insert(f.name.clone(), (id, f.visibility.is_pub()))
+                        .is_some()
+                    {
+                        diags.push(Diagnostic::new(
+                            "T0100",
+                            format!("duplicate definition of function `{}`", f.name),
+                            f.name_span,
+                        ));
+                    }
+                }
+                Item::Const(c) => {
+                    let id = RawConstId(self.consts.len());
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        c.name.clone()
+                    } else {
+                        format!("{prefix}::{}", c.name)
+                    };
+                    self.consts.push(RawConstDef {
+                        id,
+                        module_id: mod_id,
+                        name: c.name.clone(),
+                        qual_name,
+                        is_pub: c.visibility.is_pub(),
+                        ty: InferTy::Unit,
+                        value_expr: c.value.clone(),
+                        span: c.span,
+                    });
+                    self.modules[mod_id.0]
+                        .consts
+                        .insert(c.name.clone(), (id, c.visibility.is_pub()));
+                }
+                Item::Static(s) => {
+                    let id = RawConstId(self.consts.len());
+                    let qual_name = if mod_id == crate_root && !self.modules[mod_id.0].is_lib {
+                        s.name.clone()
+                    } else {
+                        format!("{prefix}::{}", s.name)
+                    };
+                    self.consts.push(RawConstDef {
+                        id,
+                        module_id: mod_id,
+                        name: s.name.clone(),
+                        qual_name,
+                        is_pub: s.visibility.is_pub(),
+                        ty: InferTy::Unit,
+                        value_expr: s.value.clone(),
+                        span: s.span,
+                    });
+                    self.modules[mod_id.0]
+                        .consts
+                        .insert(s.name.clone(), (id, s.visibility.is_pub()));
+                }
+                Item::Mod(m) => {
+                    if let Some(sub_items) = &m.items {
+                        let sub_id = self.alloc_module(
+                            crate_root,
+                            Some(mod_id),
+                            m.name.clone(),
+                            self.modules[mod_id.0].is_lib,
+                        );
+                        self.modules[mod_id.0]
+                            .submods
+                            .insert(m.name.clone(), (sub_id, m.visibility.is_pub()));
+                        let sub_prefix = format!("{prefix}::{}", m.name);
+                        self.collect_module_items(sub_id, sub_items, &sub_prefix, diags);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_use_decl(
+        &mut self,
+        mod_id: ModuleId,
+        u: &UseDecl,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let mut all_ok = true;
+        let is_reexport = u.visibility.is_pub();
+        for flat in u.tree.flatten() {
+            if flat.segments.is_empty() {
+                continue;
+            }
+            let segs: Vec<&str> = flat.segments.iter().map(String::as_str).collect();
+            if flat.is_glob {
+                if segs == ["tine_std", "prelude"] {
+                    self.modules[mod_id.0].has_prelude = true;
+                    continue;
+                }
+                if !self.import_glob(mod_id, &segs, is_reexport, flat.span, emit_errors, diags) {
+                    all_ok = false;
+                }
+                continue;
+            }
+
+            let bind_name = flat
+                .alias
+                .clone()
+                .unwrap_or_else(|| flat.segments.last().cloned().unwrap_or_default());
+
+            if !self.import_single(
+                mod_id,
+                &segs,
+                &bind_name,
+                is_reexport,
+                flat.span,
+                emit_errors,
+                diags,
+            ) {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    fn import_glob(
+        &mut self,
+        mod_id: ModuleId,
+        segs: &[&str],
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if segs == ["tine_std", "diff"] {
+            self.modules[mod_id.0]
+                .imported_types
+                .insert("DiffTag".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffTag), is_reexport));
+            self.modules[mod_id.0]
+                .imported_types
+                .insert("DiffLine".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffLine), is_reexport));
+            self.modules[mod_id.0]
+                .imported_mods
+                .insert("DiffTag".to_string(), (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::DiffTag), is_reexport));
+            for f in ["diff_lines", "unified_diff", "apply_patch"] {
+                self.modules[mod_id.0].imported_values.insert(
+                    f.to_string(),
+                    (ResolvedValueTarget::BuiltinFn(format!("tine_std::diff::{f}")), is_reexport),
+                );
+            }
+            return true;
+        }
+        if segs == ["tine_std", "json"] {
+            self.modules[mod_id.0].imported_types.insert(
+                "Value".to_string(),
+                (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::JsonValue), is_reexport),
+            );
+            self.modules[mod_id.0].imported_mods.insert(
+                "Value".to_string(),
+                (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::JsonValue), is_reexport),
+            );
+            self.modules[mod_id.0].imported_traits.insert(
+                "TineJson".to_string(),
+                (ResolvedTraitTarget::Builtin(BuiltinTrait::TineJson), is_reexport),
+            );
+            for f in ["parse", "to_string", "to_string_pretty", "to_json", "from_json", "to_json_string", "from_json_str"] {
+                self.modules[mod_id.0].imported_values.insert(
+                    f.to_string(),
+                    (ResolvedValueTarget::BuiltinFn(format!("tine_std::json::{f}")), is_reexport),
+                );
+            }
+            return true;
+        }
+        if segs == ["tine_std", "regex"] {
+            for (n, bt) in [("Regex", BuiltinTypeTarget::Regex), ("Match", BuiltinTypeTarget::RegexMatch), ("Captures", BuiltinTypeTarget::Captures)] {
+                self.modules[mod_id.0].imported_types.insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+            }
+            self.modules[mod_id.0].imported_mods.insert(
+                "Regex".to_string(),
+                (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Regex), is_reexport),
+            );
+            return true;
+        }
+        if segs == ["tine_std", "collections"] {
+            for (n, bt) in [
+                ("BTreeMap", BuiltinTypeTarget::BTreeMap),
+                ("BTreeSet", BuiltinTypeTarget::BTreeSet),
+                ("HashMap", BuiltinTypeTarget::HashMap),
+                ("HashSet", BuiltinTypeTarget::HashSet),
+            ] {
+                self.modules[mod_id.0].imported_types.insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+                self.modules[mod_id.0].imported_mods.insert(n.to_string(), (ResolvedModTarget::BuiltinEnum(bt), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["tine_std", "error"] {
+            self.modules[mod_id.0].imported_types.insert("TineError".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineError), is_reexport));
+            self.modules[mod_id.0].imported_types.insert("Result".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineResultAlias), is_reexport));
+            self.modules[mod_id.0].imported_mods.insert("TineError".to_string(), (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::TineError), is_reexport));
+            return true;
+        }
+        if segs == ["std", "cmp"] || segs == ["core", "cmp"] {
+            self.modules[mod_id.0].imported_types.insert("Ordering".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ordering), is_reexport));
+            self.modules[mod_id.0].imported_mods.insert("Ordering".to_string(), (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Ordering), is_reexport));
+            return true;
+        }
+
+        if let Some(target_mod) = self.resolve_module_path(mod_id, segs, span, emit_errors, diags) {
+            match target_mod {
+                ResolvedModTarget::UserMod(target_id) => {
+                    let can_see_priv = self.is_visible(mod_id, target_id, true);
+                    let src = self.modules[target_id.0].clone();
+                    for (name, &(sid, is_pub)) in &src.structs {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_types.insert(name.clone(), (ResolvedTypeTarget::Struct(sid), is_reexport));
+                            self.modules[mod_id.0].imported_values.insert(name.clone(), (ResolvedValueTarget::StructCtor(sid), is_reexport));
+                        }
+                    }
+                    for (name, &(eid, is_pub)) in &src.enums {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_types.insert(name.clone(), (ResolvedTypeTarget::Enum(eid), is_reexport));
+                            self.modules[mod_id.0].imported_mods.insert(name.clone(), (ResolvedModTarget::EnumType(eid), is_reexport));
+                        }
+                    }
+                    for (name, &(tid, is_pub)) in &src.traits {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_traits.insert(name.clone(), (ResolvedTraitTarget::User(tid), is_reexport));
+                        }
+                    }
+                    for (name, &(tid, is_pub)) in &src.type_aliases {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_types.insert(name.clone(), (ResolvedTypeTarget::TypeAlias(tid), is_reexport));
+                        }
+                    }
+                    for (name, &(fid, is_pub)) in &src.fns {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_values.insert(name.clone(), (ResolvedValueTarget::Fn(fid), is_reexport));
+                        }
+                    }
+                    for (name, &(cid, is_pub)) in &src.consts {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_values.insert(name.clone(), (ResolvedValueTarget::Const(cid), is_reexport));
+                        }
+                    }
+                    for (name, &(sub_id, is_pub)) in &src.submods {
+                        if is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_mods.insert(name.clone(), (ResolvedModTarget::UserMod(sub_id), is_reexport));
+                        }
+                    }
+                    return true;
+                }
+                ResolvedModTarget::EnumType(eid) => {
+                    let variants = self.enums[eid.0].variants.clone();
+                    for (idx, v) in variants.iter().enumerate() {
+                        self.modules[mod_id.0].imported_values.insert(
+                            v.name.clone(),
+                            (ResolvedValueTarget::EnumVariant { enum_id: eid, variant_idx: idx }, is_reexport),
+                        );
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_single(
+        &mut self,
+        mod_id: ModuleId,
+        segs: &[&str],
+        bind_name: &str,
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        // Check `lib::<mod>` direct import (`use lib::helper;`)
+        if segs.len() == 2 && segs[0] == "lib" {
+            if let Some(&lib_mod_id) = self.lib_roots.get(segs[1]) {
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::UserMod(lib_mod_id), is_reexport),
+                );
+                return true;
+            }
+            return false;
+        }
+        if segs.len() == 1 && segs[0] == "lib" {
+            if emit_errors {
+                diags.push(Diagnostic::new(
+                    "T0101",
+                    "cannot import `lib` directly; specify a module `lib::<name>`",
+                    span,
+                ));
+            }
+            return false;
+        }
+
+        // Check `tine_std` submodules & items
+        if segs[0] == "tine_std" {
+            return self.import_tine_std(mod_id, &segs[1..], bind_name, is_reexport, span, emit_errors, diags);
+        }
+        if segs[0] == "std" || segs[0] == "core" {
+            return self.import_std(mod_id, &segs[1..], bind_name, is_reexport, span, emit_errors, diags);
+        }
+
+        let Some((parent_segs, leaf)) = segs.split_last().map(|(l, p)| (p, *l)) else {
+            return false;
+        };
+
+        if parent_segs.is_empty() {
+            // Single segment `use Foo;` — look up in current module
+            return self.bind_from_module(mod_id, mod_id, leaf, bind_name, is_reexport, span, emit_errors, diags);
+        }
+
+        let Some(parent_target) =
+            self.resolve_module_path(mod_id, parent_segs, span, emit_errors, diags)
+        else {
+            return false;
+        };
+
+        match parent_target {
+            ResolvedModTarget::UserMod(target_mod) => {
+                self.bind_from_module(mod_id, target_mod, leaf, bind_name, is_reexport, span, emit_errors, diags)
+            }
+            ResolvedModTarget::EnumType(eid) => {
+                if let Some((vidx, _)) = self.enums[eid.0]
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == leaf)
+                {
+                    self.modules[mod_id.0].imported_values.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedValueTarget::EnumVariant {
+                                enum_id: eid,
+                                variant_idx: vidx,
+                            },
+                            is_reexport,
+                        ),
+                    );
+                    true
+                } else {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("enum variant `{leaf}` not found"),
+                            span,
+                        ));
+                    }
+                    false
+                }
+            }
+            ResolvedModTarget::BuiltinEnum(bt) => {
+                if let Some(val) = lookup_builtin_enum_variant(bt, leaf) {
+                    self.modules[mod_id.0]
+                        .imported_values
+                        .insert(bind_name.to_string(), (val, is_reexport));
+                    true
+                } else {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("variant `{leaf}` not found"),
+                            span,
+                        ));
+                    }
+                    false
+                }
+            }
+            ResolvedModTarget::StdMod(prefix) => {
+                let full = format!("{prefix}::{leaf}");
+                self.import_tine_std_by_full_path(
+                    mod_id,
+                    &full,
+                    bind_name,
+                    is_reexport,
+                    span,
+                    emit_errors,
+                    diags,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_tine_std(
+        &mut self,
+        mod_id: ModuleId,
+        rest: &[&str],
+        bind_name: &str,
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if rest.len() == 1 {
+            match rest[0] {
+                "json" | "regex" | "diff" | "path" | "csv" | "hash" | "collections" | "error"
+                | "cx" | "prelude" => {
+                    self.modules[mod_id.0].imported_mods.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedModTarget::StdMod(format!("tine_std::{}", rest[0])),
+                            is_reexport,
+                        ),
+                    );
+                    return true;
+                }
+                "Result" => {
+                    self.modules[mod_id.0].imported_types.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineResultAlias),
+                            is_reexport,
+                        ),
+                    );
+                    return true;
+                }
+                "TineError" => {
+                    self.modules[mod_id.0].imported_types.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineError),
+                            is_reexport,
+                        ),
+                    );
+                    self.modules[mod_id.0].imported_mods.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::TineError),
+                            is_reexport,
+                        ),
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let full = format!("tine_std::{}", rest.join("::"));
+        self.import_tine_std_by_full_path(
+            mod_id,
+            &full,
+            bind_name,
+            is_reexport,
+            span,
+            emit_errors,
+            diags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_tine_std_by_full_path(
+        &mut self,
+        mod_id: ModuleId,
+        full: &str,
+        bind_name: &str,
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if builtins().std_module_fns.contains_key(full) {
+            self.modules[mod_id.0].imported_values.insert(
+                bind_name.to_string(),
+                (ResolvedValueTarget::BuiltinFn(full.to_string()), is_reexport),
+            );
+            return true;
+        }
+        match full {
+            "tine_std::json::Value" | "tine_std::prelude::JsonValue" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::JsonValue),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::JsonValue),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::json::TineJson" | "tine_std::prelude::TineJson" => {
+                self.modules[mod_id.0].imported_traits.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTraitTarget::Builtin(BuiltinTrait::TineJson),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::regex::Regex" | "tine_std::prelude::Regex" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Regex), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Regex),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::regex::Match" | "tine_std::prelude::Match" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RegexMatch),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::regex::Captures" | "tine_std::prelude::Captures" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Captures),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::diff::DiffTag" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffTag),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::DiffTag),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::diff::DiffLine" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffLine),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::error::TineError" | "tine_std::prelude::TineError" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineError),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::TineError),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::error::Result" | "tine_std::prelude::Result" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineResultAlias),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::collections::BTreeMap" | "tine_std::prelude::BTreeMap" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeMap),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::BTreeMap),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::collections::BTreeSet" | "tine_std::prelude::BTreeSet" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeSet),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::BTreeSet),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::collections::HashMap" | "tine_std::prelude::HashMap" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::HashMap),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::HashMap),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "tine_std::collections::HashSet" | "tine_std::prelude::HashSet" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::HashSet),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::HashSet),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            _ => {
+                if let Some(leaf) = full.strip_prefix("tine_std::cx::").or_else(|| full.strip_prefix("tine_std::prelude::"))
+                    && let Some(cap) = CapTyKind::from_name(leaf)
+                {
+                    self.modules[mod_id.0].imported_types.insert(
+                        bind_name.to_string(),
+                        (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cap(cap)), is_reexport),
+                    );
+                    self.modules[mod_id.0].imported_mods.insert(
+                        bind_name.to_string(),
+                        (
+                            ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Cap(cap)),
+                            is_reexport,
+                        ),
+                    );
+                    return true;
+                }
+                if emit_errors {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        format!("unresolved `tine_std` import `{full}`"),
+                        span,
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_std(
+        &mut self,
+        mod_id: ModuleId,
+        rest: &[&str],
+        bind_name: &str,
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let joined = rest.join("::");
+        match joined.as_str() {
+            "collections::BTreeMap" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeMap),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::BTreeMap),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "collections::BTreeSet" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeSet),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::BTreeSet),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "cmp::Ordering" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ordering),
+                        is_reexport,
+                    ),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Ordering),
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "vec::Vec" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Vec), is_reexport),
+                );
+                true
+            }
+            "string::String" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::String), is_reexport),
+                );
+                true
+            }
+            "boxed::Box" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Box), is_reexport),
+                );
+                true
+            }
+            "option::Option" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Option), is_reexport),
+                );
+                true
+            }
+            "result::Result" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Result), is_reexport),
+                );
+                true
+            }
+            "fmt" | "cmp" | "collections" | "iter" | "ops" => {
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::StdMod(format!("std::{joined}")), is_reexport),
+                );
+                true
+            }
+            _ => {
+                let leaf = rest.last().copied().unwrap_or("");
+                if let Some(bt) = BuiltinTrait::from_name(leaf) {
+                    self.modules[mod_id.0].imported_traits.insert(
+                        bind_name.to_string(),
+                        (ResolvedTraitTarget::Builtin(bt), is_reexport),
+                    );
+                    return true;
+                }
+                if emit_errors {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        format!("unsupported `std` import `std::{joined}`"),
+                        span,
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_from_module(
+        &mut self,
+        dest_mod: ModuleId,
+        src_mod: ModuleId,
+        leaf: &str,
+        bind_name: &str,
+        is_reexport: bool,
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let mut found_any = false;
+        let can_see_priv = self.is_visible(dest_mod, src_mod, true);
+        let src = self.modules[src_mod.0].clone();
+
+        if let Some(&(sid, is_pub)) = src.structs.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_types
+                    .insert(bind_name.to_string(), (ResolvedTypeTarget::Struct(sid), is_reexport));
+                if !matches!(self.structs[sid.0].kind, RawStructKind::Named(_)) {
+                    self.modules[dest_mod.0]
+                        .imported_values
+                        .insert(bind_name.to_string(), (ResolvedValueTarget::StructCtor(sid), is_reexport));
+                }
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new(
+                    "T0104",
+                    format!("struct `{leaf}` is private"),
+                    span,
+                ));
+                return false;
+            }
+        }
+        if let Some(&(eid, is_pub)) = src.enums.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_types
+                    .insert(bind_name.to_string(), (ResolvedTypeTarget::Enum(eid), is_reexport));
+                self.modules[dest_mod.0]
+                    .imported_mods
+                    .insert(bind_name.to_string(), (ResolvedModTarget::EnumType(eid), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new(
+                    "T0104",
+                    format!("enum `{leaf}` is private"),
+                    span,
+                ));
+                return false;
+            }
+        }
+        if let Some(&(tid, is_pub)) = src.traits.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_traits
+                    .insert(bind_name.to_string(), (ResolvedTraitTarget::User(tid), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new("T0104", format!("trait `{leaf}` is private"), span));
+                return false;
+            }
+        }
+        if let Some(&(tid, is_pub)) = src.type_aliases.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_types
+                    .insert(bind_name.to_string(), (ResolvedTypeTarget::TypeAlias(tid), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new("T0104", format!("type alias `{leaf}` is private"), span));
+                return false;
+            }
+        }
+        if let Some(&(fid, is_pub)) = src.fns.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_values
+                    .insert(bind_name.to_string(), (ResolvedValueTarget::Fn(fid), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new("T0104", format!("function `{leaf}` is private"), span));
+                return false;
+            }
+        }
+        if let Some(&(cid, is_pub)) = src.consts.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_values
+                    .insert(bind_name.to_string(), (ResolvedValueTarget::Const(cid), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new("T0104", format!("constant `{leaf}` is private"), span));
+                return false;
+            }
+        }
+        if let Some(&(sub_id, is_pub)) = src.submods.get(leaf) {
+            if is_pub || can_see_priv {
+                self.modules[dest_mod.0]
+                    .imported_mods
+                    .insert(bind_name.to_string(), (ResolvedModTarget::UserMod(sub_id), is_reexport));
+                found_any = true;
+            } else if emit_errors {
+                diags.push(Diagnostic::new("T0104", format!("module `{leaf}` is private"), span));
+                return false;
+            }
+        }
+
+        // Also check re-exports in `src_mod`
+        if !found_any {
+            if let Some((t, is_pub)) = src.imported_types.get(leaf)
+                && (*is_pub || can_see_priv)
+            {
+                self.modules[dest_mod.0]
+                    .imported_types
+                    .insert(bind_name.to_string(), (t.clone(), is_reexport));
+                found_any = true;
+            }
+            if let Some((v, is_pub)) = src.imported_values.get(leaf)
+                && (*is_pub || can_see_priv)
+            {
+                self.modules[dest_mod.0]
+                    .imported_values
+                    .insert(bind_name.to_string(), (v.clone(), is_reexport));
+                found_any = true;
+            }
+            if let Some((tr, is_pub)) = src.imported_traits.get(leaf)
+                && (*is_pub || can_see_priv)
+            {
+                self.modules[dest_mod.0]
+                    .imported_traits
+                    .insert(bind_name.to_string(), (tr.clone(), is_reexport));
+                found_any = true;
+            }
+            if let Some((m, is_pub)) = src.imported_mods.get(leaf)
+                && (*is_pub || can_see_priv)
+            {
+                self.modules[dest_mod.0]
+                    .imported_mods
+                    .insert(bind_name.to_string(), (m.clone(), is_reexport));
+                found_any = true;
+            }
+        }
+
+        if !found_any && emit_errors {
+            diags.push(Diagnostic::new(
+                "T0101",
+                format!("unresolved import `{leaf}` in module `{}`", src.name),
+                span,
+            ));
+        }
+        found_any
+    }
+
+    pub fn is_visible(&self, from_mod: ModuleId, target_mod: ModuleId, target_is_pub: bool) -> bool {
+        if target_is_pub || from_mod == target_mod {
+            return true;
+        }
+        // In Rust, child modules can see private items of ancestor modules within the same crate.
+        if self.modules[from_mod.0].crate_root != self.modules[target_mod.0].crate_root {
+            return false;
+        }
+        let mut cur = self.modules[from_mod.0].parent;
+        while let Some(p) = cur {
+            if p == target_mod {
+                return true;
+            }
+            cur = self.modules[p.0].parent;
+        }
+        false
+    }
+
+    pub fn resolve_module_path(
+        &self,
+        from_mod: ModuleId,
+        segs: &[&str],
+        span: Span,
+        emit_errors: bool,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<ResolvedModTarget> {
+        if segs.is_empty() {
+            return Some(ResolvedModTarget::UserMod(from_mod));
+        }
+        let mut idx;
+        let mut cur: ResolvedModTarget = match segs[0] {
+            "crate" => {
+                idx = 1;
+                ResolvedModTarget::UserMod(self.modules[from_mod.0].crate_root)
+            }
+            "self" => {
+                idx = 1;
+                ResolvedModTarget::UserMod(from_mod)
+            }
+            "super" => {
+                idx = 1;
+                let Some(parent) = self.modules[from_mod.0].parent else {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            "too many leading `super` keywords",
+                            span,
+                        ));
+                    }
+                    return None;
+                };
+                ResolvedModTarget::UserMod(parent)
+            }
+            "lib" => {
+                if segs.len() < 2 {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            "expected library module name after `lib::`",
+                            span,
+                        ));
+                    }
+                    return None;
+                }
+                let mod_name = segs[1];
+                idx = 2;
+                let &lib_id = self.lib_roots.get(mod_name)?;
+                ResolvedModTarget::UserMod(lib_id)
+            }
+            "tine_std" => {
+                return Some(ResolvedModTarget::StdMod(segs.join("::")));
+            }
+            "std" | "core" => {
+                return Some(ResolvedModTarget::StdMod(format!("std::{}", segs[1..].join("::"))));
+            }
+            first => {
+                idx = 1;
+                if let Some(&(sub, _)) = self.modules[from_mod.0].submods.get(first) {
+                    ResolvedModTarget::UserMod(sub)
+                } else if let Some(&(eid, _)) = self.modules[from_mod.0].enums.get(first) {
+                    ResolvedModTarget::EnumType(eid)
+                } else if let Some((imp, _)) = self.modules[from_mod.0].imported_mods.get(first) {
+                    imp.clone()
+                } else if let Some(bt) = lookup_builtin_type_name(first, self.modules[from_mod.0].has_prelude) {
+                    ResolvedModTarget::BuiltinEnum(bt)
+                } else {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("unresolved module or type `{first}`"),
+                            span,
+                        ));
+                    }
+                    return None;
+                }
+            }
+        };
+
+        while idx < segs.len() {
+            let seg = segs[idx];
+            idx += 1;
+            match cur {
+                ResolvedModTarget::UserMod(m) => {
+                    if seg == "super" {
+                        cur = ResolvedModTarget::UserMod(self.modules[m.0].parent?);
+                        continue;
+                    }
+                    let can_see_priv = self.is_visible(from_mod, m, true);
+                    if let Some(&(sub, is_pub)) = self.modules[m.0].submods.get(seg) {
+                        if !is_pub && !can_see_priv {
+                            if emit_errors {
+                                diags.push(Diagnostic::new("T0104", format!("module `{seg}` is private"), span));
+                            }
+                            return None;
+                        }
+                        cur = ResolvedModTarget::UserMod(sub);
+                    } else if let Some(&(eid, is_pub)) = self.modules[m.0].enums.get(seg) {
+                        if !is_pub && !can_see_priv {
+                            if emit_errors {
+                                diags.push(Diagnostic::new("T0104", format!("enum `{seg}` is private"), span));
+                            }
+                            return None;
+                        }
+                        cur = ResolvedModTarget::EnumType(eid);
+                    } else if let Some((imp, is_pub)) = self.modules[m.0].imported_mods.get(seg) {
+                        if !*is_pub && !can_see_priv {
+                            if emit_errors {
+                                diags.push(Diagnostic::new("T0104", format!("item `{seg}` is private"), span));
+                            }
+                            return None;
+                        }
+                        cur = imp.clone();
+                    } else {
+                        if emit_errors {
+                            diags.push(Diagnostic::new(
+                                "T0101",
+                                format!("unresolved path segment `{seg}`"),
+                                span,
+                            ));
+                        }
+                        return None;
+                    }
+                }
+                ResolvedModTarget::StdMod(prefix) => {
+                    cur = ResolvedModTarget::StdMod(format!("{prefix}::{seg}"));
+                }
+                _ => {
+                    if emit_errors {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("unexpected path segment `{seg}`"),
+                            span,
+                        ));
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    pub fn resolve_type_path(
+        &self,
+        mod_id: ModuleId,
+        path: &Path,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> InferTy {
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
+        if segs.is_empty() {
+            return InferTy::Error;
+        }
+        if segs.len() == 1 && !path.leading_colon {
+            let name = segs[0];
+            if name == "Self" {
+                return self_ty.cloned().unwrap_or(InferTy::SelfTy);
+            }
+            if let Some(gp) = generic_params.iter().find(|g| g.name == name) {
+                return InferTy::GenericParam {
+                    index: gp.index,
+                    name: gp.name.clone(),
+                };
+            }
+        }
+
+        let target = if segs.len() == 1 && !path.leading_colon {
+            let name = segs[0];
+            if let Some(&(sid, _)) = self.modules[mod_id.0].structs.get(name) {
+                Some(ResolvedTypeTarget::Struct(sid))
+            } else if let Some(&(eid, _)) = self.modules[mod_id.0].enums.get(name) {
+                Some(ResolvedTypeTarget::Enum(eid))
+            } else if let Some(&(tid, _)) = self.modules[mod_id.0].type_aliases.get(name) {
+                Some(ResolvedTypeTarget::TypeAlias(tid))
+            } else if let Some((imp, _)) = self.modules[mod_id.0].imported_types.get(name) {
+                Some(imp.clone())
+            } else {
+                lookup_builtin_type_name(name, self.modules[mod_id.0].has_prelude)
+                    .map(ResolvedTypeTarget::Builtin)
+            }
+        } else {
+            let (parent_segs, leaf) = (&segs[..segs.len() - 1], segs[segs.len() - 1]);
+            match self.resolve_module_path(mod_id, parent_segs, path.span, true, diags) {
+                Some(ResolvedModTarget::UserMod(m)) => {
+                    let can_see_priv = self.is_visible(mod_id, m, true);
+                    if let Some(&(sid, is_pub)) = self.modules[m.0].structs.get(leaf) {
+                        if !is_pub && !can_see_priv {
+                            diags.push(Diagnostic::new("T0104", format!("struct `{leaf}` is private"), path.span));
+                        }
+                        Some(ResolvedTypeTarget::Struct(sid))
+                    } else if let Some(&(eid, is_pub)) = self.modules[m.0].enums.get(leaf) {
+                        if !is_pub && !can_see_priv {
+                            diags.push(Diagnostic::new("T0104", format!("enum `{leaf}` is private"), path.span));
+                        }
+                        Some(ResolvedTypeTarget::Enum(eid))
+                    } else if let Some(&(tid, is_pub)) = self.modules[m.0].type_aliases.get(leaf) {
+                        if !is_pub && !can_see_priv {
+                            diags.push(Diagnostic::new("T0104", format!("type alias `{leaf}` is private"), path.span));
+                        }
+                        Some(ResolvedTypeTarget::TypeAlias(tid))
+                    } else if let Some((imp, is_pub)) = self.modules[m.0].imported_types.get(leaf) {
+                        if !*is_pub && !can_see_priv {
+                            diags.push(Diagnostic::new("T0104", format!("type `{leaf}` is private"), path.span));
+                        }
+                        Some(imp.clone())
+                    } else {
+                        None
+                    }
+                }
+                Some(ResolvedModTarget::StdMod(prefix)) => {
+                    let full = format!("{prefix}::{leaf}");
+                    match full.as_str() {
+                        "tine_std::json::Value" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::JsonValue)),
+                        "tine_std::regex::Regex" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Regex)),
+                        "tine_std::regex::Match" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RegexMatch)),
+                        "tine_std::regex::Captures" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Captures)),
+                        "tine_std::diff::DiffTag" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffTag)),
+                        "tine_std::diff::DiffLine" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::DiffLine)),
+                        "tine_std::error::TineError" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineError)),
+                        "tine_std::error::Result" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::TineResultAlias)),
+                        "tine_std::collections::BTreeMap" | "std::collections::BTreeMap" => {
+                            Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeMap))
+                        }
+                        "tine_std::collections::BTreeSet" | "std::collections::BTreeSet" => {
+                            Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BTreeSet))
+                        }
+                        "tine_std::collections::HashMap" => {
+                            Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::HashMap))
+                        }
+                        "tine_std::collections::HashSet" => {
+                            Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::HashSet))
+                        }
+                        "std::cmp::Ordering" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ordering)),
+                        "std::vec::Vec" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Vec)),
+                        "std::string::String" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::String)),
+                        "std::boxed::Box" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Box)),
+                        "std::option::Option" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Option)),
+                        "std::result::Result" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Result)),
+                        _ => leaf
+                            .strip_prefix("")
+                            .and_then(CapTyKind::from_name)
+                            .filter(|_| prefix == "tine_std::cx" || prefix == "tine_std::prelude")
+                            .map(|c| ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cap(c))),
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let Some(target) = target else {
+            diags.push(Diagnostic::new(
+                "T0101",
+                format!("cannot find type `{}` in this scope", path.joined_names()),
+                path.span,
+            ));
+            return InferTy::Error;
+        };
+
+        let last_seg = path.segments.last().unwrap();
+        let type_args = self.resolve_segment_type_args(mod_id, last_seg, generic_params, self_ty, diags);
+        self.instantiate_type_target(target, type_args, path.span, diags)
+    }
+
+    fn resolve_segment_type_args(
+        &self,
+        mod_id: ModuleId,
+        seg: &PathSegment,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Vec<InferTy> {
+        let Some(PathArgs::AngleBracketed { args, .. }) = &seg.args else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for a in args {
+            if let GenericArg::Type(t) = a {
+                out.push(self.resolve_ty(mod_id, t, generic_params, self_ty, diags));
+            }
+        }
+        out
+    }
+
+    pub fn instantiate_type_target(
+        &self,
+        target: ResolvedTypeTarget,
+        args: Vec<InferTy>,
+        span: Span,
+        diags: &mut Vec<Diagnostic>,
+    ) -> InferTy {
+        match target {
+            ResolvedTypeTarget::Struct(sid) => {
+                let expected = self.structs[sid.0].generic_params.len();
+                if args.len() != expected && !args.is_empty() {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        format!(
+                            "struct `{}` expects {expected} generic argument(s), found {}",
+                            self.structs[sid.0].name,
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                InferTy::Struct { id: sid, args }
+            }
+            ResolvedTypeTarget::Enum(eid) => {
+                let expected = self.enums[eid.0].generic_params.len();
+                if args.len() != expected && !args.is_empty() {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        format!(
+                            "enum `{}` expects {expected} generic argument(s), found {}",
+                            self.enums[eid.0].name,
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                InferTy::Enum { id: eid, args }
+            }
+            ResolvedTypeTarget::TypeAlias(tid) => {
+                let ta = &self.type_aliases[tid.0];
+                if let Some(body) = &ta.resolved_ty {
+                    substitute_infer_ty(body, &args, None)
+                } else {
+                    InferTy::Error
+                }
+            }
+            ResolvedTypeTarget::Builtin(bt) => match bt {
+                BuiltinTypeTarget::Bool => InferTy::Bool,
+                BuiltinTypeTarget::Char => InferTy::Char,
+                BuiltinTypeTarget::I32 => InferTy::I32,
+                BuiltinTypeTarget::I64 => InferTy::I64,
+                BuiltinTypeTarget::U8 => InferTy::U8,
+                BuiltinTypeTarget::U32 => InferTy::U32,
+                BuiltinTypeTarget::U64 => InferTy::U64,
+                BuiltinTypeTarget::Usize => InferTy::Usize,
+                BuiltinTypeTarget::F64 => InferTy::F64,
+                BuiltinTypeTarget::Str => InferTy::Str,
+                BuiltinTypeTarget::String => InferTy::String,
+                BuiltinTypeTarget::Ordering => InferTy::Ordering,
+                BuiltinTypeTarget::TineError => InferTy::TineError,
+                BuiltinTypeTarget::JsonValue => InferTy::JsonValue,
+                BuiltinTypeTarget::Regex => InferTy::Regex,
+                BuiltinTypeTarget::RegexMatch => InferTy::RegexMatch,
+                BuiltinTypeTarget::Captures => InferTy::Captures,
+                BuiltinTypeTarget::DiffLine => InferTy::DiffLine,
+                BuiltinTypeTarget::DiffTag => InferTy::DiffTag,
+                BuiltinTypeTarget::Cap(c) => InferTy::Cap(c),
+                BuiltinTypeTarget::Vec => InferTy::Vec(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Option => InferTy::Option(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Box => InferTy::Box(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::BTreeSet => InferTy::BTreeSet(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::HashSet => InferTy::HashSet(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::BTreeMap => {
+                    let mut it = args.into_iter();
+                    InferTy::BTreeMap {
+                        key: Box::new(it.next().unwrap_or(InferTy::Error)),
+                        val: Box::new(it.next().unwrap_or(InferTy::Error)),
+                    }
+                }
+                BuiltinTypeTarget::HashMap => {
+                    let mut it = args.into_iter();
+                    InferTy::HashMap {
+                        key: Box::new(it.next().unwrap_or(InferTy::Error)),
+                        val: Box::new(it.next().unwrap_or(InferTy::Error)),
+                    }
+                }
+                BuiltinTypeTarget::TineResultAlias => {
+                    if args.len() == 1 {
+                        InferTy::Result {
+                            ok: Box::new(args[0].clone()),
+                            err: Box::new(InferTy::TineError),
+                        }
+                    } else {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("`tine_std::Result` expects 1 generic argument, found {}", args.len()),
+                            span,
+                        ));
+                        InferTy::Error
+                    }
+                }
+                BuiltinTypeTarget::Result => {
+                    if args.len() == 2 {
+                        InferTy::Result {
+                            ok: Box::new(args[0].clone()),
+                            err: Box::new(args[1].clone()),
+                        }
+                    } else {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            format!("`Result` expects 2 generic arguments, found {}", args.len()),
+                            span,
+                        ));
+                        InferTy::Error
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn resolve_ty(
+        &self,
+        mod_id: ModuleId,
+        ty: &Ty,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> InferTy {
+        match ty {
+            Ty::Path(p) => self.resolve_type_path(mod_id, p, generic_params, self_ty, diags),
+            Ty::Ref { is_mut, inner, .. } => InferTy::Ref {
+                is_mut: *is_mut,
+                inner: Box::new(self.resolve_ty(mod_id, inner, generic_params, self_ty, diags)),
+            },
+            Ty::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    InferTy::Unit
+                } else {
+                    InferTy::Tuple(
+                        elems
+                            .iter()
+                            .map(|e| self.resolve_ty(mod_id, e, generic_params, self_ty, diags))
+                            .collect(),
+                    )
+                }
+            }
+            Ty::Slice { inner, .. } => InferTy::Slice(Box::new(self.resolve_ty(
+                mod_id,
+                inner,
+                generic_params,
+                self_ty,
+                diags,
+            ))),
+            Ty::Array { inner, len, span } => {
+                let elem = self.resolve_ty(mod_id, inner, generic_params, self_ty, diags);
+                let count = len
+                    .as_ref()
+                    .and_then(|e| eval_const_usize(e))
+                    .unwrap_or_else(|| {
+                        diags.push(Diagnostic::new(
+                            "T0101",
+                            "array length must be a constant integer literal",
+                            *span,
+                        ));
+                        0
+                    });
+                InferTy::Array {
+                    elem: Box::new(elem),
+                    len: count,
+                }
+            }
+            Ty::DynTrait { bounds, span } => {
+                let Some(first) = bounds.first() else {
+                    return InferTy::Error;
+                };
+                if let TypeBound::Trait { path, .. } = first {
+                    let Some(ResolvedTraitTarget::User(tid)) =
+                        self.resolve_trait_path(mod_id, path, diags)
+                    else {
+                        diags.push(Diagnostic::new(
+                            "T0109",
+                            format!("only user-defined object-safe traits can be used in `dyn {}`", path.joined_names()),
+                            *span,
+                        ));
+                        return InferTy::Error;
+                    };
+                    if !self.traits[tid.0].is_object_safe {
+                        diags.push(Diagnostic::new(
+                            "T0109",
+                            format!("trait `{}` cannot be made into a trait object (`dyn {}`)", self.traits[tid.0].name, self.traits[tid.0].name),
+                            *span,
+                        ).with_help("ensure all trait methods take `&self` or `&mut self`, have no generic parameters, and do not mention `Self` in arguments/return"));
+                        return InferTy::Error;
+                    }
+                    let last_seg = path.segments.last().unwrap();
+                    let args = self.resolve_segment_type_args(mod_id, last_seg, generic_params, self_ty, diags);
+                    InferTy::DynTrait { id: tid, args }
+                } else {
+                    InferTy::Error
+                }
+            }
+            Ty::FnPtr { params, ret, .. } => InferTy::FnPtr {
+                params: params
+                    .iter()
+                    .map(|p| self.resolve_ty(mod_id, p, generic_params, self_ty, diags))
+                    .collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .map(|r| self.resolve_ty(mod_id, r, generic_params, self_ty, diags))
+                        .unwrap_or(InferTy::Unit),
+                ),
+            },
+            Ty::Paren { inner, .. } => {
+                self.resolve_ty(mod_id, inner, generic_params, self_ty, diags)
+            }
+            Ty::Unit(_) => InferTy::Unit,
+            Ty::Never(_) => InferTy::Never,
+            Ty::Infer(_) | Ty::Error(_) => InferTy::Error,
+            Ty::ImplTrait { bounds, .. } => {
+                for b in bounds {
+                    if let TypeBound::Trait { path, .. } = b
+                        && let Some(seg) = path.segments.last()
+                        && let Some(PathArgs::AngleBracketed { args, .. }) = &seg.args
+                    {
+                        for a in args {
+                            if let GenericArg::AssocType {
+                                name,
+                                ty: Some(item_ty),
+                                ..
+                            } = a
+                                && name == "Item"
+                            {
+                                let item = self.resolve_ty(
+                                    mod_id,
+                                    item_ty,
+                                    generic_params,
+                                    self_ty,
+                                    diags,
+                                );
+                                return InferTy::ImplIter {
+                                    id: 0,
+                                    item: Box::new(item),
+                                    double_ended: false,
+                                };
+                            }
+                        }
+                    }
+                }
+                InferTy::Error
+            }
+            _ => InferTy::Error,
+        }
+    }
+
+    pub fn resolve_trait_path(
+        &self,
+        mod_id: ModuleId,
+        path: &Path,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<ResolvedTraitTarget> {
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
+        if segs.is_empty() {
+            return None;
+        }
+        let leaf = segs[segs.len() - 1];
+        if segs.len() == 1 && !path.leading_colon {
+            if let Some(&(tid, _)) = self.modules[mod_id.0].traits.get(leaf) {
+                return Some(ResolvedTraitTarget::User(tid));
+            }
+            if let Some((imp, _)) = self.modules[mod_id.0].imported_traits.get(leaf) {
+                return Some(imp.clone());
+            }
+            match leaf {
+                "Fn" => return Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::Fn)),
+                "FnMut" => return Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::FnMut)),
+                "FnOnce" => return Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::FnOnce)),
+                _ => {}
+            }
+            if let Some(bt) = BuiltinTrait::from_name(leaf) {
+                return Some(ResolvedTraitTarget::Builtin(bt));
+            }
+            return None;
+        }
+        let parent_segs = &segs[..segs.len() - 1];
+        match self.resolve_module_path(mod_id, parent_segs, path.span, false, diags) {
+            Some(ResolvedModTarget::UserMod(m)) => {
+                let can_see_priv = self.is_visible(mod_id, m, true);
+                if let Some(&(tid, is_pub)) = self.modules[m.0].traits.get(leaf)
+                    && (is_pub || can_see_priv)
+                {
+                    return Some(ResolvedTraitTarget::User(tid));
+                }
+                if let Some((imp, is_pub)) = self.modules[m.0].imported_traits.get(leaf)
+                    && (*is_pub || can_see_priv)
+                {
+                    return Some(imp.clone());
+                }
+                None
+            }
+            Some(ResolvedModTarget::StdMod(_)) => BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin),
+            _ => None,
+        }
+    }
+
+    fn resolve_generic_params(
+        &self,
+        mod_id: ModuleId,
+        params: &[GenericParam],
+        extra_bounds: &[WherePred],
+        self_ty: Option<&InferTy>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Vec<RawGenericParam> {
+        let mut out = Vec::new();
+        for p in params {
+            if let GenericParam::Type(tp) = p {
+                let idx = out.len();
+                out.push(RawGenericParam {
+                    name: tp.name.clone(),
+                    index: idx,
+                    bounds: Vec::new(),
+                });
+            }
+        }
+        for p in params {
+            if let GenericParam::Type(tp) = p
+                && let Some(pos) = out.iter().position(|g| g.name == tp.name)
+            {
+                let mut bounds = Vec::new();
+                for b in &tp.bounds {
+                    if let Some(rb) = self.resolve_bound(mod_id, b, &out, self_ty, diags) {
+                        bounds.push(rb);
+                    }
+                }
+                out[pos].bounds = bounds;
+            }
+        }
+        for pred in extra_bounds {
+            if let WherePredKind::Type { ty, bounds } = &pred.kind
+                && let Ty::Path(p) = ty.peel_parens()
+                && let Some(name) = p.as_ident()
+                && let Some(pos) = out.iter().position(|g| g.name == name)
+            {
+                for b in bounds {
+                    if let Some(rb) = self.resolve_bound(mod_id, b, &out, self_ty, diags) {
+                        out[pos].bounds.push(rb);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_bound(
+        &self,
+        mod_id: ModuleId,
+        bound: &TypeBound,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<ResolvedTraitBound> {
+        let TypeBound::Trait { path, .. } = bound else {
+            return None;
+        };
+        let target = self.resolve_trait_path(mod_id, path, diags)?;
+        let mut type_args = Vec::new();
+        let mut assoc_item = None;
+        if let Some(last) = path.segments.last()
+            && let Some(args) = &last.args
+        {
+            match args {
+                PathArgs::AngleBracketed { args, .. } => {
+                    for a in args {
+                        match a {
+                            GenericArg::Type(t) => {
+                                type_args.push(self.resolve_ty(mod_id, t, generic_params, self_ty, diags));
+                            }
+                            GenericArg::AssocType { name, ty: Some(t), .. } if name == "Item" => {
+                                assoc_item = Some(self.resolve_ty(mod_id, t, generic_params, self_ty, diags));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                PathArgs::Parenthesized { inputs, output, .. } => {
+                    let in_tys: Vec<InferTy> = inputs
+                        .iter()
+                        .map(|t| self.resolve_ty(mod_id, t, generic_params, self_ty, diags))
+                        .collect();
+                    let ret_ty = output
+                        .as_ref()
+                        .map(|r| self.resolve_ty(mod_id, r, generic_params, self_ty, diags))
+                        .unwrap_or(InferTy::Unit);
+                    type_args.push(InferTy::Tuple(in_tys));
+                    type_args.push(ret_ty);
+                }
+            }
+        }
+        Some(ResolvedTraitBound {
+            trait_target: target,
+            type_args,
+            assoc_item,
+        })
+    }
+
+    fn resolve_struct_sig(
+        &mut self,
+        mod_id: ModuleId,
+        sid: RawStructId,
+        s: &StructDef,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let gp = self.resolve_generic_params(mod_id, &s.generic_params, &s.where_clause, None, diags);
+        let self_ty = InferTy::Struct {
+            id: sid,
+            args: gp
+                .iter()
+                .map(|g| InferTy::GenericParam {
+                    index: g.index,
+                    name: g.name.clone(),
+                })
+                .collect(),
+        };
+        let kind = match &s.kind {
+            StructKind::Named(fields) => RawStructKind::Named(
+                fields
+                    .iter()
+                    .map(|f| RawFieldDef {
+                        name: f.name.clone(),
+                        ty: self.resolve_ty(mod_id, &f.ty, &gp, Some(&self_ty), diags),
+                        is_pub: f.visibility.is_pub(),
+                        span: f.span,
+                    })
+                    .collect(),
+            ),
+            StructKind::Tuple(fields) => RawStructKind::Tuple(
+                fields
+                    .iter()
+                    .map(|f| self.resolve_ty(mod_id, &f.ty, &gp, Some(&self_ty), diags))
+                    .collect(),
+            ),
+            StructKind::Unit => RawStructKind::Unit,
+        };
+        self.structs[sid.0].generic_params = gp;
+        self.structs[sid.0].kind = kind;
+    }
+
+    fn resolve_enum_sig(
+        &mut self,
+        mod_id: ModuleId,
+        eid: RawEnumId,
+        e: &EnumDef,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let gp = self.resolve_generic_params(mod_id, &e.generic_params, &e.where_clause, None, diags);
+        let self_ty = InferTy::Enum {
+            id: eid,
+            args: gp
+                .iter()
+                .map(|g| InferTy::GenericParam {
+                    index: g.index,
+                    name: g.name.clone(),
+                })
+                .collect(),
+        };
+        let mut next_disc = 0i64;
+        let mut variants = Vec::with_capacity(e.variants.len());
+        for v in &e.variants {
+            let kind = match &v.kind {
+                StructKind::Named(fields) => RawStructKind::Named(
+                    fields
+                        .iter()
+                        .map(|f| RawFieldDef {
+                            name: f.name.clone(),
+                            ty: self.resolve_ty(mod_id, &f.ty, &gp, Some(&self_ty), diags),
+                            is_pub: f.visibility.is_pub(),
+                            span: f.span,
+                        })
+                        .collect(),
+                ),
+                StructKind::Tuple(fields) => RawStructKind::Tuple(
+                    fields
+                        .iter()
+                        .map(|f| self.resolve_ty(mod_id, &f.ty, &gp, Some(&self_ty), diags))
+                        .collect(),
+                ),
+                StructKind::Unit => RawStructKind::Unit,
+            };
+            let disc = if matches!(kind, RawStructKind::Unit) {
+                if let Some(dexpr) = &v.discriminant
+                    && let Some(val) = eval_const_i64(dexpr)
+                {
+                    next_disc = val + 1;
+                    Some(val)
+                } else {
+                    let val = next_disc;
+                    next_disc += 1;
+                    Some(val)
+                }
+            } else {
+                None
+            };
+            variants.push(RawVariantDef {
+                name: v.name.clone(),
+                kind,
+                discriminant: disc,
+                span: v.span,
+            });
+        }
+        self.enums[eid.0].generic_params = gp;
+        self.enums[eid.0].variants = variants;
+    }
+
+    fn resolve_trait_sig(
+        &mut self,
+        mod_id: ModuleId,
+        tid: RawTraitId,
+        tr: &TraitDef,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let gp = self.resolve_generic_params(mod_id, &tr.generic_params, &tr.where_clause, None, diags);
+        let mut supertraits = Vec::new();
+        for st in &tr.supertraits {
+            if let Some(rb) = self.resolve_bound(mod_id, st, &gp, Some(&InferTy::SelfTy), diags) {
+                supertraits.push(rb);
+            }
+        }
+        let mut methods = Vec::new();
+        let mut is_object_safe = true;
+        for st in &supertraits {
+            if matches!(
+                st.trait_target,
+                ResolvedTraitTarget::Builtin(
+                    BuiltinTrait::Clone
+                        | BuiltinTrait::PartialEq
+                        | BuiltinTrait::Eq
+                        | BuiltinTrait::PartialOrd
+                        | BuiltinTrait::Ord
+                        | BuiltinTrait::Hash
+                        | BuiltinTrait::Default
+                )
+            ) {
+                is_object_safe = false;
+            }
+        }
+
+        for it in &tr.items {
+            if let Item::Fn(f) = it {
+                let mut mgp = gp.clone();
+                let mut method_only_gp = self.resolve_generic_params(
+                    mod_id,
+                    &f.generic_params,
+                    &f.where_clause,
+                    Some(&InferTy::SelfTy),
+                    diags,
+                );
+                for g in &mut method_only_gp {
+                    g.index += gp.len();
+                }
+                mgp.extend(method_only_gp.clone());
+
+                let receiver = match f.receiver() {
+                    Some(r) if r.is_ref && r.is_mut => ReceiverKind::RefMut,
+                    Some(r) if r.is_ref => ReceiverKind::Ref,
+                    Some(_) => ReceiverKind::Value,
+                    None => ReceiverKind::None,
+                };
+                if !method_only_gp.is_empty()
+                    || matches!(receiver, ReceiverKind::None | ReceiverKind::Value)
+                {
+                    is_object_safe = false;
+                }
+
+                let mut params = Vec::new();
+                for p in &f.params {
+                    if let FnParam::Typed(tp) = p {
+                        let pty = self.resolve_ty(mod_id, &tp.ty, &mgp, Some(&InferTy::SelfTy), diags);
+                        if infer_ty_mentions_self(&pty) {
+                            is_object_safe = false;
+                        }
+                        params.push((pat_simple_name(&tp.pat), pty));
+                    }
+                }
+                let ret_ty = f
+                    .ret_ty
+                    .as_ref()
+                    .map(|rt| self.resolve_ty(mod_id, rt, &mgp, Some(&InferTy::SelfTy), diags))
+                    .unwrap_or(InferTy::Unit);
+                if infer_ty_mentions_self(&ret_ty) {
+                    is_object_safe = false;
+                }
+
+                let default_fn = if f.body.is_some() {
+                    let fid = RawFnId(self.fns.len());
+                    self.fns.push(RawFnDef {
+                        id: fid,
+                        module_id: mod_id,
+                        name: f.name.clone(),
+                        qual_name: format!("{}::{}", tr.name, f.name),
+                        is_pub: true,
+                        is_async: f.is_async,
+                        generic_params: Vec::new(),
+                        receiver: ReceiverKind::None,
+                        params: Vec::new(),
+                        ret_ty: InferTy::Unit,
+                        impl_iter_ret: None,
+                        body: f.body.clone(),
+                        owner_self_ty: Some(InferTy::SelfTy),
+                        impl_trait: Some(ResolvedTraitTarget::User(tid)),
+                        span: f.span,
+                    });
+                    self.resolve_fn_sig(
+                        mod_id,
+                        fid,
+                        f,
+                        Some(&InferTy::SelfTy),
+                        &gp,
+                        Some(ResolvedTraitTarget::User(tid)),
+                        diags,
+                    );
+                    Some(fid)
+                } else {
+                    None
+                };
+
+                methods.push(RawTraitMethod {
+                    name: f.name.clone(),
+                    receiver,
+                    generic_params: mgp,
+                    params,
+                    ret_ty,
+                    default_fn,
+                    span: f.span,
+                });
+            }
+        }
+        self.traits[tid.0].generic_params = gp;
+        self.traits[tid.0].supertraits = supertraits;
+        self.traits[tid.0].methods = methods;
+        self.traits[tid.0].is_object_safe = is_object_safe;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_fn_sig(
+        &mut self,
+        mod_id: ModuleId,
+        fid: RawFnId,
+        f: &FnDef,
+        owner_self_ty: Option<&InferTy>,
+        parent_gp: &[RawGenericParam],
+        impl_trait: Option<ResolvedTraitTarget>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let mut gp = parent_gp.to_vec();
+        let mut own_gp = self.resolve_generic_params(
+            mod_id,
+            &f.generic_params,
+            &f.where_clause,
+            owner_self_ty,
+            diags,
+        );
+        for g in &mut own_gp {
+            g.index += parent_gp.len();
+        }
+        gp.extend(own_gp);
+
+        // Desugar `impl Trait` in fn parameter position into synthetic generic params
+        let mut impl_param_counter = 0usize;
+        let mut receiver = ReceiverKind::None;
+        let mut params = Vec::new();
+
+        for p in &f.params {
+            match p {
+                FnParam::Receiver(r) => {
+                    receiver = if r.is_ref && r.is_mut {
+                        ReceiverKind::RefMut
+                    } else if r.is_ref {
+                        ReceiverKind::Ref
+                    } else {
+                        ReceiverKind::Value
+                    };
+                    let self_base = owner_self_ty.cloned().unwrap_or(InferTy::SelfTy);
+                    let rty = if r.is_ref {
+                        InferTy::Ref {
+                            is_mut: r.is_mut,
+                            inner: Box::new(self_base),
+                        }
+                    } else {
+                        self_base
+                    };
+                    params.push(RawFnParam {
+                        pat: Pat::Ident {
+                            is_mut: r.is_mut && !r.is_ref,
+                            is_ref: false,
+                            name: "self".to_string(),
+                            subpat: None,
+                            span: r.span,
+                        },
+                        name: "self".to_string(),
+                        ty: rty,
+                        is_mut: r.is_mut && !r.is_ref,
+                        span: r.span,
+                    });
+                }
+                FnParam::Typed(tp) => {
+                    let pty = if let Ty::ImplTrait { bounds, .. } = tp.ty.peel_parens() {
+                        let idx = gp.len();
+                        let gname = format!("__Impl{impl_param_counter}");
+                        impl_param_counter += 1;
+                        let mut rbounds = Vec::new();
+                        for b in bounds {
+                            if let Some(rb) = self.resolve_bound(mod_id, b, &gp, owner_self_ty, diags) {
+                                rbounds.push(rb);
+                            }
+                        }
+                        gp.push(RawGenericParam {
+                            name: gname.clone(),
+                            index: idx,
+                            bounds: rbounds,
+                        });
+                        InferTy::GenericParam {
+                            index: idx,
+                            name: gname,
+                        }
+                    } else {
+                        self.resolve_ty(mod_id, &tp.ty, &gp, owner_self_ty, diags)
+                    };
+                    params.push(RawFnParam {
+                        pat: tp.pat.clone(),
+                        name: pat_simple_name(&tp.pat),
+                        ty: pty,
+                        is_mut: matches!(&tp.pat, Pat::Ident { is_mut: true, .. }),
+                        span: tp.span,
+                    });
+                }
+            }
+        }
+
+        let mut impl_iter_ret = None;
+        let ret_ty = match &f.ret_ty {
+            Some(rt) => {
+                let resolved = self.resolve_ty(mod_id, rt, &gp, owner_self_ty, diags);
+                if let InferTy::ImplIter { item, .. } = resolved {
+                    let id = self.next_impl_iter_id;
+                    self.next_impl_iter_id += 1;
+                    impl_iter_ret = Some((id, (*item).clone()));
+                    InferTy::ImplIter {
+                        id,
+                        item,
+                        double_ended: false,
+                    }
+                } else {
+                    resolved
+                }
+            }
+            None => InferTy::Unit,
+        };
+
+        let def = &mut self.fns[fid.0];
+        def.generic_params = gp;
+        def.receiver = receiver;
+        def.params = params;
+        def.ret_ty = ret_ty;
+        def.impl_iter_ret = impl_iter_ret;
+        def.owner_self_ty = owner_self_ty.cloned();
+        def.impl_trait = impl_trait;
+    }
+
+    fn resolve_impl_block(&mut self, mod_id: ModuleId, imp: &ImplBlock, diags: &mut Vec<Diagnostic>) {
+        let gp = self.resolve_generic_params(mod_id, &imp.generic_params, &imp.where_clause, None, diags);
+        let self_ty = self.resolve_ty(mod_id, &imp.self_ty, &gp, None, diags);
+
+        if let Some(trait_path) = &imp.trait_path {
+            let Some(trait_target) = self.resolve_trait_path(mod_id, trait_path, diags) else {
+                diags.push(Diagnostic::new(
+                    "T0101",
+                    format!("cannot find trait `{}` in this scope", trait_path.joined_names()),
+                    trait_path.span,
+                ));
+                return;
+            };
+            let last_seg = trait_path.segments.last().unwrap();
+            let trait_args = self.resolve_segment_type_args(mod_id, last_seg, &gp, Some(&self_ty), diags);
+            let mut methods = BTreeMap::new();
+            for it in &imp.items {
+                if let Item::Fn(f) = it {
+                    let fid = RawFnId(self.fns.len());
+                    let owner_name = type_short_name(&self_ty, &self.structs, &self.enums);
+                    self.fns.push(RawFnDef {
+                        id: fid,
+                        module_id: mod_id,
+                        name: f.name.clone(),
+                        qual_name: format!("{owner_name}::{}", f.name),
+                        is_pub: true,
+                        is_async: f.is_async,
+                        generic_params: Vec::new(),
+                        receiver: ReceiverKind::None,
+                        params: Vec::new(),
+                        ret_ty: InferTy::Unit,
+                        impl_iter_ret: None,
+                        body: f.body.clone(),
+                        owner_self_ty: Some(self_ty.clone()),
+                        impl_trait: Some(trait_target.clone()),
+                        span: f.span,
+                    });
+                    self.resolve_fn_sig(
+                        mod_id,
+                        fid,
+                        f,
+                        Some(&self_ty),
+                        &gp,
+                        Some(trait_target.clone()),
+                        diags,
+                    );
+                    methods.insert(f.name.clone(), fid);
+                }
+            }
+            if let ResolvedTraitTarget::User(tid) = trait_target {
+                let trait_def = self.traits[tid.0].clone();
+                for req in &trait_def.methods {
+                    if !methods.contains_key(&req.name) {
+                        if let Some(def_fid) = req.default_fn {
+                            // Clone default trait method instantiated for `self_ty`
+                            let fid = RawFnId(self.fns.len());
+                            let mut cloned = self.fns[def_fid.0].clone();
+                            cloned.id = fid;
+                            cloned.qual_name = format!(
+                                "{}::{}",
+                                type_short_name(&self_ty, &self.structs, &self.enums),
+                                req.name
+                            );
+                            cloned.owner_self_ty = Some(self_ty.clone());
+                            for p in &mut cloned.params {
+                                p.ty = substitute_infer_ty(&p.ty, &[], Some(&self_ty));
+                            }
+                            cloned.ret_ty = substitute_infer_ty(&cloned.ret_ty, &[], Some(&self_ty));
+                            self.fns.push(cloned);
+                            methods.insert(req.name.clone(), fid);
+                        } else {
+                            diags.push(Diagnostic::new(
+                                "T0107",
+                                format!(
+                                    "not all trait items implemented, missing: `{}` in `impl {}`",
+                                    req.name, trait_def.name
+                                ),
+                                imp.span,
+                            ));
+                        }
+                    } else if let Some(&impl_fid) = methods.get(&req.name) {
+                        let impl_fn = &self.fns[impl_fid.0];
+                        if impl_fn.receiver != req.receiver || impl_fn.params.len() != req.params.len() + usize::from(req.receiver != ReceiverKind::None) {
+                            diags.push(Diagnostic::new(
+                                "T0107",
+                                format!(
+                                    "method `{}` has an incompatible signature for trait `{}`",
+                                    req.name, trait_def.name
+                                ),
+                                impl_fn.span,
+                            ));
+                        }
+                    }
+                }
+            }
+            self.trait_impls.push(RawTraitImpl {
+                module_id: mod_id,
+                trait_target,
+                trait_args,
+                self_ty,
+                generic_params: gp,
+                methods,
+                span: imp.span,
+            });
+        } else {
+            let owner_key = match &self_ty {
+                InferTy::Struct { id, .. } => Some(MethodOwnerKey::Struct(*id)),
+                InferTy::Enum { id, .. } => Some(MethodOwnerKey::Enum(*id)),
+                _ => {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        "inherent `impl` blocks are only allowed on structs and enums defined in this module",
+                        imp.self_ty.span(),
+                    ));
+                    None
+                }
+            };
+            let Some(key) = owner_key else {
+                return;
+            };
+            let owner_name = type_short_name(&self_ty, &self.structs, &self.enums);
+            for it in &imp.items {
+                if let Item::Fn(f) = it {
+                    let fid = RawFnId(self.fns.len());
+                    self.fns.push(RawFnDef {
+                        id: fid,
+                        module_id: mod_id,
+                        name: f.name.clone(),
+                        qual_name: format!("{owner_name}::{}", f.name),
+                        is_pub: f.visibility.is_pub(),
+                        is_async: f.is_async,
+                        generic_params: Vec::new(),
+                        receiver: ReceiverKind::None,
+                        params: Vec::new(),
+                        ret_ty: InferTy::Unit,
+                        impl_iter_ret: None,
+                        body: f.body.clone(),
+                        owner_self_ty: Some(self_ty.clone()),
+                        impl_trait: None,
+                        span: f.span,
+                    });
+                    self.resolve_fn_sig(mod_id, fid, f, Some(&self_ty), &gp, None, diags);
+                    if self.inherent_methods
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(f.name.clone(), fid)
+                        .is_some()
+                    {
+                        diags.push(Diagnostic::new(
+                            "T0100",
+                            format!("duplicate method `{}` on `{owner_name}`", f.name),
+                            f.name_span,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_derives(&mut self, diags: &mut Vec<Diagnostic>) {
+        for idx in 0..self.structs.len() {
+            let s = self.structs[idx].clone();
+            let has_copy = s.derives.contains(&DeriveKind::Copy);
+            let has_clone = s.derives.contains(&DeriveKind::Clone);
+            let has_peq = s.derives.contains(&DeriveKind::PartialEq);
+            let has_eq = s.derives.contains(&DeriveKind::Eq);
+            let has_pord = s.derives.contains(&DeriveKind::PartialOrd);
+            let has_ord = s.derives.contains(&DeriveKind::Ord);
+
+            if has_copy && !has_clone {
+                diags.push(
+                    Diagnostic::new(
+                        "T0108",
+                        format!("`#[derive(Copy)]` on `{}` requires `Clone`", s.name),
+                        s.span,
+                    )
+                    .with_help("change `#[derive(Copy)]` to `#[derive(Copy, Clone)]`"),
+                );
+            }
+            if has_eq && !has_peq {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(Eq)]` on `{}` requires `PartialEq`", s.name),
+                    s.span,
+                ));
+            }
+            if has_pord && !has_peq {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(PartialOrd)]` on `{}` requires `PartialEq`", s.name),
+                    s.span,
+                ));
+            }
+            if has_ord && (!has_pord || !has_eq) {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(Ord)]` on `{}` requires `PartialOrd` and `Eq`", s.name),
+                    s.span,
+                ));
+            }
+        }
+        for idx in 0..self.enums.len() {
+            let e = self.enums[idx].clone();
+            if e.derives.contains(&DeriveKind::Copy) && !e.derives.contains(&DeriveKind::Clone) {
+                diags.push(
+                    Diagnostic::new(
+                        "T0108",
+                        format!("`#[derive(Copy)]` on `{}` requires `Clone`", e.name),
+                        e.span,
+                    )
+                    .with_help("change `#[derive(Copy)]` to `#[derive(Copy, Clone)]`"),
+                );
+            }
+            if e.derives.contains(&DeriveKind::Default) {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(Default)]` on enum `{}` is not supported in Tine", e.name),
+                    e.span,
+                ));
+            }
+            if e.derives.contains(&DeriveKind::Eq) && !e.derives.contains(&DeriveKind::PartialEq) {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(Eq)]` on `{}` requires `PartialEq`", e.name),
+                    e.span,
+                ));
+            }
+            if e.derives.contains(&DeriveKind::PartialOrd)
+                && !e.derives.contains(&DeriveKind::PartialEq)
+            {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(PartialOrd)]` on `{}` requires `PartialEq`", e.name),
+                    e.span,
+                ));
+            }
+            if e.derives.contains(&DeriveKind::Ord)
+                && (!e.derives.contains(&DeriveKind::PartialOrd)
+                    || !e.derives.contains(&DeriveKind::Eq))
+            {
+                diags.push(Diagnostic::new(
+                    "T0108",
+                    format!("`#[derive(Ord)]` on `{}` requires `PartialOrd` and `Eq`", e.name),
+                    e.span,
+                ));
+            }
+        }
+    }
+}
+
+fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
+    for item in items {
+        match item {
+            Item::Use(u) => {
+                for flat in u.tree.flatten() {
+                    if flat.segments.first().map(String::as_str) == Some("lib")
+                        && let Some(mod_name) = flat.segments.get(1)
+                    {
+                        out.push((mod_name.clone(), flat.span));
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if let Some(sub) = &m.items {
+                    collect_lib_refs_in_items(sub, out);
+                }
+            }
+            Item::Fn(f) => {
+                for p in &f.params {
+                    if let FnParam::Typed(tp) = p {
+                        collect_lib_refs_in_ty(&tp.ty, out);
+                    }
+                }
+                if let Some(rt) = &f.ret_ty {
+                    collect_lib_refs_in_ty(rt, out);
+                }
+                if let Some(b) = &f.body {
+                    collect_lib_refs_in_block(b, out);
+                }
+            }
+            Item::Struct(s) => {
+                match &s.kind {
+                    StructKind::Named(fields) => {
+                        for f in fields {
+                            collect_lib_refs_in_ty(&f.ty, out);
+                        }
+                    }
+                    StructKind::Tuple(fields) => {
+                        for f in fields {
+                            collect_lib_refs_in_ty(&f.ty, out);
+                        }
+                    }
+                    StructKind::Unit => {}
+                }
+            }
+            Item::Enum(e) => {
+                for v in &e.variants {
+                    match &v.kind {
+                        StructKind::Named(fields) => {
+                            for f in fields {
+                                collect_lib_refs_in_ty(&f.ty, out);
+                            }
+                        }
+                        StructKind::Tuple(fields) => {
+                            for f in fields {
+                                collect_lib_refs_in_ty(&f.ty, out);
+                            }
+                        }
+                        StructKind::Unit => {}
+                    }
+                }
+            }
+            Item::Impl(imp) => {
+                if let Some(tp) = &imp.trait_path {
+                    collect_lib_refs_in_path(tp, out);
+                }
+                collect_lib_refs_in_ty(&imp.self_ty, out);
+                collect_lib_refs_in_items(&imp.items, out);
+            }
+            Item::Const(c) => {
+                collect_lib_refs_in_ty(&c.ty, out);
+                if let Some(v) = &c.value {
+                    collect_lib_refs_in_expr(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_lib_refs_in_path(path: &Path, out: &mut Vec<(String, Span)>) {
+    if path.segments.first().map(|s| s.ident.as_str()) == Some("lib")
+        && let Some(seg) = path.segments.get(1)
+    {
+        out.push((seg.ident.clone(), path.span));
+    }
+    for s in &path.segments {
+        if let Some(PathArgs::AngleBracketed { args, .. }) = &s.args {
+            for a in args {
+                if let GenericArg::Type(t) = a {
+                    collect_lib_refs_in_ty(t, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_lib_refs_in_ty(ty: &Ty, out: &mut Vec<(String, Span)>) {
+    match ty {
+        Ty::Path(p) => collect_lib_refs_in_path(p, out),
+        Ty::Ref { inner, .. }
+        | Ty::Slice { inner, .. }
+        | Ty::Array { inner, .. }
+        | Ty::Paren { inner, .. } => collect_lib_refs_in_ty(inner, out),
+        Ty::Tuple { elems, .. } => {
+            for e in elems {
+                collect_lib_refs_in_ty(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lib_refs_in_block(block: &Block, out: &mut Vec<(String, Span)>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let(ls) => {
+                if let Some(ty) = &ls.ty {
+                    collect_lib_refs_in_ty(ty, out);
+                }
+                if let Some(init) = &ls.init {
+                    collect_lib_refs_in_expr(init, out);
+                }
+                if let Some(eb) = &ls.else_branch {
+                    collect_lib_refs_in_block(eb, out);
+                }
+            }
+            Stmt::Expr(e, _) => collect_lib_refs_in_expr(e, out),
+            Stmt::Item(it) => collect_lib_refs_in_items(std::slice::from_ref(it.as_ref()), out),
+            Stmt::Empty => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_lib_refs_in_expr(tail, out);
+    }
+}
+
+fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
+    match expr {
+        Expr::Path(p) => collect_lib_refs_in_path(p, out),
+        Expr::Call { callee, args, .. } => {
+            collect_lib_refs_in_expr(callee, out);
+            for a in args {
+                collect_lib_refs_in_expr(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_lib_refs_in_expr(receiver, out);
+            for a in args {
+                collect_lib_refs_in_expr(a, out);
+            }
+        }
+        Expr::Field { base, .. }
+        | Expr::Unary { expr: base, .. }
+        | Expr::Reference { expr: base, .. }
+        | Expr::Try { expr: base, .. }
+        | Expr::Await { expr: base, .. }
+        | Expr::Paren { expr: base, .. } => collect_lib_refs_in_expr(base, out),
+        Expr::Cast { expr: base, ty, .. } => {
+            collect_lib_refs_in_expr(base, out);
+            collect_lib_refs_in_ty(ty, out);
+        }
+        Expr::Index { base, index, .. } | Expr::Binary { lhs: base, rhs: index, .. } => {
+            collect_lib_refs_in_expr(base, out);
+            collect_lib_refs_in_expr(index, out);
+        }
+        Expr::Tuple { elems, .. } | Expr::Array { kind: ArrayKind::List(elems), .. } => {
+            for e in elems {
+                collect_lib_refs_in_expr(e, out);
+            }
+        }
+        Expr::StructLit { path, fields, rest, .. } => {
+            collect_lib_refs_in_path(path, out);
+            for f in fields {
+                collect_lib_refs_in_expr(&f.value, out);
+            }
+            if let Some(r) = rest {
+                collect_lib_refs_in_expr(r, out);
+            }
+        }
+        Expr::Block(b) => collect_lib_refs_in_block(b, out),
+        Expr::If { cond, then_branch, else_branch, .. } => {
+            collect_lib_refs_in_expr(cond, out);
+            collect_lib_refs_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_lib_refs_in_expr(eb, out);
+            }
+        }
+        Expr::Match { expr: e, arms, .. } => {
+            collect_lib_refs_in_expr(e, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_lib_refs_in_expr(g, out);
+                }
+                collect_lib_refs_in_expr(&a.body, out);
+            }
+        }
+        Expr::Loop { body, .. } => collect_lib_refs_in_block(body, out),
+        Expr::While { cond, body, .. } => {
+            collect_lib_refs_in_expr(cond, out);
+            collect_lib_refs_in_block(body, out);
+        }
+        Expr::For { iter, body, .. } => {
+            collect_lib_refs_in_expr(iter, out);
+            collect_lib_refs_in_block(body, out);
+        }
+        Expr::Closure { body, .. } => collect_lib_refs_in_expr(body, out),
+        Expr::Break { value: Some(v), .. } | Expr::Return { value: Some(v), .. } => {
+            collect_lib_refs_in_expr(v, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_use_decls<'a>(
+    mod_id: ModuleId,
+    items: &'a [Item],
+    res: &ResolvedProgram,
+    out: &mut Vec<(ModuleId, &'a UseDecl)>,
+) {
+    for it in items {
+        match it {
+            Item::Use(u) => out.push((mod_id, u)),
+            Item::Mod(m) => {
+                if let Some(sub) = &m.items
+                    && let Some(&(sub_id, _)) = res.modules[mod_id.0].submods.get(&m.name)
+                {
+                    collect_use_decls(sub_id, sub, res, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_module_item_slices<'a>(
+    mod_id: ModuleId,
+    items: &'a [Item],
+    res: &ResolvedProgram,
+    out: &mut Vec<(ModuleId, &'a [Item])>,
+) {
+    out.push((mod_id, items));
+    for it in items {
+        if let Item::Mod(m) = it
+            && let Some(sub) = &m.items
+            && let Some(&(sub_id, _)) = res.modules[mod_id.0].submods.get(&m.name)
+        {
+            collect_module_item_slices(sub_id, sub, res, out);
+        }
+    }
+}
+
+fn parse_derives(attrs: &[Attr]) -> Vec<DeriveKind> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if attr.name == "derive"
+            && let Some(items) = attr.meta_list_items()
+        {
+            for item in items {
+                if let Some(d) = DeriveKind::from_name(&item)
+                    && !out.contains(&d)
+                {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn lookup_builtin_type_name(name: &str, has_prelude: bool) -> Option<BuiltinTypeTarget> {
+    match name {
+        "bool" => Some(BuiltinTypeTarget::Bool),
+        "char" => Some(BuiltinTypeTarget::Char),
+        "i32" => Some(BuiltinTypeTarget::I32),
+        "i64" => Some(BuiltinTypeTarget::I64),
+        "u8" => Some(BuiltinTypeTarget::U8),
+        "u32" => Some(BuiltinTypeTarget::U32),
+        "u64" => Some(BuiltinTypeTarget::U64),
+        "usize" => Some(BuiltinTypeTarget::Usize),
+        "f64" => Some(BuiltinTypeTarget::F64),
+        "str" => Some(BuiltinTypeTarget::Str),
+        "String" => Some(BuiltinTypeTarget::String),
+        "Vec" => Some(BuiltinTypeTarget::Vec),
+        "Option" => Some(BuiltinTypeTarget::Option),
+        "Result" => Some(if has_prelude {
+            BuiltinTypeTarget::TineResultAlias
+        } else {
+            BuiltinTypeTarget::Result
+        }),
+        "Box" => Some(BuiltinTypeTarget::Box),
+        _ if has_prelude => match name {
+            "BTreeMap" => Some(BuiltinTypeTarget::BTreeMap),
+            "BTreeSet" => Some(BuiltinTypeTarget::BTreeSet),
+            "HashMap" => Some(BuiltinTypeTarget::HashMap),
+            "HashSet" => Some(BuiltinTypeTarget::HashSet),
+            "TineError" => Some(BuiltinTypeTarget::TineError),
+            "JsonValue" => Some(BuiltinTypeTarget::JsonValue),
+            "Regex" => Some(BuiltinTypeTarget::Regex),
+            "Match" => Some(BuiltinTypeTarget::RegexMatch),
+            "Captures" => Some(BuiltinTypeTarget::Captures),
+            other => CapTyKind::from_name(other).map(BuiltinTypeTarget::Cap),
+        },
+        _ => None,
+    }
+}
+
+pub fn lookup_builtin_enum_variant(bt: BuiltinTypeTarget, name: &str) -> Option<ResolvedValueTarget> {
+    match bt {
+        BuiltinTypeTarget::Option => match name {
+            "Some" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Some }),
+            "None" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::None }),
+            _ => None,
+        },
+        BuiltinTypeTarget::Result | BuiltinTypeTarget::TineResultAlias => match name {
+            "Ok" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Ok }),
+            "Err" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::Err }),
+            _ => None,
+        },
+        BuiltinTypeTarget::Ordering => match name {
+            "Less" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingLess }),
+            "Equal" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingEqual }),
+            "Greater" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingGreater }),
+            _ => None,
+        },
+        BuiltinTypeTarget::DiffTag => match name {
+            "Equal" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::DiffTagEqual }),
+            "Delete" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::DiffTagDelete }),
+            "Insert" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::DiffTagInsert }),
+            _ => None,
+        },
+        BuiltinTypeTarget::JsonValue => match name {
+            "Null" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonNull }),
+            "Bool" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonBool }),
+            "Int" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonInt }),
+            "Float" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonFloat }),
+            "String" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonString }),
+            "Array" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonArray }),
+            "Object" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::JsonObject }),
+            _ => None,
+        },
+        BuiltinTypeTarget::Cap(CapTyKind::Grant) => match name {
+            "Dir" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::GrantDir }),
+            "File" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::GrantFile }),
+            "Vc" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::GrantVc }),
+            _ => None,
+        },
+        BuiltinTypeTarget::TineError => {
+            if builtins().tine_error_variants.contains(name) {
+                Some(ResolvedValueTarget::BuiltinVariant {
+                    kind: BuiltinVariantRef::TineError(name.to_string()),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn infer_ty_mentions_self(ty: &InferTy) -> bool {
+    match ty {
+        InferTy::SelfTy => true,
+        InferTy::Slice(t)
+        | InferTy::Array { elem: t, .. }
+        | InferTy::Ref { inner: t, .. }
+        | InferTy::Vec(t)
+        | InferTy::Option(t)
+        | InferTy::Box(t)
+        | InferTy::BTreeSet(t)
+        | InferTy::HashSet(t)
+        | InferTy::Future(t) => infer_ty_mentions_self(t),
+        InferTy::Result { ok, err } => infer_ty_mentions_self(ok) || infer_ty_mentions_self(err),
+        InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
+            infer_ty_mentions_self(key) || infer_ty_mentions_self(val)
+        }
+        InferTy::Tuple(elems) => elems.iter().any(infer_ty_mentions_self),
+        InferTy::Struct { args, .. }
+        | InferTy::Enum { args, .. }
+        | InferTy::DynTrait { args, .. } => args.iter().any(infer_ty_mentions_self),
+        InferTy::FnPtr { params, ret } => {
+            params.iter().any(infer_ty_mentions_self) || infer_ty_mentions_self(ret)
+        }
+        _ => false,
+    }
+}
+
+fn pat_simple_name(pat: &Pat) -> String {
+    match pat.peel_parens() {
+        Pat::Ident { name, .. } => name.clone(),
+        _ => "_arg".to_string(),
+    }
+}
+
+fn eval_const_usize(expr: &Expr) -> Option<usize> {
+    match expr.peel_parens() {
+        Expr::Lit(Lit::Int(i)) => i.value.and_then(|v| usize::try_from(v).ok()),
+        _ => None,
+    }
+}
+
+fn eval_const_i64(expr: &Expr) -> Option<i64> {
+    match expr.peel_parens() {
+        Expr::Lit(Lit::Int(i)) => i.value.and_then(|v| i64::try_from(v).ok()),
+        Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
+            eval_const_i64(inner).and_then(|v| v.checked_neg())
+        }
+        _ => None,
+    }
+}
+
+pub fn type_short_name(ty: &InferTy, structs: &[RawStructDef], enums: &[RawEnumDef]) -> String {
+    match ty {
+        InferTy::Struct { id, .. } => structs.get(id.0).map(|s| s.name.clone()).unwrap_or_default(),
+        InferTy::Enum { id, .. } => enums.get(id.0).map(|e| e.name.clone()).unwrap_or_default(),
+        _ => crate::types::format_infer_ty(ty),
+    }
+}

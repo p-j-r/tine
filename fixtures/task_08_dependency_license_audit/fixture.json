@@ -1,0 +1,65 @@
+{
+  "id": "task_08_dependency_license_audit",
+  "category": "fanout_audit",
+  "prompt": "Glob `packages/*/manifest.json`, parse each package's `name` and `license`, spawn a license compliance agent per manifest, write `license_audit.csv` (`package,license,compliant,summary`) using `tine_std::csv::to_csv`, and print `noncompliant=<f> of <n>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 108,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "fast-codec",
+      "found": true,
+      "summary": "copyleft GPL-3.0 incompatible with commercial distribution",
+      "text": "Noncompliant",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "http-mini",
+      "found": false,
+      "summary": "permissive MIT license approved",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "json-lite",
+      "found": false,
+      "summary": "Apache-2.0 approved",
+      "text": "OK",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    },
+    {
+      "prompt_contains": "pdf-render",
+      "found": true,
+      "summary": "AGPL-3.0 network copyleft requires legal waiver",
+      "text": "Noncompliant",
+      "status": "ok",
+      "ok": true,
+      "data": null
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "noncompliant=2 of 4"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "license_audit.csv"
+    ],
+    "work_file_contains": {
+      "license_audit.csv": "fast-codec,GPL-3.0,false,copyleft GPL-3.0 incompatible with commercial distribution"
+    }
+  }
+}

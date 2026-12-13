@@ -1,0 +1,22 @@
+{
+  "seed": "tine-genesis-v1",
+  "rounds": 300,
+  "blocks": [
+    {
+      "payload": "tx:init-vault",
+      "expected_hash": "dad2a914eff4cb9a0e6a5cc657fceba7daf7390bc64aa25c4a213b4e45fef830"
+    },
+    {
+      "payload": "tx:grant-worker-01",
+      "expected_hash": "d95525be2f810212fe17d9744372645f73b6087564b26e4a487e024a2f58a38d"
+    },
+    {
+      "payload": "tx:checkpoint-epoch-2",
+      "expected_hash": "7c02842270a4286bff2d968ce3ea913a78176a8efbc88f988ca3bc1adb4b9e8e"
+    },
+    {
+      "payload": "tx:seal-batch-4",
+      "expected_hash": "12ef517c1557362af549e04ba92c3353314f2c1f43eb67c1744f633b78a1850f"
+    }
+  ]
+}

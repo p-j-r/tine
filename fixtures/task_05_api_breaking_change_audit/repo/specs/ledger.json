@@ -1,0 +1,1 @@
+{"service":"ledger","version":"v3.0.0","endpoints":["/entries"],"type_changes":["amount:string->int"]}

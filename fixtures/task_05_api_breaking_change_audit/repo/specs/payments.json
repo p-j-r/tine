@@ -1,0 +1,1 @@
+{"service":"payments","version":"v2.0.0","endpoints":["/charge","/refund"],"removed_fields":["currency_iso"]}

@@ -1,0 +1,62 @@
+{
+  "id": "task_10_pii_logging_audit",
+  "category": "fanout_audit",
+  "prompt": "Audit worker modules under `workers/*.rs` for PII or auth-token leakage in log statements. Spawn a child agent per worker, tally findings by `rep.data()[\"kind\"]` using a deterministic map, write `pii_findings.txt` to `cx.work`, and print `workers=<n> leaks=<f>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 110,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "workers/email_sync.rs",
+      "found": true,
+      "summary": "logs raw user email address on retry",
+      "text": "PII email leak",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "kind": "email"
+      }
+    },
+    {
+      "prompt_contains": "workers/oauth_refresh.rs",
+      "found": true,
+      "summary": "logs full bearer token in debug trace",
+      "text": "Token leak",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "kind": "bearer_token"
+      }
+    },
+    {
+      "prompt_contains": "workers/metrics_flush.rs",
+      "found": false,
+      "summary": "only logs numeric counters",
+      "text": "Clean",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "kind": "none"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "workers=3 leaks=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "pii_findings.txt"
+    ],
+    "work_file_contains": {
+      "pii_findings.txt": "bearer_token=1"
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "id": "task_22_dead_letter_queue_triage",
+  "category": "triage",
+  "prompt": "Parse `dlq/messages.jsonl` line-by-line and `dlq/retry_policy.json` (which lists `retryable` error codes). Group messages by `error_code`, spawn a poison-pill triage agent for each non-retryable error code, write `dlq_triage.json` in `cx.work`, and print `messages=<m> poison_groups=<g>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 122,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "SCHEMA_INVALID",
+      "found": true,
+      "summary": "producer v2 omitted required currency field",
+      "text": "Quarantine",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "action": "quarantine"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "messages=4 poison_groups=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "dlq_triage.json"
+    ],
+    "work_file_contains": {
+      "dlq_triage.json": "\"action\":\"quarantine\""
+    }
+  }
+}

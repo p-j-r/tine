@@ -1,0 +1,4352 @@
+{
+  "fixtures_dir": "fixtures",
+  "total_tasks": 50,
+  "include_rustc": true,
+  "runner_summaries": [
+    {
+      "runner": "TineVm",
+      "runner_name": "Tine VM",
+      "total": 50,
+      "passed": 50,
+      "pass_rate_pct": 100.0,
+      "first_try_check_passed": 50,
+      "first_try_check_rate_pct": 100.0,
+      "mean_check_us": 3454.1,
+      "p95_check_us": 5580,
+      "mean_compile_us": 93.02,
+      "mean_run_us": 140990.5,
+      "p95_run_us": 328505,
+      "total_code_bytes": 95293,
+      "mean_code_bytes": 1905.86,
+      "total_tokens": 29145,
+      "mean_tokens": 582.9,
+      "token_ratio_vs_js": 1.5477138760554405,
+      "token_ratio_vs_bash": 0.950618089304935,
+      "byte_ratio_vs_js": 1.6051510098202706,
+      "byte_ratio_vs_bash": 1.16487989731679
+    },
+    {
+      "runner": "TineRustc",
+      "runner_name": "Tine rustc",
+      "total": 50,
+      "passed": 50,
+      "pass_rate_pct": 100.0,
+      "first_try_check_passed": null,
+      "first_try_check_rate_pct": null,
+      "mean_check_us": null,
+      "p95_check_us": null,
+      "mean_compile_us": 150043.2,
+      "mean_run_us": 131886.9,
+      "p95_run_us": 154292,
+      "total_code_bytes": 95293,
+      "mean_code_bytes": 1905.86,
+      "total_tokens": 29145,
+      "mean_tokens": 582.9,
+      "token_ratio_vs_js": 1.5477138760554405,
+      "token_ratio_vs_bash": 0.950618089304935,
+      "byte_ratio_vs_js": 1.6051510098202706,
+      "byte_ratio_vs_bash": 1.16487989731679
+    },
+    {
+      "runner": "JsNode",
+      "runner_name": "JS (Node)",
+      "total": 50,
+      "passed": 50,
+      "pass_rate_pct": 100.0,
+      "first_try_check_passed": null,
+      "first_try_check_rate_pct": null,
+      "mean_check_us": null,
+      "p95_check_us": null,
+      "mean_compile_us": null,
+      "mean_run_us": 28923.5,
+      "p95_run_us": 33460,
+      "total_code_bytes": 59367,
+      "mean_code_bytes": 1187.34,
+      "total_tokens": 18831,
+      "mean_tokens": 376.62,
+      "token_ratio_vs_js": 1.0,
+      "token_ratio_vs_bash": 0.6142078998010372,
+      "byte_ratio_vs_js": 1.0,
+      "byte_ratio_vs_bash": 0.7257135871890471
+    },
+    {
+      "runner": "BashEh",
+      "runner_name": "Bash (eh)",
+      "total": 50,
+      "passed": 50,
+      "pass_rate_pct": 100.0,
+      "first_try_check_passed": null,
+      "first_try_check_rate_pct": null,
+      "mean_check_us": null,
+      "p95_check_us": null,
+      "mean_compile_us": null,
+      "mean_run_us": 139320.94,
+      "p95_run_us": 258517,
+      "total_code_bytes": 81805,
+      "mean_code_bytes": 1636.1,
+      "total_tokens": 30659,
+      "mean_tokens": 613.18,
+      "token_ratio_vs_js": 1.6281132175667783,
+      "token_ratio_vs_bash": 1.0,
+      "byte_ratio_vs_js": 1.377954082234238,
+      "byte_ratio_vs_bash": 1.0
+    }
+  ],
+  "section7_target": {
+    "tine_first_try_check_pct": 100.0,
+    "meets_check_target_ge_85pct": true,
+    "tine_vm_pass_rate_pct": 100.0,
+    "best_baseline_name": "JS (Node)",
+    "best_baseline_pass_rate_pct": 100.0,
+    "pass_rate_gap_pp": 0.0,
+    "within_5pp_of_best_baseline": true,
+    "token_ratio_vs_js": 1.5477138760554405,
+    "token_ratio_vs_bash": 0.950618089304935,
+    "meets_token_le_1_0x_vs_bash": true,
+    "meets_token_le_1_0x_vs_js": false,
+    "overall_passed": true
+  },
+  "category_summaries": [
+    {
+      "category": "fanout_audit",
+      "task_count": 12,
+      "vm_passed": 12,
+      "rustc_passed": 12,
+      "js_passed": 12,
+      "bash_passed": 12,
+      "mean_vm_check_us": 3022.9166666666665,
+      "mean_vm_run_us": 1043.75,
+      "mean_vm_fuel": 682.0,
+      "mean_pure_fuel_share_pct": 0.0,
+      "mean_tine_tokens": 449.3333333333333,
+      "mean_js_tokens": 326.0,
+      "mean_bash_tokens": 464.75
+    },
+    {
+      "category": "triage",
+      "task_count": 12,
+      "vm_passed": 12,
+      "rustc_passed": 12,
+      "js_passed": 12,
+      "bash_passed": 12,
+      "mean_vm_check_us": 3703.75,
+      "mean_vm_run_us": 1924.1666666666667,
+      "mean_vm_fuel": 1061.0,
+      "mean_pure_fuel_share_pct": 0.0,
+      "mean_tine_tokens": 644.6666666666666,
+      "mean_js_tokens": 429.25,
+      "mean_bash_tokens": 681.9166666666666
+    },
+    {
+      "category": "collect_summarize",
+      "task_count": 12,
+      "vm_passed": 12,
+      "rustc_passed": 12,
+      "js_passed": 12,
+      "bash_passed": 12,
+      "mean_vm_check_us": 3399.6666666666665,
+      "mean_vm_run_us": 1751.8333333333333,
+      "mean_vm_fuel": 906.5833333333334,
+      "mean_pure_fuel_share_pct": 0.0,
+      "mean_tine_tokens": 585.9166666666666,
+      "mean_js_tokens": 339.0833333333333,
+      "mean_bash_tokens": 792.6666666666666
+    },
+    {
+      "category": "coordination",
+      "task_count": 8,
+      "vm_passed": 8,
+      "rustc_passed": 8,
+      "js_passed": 8,
+      "bash_passed": 8,
+      "mean_vm_check_us": 2782.25,
+      "mean_vm_run_us": 688.5,
+      "mean_vm_fuel": 405.25,
+      "mean_pure_fuel_share_pct": 0.0,
+      "mean_tine_tokens": 493.125,
+      "mean_js_tokens": 299.5,
+      "mean_bash_tokens": 576.5
+    },
+    {
+      "category": "pure_compute",
+      "task_count": 6,
+      "vm_passed": 6,
+      "rustc_passed": 6,
+      "js_passed": 6,
+      "bash_passed": 6,
+      "mean_vm_check_us": 4821.833333333333,
+      "mean_vm_run_us": 1164563.3333333333,
+      "mean_vm_fuel": 4142589.6666666665,
+      "mean_pure_fuel_share_pct": 91.45813984349752,
+      "mean_tine_tokens": 840.1666666666666,
+      "mean_js_tokens": 550.5,
+      "mean_bash_tokens": 462.5
+    }
+  ],
+  "fuel_profiles": [
+    {
+      "task_id": "task_01_sql_audit",
+      "category": "fanout_audit",
+      "total_fuel": 565,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 8682
+    },
+    {
+      "task_id": "task_02_secret_scan",
+      "category": "fanout_audit",
+      "total_fuel": 823,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9923
+    },
+    {
+      "task_id": "task_03_authz_middleware_audit",
+      "category": "fanout_audit",
+      "total_fuel": 629,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 8062
+    },
+    {
+      "task_id": "task_04_k8s_manifest_audit",
+      "category": "fanout_audit",
+      "total_fuel": 788,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9888
+    },
+    {
+      "task_id": "task_05_api_breaking_change_audit",
+      "category": "fanout_audit",
+      "total_fuel": 744,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9667
+    },
+    {
+      "task_id": "task_06_iac_terraform_audit",
+      "category": "fanout_audit",
+      "total_fuel": 567,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7523
+    },
+    {
+      "task_id": "task_07_xss_template_audit",
+      "category": "fanout_audit",
+      "total_fuel": 447,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 5778
+    },
+    {
+      "task_id": "task_08_dependency_license_audit",
+      "category": "fanout_audit",
+      "total_fuel": 1021,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 11975
+    },
+    {
+      "task_id": "task_09_rate_limit_config_audit",
+      "category": "fanout_audit",
+      "total_fuel": 712,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 8707
+    },
+    {
+      "task_id": "task_10_pii_logging_audit",
+      "category": "fanout_audit",
+      "total_fuel": 579,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7192
+    },
+    {
+      "task_id": "task_11_dockerfile_hardening_audit",
+      "category": "fanout_audit",
+      "total_fuel": 754,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9089
+    },
+    {
+      "task_id": "task_12_migration_safety_audit",
+      "category": "fanout_audit",
+      "total_fuel": 555,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7480
+    },
+    {
+      "task_id": "task_13_incident_log_triage",
+      "category": "triage",
+      "total_fuel": 1613,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 12974
+    },
+    {
+      "task_id": "task_14_github_issue_triage",
+      "category": "triage",
+      "total_fuel": 1103,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 12223
+    },
+    {
+      "task_id": "task_15_pr_review_routing",
+      "category": "triage",
+      "total_fuel": 960,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 10486
+    },
+    {
+      "task_id": "task_16_ci_failure_triage",
+      "category": "triage",
+      "total_fuel": 972,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7221
+    },
+    {
+      "task_id": "task_17_sentry_stacktrace_triage",
+      "category": "triage",
+      "total_fuel": 1558,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 12404
+    },
+    {
+      "task_id": "task_18_support_ticket_triage",
+      "category": "triage",
+      "total_fuel": 1021,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9421
+    },
+    {
+      "task_id": "task_19_cve_alert_triage",
+      "category": "triage",
+      "total_fuel": 1030,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 13404
+    },
+    {
+      "task_id": "task_20_flake_test_triage",
+      "category": "triage",
+      "total_fuel": 1452,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 15209
+    },
+    {
+      "task_id": "task_21_canary_metric_triage",
+      "category": "triage",
+      "total_fuel": 682,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7106
+    },
+    {
+      "task_id": "task_22_dead_letter_queue_triage",
+      "category": "triage",
+      "total_fuel": 982,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 9130
+    },
+    {
+      "task_id": "task_23_lint_warning_triage",
+      "category": "triage",
+      "total_fuel": 848,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 6882
+    },
+    {
+      "task_id": "task_24_oom_pod_triage",
+      "category": "triage",
+      "total_fuel": 511,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 5499
+    },
+    {
+      "task_id": "task_25_sbom_json_csv_rollup",
+      "category": "collect_summarize",
+      "total_fuel": 1143,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 10086
+    },
+    {
+      "task_id": "task_26_csv_sales_reconcile",
+      "category": "collect_summarize",
+      "total_fuel": 1027,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 8550
+    },
+    {
+      "task_id": "task_27_regex_access_log_metrics",
+      "category": "collect_summarize",
+      "total_fuel": 1123,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7911
+    },
+    {
+      "task_id": "task_28_config_diff_patch_verify",
+      "category": "collect_summarize",
+      "total_fuel": 847,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 5097
+    },
+    {
+      "task_id": "task_29_artifact_hash_manifest",
+      "category": "collect_summarize",
+      "total_fuel": 1043,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 10016
+    },
+    {
+      "task_id": "task_30_path_tree_normalizer",
+      "category": "collect_summarize",
+      "total_fuel": 767,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 4144
+    },
+    {
+      "task_id": "task_31_release_notes_changelog",
+      "category": "collect_summarize",
+      "total_fuel": 915,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 6258
+    },
+    {
+      "task_id": "task_32_schema_drift_detector",
+      "category": "collect_summarize",
+      "total_fuel": 694,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 6708
+    },
+    {
+      "task_id": "task_33_env_matrix_merge",
+      "category": "collect_summarize",
+      "total_fuel": 737,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 5756
+    },
+    {
+      "task_id": "task_34_test_coverage_rollup",
+      "category": "collect_summarize",
+      "total_fuel": 922,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7172
+    },
+    {
+      "task_id": "task_35_patch_bundle_apply",
+      "category": "collect_summarize",
+      "total_fuel": 492,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 4048
+    },
+    {
+      "task_id": "task_36_dedup_snapshot_index",
+      "category": "collect_summarize",
+      "total_fuel": 1169,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 10799
+    },
+    {
+      "task_id": "task_37_race_first_verifier",
+      "category": "coordination",
+      "total_fuel": 484,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7042
+    },
+    {
+      "task_id": "task_38_interactive_agent_steer",
+      "category": "coordination",
+      "total_fuel": 126,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 1845
+    },
+    {
+      "task_id": "task_39_judge_gated_release",
+      "category": "coordination",
+      "total_fuel": 345,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 3911
+    },
+    {
+      "task_id": "task_40_retry_until_tests_pass",
+      "category": "coordination",
+      "total_fuel": 256,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 3600
+    },
+    {
+      "task_id": "task_41_transcript_consensus_loop",
+      "category": "coordination",
+      "total_fuel": 628,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 6649
+    },
+    {
+      "task_id": "task_42_rand_canary_sample",
+      "category": "coordination",
+      "total_fuel": 680,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 7964
+    },
+    {
+      "task_id": "task_43_exec_diff_judge_pipeline",
+      "category": "coordination",
+      "total_fuel": 264,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 2633
+    },
+    {
+      "task_id": "task_44_attenuated_worker_swarm",
+      "category": "coordination",
+      "total_fuel": 459,
+      "pure_eligible_fuel": 0,
+      "pure_fuel_share_pct": 0.0,
+      "max_single_call_fuel": 0,
+      "top_pure_fn": null,
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": false,
+      "crosses_either_4_5_threshold": false,
+      "peak_memory_bytes": 5844
+    },
+    {
+      "task_id": "task_45_graph_shortest_paths",
+      "category": "pure_compute",
+      "total_fuel": 1157748,
+      "pure_eligible_fuel": 1154461,
+      "pure_fuel_share_pct": 99.71608674772058,
+      "max_single_call_fuel": 1154461,
+      "top_pure_fn": "compute_shortest_paths",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 1795072
+    },
+    {
+      "task_id": "task_46_hash_chain_verify",
+      "category": "pure_compute",
+      "total_fuel": 69844,
+      "pure_eligible_fuel": 69102,
+      "pure_fuel_share_pct": 98.9376324380047,
+      "max_single_call_fuel": 69102,
+      "top_pure_fn": "verify_and_mine_chain",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 315705
+    },
+    {
+      "task_id": "task_47_dp_edit_distance_matrix",
+      "category": "pure_compute",
+      "total_fuel": 21007795,
+      "pure_eligible_fuel": 21006746,
+      "pure_fuel_share_pct": 99.99500661540156,
+      "max_single_call_fuel": 221043,
+      "top_pure_fn": "levenshtein_bytes",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 21848364
+    },
+    {
+      "task_id": "task_48_prime_sieve_checksum",
+      "category": "pure_compute",
+      "total_fuel": 2340003,
+      "pure_eligible_fuel": 2339801,
+      "pure_fuel_share_pct": 99.99136753243478,
+      "max_single_call_fuel": 2339801,
+      "top_pure_fn": "sieve_and_checksum",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 3254030
+    },
+    {
+      "task_id": "task_49_csv_json_cross_join",
+      "category": "pure_compute",
+      "total_fuel": 63020,
+      "pure_eligible_fuel": 55090,
+      "pure_fuel_share_pct": 87.41669311329736,
+      "max_single_call_fuel": 55090,
+      "top_pure_fn": "cross_join_and_rank",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 167601
+    },
+    {
+      "task_id": "task_50_log_clustering",
+      "category": "pure_compute",
+      "total_fuel": 217128,
+      "pure_eligible_fuel": 136122,
+      "pure_fuel_share_pct": 62.692052614126226,
+      "max_single_call_fuel": 136122,
+      "top_pure_fn": "cluster_and_dedup_logs",
+      "crosses_10m_call_threshold": false,
+      "crosses_50pct_share_threshold": true,
+      "crosses_either_4_5_threshold": true,
+      "peak_memory_bytes": 718132
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task_01_sql_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1339,
+        "tine_tokens": 398,
+        "js_bytes": 1054,
+        "js_tokens": 336,
+        "bash_bytes": 1312,
+        "bash_tokens": 514
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 5580,
+        "compile_us": 328,
+        "run_us": 2086,
+        "fuel_used": 565,
+        "peak_memory_bytes": 8682,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 565,
+            "max_single_call_fuel": 565,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "2 of 4 modules flagged\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 166071,
+        "run_us": 129154,
+        "stdout": "2 of 4 modules flagged\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29553,
+        "stdout": "2 of 4 modules flagged\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 248311,
+        "stdout": "2 of 4 modules flagged\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_02_secret_scan",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1809,
+        "tine_tokens": 553,
+        "js_bytes": 1202,
+        "js_tokens": 385,
+        "bash_bytes": 1224,
+        "bash_tokens": 443
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3153,
+        "compile_us": 77,
+        "run_us": 1061,
+        "fuel_used": 823,
+        "peak_memory_bytes": 9923,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 823,
+            "max_single_call_fuel": 823,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "flagged=2 total=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 158377,
+        "run_us": 131358,
+        "stdout": "flagged=2 total=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 32148,
+        "stdout": "flagged=2 total=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 222396,
+        "stdout": "flagged=2 total=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_03_authz_middleware_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1224,
+        "tine_tokens": 381,
+        "js_bytes": 989,
+        "js_tokens": 329,
+        "bash_bytes": 1276,
+        "bash_tokens": 503
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2153,
+        "compile_us": 110,
+        "run_us": 764,
+        "fuel_used": 629,
+        "peak_memory_bytes": 8062,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 629,
+            "max_single_call_fuel": 629,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "routes=4 flagged=2 critical=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 132332,
+        "run_us": 125602,
+        "stdout": "routes=4 flagged=2 critical=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26068,
+        "stdout": "routes=4 flagged=2 critical=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 227660,
+        "stdout": "routes=4 flagged=2 critical=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_04_k8s_manifest_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1816,
+        "tine_tokens": 538,
+        "js_bytes": 1112,
+        "js_tokens": 321,
+        "bash_bytes": 1384,
+        "bash_tokens": 461
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3540,
+        "compile_us": 92,
+        "run_us": 842,
+        "fuel_used": 788,
+        "peak_memory_bytes": 9888,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 788,
+            "max_single_call_fuel": 788,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "manifests=3 flagged=2 total_issues=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 147848,
+        "run_us": 125346,
+        "stdout": "manifests=3 flagged=2 total_issues=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30116,
+        "stdout": "manifests=3 flagged=2 total_issues=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 206929,
+        "stdout": "manifests=3 flagged=2 total_issues=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_05_api_breaking_change_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1644,
+        "tine_tokens": 490,
+        "js_bytes": 1273,
+        "js_tokens": 391,
+        "bash_bytes": 1410,
+        "bash_tokens": 534
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2891,
+        "compile_us": 72,
+        "run_us": 1389,
+        "fuel_used": 744,
+        "peak_memory_bytes": 9667,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 744,
+            "max_single_call_fuel": 744,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "compatible=1 breaking=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 158448,
+        "run_us": 128786,
+        "stdout": "compatible=1 breaking=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30167,
+        "stdout": "compatible=1 breaking=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 234442,
+        "stdout": "compatible=1 breaking=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_06_iac_terraform_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1461,
+        "tine_tokens": 453,
+        "js_bytes": 910,
+        "js_tokens": 273,
+        "bash_bytes": 1172,
+        "bash_tokens": 422
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2650,
+        "compile_us": 66,
+        "run_us": 709,
+        "fuel_used": 567,
+        "peak_memory_bytes": 7523,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 567,
+            "max_single_call_fuel": 567,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "tf_files=3 violations=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 129694,
+        "run_us": 122668,
+        "stdout": "tf_files=3 violations=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26410,
+        "stdout": "tf_files=3 violations=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 178300,
+        "stdout": "tf_files=3 violations=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_07_xss_template_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1135,
+        "tine_tokens": 348,
+        "js_bytes": 923,
+        "js_tokens": 296,
+        "bash_bytes": 1085,
+        "bash_tokens": 420
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2089,
+        "compile_us": 55,
+        "run_us": 645,
+        "fuel_used": 447,
+        "peak_memory_bytes": 5778,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 447,
+            "max_single_call_fuel": 447,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "templates=3 xss_risks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 137749,
+        "run_us": 123465,
+        "stdout": "templates=3 xss_risks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 28204,
+        "stdout": "templates=3 xss_risks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 193855,
+        "stdout": "templates=3 xss_risks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_08_dependency_license_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1701,
+        "tine_tokens": 487,
+        "js_bytes": 1152,
+        "js_tokens": 345,
+        "bash_bytes": 1457,
+        "bash_tokens": 535
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3167,
+        "compile_us": 73,
+        "run_us": 1770,
+        "fuel_used": 1021,
+        "peak_memory_bytes": 11975,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1021,
+            "max_single_call_fuel": 1021,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "noncompliant=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 158844,
+        "run_us": 124906,
+        "stdout": "noncompliant=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 33460,
+        "stdout": "noncompliant=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 258517,
+        "stdout": "noncompliant=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_09_rate_limit_config_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1521,
+        "tine_tokens": 475,
+        "js_bytes": 949,
+        "js_tokens": 285,
+        "bash_bytes": 1235,
+        "bash_tokens": 434
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3227,
+        "compile_us": 68,
+        "run_us": 859,
+        "fuel_used": 712,
+        "peak_memory_bytes": 8707,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 712,
+            "max_single_call_fuel": 712,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "services_flagged=2/3\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 160699,
+        "run_us": 123649,
+        "stdout": "services_flagged=2/3\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 24951,
+        "stdout": "services_flagged=2/3\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 178346,
+        "stdout": "services_flagged=2/3\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_10_pii_logging_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1353,
+        "tine_tokens": 429,
+        "js_bytes": 1036,
+        "js_tokens": 358,
+        "bash_bytes": 1191,
+        "bash_tokens": 446
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2497,
+        "compile_us": 61,
+        "run_us": 702,
+        "fuel_used": 579,
+        "peak_memory_bytes": 7192,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 579,
+            "max_single_call_fuel": 579,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "workers=3 leaks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 135615,
+        "run_us": 126895,
+        "stdout": "workers=3 leaks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 27739,
+        "stdout": "workers=3 leaks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 192924,
+        "stdout": "workers=3 leaks=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_11_dockerfile_hardening_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1712,
+        "tine_tokens": 500,
+        "js_bytes": 1091,
+        "js_tokens": 305,
+        "bash_bytes": 1366,
+        "bash_tokens": 450
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2980,
+        "compile_us": 78,
+        "run_us": 920,
+        "fuel_used": 754,
+        "peak_memory_bytes": 9089,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 754,
+            "max_single_call_fuel": 754,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "dockerfiles_flagged=2 of 3\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 148381,
+        "run_us": 133353,
+        "stdout": "dockerfiles_flagged=2 of 3\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 31357,
+        "stdout": "dockerfiles_flagged=2 of 3\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 207879,
+        "stdout": "dockerfiles_flagged=2 of 3\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_12_migration_safety_audit",
+      "category": "fanout_audit",
+      "code_metrics": {
+        "tine_bytes": 1139,
+        "tine_tokens": 340,
+        "js_bytes": 930,
+        "js_tokens": 288,
+        "bash_bytes": 1111,
+        "bash_tokens": 415
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2348,
+        "compile_us": 58,
+        "run_us": 778,
+        "fuel_used": 555,
+        "peak_memory_bytes": 7480,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 555,
+            "max_single_call_fuel": 555,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "unsafe_migrations=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 153841,
+        "run_us": 125376,
+        "stdout": "unsafe_migrations=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30153,
+        "stdout": "unsafe_migrations=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 225462,
+        "stdout": "unsafe_migrations=2 of 4\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_13_incident_log_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2475,
+        "tine_tokens": 711,
+        "js_bytes": 1470,
+        "js_tokens": 437,
+        "bash_bytes": 2091,
+        "bash_tokens": 736
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3775,
+        "compile_us": 99,
+        "run_us": 2576,
+        "fuel_used": 1613,
+        "peak_memory_bytes": 12974,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1613,
+            "max_single_call_fuel": 1613,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "panic=1 error=3 escalated=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 154206,
+        "run_us": 136409,
+        "stdout": "panic=1 error=3 escalated=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 28434,
+        "stdout": "panic=1 error=3 escalated=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 185522,
+        "stdout": "panic=1 error=3 escalated=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_14_github_issue_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2234,
+        "tine_tokens": 684,
+        "js_bytes": 1450,
+        "js_tokens": 465,
+        "bash_bytes": 1869,
+        "bash_tokens": 740
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4368,
+        "compile_us": 100,
+        "run_us": 1906,
+        "fuel_used": 1103,
+        "peak_memory_bytes": 12223,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1103,
+            "max_single_call_fuel": 1103,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "triaged=4 p0=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 153149,
+        "run_us": 132748,
+        "stdout": "triaged=4 p0=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 32071,
+        "stdout": "triaged=4 p0=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 204798,
+        "stdout": "triaged=4 p0=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_15_pr_review_routing",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2054,
+        "tine_tokens": 647,
+        "js_bytes": 1323,
+        "js_tokens": 427,
+        "bash_bytes": 1732,
+        "bash_tokens": 702
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4327,
+        "compile_us": 128,
+        "run_us": 1789,
+        "fuel_used": 960,
+        "peak_memory_bytes": 10486,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 904,
+            "max_single_call_fuel": 904,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 4,
+            "total_fuel": 56,
+            "max_single_call_fuel": 14,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "prs=3 database=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 165224,
+        "run_us": 128316,
+        "stdout": "prs=3 database=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 31182,
+        "stdout": "prs=3 database=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 186818,
+        "stdout": "prs=3 database=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_16_ci_failure_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 1889,
+        "tine_tokens": 568,
+        "js_bytes": 1470,
+        "js_tokens": 464,
+        "bash_bytes": 1683,
+        "bash_tokens": 663
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3181,
+        "compile_us": 83,
+        "run_us": 3034,
+        "fuel_used": 972,
+        "peak_memory_bytes": 7221,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 972,
+            "max_single_call_fuel": 972,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "runs=4 agents_invoked=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 143533,
+        "run_us": 154280,
+        "stdout": "runs=4 agents_invoked=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25058,
+        "stdout": "runs=4 agents_invoked=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 174451,
+        "stdout": "runs=4 agents_invoked=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_17_sentry_stacktrace_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2459,
+        "tine_tokens": 755,
+        "js_bytes": 1544,
+        "js_tokens": 505,
+        "bash_bytes": 2103,
+        "bash_tokens": 768
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4071,
+        "compile_us": 150,
+        "run_us": 3394,
+        "fuel_used": 1558,
+        "peak_memory_bytes": 12404,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1558,
+            "max_single_call_fuel": 1558,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "crashes=4 unique_buckets=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 160668,
+        "run_us": 137379,
+        "stdout": "crashes=4 unique_buckets=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 28557,
+        "stdout": "crashes=4 unique_buckets=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 209594,
+        "stdout": "crashes=4 unique_buckets=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_18_support_ticket_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 1887,
+        "tine_tokens": 599,
+        "js_bytes": 1379,
+        "js_tokens": 476,
+        "bash_bytes": 1793,
+        "bash_tokens": 705
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3768,
+        "compile_us": 96,
+        "run_us": 1781,
+        "fuel_used": 1021,
+        "peak_memory_bytes": 9421,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 951,
+            "max_single_call_fuel": 951,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 0,
+            "total_fuel": 0,
+            "max_single_call_fuel": 0,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_1",
+            "calls": 5,
+            "total_fuel": 70,
+            "max_single_call_fuel": 14,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "tickets=4 escalated=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 164810,
+        "run_us": 132022,
+        "stdout": "tickets=4 escalated=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 31026,
+        "stdout": "tickets=4 escalated=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 176015,
+        "stdout": "tickets=4 escalated=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_19_cve_alert_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2321,
+        "tine_tokens": 715,
+        "js_bytes": 1355,
+        "js_tokens": 393,
+        "bash_bytes": 1738,
+        "bash_tokens": 629
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3736,
+        "compile_us": 108,
+        "run_us": 1194,
+        "fuel_used": 1030,
+        "peak_memory_bytes": 13404,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1030,
+            "max_single_call_fuel": 1030,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "actionable=2 ignored=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 147581,
+        "run_us": 123249,
+        "stdout": "actionable=2 ignored=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25653,
+        "stdout": "actionable=2 ignored=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 177545,
+        "stdout": "actionable=2 ignored=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_20_flake_test_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 1860,
+        "tine_tokens": 579,
+        "js_bytes": 1317,
+        "js_tokens": 449,
+        "bash_bytes": 1835,
+        "bash_tokens": 742
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3259,
+        "compile_us": 91,
+        "run_us": 1590,
+        "fuel_used": 1452,
+        "peak_memory_bytes": 15209,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1452,
+            "max_single_call_fuel": 1452,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "tests=4 flaky=2 solid_fail=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 136844,
+        "run_us": 124927,
+        "stdout": "tests=4 flaky=2 solid_fail=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 28612,
+        "stdout": "tests=4 flaky=2 solid_fail=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 197540,
+        "stdout": "tests=4 flaky=2 solid_fail=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_21_canary_metric_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2056,
+        "tine_tokens": 622,
+        "js_bytes": 1163,
+        "js_tokens": 337,
+        "bash_bytes": 1525,
+        "bash_tokens": 526
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3520,
+        "compile_us": 91,
+        "run_us": 1413,
+        "fuel_used": 682,
+        "peak_memory_bytes": 7106,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 682,
+            "max_single_call_fuel": 682,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "decision=rollback regressions=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 160683,
+        "run_us": 125180,
+        "stdout": "decision=rollback regressions=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29929,
+        "stdout": "decision=rollback regressions=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 177370,
+        "stdout": "decision=rollback regressions=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_22_dead_letter_queue_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 2612,
+        "tine_tokens": 765,
+        "js_bytes": 1395,
+        "js_tokens": 413,
+        "bash_bytes": 1826,
+        "bash_tokens": 644
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4244,
+        "compile_us": 124,
+        "run_us": 946,
+        "fuel_used": 982,
+        "peak_memory_bytes": 9130,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 982,
+            "max_single_call_fuel": 982,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "messages=4 poison_groups=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 161587,
+        "run_us": 129338,
+        "stdout": "messages=4 poison_groups=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 31058,
+        "stdout": "messages=4 poison_groups=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 161175,
+        "stdout": "messages=4 poison_groups=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_23_lint_warning_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 1811,
+        "tine_tokens": 580,
+        "js_bytes": 1223,
+        "js_tokens": 410,
+        "bash_bytes": 1666,
+        "bash_tokens": 665
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3252,
+        "compile_us": 93,
+        "run_us": 1890,
+        "fuel_used": 848,
+        "peak_memory_bytes": 6882,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 848,
+            "max_single_call_fuel": 848,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "warnings=3 correctness=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 141871,
+        "run_us": 140352,
+        "stdout": "warnings=3 correctness=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25288,
+        "stdout": "warnings=3 correctness=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 168886,
+        "stdout": "warnings=3 correctness=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_24_oom_pod_triage",
+      "category": "triage",
+      "code_metrics": {
+        "tine_bytes": 1690,
+        "tine_tokens": 511,
+        "js_bytes": 1201,
+        "js_tokens": 375,
+        "bash_bytes": 1759,
+        "bash_tokens": 663
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2944,
+        "compile_us": 80,
+        "run_us": 1577,
+        "fuel_used": 511,
+        "peak_memory_bytes": 5499,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 511,
+            "max_single_call_fuel": 511,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "oom_pods=2 urgent=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 147776,
+        "run_us": 124539,
+        "stdout": "oom_pods=2 urgent=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29370,
+        "stdout": "oom_pods=2 urgent=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 178636,
+        "stdout": "oom_pods=2 urgent=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_25_sbom_json_csv_rollup",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1806,
+        "tine_tokens": 572,
+        "js_bytes": 963,
+        "js_tokens": 297,
+        "bash_bytes": 1104,
+        "bash_tokens": 410
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3381,
+        "compile_us": 80,
+        "run_us": 1783,
+        "fuel_used": 1143,
+        "peak_memory_bytes": 10086,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1143,
+            "max_single_call_fuel": 1143,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "packages=3 unique_deps=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 156955,
+        "run_us": 124260,
+        "stdout": "packages=3 unique_deps=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29499,
+        "stdout": "packages=3 unique_deps=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 19747,
+        "stdout": "packages=3 unique_deps=4\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_26_csv_sales_reconcile",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1806,
+        "tine_tokens": 564,
+        "js_bytes": 1140,
+        "js_tokens": 357,
+        "bash_bytes": 1320,
+        "bash_tokens": 453
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3602,
+        "compile_us": 83,
+        "run_us": 1447,
+        "fuel_used": 1027,
+        "peak_memory_bytes": 8550,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 917,
+            "max_single_call_fuel": 917,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 5,
+            "total_fuel": 55,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_1",
+            "calls": 5,
+            "total_fuel": 55,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "skus=3 anomalies=1 total_cents=16000\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 161521,
+        "run_us": 122842,
+        "stdout": "skus=3 anomalies=1 total_cents=16000\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 27039,
+        "stdout": "skus=3 anomalies=1 total_cents=16000\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 18458,
+        "stdout": "skus=3 anomalies=1 total_cents=16000\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_27_regex_access_log_metrics",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1868,
+        "tine_tokens": 564,
+        "js_bytes": 1057,
+        "js_tokens": 356,
+        "bash_bytes": 1149,
+        "bash_tokens": 406
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3071,
+        "compile_us": 79,
+        "run_us": 2428,
+        "fuel_used": 1123,
+        "peak_memory_bytes": 7911,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1023,
+            "max_single_call_fuel": 1023,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 5,
+            "total_fuel": 50,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_1",
+            "calls": 5,
+            "total_fuel": 50,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "requests=5 errors_5xx=1 max_ms=420\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 140564,
+        "run_us": 132166,
+        "stdout": "requests=5 errors_5xx=1 max_ms=420\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25961,
+        "stdout": "requests=5 errors_5xx=1 max_ms=420\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 17786,
+        "stdout": "requests=5 errors_5xx=1 max_ms=420\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_28_config_diff_patch_verify",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 2130,
+        "tine_tokens": 600,
+        "js_bytes": 1251,
+        "js_tokens": 338,
+        "bash_bytes": 1356,
+        "bash_tokens": 450
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3310,
+        "compile_us": 81,
+        "run_us": 1881,
+        "fuel_used": 847,
+        "peak_memory_bytes": 5097,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 847,
+            "max_single_call_fuel": 847,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "files=2 insertions=2 deletions=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 141186,
+        "run_us": 144339,
+        "stdout": "files=2 insertions=2 deletions=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29752,
+        "stdout": "files=2 insertions=2 deletions=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 24540,
+        "stdout": "files=2 insertions=2 deletions=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_29_artifact_hash_manifest",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 2106,
+        "tine_tokens": 631,
+        "js_bytes": 978,
+        "js_tokens": 276,
+        "bash_bytes": 3407,
+        "bash_tokens": 1370
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3427,
+        "compile_us": 87,
+        "run_us": 1825,
+        "fuel_used": 1043,
+        "peak_memory_bytes": 10016,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1031,
+            "max_single_call_fuel": 1031,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 3,
+            "total_fuel": 12,
+            "max_single_call_fuel": 4,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "verified=2 mismatched=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 148163,
+        "run_us": 126459,
+        "stdout": "verified=2 mismatched=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 33339,
+        "stdout": "verified=2 mismatched=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 39934,
+        "stdout": "verified=2 mismatched=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_30_path_tree_normalizer",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1767,
+        "tine_tokens": 520,
+        "js_bytes": 1118,
+        "js_tokens": 363,
+        "bash_bytes": 1972,
+        "bash_tokens": 678
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3282,
+        "compile_us": 77,
+        "run_us": 1247,
+        "fuel_used": 767,
+        "peak_memory_bytes": 4144,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 767,
+            "max_single_call_fuel": 767,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "valid=3 rejected=2 matched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 160104,
+        "run_us": 154292,
+        "stdout": "valid=3 rejected=2 matched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29155,
+        "stdout": "valid=3 rejected=2 matched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 18063,
+        "stdout": "valid=3 rejected=2 matched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_31_release_notes_changelog",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 2220,
+        "tine_tokens": 688,
+        "js_bytes": 1380,
+        "js_tokens": 522,
+        "bash_bytes": 1344,
+        "bash_tokens": 492
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4074,
+        "compile_us": 92,
+        "run_us": 2114,
+        "fuel_used": 915,
+        "peak_memory_bytes": 6258,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 915,
+            "max_single_call_fuel": 915,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "features=2 fixes=1 manifest_changes=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 163754,
+        "run_us": 237996,
+        "stdout": "features=2 fixes=1 manifest_changes=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26137,
+        "stdout": "features=2 fixes=1 manifest_changes=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 16415,
+        "stdout": "features=2 fixes=1 manifest_changes=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_32_schema_drift_detector",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1853,
+        "tine_tokens": 583,
+        "js_bytes": 989,
+        "js_tokens": 295,
+        "bash_bytes": 3544,
+        "bash_tokens": 1424
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2957,
+        "compile_us": 81,
+        "run_us": 1491,
+        "fuel_used": 694,
+        "peak_memory_bytes": 6708,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 694,
+            "max_single_call_fuel": 694,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "schemas=2 drifted=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 137397,
+        "run_us": 129850,
+        "stdout": "schemas=2 drifted=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26774,
+        "stdout": "schemas=2 drifted=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 20784,
+        "stdout": "schemas=2 drifted=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_33_env_matrix_merge",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1665,
+        "tine_tokens": 513,
+        "js_bytes": 914,
+        "js_tokens": 291,
+        "bash_bytes": 872,
+        "bash_tokens": 338
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2856,
+        "compile_us": 74,
+        "run_us": 1412,
+        "fuel_used": 737,
+        "peak_memory_bytes": 5756,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 737,
+            "max_single_call_fuel": 737,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "keys=3 invalid=1 sha256_prefix=662ae2230f71\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 146648,
+        "run_us": 137460,
+        "stdout": "keys=3 invalid=1 sha256_prefix=662ae2230f71\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 27721,
+        "stdout": "keys=3 invalid=1 sha256_prefix=662ae2230f71\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 19239,
+        "stdout": "keys=3 invalid=1 sha256_prefix=662ae2230f71\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_34_test_coverage_rollup",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1997,
+        "tine_tokens": 684,
+        "js_bytes": 1227,
+        "js_tokens": 421,
+        "bash_bytes": 1196,
+        "bash_tokens": 452
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3876,
+        "compile_us": 99,
+        "run_us": 1762,
+        "fuel_used": 922,
+        "peak_memory_bytes": 7172,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 856,
+            "max_single_call_fuel": 856,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__closure_0",
+            "calls": 3,
+            "total_fuel": 33,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_1",
+            "calls": 3,
+            "total_fuel": 33,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "dirs=2 below_80=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 164430,
+        "run_us": 155073,
+        "stdout": "dirs=2 below_80=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 28596,
+        "stdout": "dirs=2 below_80=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 17093,
+        "stdout": "dirs=2 below_80=1\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_35_patch_bundle_apply",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 1266,
+        "tine_tokens": 404,
+        "js_bytes": 726,
+        "js_tokens": 208,
+        "bash_bytes": 4160,
+        "bash_tokens": 1570
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2698,
+        "compile_us": 57,
+        "run_us": 1705,
+        "fuel_used": 492,
+        "peak_memory_bytes": 4048,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 492,
+            "max_single_call_fuel": 492,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "patched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 154146,
+        "run_us": 130934,
+        "stdout": "patched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30629,
+        "stdout": "patched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 24145,
+        "stdout": "patched=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_36_dedup_snapshot_index",
+      "category": "collect_summarize",
+      "code_metrics": {
+        "tine_bytes": 2201,
+        "tine_tokens": 708,
+        "js_bytes": 1070,
+        "js_tokens": 345,
+        "bash_bytes": 3560,
+        "bash_tokens": 1469
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4262,
+        "compile_us": 97,
+        "run_us": 1927,
+        "fuel_used": 1169,
+        "peak_memory_bytes": 10799,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 1161,
+            "max_single_call_fuel": 1161,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__builtin_wrap::JsonValue::String",
+            "calls": 4,
+            "total_fuel": 8,
+            "max_single_call_fuel": 2,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "snapshots=4 unique=2 duplicates=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 163255,
+        "run_us": 124767,
+        "stdout": "snapshots=4 unique=2 duplicates=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26579,
+        "stdout": "snapshots=4 unique=2 duplicates=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 20894,
+        "stdout": "snapshots=4 unique=2 duplicates=2\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_37_race_first_verifier",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 1593,
+        "tine_tokens": 464,
+        "js_bytes": 971,
+        "js_tokens": 291,
+        "bash_bytes": 1479,
+        "bash_tokens": 543
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2745,
+        "compile_us": 65,
+        "run_us": 529,
+        "fuel_used": 484,
+        "peak_memory_bytes": 7042,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 484,
+            "max_single_call_fuel": 484,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "first=ap-mirror checksum ok total_ok=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 134643,
+        "run_us": 123575,
+        "stdout": "first=ap-mirror checksum ok total_ok=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25348,
+        "stdout": "first=ap-mirror checksum ok total_ok=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 214424,
+        "stdout": "first=ap-mirror checksum ok total_ok=3\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_38_interactive_agent_steer",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 761,
+        "tine_tokens": 265,
+        "js_bytes": 653,
+        "js_tokens": 217,
+        "bash_bytes": 744,
+        "bash_tokens": 283
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 1741,
+        "compile_us": 47,
+        "run_us": 507,
+        "fuel_used": 126,
+        "peak_memory_bytes": 1845,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 126,
+            "max_single_call_fuel": 126,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "status=steered_ok ok=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 138258,
+        "run_us": 122909,
+        "stdout": "status=steered_ok ok=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29517,
+        "stdout": "status=steered_ok ok=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 181412,
+        "stdout": "status=steered_ok ok=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_39_judge_gated_release",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 1405,
+        "tine_tokens": 447,
+        "js_bytes": 757,
+        "js_tokens": 229,
+        "bash_bytes": 871,
+        "bash_tokens": 305
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2611,
+        "compile_us": 64,
+        "run_us": 721,
+        "fuel_used": 345,
+        "peak_memory_bytes": 3911,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 345,
+            "max_single_call_fuel": 345,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "approved=true ts=1700000005000\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 157823,
+        "run_us": 127049,
+        "stdout": "approved=true ts=1700000005000\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30122,
+        "stdout": "approved=true ts=1700000005000\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 165685,
+        "stdout": "approved=true ts=1700000005000\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_40_retry_until_tests_pass",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 1568,
+        "tine_tokens": 482,
+        "js_bytes": 1090,
+        "js_tokens": 320,
+        "bash_bytes": 1691,
+        "bash_tokens": 587
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2644,
+        "compile_us": 76,
+        "run_us": 324,
+        "fuel_used": 256,
+        "peak_memory_bytes": 3600,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 256,
+            "max_single_call_fuel": 256,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "attempts=2 passed=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 138606,
+        "run_us": 121676,
+        "stdout": "attempts=2 passed=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25993,
+        "stdout": "attempts=2 passed=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 213625,
+        "stdout": "attempts=2 passed=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_41_transcript_consensus_loop",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 2112,
+        "tine_tokens": 646,
+        "js_bytes": 1247,
+        "js_tokens": 358,
+        "bash_bytes": 2055,
+        "bash_tokens": 763
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3310,
+        "compile_us": 88,
+        "run_us": 1480,
+        "fuel_used": 628,
+        "peak_memory_bytes": 6649,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 628,
+            "max_single_call_fuel": 628,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "accepted=true round=2 leader=node-b\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 151205,
+        "run_us": 125523,
+        "stdout": "accepted=true round=2 leader=node-b\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29227,
+        "stdout": "accepted=true round=2 leader=node-b\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 250827,
+        "stdout": "accepted=true round=2 leader=node-b\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_42_rand_canary_sample",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 1854,
+        "tine_tokens": 603,
+        "js_bytes": 1017,
+        "js_tokens": 341,
+        "bash_bytes": 1498,
+        "bash_tokens": 630
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3658,
+        "compile_us": 99,
+        "run_us": 662,
+        "fuel_used": 680,
+        "peak_memory_bytes": 7964,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 676,
+            "max_single_call_fuel": 676,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "__builtin_wrap::JsonValue::String",
+            "calls": 2,
+            "total_fuel": 4,
+            "max_single_call_fuel": 2,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "port=8797 selected=shard_a.json,shard_c.json\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 158448,
+        "run_us": 127334,
+        "stdout": "port=8797 selected=shard_a.json,shard_c.json\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30572,
+        "stdout": "port=8797 selected=shard_a.json,shard_c.json\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 306668,
+        "stdout": "port=8797 selected=shard_a.json,shard_c.json\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_43_exec_diff_judge_pipeline",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 1326,
+        "tine_tokens": 424,
+        "js_bytes": 940,
+        "js_tokens": 284,
+        "bash_bytes": 2239,
+        "bash_tokens": 789
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 2125,
+        "compile_us": 59,
+        "run_us": 781,
+        "fuel_used": 264,
+        "peak_memory_bytes": 2633,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 264,
+            "max_single_call_fuel": 264,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "lint_ok=true tests_ok=true verdict=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 135148,
+        "run_us": 125228,
+        "stdout": "lint_ok=true tests_ok=true verdict=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 25939,
+        "stdout": "lint_ok=true tests_ok=true verdict=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 182670,
+        "stdout": "lint_ok=true tests_ok=true verdict=true\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_44_attenuated_worker_swarm",
+      "category": "coordination",
+      "code_metrics": {
+        "tine_bytes": 2090,
+        "tine_tokens": 614,
+        "js_bytes": 1258,
+        "js_tokens": 356,
+        "bash_bytes": 1823,
+        "bash_tokens": 712
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3424,
+        "compile_us": 88,
+        "run_us": 504,
+        "fuel_used": 459,
+        "peak_memory_bytes": 5844,
+        "pure_eligible_fuel": 0,
+        "pure_fuel_share": 0.0,
+        "max_single_call_fuel": 0,
+        "top_pure_fn": null,
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 459,
+            "max_single_call_fuel": 459,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "workers=2 proposal_accepted=false\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 145775,
+        "run_us": 125689,
+        "stdout": "workers=2 proposal_accepted=false\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 30561,
+        "stdout": "workers=2 proposal_accepted=false\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 302860,
+        "stdout": "workers=2 proposal_accepted=false\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_45_graph_shortest_paths",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 3592,
+        "tine_tokens": 1082,
+        "js_bytes": 1941,
+        "js_tokens": 676,
+        "bash_bytes": 1478,
+        "bash_tokens": 536
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 6222,
+        "compile_us": 146,
+        "run_us": 328505,
+        "fuel_used": 1157748,
+        "peak_memory_bytes": 1795072,
+        "pure_eligible_fuel": 1154461,
+        "pure_fuel_share": 0.9971608674772058,
+        "max_single_call_fuel": 1154461,
+        "top_pure_fn": "compute_shortest_paths",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "compute_shortest_paths",
+            "calls": 1,
+            "total_fuel": 1154461,
+            "max_single_call_fuel": 1154461,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 1,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 2968,
+            "max_single_call_fuel": 2968,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_0",
+            "calls": 29,
+            "total_fuel": 319,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "queries=6 reachable=5 sum_dist=303\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 166095,
+        "run_us": 126217,
+        "stdout": "queries=6 reachable=5 sum_dist=303\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 29990,
+        "stdout": "queries=6 reachable=5 sum_dist=303\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 21289,
+        "stdout": "queries=6 reachable=5 sum_dist=303\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_46_hash_chain_verify",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 2237,
+        "tine_tokens": 641,
+        "js_bytes": 1115,
+        "js_tokens": 333,
+        "bash_bytes": 985,
+        "bash_tokens": 336
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3481,
+        "compile_us": 90,
+        "run_us": 16775,
+        "fuel_used": 69844,
+        "peak_memory_bytes": 315705,
+        "pure_eligible_fuel": 69102,
+        "pure_fuel_share": 0.989376324380047,
+        "max_single_call_fuel": 69102,
+        "top_pure_fn": "verify_and_mine_chain",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "verify_and_mine_chain",
+            "calls": 1,
+            "total_fuel": 69102,
+            "max_single_call_fuel": 69102,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 1,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 742,
+            "max_single_call_fuel": 742,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "valid=true pow_nonce=185 tip_prefix=12ef517c1557\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 132104,
+        "run_us": 129221,
+        "stdout": "valid=true pow_nonce=185 tip_prefix=12ef517c1557\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 27141,
+        "stdout": "valid=true pow_nonce=185 tip_prefix=12ef517c1557\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 18050,
+        "stdout": "valid=true pow_nonce=185 tip_prefix=12ef517c1557\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_47_dp_edit_distance_matrix",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 2316,
+        "tine_tokens": 717,
+        "js_bytes": 1597,
+        "js_tokens": 533,
+        "bash_bytes": 1141,
+        "bash_tokens": 395
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 4284,
+        "compile_us": 104,
+        "run_us": 5909596,
+        "fuel_used": 21007795,
+        "peak_memory_bytes": 21848364,
+        "pure_eligible_fuel": 21006746,
+        "pure_fuel_share": 0.9999500661540157,
+        "max_single_call_fuel": 221043,
+        "top_pure_fn": "levenshtein_bytes",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "levenshtein_bytes",
+            "calls": 105,
+            "total_fuel": 21000822,
+            "max_single_call_fuel": 221043,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 1,
+            "name": "score_edit_distance_matrix",
+            "calls": 1,
+            "total_fuel": 5924,
+            "max_single_call_fuel": 5924,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 2,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 762,
+            "max_single_call_fuel": 762,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 3,
+            "name": "__closure_0",
+            "calls": 5,
+            "total_fuel": 35,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 4,
+            "name": "__closure_1",
+            "calls": 5,
+            "total_fuel": 35,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 5,
+            "name": "__closure_2",
+            "calls": 5,
+            "total_fuel": 50,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 6,
+            "name": "__closure_3",
+            "calls": 7,
+            "total_fuel": 49,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 7,
+            "name": "__closure_4",
+            "calls": 7,
+            "total_fuel": 49,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 8,
+            "name": "__closure_5",
+            "calls": 7,
+            "total_fuel": 69,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "targets=5 total_dist=41\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 151341,
+        "run_us": 137033,
+        "stdout": "targets=5 total_dist=41\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 35181,
+        "stdout": "targets=5 total_dist=41\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 22670,
+        "stdout": "targets=5 total_dist=41\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_48_prime_sieve_checksum",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 2312,
+        "tine_tokens": 663,
+        "js_bytes": 1507,
+        "js_tokens": 483,
+        "bash_bytes": 1156,
+        "bash_tokens": 445
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 3880,
+        "compile_us": 91,
+        "run_us": 640024,
+        "fuel_used": 2340003,
+        "peak_memory_bytes": 3254030,
+        "pure_eligible_fuel": 2339801,
+        "pure_fuel_share": 0.9999136753243478,
+        "max_single_call_fuel": 2339801,
+        "top_pure_fn": "sieve_and_checksum",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "sieve_and_checksum",
+            "calls": 1,
+            "total_fuel": 2339801,
+            "max_single_call_fuel": 2339801,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 1,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 202,
+            "max_single_call_fuel": 202,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "primes=5133 twin_primes=705 checksum=597982563\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 150500,
+        "run_us": 123895,
+        "stdout": "primes=5133 twin_primes=705 checksum=597982563\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 35328,
+        "stdout": "primes=5133 twin_primes=705 checksum=597982563\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 19634,
+        "stdout": "primes=5133 twin_primes=705 checksum=597982563\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_49_csv_json_cross_join",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 2914,
+        "tine_tokens": 931,
+        "js_bytes": 1488,
+        "js_tokens": 550,
+        "bash_bytes": 1223,
+        "bash_tokens": 498
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 5463,
+        "compile_us": 136,
+        "run_us": 23940,
+        "fuel_used": 63020,
+        "peak_memory_bytes": 167601,
+        "pure_eligible_fuel": 55090,
+        "pure_fuel_share": 0.8741669311329736,
+        "max_single_call_fuel": 55090,
+        "top_pure_fn": "cross_join_and_rank",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "cross_join_and_rank",
+            "calls": 1,
+            "total_fuel": 55090,
+            "max_single_call_fuel": 55090,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 1,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 5974,
+            "max_single_call_fuel": 5974,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "__closure_0",
+            "calls": 30,
+            "total_fuel": 330,
+            "max_single_call_fuel": 11,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 3,
+            "name": "__closure_1",
+            "calls": 4,
+            "total_fuel": 40,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 4,
+            "name": "__closure_2",
+            "calls": 113,
+            "total_fuel": 1586,
+            "max_single_call_fuel": 15,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "users=30 top_user=u005 top_score=958\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 138609,
+        "run_us": 124019,
+        "stdout": "users=30 top_user=u005 top_score=958\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 26469,
+        "stdout": "users=30 top_user=u005 top_score=958\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 16919,
+        "stdout": "users=30 top_user=u005 top_score=958\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    },
+    {
+      "id": "task_50_log_clustering",
+      "category": "pure_compute",
+      "code_metrics": {
+        "tine_bytes": 3326,
+        "tine_tokens": 1007,
+        "js_bytes": 2062,
+        "js_tokens": 728,
+        "bash_bytes": 1595,
+        "bash_tokens": 565
+      },
+      "tine_vm": {
+        "pass": true,
+        "check_passed": true,
+        "check_us": 5601,
+        "compile_us": 130,
+        "run_us": 68540,
+        "fuel_used": 217128,
+        "peak_memory_bytes": 718132,
+        "pure_eligible_fuel": 136122,
+        "pure_fuel_share": 0.6269205261412623,
+        "max_single_call_fuel": 136122,
+        "top_pure_fn": "cluster_and_dedup_logs",
+        "fn_fuel_stats": [
+          {
+            "fn_idx": 0,
+            "name": "normalize_token",
+            "calls": 750,
+            "total_fuel": 15270,
+            "max_single_call_fuel": 27,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 1,
+            "name": "normalize_atom",
+            "calls": 750,
+            "total_fuel": 51006,
+            "max_single_call_fuel": 113,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 2,
+            "name": "cluster_and_dedup_logs",
+            "calls": 1,
+            "total_fuel": 136122,
+            "max_single_call_fuel": 136122,
+            "is_pure_fastpath_eligible": true
+          },
+          {
+            "fn_idx": 3,
+            "name": "run",
+            "calls": 1,
+            "total_fuel": 4012,
+            "max_single_call_fuel": 4012,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 4,
+            "name": "__closure_0",
+            "calls": 180,
+            "total_fuel": 1260,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 5,
+            "name": "__closure_1",
+            "calls": 180,
+            "total_fuel": 1260,
+            "max_single_call_fuel": 7,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 6,
+            "name": "__closure_2",
+            "calls": 180,
+            "total_fuel": 1650,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 7,
+            "name": "__closure_3",
+            "calls": 1,
+            "total_fuel": 2,
+            "max_single_call_fuel": 2,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 8,
+            "name": "__closure_4",
+            "calls": 10,
+            "total_fuel": 100,
+            "max_single_call_fuel": 10,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 9,
+            "name": "__closure_5",
+            "calls": 10,
+            "total_fuel": 150,
+            "max_single_call_fuel": 15,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 10,
+            "name": "__closure_6",
+            "calls": 480,
+            "total_fuel": 1920,
+            "max_single_call_fuel": 4,
+            "is_pure_fastpath_eligible": false
+          },
+          {
+            "fn_idx": 11,
+            "name": "__closure_7",
+            "calls": 1094,
+            "total_fuel": 4376,
+            "max_single_call_fuel": 4,
+            "is_pure_fastpath_eligible": false
+          }
+        ],
+        "stdout": "lines=180 clusters=6 top_count=30\n",
+        "stderr": "",
+        "error": null
+      },
+      "tine_rustc": {
+        "pass": true,
+        "compile_us": 139651,
+        "run_us": 125242,
+        "stdout": "lines=180 clusters=6 top_count=30\n",
+        "stderr": "",
+        "error": null
+      },
+      "js_node": {
+        "pass": true,
+        "run_us": 27042,
+        "stdout": "lines=180 clusters=6 top_count=30\n",
+        "stderr": "",
+        "error": null
+      },
+      "bash_eh": {
+        "pass": true,
+        "run_us": 18845,
+        "stdout": "lines=180 clusters=6 top_count=30\n",
+        "stderr": "",
+        "error": null
+      },
+      "stdout_parity_all_runners": true,
+      "work_files_parity_vm_vs_rustc": true,
+      "work_files_parity_vm_vs_js": true,
+      "work_files_parity_vm_vs_bash": true
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "id": "task_14_github_issue_triage",
+  "category": "triage",
+  "prompt": "Read all JSON issue files under `issues/*.json`. For issues with empty `labels`, spawn a triage agent to classify `component` and `priority` (`p0`/`p1`/`p2`); otherwise keep existing `component` and `priority`. Write `triaged_issues.csv` (`id,component,priority`) in `cx.work` and print `triaged=<n> p0=<p0>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 114,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "ISS-102",
+      "found": true,
+      "summary": "database deadlock on checkout",
+      "text": "Classify p0 storage",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "component": "storage",
+        "priority": "p0"
+      }
+    },
+    {
+      "prompt_contains": "ISS-104",
+      "found": true,
+      "summary": "typo in onboarding docs",
+      "text": "Classify p2 docs",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "component": "docs",
+        "priority": "p2"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "triaged=4 p0=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "triaged_issues.csv"
+    ],
+    "work_file_contains": {
+      "triaged_issues.csv": "ISS-102,storage,p0"
+    }
+  }
+}

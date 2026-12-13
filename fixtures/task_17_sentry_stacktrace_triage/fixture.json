@@ -1,0 +1,51 @@
+{
+  "id": "task_17_sentry_stacktrace_triage",
+  "category": "triage",
+  "prompt": "Glob `crashes/*.txt`, extract the exception name and top stack frame using `Regex`, deduplicate crash signatures with `HashMap`, spawn one triage agent per unique signature, write `crash_buckets.json` in `cx.work`, and print `crashes=<n> unique_buckets=<u>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 117,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [
+    {
+      "prompt_contains": "NullPointerException@parse_header",
+      "found": true,
+      "summary": "missing null guard on X-Forwarded-For",
+      "text": "Fix header check",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "owner": "edge"
+      }
+    },
+    {
+      "prompt_contains": "TimeoutError@query_ledger",
+      "found": true,
+      "summary": "statement timeout under lock contention",
+      "text": "Add index",
+      "status": "ok",
+      "ok": true,
+      "data": {
+        "owner": "ledger"
+      }
+    }
+  ],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "crashes=4 unique_buckets=2"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "crash_buckets.json"
+    ],
+    "work_file_contains": {
+      "crash_buckets.json": "\"count\":3"
+    }
+  }
+}

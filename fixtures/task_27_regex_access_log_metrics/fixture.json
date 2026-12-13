@@ -1,0 +1,28 @@
+{
+  "id": "task_27_regex_access_log_metrics",
+  "category": "collect_summarize",
+  "prompt": "Glob `access/*.log`, parse lines matching `^(GET|POST|PUT)\\s+(\\S+)\\s+(\\d{3})\\s+(\\d+)ms$` with `Regex`, normalize paths (stripping leading `/`) using `tine_std::path::normalize`, track request counts per normalized path, 5xx errors, and max latency, write `traffic_report.json` in `cx.work`, and print `requests=<n> errors_5xx=<e> max_ms=<m>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 127,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "requests=5 errors_5xx=1 max_ms=420"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "traffic_report.json"
+    ],
+    "work_file_contains": {
+      "traffic_report.json": "\"api/orders\":3"
+    }
+  }
+}
