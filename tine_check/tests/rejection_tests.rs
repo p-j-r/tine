@@ -93,6 +93,26 @@ fn t1_lint_rules_t0001_through_t0015() {
 
     // T0009: disallowed attributes
     assert_has_code("#[derive(Serialize)] struct S { x: i32 }", "T0009");
+    let display_derive_src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Display)]
+enum Color { Red, Green }
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", Color::Red);
+    Ok(())
+}
+"#;
+    let display_out = check_source(display_derive_src, entry_opts());
+    assert!(
+        display_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("no `Display` derive")),
+        "expected T0009 with Display help text, got:\n{}",
+        display_out.render("display_derive.rs")
+    );
     assert_has_code("#[test] fn f() {}", "T0009");
     assert_has_code("#[cfg(target_os = \"linux\")] fn f() {}", "T0009");
 

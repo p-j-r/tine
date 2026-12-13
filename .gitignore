@@ -1,6 +1,6 @@
 # Target & build artifacts
 /target/
-**/target/
+/fuzz/target/
 Cargo.lock
 
 # Temporary & scratch test artifacts

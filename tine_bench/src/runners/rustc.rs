@@ -48,11 +48,16 @@ pub fn run_tine_rustc(fixture: &LoadedFixture) -> Result<RustcRunnerOutput, Benc
 
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let t_compile = Instant::now();
-    let compile_out = Command::new(rustc)
+    let mut compile_cmd = Command::new(rustc);
+    compile_cmd
         .args(["--edition", "2024", "-C", "overflow-checks=yes", "--extern"])
-        .arg(format!("tine_std={}", std_info.rlib_path.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", std_info.deps_dir.display()))
+        .arg(format!("tine_std={}", std_info.rlib_path.display()));
+    for dir in &std_info.dep_dirs {
+        compile_cmd
+            .arg("-L")
+            .arg(format!("dependency={}", dir.display()));
+    }
+    let compile_out = compile_cmd
         .arg(&main_rs_path)
         .arg("-o")
         .arg(&bin_path)

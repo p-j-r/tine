@@ -308,11 +308,16 @@ fn compile_and_run_rustc(
         .map_err(|e| OracleError::Io(format!("write host_log.json: {e}")))?;
 
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compile_out = Command::new(rustc)
+    let mut compile_cmd = Command::new(rustc);
+    compile_cmd
         .args(["--edition", "2024", "-C", "overflow-checks=yes", "--extern"])
-        .arg(format!("tine_std={}", std_info.rlib_path.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", std_info.deps_dir.display()))
+        .arg(format!("tine_std={}", std_info.rlib_path.display()));
+    for dir in &std_info.dep_dirs {
+        compile_cmd
+            .arg("-L")
+            .arg(format!("dependency={}", dir.display()));
+    }
+    let compile_out = compile_cmd
         .arg(&main_rs_path)
         .arg("-o")
         .arg(&bin_path)
@@ -808,12 +813,13 @@ pub(crate) fn verify_rejection_parity_impl(
         let bin_path = tmp.path().join(binary_name());
         fs::write(&main_rs_path, generate_wrapper_source(invalid_src))
             .map_err(|e| OracleError::Io(format!("write reject main.rs: {e}")))?;
-        Command::new(rustc)
-            .args(["--edition", "2024", "-C", "overflow-checks=yes", "--extern"])
-            .arg(format!("tine_std={}", std_info.rlib_path.display()))
-            .arg("-L")
-            .arg(format!("dependency={}", std_info.deps_dir.display()))
-            .arg(&main_rs_path)
+        let mut cmd = Command::new(rustc);
+        cmd.args(["--edition", "2024", "-C", "overflow-checks=yes", "--extern"])
+            .arg(format!("tine_std={}", std_info.rlib_path.display()));
+        for dir in &std_info.dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        cmd.arg(&main_rs_path)
             .arg("-o")
             .arg(&bin_path)
             .output()
@@ -823,23 +829,24 @@ pub(crate) fn verify_rejection_parity_impl(
         let rmeta_path = tmp.path().join("libtine_guest_reject.rmeta");
         fs::write(&guest_rs_path, invalid_src)
             .map_err(|e| OracleError::Io(format!("write guest.rs: {e}")))?;
-        Command::new(rustc)
-            .args([
-                "--edition",
-                "2024",
-                "-C",
-                "overflow-checks=yes",
-                "--crate-type",
-                "lib",
-                "--crate-name",
-                "tine_guest_reject",
-                "--emit=metadata",
-                "--extern",
-            ])
-            .arg(format!("tine_std={}", std_info.rlib_path.display()))
-            .arg("-L")
-            .arg(format!("dependency={}", std_info.deps_dir.display()))
-            .arg(&guest_rs_path)
+        let mut cmd = Command::new(rustc);
+        cmd.args([
+            "--edition",
+            "2024",
+            "-C",
+            "overflow-checks=yes",
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "tine_guest_reject",
+            "--emit=metadata",
+            "--extern",
+        ])
+        .arg(format!("tine_std={}", std_info.rlib_path.display()));
+        for dir in &std_info.dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        cmd.arg(&guest_rs_path)
             .arg("-o")
             .arg(&rmeta_path)
             .output()

@@ -1306,3 +1306,71 @@ pub async fn run(cx: Cx) -> Result<()> {
         "grants=1;rep=1;ro=true;len=36;entries=1;kind=file;diff=true;log=1;blame=1;find=1;acl=true;prot=true;cas=true;st=open;chk=true;sub=landed:Some(77)\n"
     );
 }
+
+#[test]
+fn allowed_derives_all_compile_under_rustc() {
+    for &derive_name in tine_check::lint::ALLOWED_DERIVES {
+        let derive_list = match derive_name {
+            "Copy" => "Copy, Clone".to_string(),
+            "Eq" => "PartialEq, Eq".to_string(),
+            "PartialOrd" => "PartialEq, PartialOrd".to_string(),
+            "Ord" => "PartialEq, Eq, PartialOrd, Ord".to_string(),
+            other => other.to_string(),
+        };
+        let enum_section = if derive_name == "Default" {
+            String::new()
+        } else {
+            format!(
+                "#[derive({derive_list})]\nenum Color {{\n    Red,\n    Green,\n}}\n"
+            )
+        };
+        let enum_bind = if derive_name == "Default" {
+            ""
+        } else {
+            "    let _c = Color::Red;\n"
+        };
+        let src = format!(
+            r#"use tine_std::prelude::*;
+
+#[derive({derive_list})]
+struct Pair {{
+    x: i32,
+    y: i32,
+}}
+
+{enum_section}
+pub async fn run(_cx: Cx) -> Result<()> {{
+    let _p = Pair {{ x: 1, y: 2 }};
+{enum_bind}    println!("derived={derive_name}");
+    Ok(())
+}}
+"#
+        );
+        let report = run_differential(&src, HostCallLog::default())
+            .unwrap_or_else(|e| panic!("ALLOWED_DERIVES entry `{derive_name}` failed oracle: {e}"));
+        assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+        assert_eq!(report.vm.stdout, format!("derived={derive_name}\n"));
+    }
+}
+
+#[test]
+fn derive_display_rejected_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Display)]
+enum Color { Red, Green }
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", Color::Red);
+    Ok(())
+}
+"#;
+    let rep = verify_entrypoint_rejection_parity(src)
+        .expect("rustc and tine_check must both reject #[derive(Display)]");
+    assert!(
+        rep.tine_diagnostics.iter().any(|d| d.code == "T0009"),
+        "expected T0009 in diagnostics: {:?}",
+        rep.tine_diagnostics
+    );
+}

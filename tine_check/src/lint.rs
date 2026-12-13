@@ -28,7 +28,6 @@ pub const ALLOWED_DERIVES: &[&str] = &[
     "Copy",
     "Clone",
     "Debug",
-    "Display",
     "PartialEq",
     "Eq",
     "PartialOrd",
@@ -319,11 +318,16 @@ impl<'a> Linter<'a> {
                     let trimmed = raw_trait.trim();
                     let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
                     if !ALLOWED_DERIVES.contains(&simple) {
+                        let help = if simple == "Display" {
+                            "Rust has no `Display` derive: print with `{:?}` and `derive(Debug)`, or write a method that returns a `String`"
+                        } else {
+                            "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
+                        };
                         self.emit(
                             "T0009",
                             format!("unsupported derive trait `{trimmed}` in Tine"),
                             attr.span,
-                            "supported derive traits are `Copy`, `Clone`, `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`",
+                            help,
                         );
                     }
                 }

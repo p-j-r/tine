@@ -11,6 +11,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 /// Wire protocol identifier advertised in `welcome`.
@@ -26,7 +27,8 @@ pub const DEFAULT_MAX_CHUNK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 64;
 
 /// Configurable frame size and JSON depth bounds for [`FrameCodec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FrameLimits {
     pub max_frame_bytes: usize,
     pub max_chunk_bytes: usize,

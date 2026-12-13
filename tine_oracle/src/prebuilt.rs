@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,11 +7,11 @@ use std::sync::OnceLock;
 use crate::OracleError;
 
 /// Paths to the prebuilt `tine_std` (`--no-default-features --features test-host`) artifact
-/// and its transitive dependency directory for fast `rustc` linking.
+/// and its transitive dependency directories for fast `rustc` linking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrebuiltStd {
     pub rlib_path: PathBuf,
-    pub deps_dir: PathBuf,
+    pub dep_dirs: Vec<PathBuf>,
 }
 
 static PREBUILT_STD: OnceLock<Result<PrebuiltStd, String>> = OnceLock::new();
@@ -65,6 +66,7 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut rlib_path: Option<PathBuf> = None;
+    let mut dep_dirs_set: BTreeSet<PathBuf> = BTreeSet::new();
 
     for line in stdout.lines() {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -73,16 +75,20 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
         if val["reason"].as_str() != Some("compiler-artifact") {
             continue;
         }
-        if val["target"]["name"].as_str() != Some("tine_std") {
-            continue;
-        }
+        let is_tine_std = val["target"]["name"].as_str() == Some("tine_std");
         if let Some(files) = val["filenames"].as_array() {
             for f in files {
-                if let Some(s) = f.as_str()
-                    && s.ends_with(".rlib")
-                {
-                    rlib_path = Some(PathBuf::from(s));
-                    break;
+                let Some(s) = f.as_str() else {
+                    continue;
+                };
+                if s.ends_with(".rlib") || s.ends_with(".rmeta") {
+                    let path = PathBuf::from(s);
+                    if let Some(parent) = path.parent() {
+                        dep_dirs_set.insert(parent.to_path_buf());
+                    }
+                    if is_tine_std && s.ends_with(".rlib") {
+                        rlib_path = Some(path);
+                    }
                 }
             }
         }
@@ -93,10 +99,6 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
             "cargo build succeeded but did not emit a .rlib artifact for tine_std".into(),
         )
     })?;
-    let deps_dir = rlib_path
-        .parent()
-        .ok_or_else(|| OracleError::PrebuildFailed("rlib path has no parent directory".into()))?
-        .join("deps");
 
     if !rlib_path.is_file() {
         return Err(OracleError::PrebuildFailed(format!(
@@ -104,15 +106,24 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
             rlib_path.display()
         )));
     }
-    if !deps_dir.is_dir() {
-        return Err(OracleError::PrebuildFailed(format!(
-            "missing prebuilt tine_std deps directory at {}",
-            deps_dir.display()
-        )));
+
+    let dep_dirs: Vec<PathBuf> = dep_dirs_set.into_iter().collect();
+    if dep_dirs.is_empty() {
+        return Err(OracleError::PrebuildFailed(
+            "cargo build did not emit any .rlib/.rmeta dependency directories".into(),
+        ));
+    }
+    for dir in &dep_dirs {
+        if !dir.is_dir() {
+            return Err(OracleError::PrebuildFailed(format!(
+                "missing prebuilt tine_std dependency directory at {}",
+                dir.display()
+            )));
+        }
     }
 
     Ok(PrebuiltStd {
         rlib_path,
-        deps_dir,
+        dep_dirs,
     })
 }

@@ -132,6 +132,15 @@ pub struct RunArgs {
     /// Maximum dirty overlay bytes limit when running with an overlay.
     #[arg(long, value_name = "BYTES")]
     pub overlay_max_bytes: Option<u64>,
+    /// Enable the opt-in compiled pure-helper fast path (Wasmtime by default).
+    #[arg(long)]
+    pub fast_path: bool,
+    /// Opt in to native `rustc` helper binaries instead of Wasmtime (development only).
+    #[arg(long)]
+    pub fast_path_native: bool,
+    /// Custom private cache directory for compiled fast-path artifacts.
+    #[arg(long, value_name = "DIR")]
+    pub fast_path_cache: Option<PathBuf>,
     /// Always print VM metrics (`fuel`, `peak_memory_bytes`, exit status) to stderr.
     #[arg(short, long)]
     pub verbose: bool,
@@ -228,6 +237,18 @@ pub struct ServeArgs {
     /// Directory (`FsBlobStore`) for spilled CoW overlay blobs (defaults to in-memory store).
     #[arg(long, value_name = "DIR")]
     pub blob_store: Option<PathBuf>,
+    /// Optional JSON file configuring [`HostServerConfig`] (including `fast_path` / `fastpath`).
+    #[arg(long, value_name = "FILE.JSON")]
+    pub config: Option<PathBuf>,
+    /// Enable the opt-in compiled pure-helper fast path (`WasmFastPathRunner` by default).
+    #[arg(long)]
+    pub fast_path: bool,
+    /// Opt in to native `rustc` helper binaries instead of Wasmtime (development only).
+    #[arg(long)]
+    pub fast_path_native: bool,
+    /// Custom private cache directory for compiled fast-path artifacts.
+    #[arg(long, value_name = "DIR")]
+    pub fast_path_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -516,7 +537,34 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
     let sim_host = SimHost::new(&repo_dir, sim_fixture)
         .map_err(|e| format!("failed to initialize SimHost: {e}"))?;
     let limits = build_vm_limits(args.fuel, args.mem);
+    let mut fp_cfg = tine_host::FastPathConfig::default();
+    if args.fast_path {
+        fp_cfg.enabled = true;
+    }
+    if args.fast_path_native {
+        fp_cfg.allow_native_runner = true;
+    }
+    if let Some(ref dir) = args.fast_path_cache {
+        fp_cfg.cache_dir = dir.clone();
+    }
+    let fp_mgr = FastPathManager::new(fp_cfg);
+    let mut fp_bundle = tine_host::SourceBundle {
+        main_source: src.clone(),
+        lib_sources: std::collections::BTreeMap::new(),
+    };
+    if let Some(dir) = args.lib_dir.as_deref() {
+        let reg = ModuleRegistry::new();
+        load_lib_dir_into_registry(dir, &reg)?;
+        fp_bundle.lib_sources = reg.source_map();
+    }
+    let (pt, fn_keys) = fp_mgr.build_path_table(&module, &fp_bundle);
+    let mut fp_handler = fp_mgr.handler_for_session(module.clone(), fn_keys, limits.clone());
+
     let mut vm = Vm::new(module, allow_exec, limits).map_err(|e| format!("Vm::new failed: {e}"))?;
+    vm.set_path_table(pt);
+    if fp_mgr.config().enabled {
+        vm.set_fastpath_handler(&mut fp_handler);
+    }
 
     let use_overlay = args.overlay
         || args.overlay_store.is_some()
@@ -759,9 +807,27 @@ fn cmd_snap_verify(args: SnapVerifyArgs) -> Result<u8, String> {
 }
 
 fn cmd_serve(args: ServeArgs) -> Result<u8, String> {
-    let mut config = HostServerConfig::default();
+    let mut config = if let Some(ref cfg_path) = args.config {
+        let raw = read_utf8_file(cfg_path)?;
+        serde_json::from_str::<HostServerConfig>(&raw)
+            .map_err(|e| format!("invalid server config `{}`: {e}", cfg_path.display()))?
+    } else {
+        HostServerConfig::default()
+    };
     config.frame_limits.max_frame_bytes = args.max_frame_bytes;
-    config.blob_store_dir = args.blob_store;
+    if args.blob_store.is_some() {
+        config.blob_store_dir = args.blob_store;
+    }
+    if args.fast_path {
+        config.fastpath.enabled = true;
+        config.auto_promote_fastpath = true;
+    }
+    if args.fast_path_native {
+        config.fastpath.allow_native_runner = true;
+    }
+    if let Some(dir) = args.fast_path_cache {
+        config.fastpath.cache_dir = dir;
+    }
 
     let registry = ModuleRegistry::new();
     if let Some(dir) = args.lib_dir.as_deref() {

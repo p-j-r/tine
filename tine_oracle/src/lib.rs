@@ -217,7 +217,8 @@ mod tests {
         let second = prebuilt_tine_std().expect("cached prebuild");
         assert_eq!(first, second);
         assert!(first.rlib_path.is_file());
-        assert!(first.deps_dir.is_dir());
+        assert!(!first.dep_dirs.is_empty());
+        assert!(first.dep_dirs.iter().all(|d| d.is_dir()));
     }
 
     #[test]

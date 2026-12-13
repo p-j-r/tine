@@ -61,6 +61,19 @@ pub trait FastPathHandler {
         fn_idx: FnIdx,
         args: &[JsonValue],
     ) -> std::result::Result<JsonValue, FastPathError>;
+
+    /// Executes a compiled helper bounded by remaining VM fuel and heap memory, returning
+    /// `(result_json, fuel_consumed)`.
+    fn call_compiled_with_budget(
+        &mut self,
+        fn_idx: FnIdx,
+        args: &[JsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> std::result::Result<(JsonValue, u64), FastPathError> {
+        let _ = (remaining_fuel, remaining_memory_bytes);
+        self.call_compiled(fn_idx, args).map(|v| (v, 0))
+    }
 }
 
 /// Converts a VM [`Value`] to a [`tine_std::json::Value`] according to `ty` (or structurally if `ty` is `None`).

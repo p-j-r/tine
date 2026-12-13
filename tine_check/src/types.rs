@@ -68,7 +68,6 @@ impl BuiltinTrait {
             DeriveKind::Copy => Self::Copy,
             DeriveKind::Clone => Self::Clone,
             DeriveKind::Debug => Self::Debug,
-            DeriveKind::Display => Self::Display,
             DeriveKind::PartialEq => Self::PartialEq,
             DeriveKind::Eq => Self::Eq,
             DeriveKind::PartialOrd => Self::PartialOrd,

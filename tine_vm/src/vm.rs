@@ -1356,23 +1356,38 @@ impl<'h> Vm<'h> {
                     0,
                 )?);
             }
+            let remaining_fuel = self.limits.max_fuel.saturating_sub(self.fuel_used);
+            let remaining_mem = self
+                .heap
+                .max_memory_bytes
+                .saturating_sub(self.heap.used_bytes);
             let Some(handler) = self.fastpath_handler.as_deref_mut() else {
                 return Err(VmError::FastPath(format!(
                     "function {fn_idx} configured as Compiled without FastPathHandler"
                 )));
             };
-            let ret_json = match handler.call_compiled(fn_idx, &jargs) {
-                Ok(jv) => jv,
+            let (ret_json, consumed_fuel) = match handler.call_compiled_with_budget(
+                fn_idx,
+                &jargs,
+                remaining_fuel,
+                remaining_mem,
+            ) {
+                Ok(pair) => pair,
                 Err(FastPathError::Panic(msg)) => return Err(vm_panic(msg)),
                 Err(FastPathError::Limit(k)) => return Err(VmError::Limit(k)),
                 Err(FastPathError::Runtime(msg)) => return Err(VmError::FastPath(msg)),
             };
+            let fuel_delta = consumed_fuel.max(1);
+            self.fuel_used = self.fuel_used.saturating_add(fuel_delta);
+            if self.fuel_used > self.limits.max_fuel {
+                return Err(VmError::Limit(LimitKind::Fuel));
+            }
             let ret_val = json_to_typed_value(&self.module, &mut self.heap, &ret_ty, &ret_json, 0)?;
             if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
                 stats.calls += 1;
-                stats.total_fuel = stats.total_fuel.saturating_add(1);
-                if stats.max_single_call_fuel == 0 {
-                    stats.max_single_call_fuel = 1;
+                stats.total_fuel = stats.total_fuel.saturating_add(fuel_delta);
+                if fuel_delta > stats.max_single_call_fuel {
+                    stats.max_single_call_fuel = fuel_delta;
                 }
             }
             return self.deliver_inline_return(dst, return_target, ret_val);

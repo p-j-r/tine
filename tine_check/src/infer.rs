@@ -8297,11 +8297,6 @@ impl<'a> BodyChecker<'a> {
                 if !derived {
                     return false;
                 }
-                if tr == BuiltinTrait::Display
-                    && edef.variants.iter().all(|v| matches!(v.kind, RawStructKind::Unit))
-                {
-                    return true;
-                }
                 let ety = InferTy::Enum {
                     id: *id,
                     args: args.clone(),
@@ -8532,14 +8527,7 @@ fn validate_derive_field_bounds(
             }
         }
         for e in &raw.enums {
-            let all_unit = e
-                .variants
-                .iter()
-                .all(|v| matches!(v.kind, RawStructKind::Unit));
             for &d in &e.derives {
-                if d == DeriveKind::Display && all_unit {
-                    continue;
-                }
                 let bt = BuiltinTrait::from_derive(d);
                 for v in &e.variants {
                     match &v.kind {

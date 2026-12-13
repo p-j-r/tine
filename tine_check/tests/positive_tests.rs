@@ -481,13 +481,13 @@ fn tine_std_full_surface_and_all_14_macros() {
     let src = r#"
 use tine_std::prelude::*;
 
-#[derive(Clone, Debug, Display, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
     Ready,
     Done,
 }
 
-#[derive(Clone, Debug, Display, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Summary {
     label: String,
     count: i64,
@@ -496,7 +496,7 @@ struct Summary {
 fn all_14_macros_and_std() -> Result<()> {
     let st = Status::Ready;
     let sum = Summary {
-        label: format!("{st}"),
+        label: format!("{st:?}"),
         count: 3,
     };
     let mut payload: BTreeMap<String, i64> = BTreeMap::new();
@@ -518,7 +518,7 @@ fn all_14_macros_and_std() -> Result<()> {
     let _s1 = tine_std::hash::sha256(b"abc");
 
     let mut out = String::new();
-    let _ = write!(&mut out, "{sum}");
+    let _ = write!(&mut out, "{sum:?}");
     let _ = writeln!(&mut out, " done");
     let items = vec![1, 2, 3];
     print!("count={}", items.len());

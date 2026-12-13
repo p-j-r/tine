@@ -3,23 +3,25 @@
 //! 20-call shadow verification, permanent blacklisting, and structured bug reports.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcEnumDesc, BcFunction, BcModule, BcStructDesc, FnIdx};
 use tine_check::hir::{CapTyKind, CheckedTy};
-use tine_syntax::ast::{Item, ModDef};
 use tine_std::json::Value as TineJsonValue;
+use tine_syntax::ast::{Item, ModDef};
 use tine_vm::{
-    FastPathError, FastPathHandler, FnExecMode, FnFuelStats, PathTable, Vm, VmLimits, VmOutcome,
-    json_to_typed_value, value_to_json,
+    FastPathError, FastPathHandler, FnExecMode, FnFuelStats, LimitKind, PathTable, Vm, VmLimits,
+    VmOutcome, json_to_typed_value, value_to_json,
 };
 
 /// Default single-call fuel threshold for promoting a pure helper (`§4.5`).
@@ -28,14 +30,66 @@ pub const DEFAULT_MIN_CALL_FUEL: u64 = 10_000_000;
 pub const DEFAULT_MIN_RUN_SHARE: f64 = 0.50;
 /// Default number of initial calls verified via shadow execution (`§4.5`).
 pub const DEFAULT_SHADOW_CALLS: usize = 20;
+/// Default wall-clock timeout (ms) for a single compiled helper call.
+pub const DEFAULT_FASTPATH_TIMEOUT_MS: u64 = 5_000;
+/// Default linear memory cap (bytes) for a compiled helper call.
+pub const DEFAULT_FASTPATH_MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+/// Default fuel limit per compiled helper call.
+pub const DEFAULT_FASTPATH_FUEL_LIMIT: u64 = 50_000_000;
 
 /// Workspace `tine_std` version included in fast-path cache keys.
 pub const TINE_STD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Returns the default per-user private cache directory for compiled fast-path artifacts.
+pub fn default_fastpath_cache_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("tine")
+                .join("fastpath");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("tine").join("fastpath");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("tine")
+                .join("fastpath");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("tine").join("fastpath");
+        }
+    }
+    let user_tag = env::var("USER")
+        .or_else(|_| env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = user_tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!("tine_fastpath_cache_{sanitized}"))
+}
+
 /// Configuration for the T7 compiled fast path (`§4.5`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FastPathConfig {
     pub enabled: bool,
+    /// Opt-in development fallback to native `RustcFastPathRunner` instead of Wasmtime.
+    pub allow_native_runner: bool,
+    pub timeout_ms: u64,
+    pub max_memory_bytes: u64,
+    pub fuel_limit: u64,
     pub min_call_fuel: u64,
     pub min_run_share: f64,
     pub shadow_calls: usize,
@@ -45,11 +99,15 @@ pub struct FastPathConfig {
 impl Default for FastPathConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
+            allow_native_runner: false,
+            timeout_ms: DEFAULT_FASTPATH_TIMEOUT_MS,
+            max_memory_bytes: DEFAULT_FASTPATH_MAX_MEMORY_BYTES,
+            fuel_limit: DEFAULT_FASTPATH_FUEL_LIMIT,
             min_call_fuel: DEFAULT_MIN_CALL_FUEL,
             min_run_share: DEFAULT_MIN_RUN_SHARE,
             shadow_calls: DEFAULT_SHADOW_CALLS,
-            cache_dir: std::env::temp_dir().join("tine_fastpath_cache"),
+            cache_dir: default_fastpath_cache_dir(),
         }
     }
 }
@@ -229,17 +287,501 @@ pub trait CompiledHelperRunner: Send + Sync {
         cache_key: &str,
         args: &[TineJsonValue],
     ) -> Result<TineJsonValue, FastPathError>;
+
+    /// Executes a compiled helper with remaining VM fuel/memory limits, returning
+    /// `(value, fuel_consumed)`.
+    fn call_compiled_with_budget(
+        &self,
+        cache_key: &str,
+        args: &[TineJsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> Result<(TineJsonValue, u64), FastPathError> {
+        let _ = (remaining_fuel, remaining_memory_bytes);
+        self.call_compiled(cache_key, args).map(|v| (v, 0))
+    }
+}
+
+// ── Private Cache Validation & BLAKE3 Integrity Index ────────────────────
+
+#[cfg(unix)]
+fn current_effective_uid() -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: OnceLock<Result<u32, String>> = OnceLock::new();
+    UID.get_or_init(|| {
+        let tmp = tempfile::NamedTempFile::new()
+            .map_err(|e| format!("failed probing effective uid: {e}"))?;
+        let meta = tmp
+            .as_file()
+            .metadata()
+            .map_err(|e| format!("failed reading uid metadata: {e}"))?;
+        Ok(meta.uid())
+    })
+    .clone()
+}
+
+/// Validates an existing private cache directory or creates it with `0700` permissions.
+/// Rejects symlinks, directories owned by another user, and group/world-writable dirs.
+pub fn validate_or_create_private_cache_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let my_uid = current_effective_uid()?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "fastpath cache directory `{}` must not be a symlink",
+                        dir.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "fastpath cache path `{}` exists and is not a directory",
+                        dir.display()
+                    ));
+                }
+                if meta.uid() != my_uid {
+                    return Err(format!(
+                        "fastpath cache directory `{}` is owned by uid {} (expected {my_uid})",
+                        dir.display(),
+                        meta.uid()
+                    ));
+                }
+                let mode = meta.mode() & 0o777;
+                if (mode & 0o022) != 0 {
+                    return Err(format!(
+                        "fastpath cache directory `{}` has unsafe group/world write permissions ({mode:04o})",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir).map_err(|err| {
+                    format!(
+                        "failed creating private fastpath cache directory `{}`: {err}",
+                        dir.display()
+                    )
+                })?;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                    format!(
+                        "failed setting 0700 mode on `{}`: {err}",
+                        dir.display()
+                    )
+                })?;
+                let meta = fs::symlink_metadata(dir).map_err(|err| {
+                    format!("failed verifying cache directory `{}`: {err}", dir.display())
+                })?;
+                if meta.uid() != my_uid || (meta.mode() & 0o022) != 0 {
+                    return Err(format!(
+                        "created cache directory `{}` failed ownership/mode verification",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed inspecting fastpath cache directory `{}`: {e}",
+                    dir.display()
+                ));
+            }
+        }
+        for sub in ["bins", "wasm", "src"] {
+            let sub_path = dir.join(sub);
+            if let Ok(meta) = fs::symlink_metadata(&sub_path) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "fastpath cache subdirectory `{}` is invalid",
+                        sub_path.display()
+                    ));
+                }
+                if meta.uid() != my_uid || (meta.mode() & 0o022) != 0 {
+                    return Err(format!(
+                        "fastpath cache subdirectory `{}` has unsafe ownership or permissions",
+                        sub_path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "fastpath cache path `{}` is not a safe directory",
+                        dir.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(dir)
+                .map_err(|err| format!("failed creating cache dir `{}`: {err}", dir.display())),
+            Err(e) => Err(format!("failed inspecting cache dir `{}`: {e}", dir.display())),
+        }
+    }
+}
+
+fn ensure_private_subdir(cache_dir: &Path, sub: &str) -> Result<PathBuf, FastPathError> {
+    validate_or_create_private_cache_dir(cache_dir).map_err(FastPathError::Runtime)?;
+    let path = cache_dir.join(sub);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(FastPathError::Runtime(format!(
+                        "cache subdirectory `{}` is not a directory",
+                        path.display()
+                    )));
+                }
+                let uid = current_effective_uid().map_err(FastPathError::Runtime)?;
+                if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+                    return Err(FastPathError::Runtime(format!(
+                        "cache subdirectory `{}` failed safety check",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder
+                    .create(&path)
+                    .map_err(|err| FastPathError::Runtime(format!("create `{}`: {err}", path.display())))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .map_err(|err| FastPathError::Runtime(format!("chmod `{}`: {err}", path.display())))?;
+            }
+            Err(e) => {
+                return Err(FastPathError::Runtime(format!(
+                    "inspect `{}` failed: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&path)
+            .map_err(|e| FastPathError::Runtime(format!("create `{}`: {e}", path.display())))?;
+    }
+    Ok(path)
+}
+
+fn index_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn index_entry_key(runner_id: &str, cache_key: &str) -> String {
+    format!("{runner_id}:{cache_key}")
+}
+
+fn compute_blake3_tag(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
+fn load_index_unlocked(cache_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let index_path = cache_dir.join("index.json");
+    match fs::symlink_metadata(&index_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("failed reading index metadata: {e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("index.json is not a regular file".to_string());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let uid = current_effective_uid()?;
+                if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+                    return Err("index.json has unsafe ownership or permissions".to_string());
+                }
+            }
+        }
+    }
+    let raw = fs::read_to_string(&index_path)
+        .map_err(|e| format!("failed reading index.json: {e}"))?;
+    serde_json::from_str::<BTreeMap<String, String>>(&raw)
+        .map_err(|e| format!("corrupt index.json: {e}"))
+}
+
+fn record_index_entry(
+    cache_dir: &Path,
+    runner_id: &str,
+    cache_key: &str,
+    digest: String,
+) -> Result<(), FastPathError> {
+    validate_or_create_private_cache_dir(cache_dir).map_err(FastPathError::Runtime)?;
+    let _guard = index_lock().lock().expect("index lock");
+    let mut map = load_index_unlocked(cache_dir).unwrap_or_default();
+    map.insert(index_entry_key(runner_id, cache_key), digest);
+
+    let json = serde_json::to_string_pretty(&map)
+        .map_err(|e| FastPathError::Runtime(format!("serialize index.json: {e}")))?;
+    let tmp = tempfile::NamedTempFile::new_in(cache_dir)
+        .map_err(|e| FastPathError::Runtime(format!("create temp index.json: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
+            .map_err(|e| FastPathError::Runtime(format!("chmod index.json: {e}")))?;
+    }
+    fs::write(tmp.path(), json.as_bytes())
+        .map_err(|e| FastPathError::Runtime(format!("write index.json: {e}")))?;
+    tmp.persist(cache_dir.join("index.json"))
+        .map_err(|e| FastPathError::Runtime(format!("persist index.json: {e}")))?;
+    Ok(())
+}
+
+fn verify_cached_artifact(
+    cache_dir: &Path,
+    runner_id: &str,
+    cache_key: &str,
+    artifact_path: &Path,
+    mismatches: &Mutex<Vec<String>>,
+) -> bool {
+    if validate_or_create_private_cache_dir(cache_dir).is_err() {
+        return false;
+    }
+    let meta = match fs::symlink_metadata(artifact_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            record_mismatch(
+                mismatches,
+                format!(
+                    "failed inspecting cached artifact `{}` for `{cache_key}`: {e}",
+                    artifact_path.display()
+                ),
+            );
+            return false;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = fs::remove_file(artifact_path);
+        record_mismatch(
+            mismatches,
+            format!(
+                "untrusted symlink or non-file at `{}` for `{cache_key}`; removed",
+                artifact_path.display()
+            ),
+        );
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(uid) = current_effective_uid() else {
+            return false;
+        };
+        if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+            let _ = fs::remove_file(artifact_path);
+            record_mismatch(
+                mismatches,
+                format!(
+                    "cached artifact `{}` has unsafe ownership/permissions; removed",
+                    artifact_path.display()
+                ),
+            );
+            return false;
+        }
+    }
+
+    let bytes = match fs::read(artifact_path) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = fs::remove_file(artifact_path);
+            record_mismatch(
+                mismatches,
+                format!(
+                    "failed reading cached artifact `{}` for `{cache_key}`: {e}",
+                    artifact_path.display()
+                ),
+            );
+            return false;
+        }
+    };
+    let actual_digest = compute_blake3_tag(&bytes);
+
+    let _guard = index_lock().lock().expect("index lock");
+    let index = match load_index_unlocked(cache_dir) {
+        Ok(map) => map,
+        Err(reason) => {
+            let _ = fs::remove_file(artifact_path);
+            record_mismatch(
+                mismatches,
+                format!(
+                    "cache index invalid ({reason}) while verifying `{}` (`{cache_key}`); removed artifact",
+                    artifact_path.display()
+                ),
+            );
+            return false;
+        }
+    };
+
+    let key = index_entry_key(runner_id, cache_key);
+    match index.get(&key) {
+        Some(expected) if *expected == actual_digest => true,
+        Some(expected) => {
+            let _ = fs::remove_file(artifact_path);
+            record_mismatch(
+                mismatches,
+                format!(
+                    "BLAKE3 mismatch for `{cache_key}` at `{}`: expected {expected}, got {actual_digest}; removed and marking uncached",
+                    artifact_path.display()
+                ),
+            );
+            false
+        }
+        None => {
+            let _ = fs::remove_file(artifact_path);
+            record_mismatch(
+                mismatches,
+                format!(
+                    "unindexed artifact at `{}` for `{cache_key}` ({actual_digest}); removed and marking uncached",
+                    artifact_path.display()
+                ),
+            );
+            false
+        }
+    }
+}
+
+fn record_mismatch(mismatches: &Mutex<Vec<String>>, msg: String) {
+    eprintln!("tine fastpath integrity warning: {msg}");
+    mismatches.lock().expect("mismatches lock").push(msg);
+}
+
+// ── OS Sandbox Command Builders (Compiler & Native Helper) ───────────────
+
+#[cfg(target_os = "macos")]
+fn macos_compile_sbpl() -> &'static str {
+    "(version 1)(allow default)(deny network*)"
+}
+
+#[cfg(target_os = "macos")]
+fn macos_helper_sbpl() -> &'static str {
+    "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))"
+}
+
+#[cfg(target_os = "linux")]
+fn linux_prlimit_path() -> Option<&'static Path> {
+    static PRLIMIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PRLIMIT
+        .get_or_init(|| {
+            for cand in ["/usr/bin/prlimit", "/bin/prlimit"] {
+                let p = Path::new(cand);
+                if p.is_file() {
+                    return Some(p.to_path_buf());
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_unshare_works() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        Path::new("/usr/bin/unshare").is_file()
+            && Command::new("/usr/bin/unshare")
+                .args(["-r", "-n", "true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
+fn build_sandboxed_rustc_command() -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-p").arg(macos_compile_sbpl()).arg("rustc");
+            return cmd;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if linux_unshare_works() {
+            let mut cmd = Command::new("/usr/bin/unshare");
+            cmd.args(["-r", "-n", "--", "rustc"]);
+            return cmd;
+        }
+    }
+    Command::new("rustc")
+}
+
+fn build_sandboxed_helper_command(
+    bin_path: &Path,
+    timeout_ms: u64,
+    max_memory_bytes: u64,
+) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (timeout_ms, max_memory_bytes);
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-p").arg(macos_helper_sbpl()).arg(bin_path);
+            return cmd;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cpu_secs = timeout_ms.div_ceil(1000).max(1);
+        let mem_bytes = max_memory_bytes.max(64 * 1024 * 1024);
+        if linux_unshare_works() {
+            let mut cmd = Command::new("/usr/bin/unshare");
+            cmd.args(["-r", "-n", "--"]);
+            if let Some(prlimit) = linux_prlimit_path() {
+                cmd.arg(prlimit)
+                    .arg(format!("--cpu={cpu_secs}"))
+                    .arg(format!("--as={mem_bytes}"))
+                    .arg("--nproc=64")
+                    .arg("--");
+            }
+            cmd.arg(bin_path);
+            return cmd;
+        }
+        if let Some(prlimit) = linux_prlimit_path() {
+            let mut cmd = Command::new(prlimit);
+            cmd.arg(format!("--cpu={cpu_secs}"))
+                .arg(format!("--as={mem_bytes}"))
+                .arg("--nproc=64")
+                .arg("--")
+                .arg(bin_path);
+            return cmd;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (timeout_ms, max_memory_bytes);
+
+    Command::new(bin_path)
 }
 
 struct HelperProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    line_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
+    _reader_thread: JoinHandle<()>,
 }
 
 impl HelperProcess {
-    fn spawn(bin_path: &Path) -> Result<Self, FastPathError> {
-        let mut child = Command::new(bin_path)
+    fn spawn(
+        bin_path: &Path,
+        timeout_ms: u64,
+        max_memory_bytes: u64,
+    ) -> Result<Self, FastPathError> {
+        let mut cmd = build_sandboxed_helper_command(bin_path, timeout_ms, max_memory_bytes);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -256,14 +798,41 @@ impl HelperProcess {
         let stdout = child.stdout.take().ok_or_else(|| {
             FastPathError::Runtime("compiled fastpath helper missing stdout".into())
         })?;
+        let (tx, rx) = mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            line_rx: rx,
+            _reader_thread: reader_thread,
         })
     }
 
-    fn call(&mut self, args: &[TineJsonValue]) -> Result<TineJsonValue, FastPathError> {
+    fn call(
+        &mut self,
+        args: &[TineJsonValue],
+        timeout: Duration,
+    ) -> Result<TineJsonValue, FastPathError> {
         let payload = TineJsonValue::Array(args.to_vec());
         let line = tine_std::json::to_string(&payload);
         self.stdin
@@ -274,15 +843,37 @@ impl HelperProcess {
                 FastPathError::Runtime(format!("failed writing to fastpath helper: {e}"))
             })?;
 
-        let mut resp_line = String::new();
-        let n = self.stdout.read_line(&mut resp_line).map_err(|e| {
-            FastPathError::Runtime(format!("failed reading from fastpath helper: {e}"))
-        })?;
-        if n == 0 {
-            return Err(FastPathError::Runtime(
-                "compiled fastpath helper exited unexpectedly".into(),
-            ));
-        }
+        let resp_line = match self.line_rx.recv_timeout(timeout) {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => {
+                // Check if helper was terminated by SIGXCPU / resource limit on Unix.
+                #[cfg(unix)]
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    use std::os::unix::process::ExitStatusExt;
+                    if matches!(status.signal(), Some(24) | Some(9)) {
+                        return Err(FastPathError::Limit(LimitKind::Fuel));
+                    }
+                }
+                return Err(FastPathError::Runtime(
+                    "compiled fastpath helper exited unexpectedly".into(),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(FastPathError::Runtime(format!(
+                    "failed reading from fastpath helper: {e}"
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(FastPathError::Limit(LimitKind::Fuel));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(FastPathError::Runtime(
+                    "compiled fastpath helper exited unexpectedly".into(),
+                ));
+            }
+        };
 
         let resp = tine_std::json::parse(resp_line.trim()).map_err(|e| {
             FastPathError::Runtime(format!("invalid JSON reply from fastpath helper: {e}"))
@@ -310,30 +901,51 @@ impl Drop for HelperProcess {
     }
 }
 
-/// Real `rustc --edition 2024 -C overflow-checks=yes` compiler & pooled runner linked against `tine_std`.
+/// Real `rustc --edition 2024 -C overflow-checks=yes` compiler & sandboxed pooled runner
+/// (opt-in development fallback when `allow_native_runner` is set).
 pub struct RustcFastPathRunner {
     cache_dir: PathBuf,
-    tine_std_rlib: Mutex<Option<(PathBuf, PathBuf)>>,
-    artifacts: RwLock<HashMap<String, PathBuf>>,
+    timeout_ms: u64,
+    max_memory_bytes: u64,
+    tine_std_rlib: Mutex<Option<(PathBuf, Vec<PathBuf>)>>,
+    specs: RwLock<HashMap<String, CompiledHelperSpec>>,
     workers: Mutex<HashMap<String, HelperProcess>>,
+    mismatches: Mutex<Vec<String>>,
     compile_lock: Mutex<()>,
 }
 
 impl RustcFastPathRunner {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
-        let cache_dir = cache_dir.into();
-        let _ = fs::create_dir_all(&cache_dir);
-        Self {
+        Self::with_limits(
             cache_dir,
+            DEFAULT_FASTPATH_TIMEOUT_MS,
+            DEFAULT_FASTPATH_MAX_MEMORY_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        cache_dir: impl Into<PathBuf>,
+        timeout_ms: u64,
+        max_memory_bytes: u64,
+    ) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            timeout_ms: timeout_ms.max(10),
+            max_memory_bytes,
             tine_std_rlib: Mutex::new(None),
-            artifacts: RwLock::new(HashMap::new()),
+            specs: RwLock::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            mismatches: Mutex::new(Vec::new()),
             compile_lock: Mutex::new(()),
         }
     }
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    pub fn mismatches(&self) -> Vec<String> {
+        self.mismatches.lock().expect("mismatches lock").clone()
     }
 
     fn bin_path_for(&self, cache_key: &str) -> PathBuf {
@@ -350,18 +962,23 @@ impl RustcFastPathRunner {
         self.cache_dir.join("src").join(format!("{safe}.rs"))
     }
 
-    fn resolve_tine_std(&self) -> Result<(PathBuf, PathBuf), FastPathError> {
+    fn resolve_tine_std(&self) -> Result<(PathBuf, Vec<PathBuf>), FastPathError> {
         let mut guard = self.tine_std_rlib.lock().expect("tine_std lock");
         if let Some(ref found) = *guard {
             return Ok(found.clone());
         }
-        let found = locate_tine_std_rlib().ok_or_else(|| {
-            FastPathError::Runtime(
-                "could not locate compiled `libtine_std-*.rlib` for fast-path linking".into(),
-            )
-        })?;
+        let found = locate_tine_std_native(&self.cache_dir).map_err(FastPathError::Runtime)?;
         *guard = Some(found.clone());
         Ok(found)
+    }
+
+    fn effective_timeout(&self, remaining_fuel: u64) -> Duration {
+        let ms = if remaining_fuel <= 500_000 {
+            self.timeout_ms.min(200)
+        } else {
+            self.timeout_ms
+        };
+        Duration::from_millis(ms.max(10))
     }
 }
 
@@ -371,27 +988,33 @@ impl CompiledHelperRunner for RustcFastPathRunner {
     }
 
     fn is_cached(&self, cache_key: &str) -> bool {
-        if self
-            .artifacts
-            .read()
-            .expect("artifacts lock")
-            .contains_key(cache_key)
-        {
-            return true;
-        }
-        self.bin_path_for(cache_key).is_file()
+        let bin_path = self.bin_path_for(cache_key);
+        verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            cache_key,
+            &bin_path,
+            &self.mismatches,
+        )
     }
 
     fn compile_helper(
         &self,
         spec: &CompiledHelperSpec,
     ) -> Result<CompiledArtifact, FastPathError> {
+        self.specs
+            .write()
+            .expect("specs lock")
+            .insert(spec.cache_key.clone(), spec.clone());
+
         let bin_path = self.bin_path_for(&spec.cache_key);
-        if bin_path.is_file() {
-            self.artifacts
-                .write()
-                .expect("artifacts lock")
-                .insert(spec.cache_key.clone(), bin_path.clone());
+        if verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            &spec.cache_key,
+            &bin_path,
+            &self.mismatches,
+        ) {
             return Ok(CompiledArtifact {
                 cache_key: spec.cache_key.clone(),
                 fn_name: spec.fn_name.clone(),
@@ -401,11 +1024,13 @@ impl CompiledHelperRunner for RustcFastPathRunner {
         }
 
         let _compile_guard = self.compile_lock.lock().expect("compile lock");
-        if bin_path.is_file() {
-            self.artifacts
-                .write()
-                .expect("artifacts lock")
-                .insert(spec.cache_key.clone(), bin_path.clone());
+        if verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            &spec.cache_key,
+            &bin_path,
+            &self.mismatches,
+        ) {
             return Ok(CompiledArtifact {
                 cache_key: spec.cache_key.clone(),
                 fn_name: spec.fn_name.clone(),
@@ -414,16 +1039,13 @@ impl CompiledHelperRunner for RustcFastPathRunner {
             });
         }
 
-        let (rlib_path, deps_dir) = self.resolve_tine_std()?;
+        // Drop any stale pooled worker for this key before replacing binary.
+        self.workers.lock().expect("workers lock").remove(&spec.cache_key);
+
+        let (rlib_path, dep_dirs) = self.resolve_tine_std()?;
+        let _src_dir = ensure_private_subdir(&self.cache_dir, "src")?;
+        let _bin_dir = ensure_private_subdir(&self.cache_dir, "bins")?;
         let src_path = self.src_path_for(&spec.cache_key);
-        if let Some(p) = src_path.parent() {
-            fs::create_dir_all(p)
-                .map_err(|e| FastPathError::Runtime(format!("create src cache dir failed: {e}")))?;
-        }
-        if let Some(p) = bin_path.parent() {
-            fs::create_dir_all(p)
-                .map_err(|e| FastPathError::Runtime(format!("create bin cache dir failed: {e}")))?;
-        }
 
         let generated_rs = generate_fastpath_rust_source(spec)?;
         fs::write(&src_path, &generated_rs).map_err(|e| {
@@ -431,16 +1053,18 @@ impl CompiledHelperRunner for RustcFastPathRunner {
         })?;
 
         let tmp_bin = bin_path.with_extension("tmp");
-        let output = Command::new("rustc")
-            .arg("--edition")
+        let mut cmd = build_sandboxed_rustc_command();
+        cmd.arg("--edition")
             .arg("2024")
             .arg("-C")
             .arg("overflow-checks=yes")
             .arg("-O")
             .arg("--extern")
-            .arg(format!("tine_std={}", rlib_path.display()))
-            .arg("-L")
-            .arg(format!("dependency={}", deps_dir.display()))
+            .arg(format!("tine_std={}", rlib_path.display()));
+        for dir in &dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        let output = cmd
             .arg(&src_path)
             .arg("-o")
             .arg(&tmp_bin)
@@ -456,14 +1080,22 @@ impl CompiledHelperRunner for RustcFastPathRunner {
             )));
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                FastPathError::Runtime(format!("failed setting permissions on binary: {e}"))
+            })?;
+        }
+        let bin_bytes = fs::read(&tmp_bin).map_err(|e| {
+            FastPathError::Runtime(format!("failed reading compiled fastpath binary: {e}"))
+        })?;
+        let digest = compute_blake3_tag(&bin_bytes);
+
         fs::rename(&tmp_bin, &bin_path).map_err(|e| {
             FastPathError::Runtime(format!("failed installing compiled fastpath binary: {e}"))
         })?;
-
-        self.artifacts
-            .write()
-            .expect("artifacts lock")
-            .insert(spec.cache_key.clone(), bin_path.clone());
+        record_index_entry(&self.cache_dir, self.runner_id(), &spec.cache_key, digest)?;
 
         Ok(CompiledArtifact {
             cache_key: spec.cache_key.clone(),
@@ -478,39 +1110,72 @@ impl CompiledHelperRunner for RustcFastPathRunner {
         cache_key: &str,
         args: &[TineJsonValue],
     ) -> Result<TineJsonValue, FastPathError> {
-        let bin_path = {
-            let guard = self.artifacts.read().expect("artifacts lock");
-            guard
-                .get(cache_key)
-                .cloned()
-                .unwrap_or_else(|| self.bin_path_for(cache_key))
-        };
-        if !bin_path.is_file() {
-            return Err(FastPathError::Runtime(format!(
-                "compiled fastpath helper `{cache_key}` not found in cache"
-            )));
+        self.call_compiled_with_budget(
+            cache_key,
+            args,
+            u64::MAX,
+            self.max_memory_bytes,
+        )
+        .map(|(v, _)| v)
+    }
+
+    fn call_compiled_with_budget(
+        &self,
+        cache_key: &str,
+        args: &[TineJsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> Result<(TineJsonValue, u64), FastPathError> {
+        let bin_path = self.bin_path_for(cache_key);
+        if !verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            cache_key,
+            &bin_path,
+            &self.mismatches,
+        ) {
+            self.workers.lock().expect("workers lock").remove(cache_key);
+            let spec = self.specs.read().expect("specs lock").get(cache_key).cloned();
+            if let Some(spec) = spec {
+                self.compile_helper(&spec)?;
+            } else {
+                return Err(FastPathError::Runtime(format!(
+                    "compiled fastpath helper `{cache_key}` missing or failed integrity check"
+                )));
+            }
         }
 
+        let effective_timeout = self.effective_timeout(remaining_fuel);
+        let mem_cap = self.max_memory_bytes.min(remaining_memory_bytes);
         let mut workers = self.workers.lock().expect("workers lock");
-        let need_spawn = !workers.contains_key(cache_key);
-        if need_spawn {
-            let proc = HelperProcess::spawn(&bin_path)?;
+        if !workers.contains_key(cache_key) {
+            let proc = HelperProcess::spawn(&bin_path, self.timeout_ms, mem_cap)?;
             workers.insert(cache_key.to_string(), proc);
         }
 
-        let proc = workers.get_mut(cache_key).expect("worker inserted");
-        match proc.call(args) {
-            Ok(val) => Ok(val),
+        let res = workers
+            .get_mut(cache_key)
+            .expect("worker inserted")
+            .call(args, effective_timeout);
+        match res {
+            Ok(val) => Ok((val, 1)),
             Err(FastPathError::Panic(p)) => Err(FastPathError::Panic(p)),
-            Err(FastPathError::Limit(l)) => Err(FastPathError::Limit(l)),
+            Err(FastPathError::Limit(l)) => {
+                workers.remove(cache_key);
+                Err(FastPathError::Limit(l))
+            }
             Err(FastPathError::Runtime(msg)) => {
-                // Respawn once if the helper process died unexpectedly, else propagate.
                 if msg.contains("exited unexpectedly") || msg.contains("failed writing") {
                     workers.remove(cache_key);
-                    let mut fresh = HelperProcess::spawn(&bin_path)?;
-                    let res = fresh.call(args);
-                    workers.insert(cache_key.to_string(), fresh);
-                    res
+                    let mut fresh = HelperProcess::spawn(&bin_path, self.timeout_ms, mem_cap)?;
+                    match fresh.call(args, effective_timeout) {
+                        Ok(val) => {
+                            workers.insert(cache_key.to_string(), fresh);
+                            Ok((val, 1))
+                        }
+                        Err(FastPathError::Limit(l)) => Err(FastPathError::Limit(l)),
+                        Err(e) => Err(e),
+                    }
                 } else {
                     Err(FastPathError::Runtime(msg))
                 }
@@ -519,23 +1184,68 @@ impl CompiledHelperRunner for RustcFastPathRunner {
     }
 }
 
-/// Optional Wasmtime-backed compiled helper adapter (`--features wasm-fastpath`, §4.5).
+/// Wasmtime-backed sandboxed compiled helper runner (`--features wasm-fastpath`, §4.5).
+#[cfg(feature = "wasm-fastpath")]
+struct WasmStoreData {
+    limits: wasmtime::StoreLimits,
+    oom_hit: bool,
+    panic_msg: Option<String>,
+}
+
+#[cfg(feature = "wasm-fastpath")]
+impl wasmtime::ResourceLimiter for WasmStoreData {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let allowed = self.limits.memory_growing(current, desired, maximum)?;
+        if !allowed {
+            self.oom_hit = true;
+        }
+        Ok(allowed)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+}
+
 #[cfg(feature = "wasm-fastpath")]
 pub struct WasmFastPathRunner {
     cache_dir: PathBuf,
     memory_limit_bytes: u64,
     fuel_limit: u64,
+    engine: wasmtime::Engine,
+    wasm_std: Mutex<Option<(PathBuf, Vec<PathBuf>)>>,
+    specs: RwLock<HashMap<String, CompiledHelperSpec>>,
+    modules: RwLock<HashMap<String, wasmtime::Module>>,
+    mismatches: Mutex<Vec<String>>,
+    compile_lock: Mutex<()>,
 }
 
 #[cfg(feature = "wasm-fastpath")]
 impl WasmFastPathRunner {
     pub fn new(cache_dir: impl Into<PathBuf>, memory_limit_bytes: u64, fuel_limit: u64) -> Self {
-        let cache_dir = cache_dir.into();
-        let _ = fs::create_dir_all(&cache_dir);
+        let mut cfg = wasmtime::Config::new();
+        cfg.consume_fuel(true);
+        let engine = wasmtime::Engine::new(&cfg).expect("valid Wasmtime engine config");
         Self {
-            cache_dir,
+            cache_dir: cache_dir.into(),
             memory_limit_bytes,
             fuel_limit,
+            engine,
+            wasm_std: Mutex::new(None),
+            specs: RwLock::new(HashMap::new()),
+            modules: RwLock::new(HashMap::new()),
+            mismatches: Mutex::new(Vec::new()),
+            compile_lock: Mutex::new(()),
         }
     }
 
@@ -547,10 +1257,66 @@ impl WasmFastPathRunner {
         self.fuel_limit
     }
 
+    pub fn mismatches(&self) -> Vec<String> {
+        self.mismatches.lock().expect("mismatches lock").clone()
+    }
+
     fn wasm_path_for(&self, cache_key: &str) -> PathBuf {
         self.cache_dir
             .join("wasm")
             .join(format!("{}.wasm", sanitize_key(cache_key)))
+    }
+
+    fn src_path_for(&self, cache_key: &str) -> PathBuf {
+        self.cache_dir
+            .join("src")
+            .join(format!("{}_wasm.rs", sanitize_key(cache_key)))
+    }
+
+    fn resolve_wasm_std(&self) -> Result<(PathBuf, Vec<PathBuf>), FastPathError> {
+        let mut guard = self.wasm_std.lock().expect("wasm_std lock");
+        if let Some(ref found) = *guard {
+            return Ok(found.clone());
+        }
+        let found = prebuilt_wasm_tine_std(&self.cache_dir).map_err(FastPathError::Runtime)?;
+        *guard = Some(found.clone());
+        Ok(found)
+    }
+
+    fn load_verified_module(&self, cache_key: &str) -> Result<wasmtime::Module, FastPathError> {
+        let wasm_path = self.wasm_path_for(cache_key);
+        if !verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            cache_key,
+            &wasm_path,
+            &self.mismatches,
+        ) {
+            self.modules.write().expect("modules lock").remove(cache_key);
+            let spec = self.specs.read().expect("specs lock").get(cache_key).cloned();
+            if let Some(spec) = spec {
+                self.compile_helper(&spec)?;
+            } else {
+                return Err(FastPathError::Runtime(format!(
+                    "compiled wasm helper `{cache_key}` missing or failed integrity check"
+                )));
+            }
+        }
+        let cached_mod = self.modules.read().expect("modules lock").get(cache_key).cloned();
+        if let Some(m) = cached_mod {
+            return Ok(m);
+        }
+        let bytes = fs::read(&wasm_path).map_err(|e| {
+            FastPathError::Runtime(format!("failed reading wasm module `{}`: {e}", wasm_path.display()))
+        })?;
+        let module = wasmtime::Module::from_binary(&self.engine, &bytes).map_err(|e| {
+            FastPathError::Runtime(format!("failed loading wasm module: {e}"))
+        })?;
+        self.modules
+            .write()
+            .expect("modules lock")
+            .insert(cache_key.to_string(), module.clone());
+        Ok(module)
     }
 }
 
@@ -561,35 +1327,278 @@ impl CompiledHelperRunner for WasmFastPathRunner {
     }
 
     fn is_cached(&self, cache_key: &str) -> bool {
-        self.wasm_path_for(cache_key).is_file()
+        let wasm_path = self.wasm_path_for(cache_key);
+        verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            cache_key,
+            &wasm_path,
+            &self.mismatches,
+        )
     }
 
     fn compile_helper(
         &self,
         spec: &CompiledHelperSpec,
     ) -> Result<CompiledArtifact, FastPathError> {
-        let target_check = Command::new("rustc")
-            .args(["--target", "wasm32-unknown-unknown", "--print", "sysroot"])
-            .output()
-            .map_err(|e| FastPathError::Runtime(format!("failed probing rustc target: {e}")))?;
-        if !target_check.status.success() {
-            return Err(FastPathError::Runtime(
-                "wasm32-unknown-unknown target is not installed on this toolchain".into(),
-            ));
+        self.specs
+            .write()
+            .expect("specs lock")
+            .insert(spec.cache_key.clone(), spec.clone());
+
+        let wasm_path = self.wasm_path_for(&spec.cache_key);
+        if verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            &spec.cache_key,
+            &wasm_path,
+            &self.mismatches,
+        ) {
+            return Ok(CompiledArtifact {
+                cache_key: spec.cache_key.clone(),
+                fn_name: spec.fn_name.clone(),
+                runner_id: self.runner_id().to_string(),
+                artifact_path: wasm_path,
+            });
         }
-        Err(FastPathError::Runtime(format!(
-            "wasm-fastpath runtime requires Wasmtime engine integration for `{}`",
-            spec.fn_name
-        )))
+
+        let _compile_guard = self.compile_lock.lock().expect("compile lock");
+        if verify_cached_artifact(
+            &self.cache_dir,
+            self.runner_id(),
+            &spec.cache_key,
+            &wasm_path,
+            &self.mismatches,
+        ) {
+            return Ok(CompiledArtifact {
+                cache_key: spec.cache_key.clone(),
+                fn_name: spec.fn_name.clone(),
+                runner_id: self.runner_id().to_string(),
+                artifact_path: wasm_path,
+            });
+        }
+
+        let (rlib_path, dep_dirs) = self.resolve_wasm_std()?;
+        let _src_dir = ensure_private_subdir(&self.cache_dir, "src")?;
+        let _wasm_dir = ensure_private_subdir(&self.cache_dir, "wasm")?;
+        let src_path = self.src_path_for(&spec.cache_key);
+
+        let generated_rs = generate_fastpath_wasm_source(spec)?;
+        fs::write(&src_path, &generated_rs).map_err(|e| {
+            FastPathError::Runtime(format!("failed writing wasm fastpath helper source: {e}"))
+        })?;
+
+        let tmp_wasm = wasm_path.with_extension("wasm.tmp");
+        let mut cmd = build_sandboxed_rustc_command();
+        cmd.arg("--target")
+            .arg("wasm32-unknown-unknown")
+            .arg("--crate-type")
+            .arg("cdylib")
+            .arg("--edition")
+            .arg("2024")
+            .arg("-C")
+            .arg("overflow-checks=yes")
+            .arg("-O")
+            .arg("--extern")
+            .arg(format!("tine_std={}", rlib_path.display()));
+        for dir in &dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        let output = cmd
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&tmp_wasm)
+            .output()
+            .map_err(|e| FastPathError::Runtime(format!("failed to invoke rustc: {e}")))?;
+
+        if !output.status.success() {
+            let _ = fs::remove_file(&tmp_wasm);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(FastPathError::Runtime(format!(
+                "rustc wasm32 compilation failed for `{}`: {stderr}",
+                spec.fn_name
+            )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_wasm, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                FastPathError::Runtime(format!("failed setting permissions on wasm module: {e}"))
+            })?;
+        }
+        let wasm_bytes = fs::read(&tmp_wasm).map_err(|e| {
+            FastPathError::Runtime(format!("failed reading compiled wasm module: {e}"))
+        })?;
+        let digest = compute_blake3_tag(&wasm_bytes);
+        let loaded_mod = wasmtime::Module::from_binary(&self.engine, &wasm_bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp_wasm);
+            FastPathError::Runtime(format!("wasmtime failed validating wasm module: {e}"))
+        })?;
+
+        fs::rename(&tmp_wasm, &wasm_path).map_err(|e| {
+            FastPathError::Runtime(format!("failed installing compiled wasm module: {e}"))
+        })?;
+        record_index_entry(&self.cache_dir, self.runner_id(), &spec.cache_key, digest)?;
+        self.modules
+            .write()
+            .expect("modules lock")
+            .insert(spec.cache_key.clone(), loaded_mod);
+
+        Ok(CompiledArtifact {
+            cache_key: spec.cache_key.clone(),
+            fn_name: spec.fn_name.clone(),
+            runner_id: self.runner_id().to_string(),
+            artifact_path: wasm_path,
+        })
     }
 
     fn call_compiled(
         &self,
         cache_key: &str,
-        _args: &[TineJsonValue],
+        args: &[TineJsonValue],
     ) -> Result<TineJsonValue, FastPathError> {
+        self.call_compiled_with_budget(
+            cache_key,
+            args,
+            self.fuel_limit,
+            self.memory_limit_bytes,
+        )
+        .map(|(v, _)| v)
+    }
+
+    fn call_compiled_with_budget(
+        &self,
+        cache_key: &str,
+        args: &[TineJsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> Result<(TineJsonValue, u64), FastPathError> {
+        let module = self.load_verified_module(cache_key)?;
+
+        let fuel_budget = remaining_fuel.min(self.fuel_limit).max(1);
+        let mem_budget = usize::try_from(self.memory_limit_bytes.min(remaining_memory_bytes))
+            .unwrap_or(usize::MAX);
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(mem_budget)
+            .build();
+
+        let mut store = wasmtime::Store::new(
+            &self.engine,
+            WasmStoreData {
+                limits,
+                oom_hit: false,
+                panic_msg: None,
+            },
+        );
+        store.limiter(|data| data);
+        store
+            .set_fuel(fuel_budget)
+            .map_err(|e| FastPathError::Runtime(format!("wasmtime set_fuel: {e}")))?;
+
+        let mut linker = wasmtime::Linker::new(&self.engine);
+        linker
+            .func_wrap(
+                "env",
+                "tine_record_panic",
+                |mut caller: wasmtime::Caller<'_, WasmStoreData>, ptr: i32, len: i32| {
+                    if let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        && let (Ok(uptr), Ok(ulen)) = (usize::try_from(ptr), usize::try_from(len))
+                    {
+                        let mut buf = vec![0u8; ulen];
+                        if mem.read(&caller, uptr, &mut buf).is_ok()
+                            && let Ok(msg) = String::from_utf8(buf)
+                        {
+                            caller.data_mut().panic_msg = Some(msg);
+                        }
+                    }
+                },
+            )
+            .map_err(|e| FastPathError::Runtime(format!("wasmtime linker func_wrap: {e}")))?;
+
+        let instance = linker
+            .instantiate(&mut store, &module)
+            .map_err(|e| {
+                if store.data().oom_hit {
+                    FastPathError::Limit(LimitKind::Memory)
+                } else if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::OutOfFuel)) {
+                    FastPathError::Limit(LimitKind::Fuel)
+                } else {
+                    FastPathError::Runtime(format!("wasmtime instantiate failed: {e}"))
+                }
+            })?;
+
+        let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
+            FastPathError::Runtime("wasm module missing `memory` export".into())
+        })?;
+        let tine_alloc = instance
+            .get_typed_func::<i32, i32>(&mut store, "tine_alloc")
+            .map_err(|e| FastPathError::Runtime(format!("missing `tine_alloc`: {e}")))?;
+        let tine_invoke = instance
+            .get_typed_func::<(i32, i32), i64>(&mut store, "tine_invoke")
+            .map_err(|e| FastPathError::Runtime(format!("missing `tine_invoke`: {e}")))?;
+
+        let payload = tine_std::json::to_string(&TineJsonValue::Array(args.to_vec()));
+        let input_bytes = payload.as_bytes();
+        let in_len_i32 = i32::try_from(input_bytes.len()).map_err(|_| {
+            FastPathError::Limit(LimitKind::Memory)
+        })?;
+
+        let map_call_err = |store: &wasmtime::Store<WasmStoreData>, e: wasmtime::Error| -> FastPathError {
+            if let Some(msg) = store.data().panic_msg.clone() {
+                return FastPathError::Panic(msg);
+            }
+            if store.data().oom_hit {
+                return FastPathError::Limit(LimitKind::Memory);
+            }
+            if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::OutOfFuel)) {
+                return FastPathError::Limit(LimitKind::Fuel);
+            }
+            FastPathError::Runtime(format!("wasm execution trapped: {e}"))
+        };
+
+        let in_ptr = tine_alloc
+            .call(&mut store, in_len_i32)
+            .map_err(|e| map_call_err(&store, e))?;
+        let in_ptr_usize = usize::try_from(in_ptr).map_err(|_| {
+            FastPathError::Runtime("negative pointer from wasm tine_alloc".into())
+        })?;
+        memory
+            .write(&mut store, in_ptr_usize, input_bytes)
+            .map_err(|e| FastPathError::Runtime(format!("wasm memory write failed: {e}")))?;
+
+        let packed = tine_invoke
+            .call(&mut store, (in_ptr, in_len_i32))
+            .map_err(|e| map_call_err(&store, e))?;
+
+        let rem_fuel = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = fuel_budget.saturating_sub(rem_fuel);
+
+        let packed_u64 = packed as u64;
+        let out_ptr = ((packed_u64 >> 32) & 0xffff_ffff) as usize;
+        let out_len = (packed_u64 & 0xffff_ffff) as usize;
+        let mut out_bytes = vec![0u8; out_len];
+        memory
+            .read(&store, out_ptr, &mut out_bytes)
+            .map_err(|e| FastPathError::Runtime(format!("wasm memory read failed: {e}")))?;
+        let resp_str = String::from_utf8(out_bytes).map_err(|e| {
+            FastPathError::Runtime(format!("non-UTF-8 reply from wasm helper: {e}"))
+        })?;
+        let resp = tine_std::json::parse(resp_str.trim()).map_err(|e| {
+            FastPathError::Runtime(format!("invalid JSON reply from wasm helper: {e}"))
+        })?;
+
+        if let Some(msg) = resp.get("panic").and_then(|v| v.as_str()) {
+            return Err(FastPathError::Panic(msg.to_string()));
+        }
+        if let Some(msg) = resp.get("runtime").and_then(|v| v.as_str()) {
+            return Err(FastPathError::Runtime(msg.to_string()));
+        }
+        if let Some(ok_val) = resp.get("ok") {
+            return Ok((ok_val.clone(), fuel_consumed));
+        }
         Err(FastPathError::Runtime(format!(
-            "wasm-fastpath module `{cache_key}` cannot execute without Wasmtime engine"
+            "malformed reply from wasm helper: {resp_str}"
         )))
     }
 }
@@ -600,57 +1609,110 @@ fn sanitize_key(key: &str) -> String {
         .collect()
 }
 
-fn locate_tine_std_rlib() -> Option<(PathBuf, PathBuf)> {
-    let mut candidate_deps = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidate_deps.push(dir.to_path_buf());
-        candidate_deps.push(dir.join("deps"));
-        if let Some(parent) = dir.parent() {
-            candidate_deps.push(parent.to_path_buf());
-            candidate_deps.push(parent.join("deps"));
-        }
+fn prebuild_tine_std_for_target(
+    target: Option<&str>,
+    target_dir: &Path,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let manifest_root = option_env!("CARGO_MANIFEST_DIR")
+        .and_then(|m| Path::new(m).parent())
+        .filter(|ws| ws.join("tine_std").join("Cargo.toml").is_file())
+        .ok_or_else(|| {
+            "could not locate tine workspace root to prebuild tine_std".to_string()
+        })?;
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(manifest_root).args([
+        "build",
+        "-p",
+        "tine_std",
+        "--no-default-features",
+        "--message-format=json",
+    ]);
+    if let Some(t) = target {
+        cmd.arg("--target").arg(t);
     }
-    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        let ws = Path::new(manifest).parent()?;
-        candidate_deps.push(ws.join("target").join("debug").join("deps"));
-        candidate_deps.push(ws.join("target").join("release").join("deps"));
+    cmd.arg("--target-dir").arg(target_dir);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed invoking cargo for tine_std: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("cargo build tine_std failed: {stderr}"));
     }
 
-    for deps_dir in candidate_deps {
-        if !deps_dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&deps_dir) else {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rlib_path: Option<PathBuf> = None;
+    let mut dep_dirs_set = BTreeSet::new();
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let mut best: Option<(SystemTime, PathBuf)> = None;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("libtine_std-") && name.ends_with(".rlib") {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
-                    best = Some((mtime, path));
+        if val["reason"].as_str() != Some("compiler-artifact") {
+            continue;
+        }
+        let is_tine_std = val["target"]["name"].as_str() == Some("tine_std");
+        if let Some(files) = val["filenames"].as_array() {
+            for f in files {
+                let Some(s) = f.as_str() else {
+                    continue;
+                };
+                if s.ends_with(".rlib") || s.ends_with(".rmeta") {
+                    let p = PathBuf::from(s);
+                    if let Some(parent) = p.parent() {
+                        dep_dirs_set.insert(parent.to_path_buf());
+                    }
+                    if is_tine_std && s.ends_with(".rlib") {
+                        rlib_path = Some(p);
+                    }
                 }
             }
         }
-        if let Some((_, rlib)) = best {
-            return Some((rlib, deps_dir));
-        }
     }
-    None
+
+    let rlib = rlib_path.ok_or_else(|| {
+        "cargo build succeeded but did not emit a .rlib for tine_std".to_string()
+    })?;
+    let dep_dirs: Vec<PathBuf> = dep_dirs_set.into_iter().collect();
+    if dep_dirs.is_empty() {
+        return Err("cargo build did not emit any dependency dirs".to_string());
+    }
+    Ok((rlib, dep_dirs))
+}
+
+fn std_target_dir(cache_dir: &Path, ws_subdir: &str, cache_subdir: &str) -> PathBuf {
+    option_env!("CARGO_MANIFEST_DIR")
+        .and_then(|m| Path::new(m).parent())
+        .filter(|ws| ws.join("tine_std").join("Cargo.toml").is_file())
+        .map(|ws| ws.join("target").join(ws_subdir))
+        .unwrap_or_else(|| cache_dir.join(cache_subdir))
+}
+
+fn locate_tine_std_native(cache_dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    static NATIVE_STD: OnceLock<Result<(PathBuf, Vec<PathBuf>), String>> = OnceLock::new();
+    NATIVE_STD
+        .get_or_init(|| {
+            let target_dir = std_target_dir(cache_dir, "fastpath-native-std", "std-native");
+            prebuild_tine_std_for_target(None, &target_dir)
+        })
+        .clone()
+}
+
+#[cfg(feature = "wasm-fastpath")]
+fn prebuilt_wasm_tine_std(cache_dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    static WASM_STD: OnceLock<Result<(PathBuf, Vec<PathBuf>), String>> = OnceLock::new();
+    WASM_STD
+        .get_or_init(|| {
+            let target_dir = std_target_dir(cache_dir, "fastpath-wasm-std", "std-wasm");
+            prebuild_tine_std_for_target(Some("wasm32-unknown-unknown"), &target_dir)
+        })
+        .clone()
 }
 
 // ── Rust Source Generation for Compiled Pure Helpers ─────────────────────
 
-fn generate_fastpath_rust_source(spec: &CompiledHelperSpec) -> Result<String, FastPathError> {
+fn generate_fastpath_rt_module(spec: &CompiledHelperSpec) -> Result<String, FastPathError> {
     let mut out = String::new();
     out.push_str(
         "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_snake_case, unreachable_code, clippy::all)]\n",
@@ -708,7 +1770,11 @@ fn generate_fastpath_rust_source(spec: &CompiledHelperSpec) -> Result<String, Fa
     let _ = writeln!(out, "        Ok(__to_json_{ret_id}(&res))");
     out.push_str("    }\n");
     out.push_str("}\n\n");
+    Ok(out)
+}
 
+fn generate_fastpath_rust_source(spec: &CompiledHelperSpec) -> Result<String, FastPathError> {
+    let mut out = generate_fastpath_rt_module(spec)?;
     out.push_str(
         r#"fn main() {
     use ::std::io::{BufRead, Write};
@@ -792,6 +1858,80 @@ fn generate_fastpath_rust_source(spec: &CompiledHelperSpec) -> Result<String, Fa
     Ok(out)
 }
 
+#[cfg(feature = "wasm-fastpath")]
+fn generate_fastpath_wasm_source(spec: &CompiledHelperSpec) -> Result<String, FastPathError> {
+    let mut out = generate_fastpath_rt_module(spec)?;
+    out.push_str(
+        r#"unsafe extern "C" {
+    fn tine_record_panic(ptr: i32, len: i32);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tine_alloc(len: i32) -> i32 {
+    if len <= 0 {
+        return 0;
+    }
+    let mut buf = ::std::vec![0u8; len as usize];
+    let ptr = buf.as_mut_ptr();
+    ::std::mem::forget(buf);
+    ptr as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tine_invoke(ptr: i32, len: i32) -> i64 {
+    ::std::panic::set_hook(::std::boxed::Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "explicit panic".to_string()
+        };
+        let bytes = msg.as_bytes();
+        unsafe { tine_record_panic(bytes.as_ptr() as i32, bytes.len() as i32) };
+    }));
+    let input_bytes = if len <= 0 {
+        &[][..]
+    } else {
+        unsafe { ::std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    };
+    let reply = match ::std::str::from_utf8(input_bytes) {
+        Err(e) => {
+            let mut obj = ::tine_std::collections::BTreeMap::new();
+            obj.insert("runtime".to_string(), ::tine_std::json::Value::String(e.to_string()));
+            ::tine_std::json::to_string(&::tine_std::json::Value::Object(obj))
+        }
+        Ok(s) => match ::tine_std::json::parse(s) {
+            Err(e) => {
+                let mut obj = ::tine_std::collections::BTreeMap::new();
+                obj.insert("runtime".to_string(), ::tine_std::json::Value::String(e.to_string()));
+                ::tine_std::json::to_string(&::tine_std::json::Value::Object(obj))
+            }
+            Ok(val) => match __tine_fp_rt::invoke(&val) {
+                Ok(out_v) => {
+                    let mut obj = ::tine_std::collections::BTreeMap::new();
+                    obj.insert("ok".to_string(), out_v);
+                    ::tine_std::json::to_string(&::tine_std::json::Value::Object(obj))
+                }
+                Err(rt_err) => {
+                    let mut obj = ::tine_std::collections::BTreeMap::new();
+                    obj.insert("runtime".to_string(), ::tine_std::json::Value::String(rt_err));
+                    ::tine_std::json::to_string(&::tine_std::json::Value::Object(obj))
+                }
+            },
+        },
+    };
+    let mut out_bytes = reply.into_bytes();
+    let out_ptr = out_bytes.as_mut_ptr() as u32 as u64;
+    let out_len = out_bytes.len() as u32 as u64;
+    ::std::mem::forget(out_bytes);
+    ((out_ptr << 32) | out_len) as i64
+}
+"#,
+    );
+    Ok(out)
+}
+
 fn prepare_main_source_for_rustc(src: &str) -> String {
     let parsed = tine_syntax::parse(src);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -806,17 +1946,15 @@ fn prepare_main_source_for_rustc(src: &str) -> String {
             ));
         }
     }
-    let rewritten = apply_span_edits(src, edits);
-    strip_display_derive(&rewritten)
+    apply_span_edits(src, edits)
 }
 
 fn rewrite_lib_source_for_rustc(src: &str) -> String {
-    let stripped = strip_display_derive(src);
     // Inside `pub mod lib { pub mod <name> { ... } }`, rewrite `use lib::` -> `use crate::lib::`.
-    let parsed = tine_syntax::parse(&stripped);
+    let parsed = tine_syntax::parse(src);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    collect_lib_use_edits(&parsed.program.items, &stripped, &mut edits);
-    apply_span_edits(&stripped, edits)
+    collect_lib_use_edits(&parsed.program.items, src, &mut edits);
+    apply_span_edits(src, edits)
 }
 
 fn collect_lib_use_edits(items: &[Item], src: &str, edits: &mut Vec<(usize, usize, String)>) {
@@ -835,52 +1973,6 @@ fn collect_lib_use_edits(items: &[Item], src: &str, edits: &mut Vec<(usize, usiz
             _ => {}
         }
     }
-}
-
-fn strip_display_derive(src: &str) -> String {
-    let parsed = tine_syntax::parse(src);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for item in &parsed.program.items {
-        let (attrs, enum_def) = match item {
-            Item::Struct(s) => (&s.attrs, None),
-            Item::Enum(e) => (&e.attrs, Some(e)),
-            _ => continue,
-        };
-        for attr in attrs {
-            if attr.name == "derive"
-                && let Some(items) = attr.meta_list_items()
-                && items.iter().any(|it| it == "Display")
-            {
-                let kept: Vec<String> = items.into_iter().filter(|it| it != "Display").collect();
-                let replacement = if kept.is_empty() {
-                    String::new()
-                } else {
-                    format!("#[derive({})]", kept.join(", "))
-                };
-                edits.push((attr.span.start as usize, attr.span.end as usize, replacement));
-                if let Some(ed) = enum_def
-                    && ed.variants.iter().all(|v| {
-                        matches!(v.kind, tine_syntax::ast::StructKind::Unit)
-                    })
-                {
-                    let mut arms = String::new();
-                    for v in &ed.variants {
-                        let _ = writeln!(
-                            arms,
-                            "            {}::{} => f.write_str(\"{}\"),",
-                            ed.name, v.name, v.name
-                        );
-                    }
-                    let impl_block = format!(
-                        "\nimpl ::std::fmt::Display for {} {{\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n        match self {{\n{arms}        }}\n    }}\n}}\n",
-                        ed.name
-                    );
-                    edits.push((ed.span.end as usize, ed.span.end as usize, impl_block));
-                }
-            }
-        }
-    }
-    apply_span_edits(src, edits)
 }
 
 fn apply_span_edits(src: &str, mut edits: Vec<(usize, usize, String)>) -> String {
@@ -1971,26 +3063,66 @@ impl ShadowVerifier {
         args: &[TineJsonValue],
         vm_limits: &VmLimits,
     ) -> ShadowOutcome {
+        self.verify_and_run_with_budget(
+            runner,
+            module,
+            fn_idx,
+            cache_key,
+            args,
+            vm_limits,
+            vm_limits.max_fuel,
+            vm_limits.max_memory_bytes,
+        )
+        .0
+    }
+
+    /// Budget-aware variant of [`Self::verify_and_run`], returning `(outcome, fuel_consumed)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_run_with_budget(
+        &mut self,
+        runner: &dyn CompiledHelperRunner,
+        module: &BcModule,
+        fn_idx: FnIdx,
+        cache_key: &str,
+        args: &[TineJsonValue],
+        vm_limits: &VmLimits,
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> (ShadowOutcome, u64) {
         let fn_name = module
             .functions
             .get(fn_idx as usize)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| format!("fn_{fn_idx}"));
 
+        let mut clamped_limits = vm_limits.clone();
+        clamped_limits.max_fuel = clamped_limits.max_fuel.min(remaining_fuel);
+        clamped_limits.max_memory_bytes = clamped_limits
+            .max_memory_bytes
+            .min(remaining_memory_bytes);
+
         if self.is_blacklisted(cache_key) {
-            let vm_result = run_fn_in_vm(module, fn_idx, args, vm_limits);
-            return ShadowOutcome::AlreadyBlacklisted { vm_result };
+            let vm_result = run_fn_in_vm(module, fn_idx, args, &clamped_limits);
+            return (ShadowOutcome::AlreadyBlacklisted { vm_result }, 1);
         }
 
-        let compiled_res = runner.call_compiled(cache_key, args);
+        let (compiled_res, consumed) = match runner.call_compiled_with_budget(
+            cache_key,
+            args,
+            remaining_fuel,
+            remaining_memory_bytes,
+        ) {
+            Ok((val, f)) => (Ok(val), f),
+            Err(e) => (Err(e), 0),
+        };
         if !self.needs_shadow(cache_key) {
-            return ShadowOutcome::CompiledOnly(compiled_res);
+            return (ShadowOutcome::CompiledOnly(compiled_res), consumed);
         }
 
-        let vm_res = run_fn_in_vm(module, fn_idx, args, vm_limits);
+        let vm_res = run_fn_in_vm(module, fn_idx, args, &clamped_limits);
         if results_match(&compiled_res, &vm_res) {
             *self.verified_counts.entry(cache_key.to_string()).or_insert(0) += 1;
-            ShadowOutcome::Matched(compiled_res)
+            (ShadowOutcome::Matched(compiled_res), consumed)
         } else {
             let report = BugReport {
                 cache_key: cache_key.to_string(),
@@ -2002,17 +3134,19 @@ impl ShadowVerifier {
             };
             self.record_bug_report(report.clone());
             self.blacklist(cache_key);
-            ShadowOutcome::Mismatched {
-                report,
-                vm_result: vm_res,
-            }
+            (
+                ShadowOutcome::Mismatched {
+                    report,
+                    vm_result: vm_res,
+                },
+                1,
+            )
         }
     }
 
     fn record_bug_report(&mut self, report: BugReport) {
         let seq = self.bug_reports.len() + 1;
-        let dir = self.cache_dir.join("bug_reports");
-        if fs::create_dir_all(&dir).is_ok() {
+        if let Ok(dir) = ensure_private_subdir(&self.cache_dir, "bug_reports") {
             let file_name = format!("{}_{}.json", sanitize_key(&report.cache_key), seq);
             if let Ok(json) = serde_json::to_string_pretty(&report) {
                 let _ = fs::write(dir.join(file_name), json);
@@ -2091,7 +3225,9 @@ fn load_blacklist(cache_dir: &Path) -> HashSet<String> {
 }
 
 fn save_blacklist(cache_dir: &Path, set: &HashSet<String>) {
-    let _ = fs::create_dir_all(cache_dir);
+    if validate_or_create_private_cache_dir(cache_dir).is_err() {
+        return;
+    }
     let mut keys: Vec<&String> = set.iter().collect();
     keys.sort();
     if let Ok(json) = serde_json::to_string_pretty(&keys) {
@@ -2137,6 +3273,7 @@ pub struct FastPathManager {
     verifier: Arc<Mutex<ShadowVerifier>>,
     pending_jobs: Arc<Mutex<Vec<JoinHandle<()>>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for FastPathManager {
@@ -2144,17 +3281,59 @@ impl std::fmt::Debug for FastPathManager {
         f.debug_struct("FastPathManager")
             .field("config", &self.config)
             .field("runner", &self.runner.runner_id())
+            .field("warnings", &self.warnings)
             .finish()
     }
 }
 
 impl FastPathManager {
-    pub fn new(config: FastPathConfig) -> Self {
-        let runner = Arc::new(RustcFastPathRunner::new(&config.cache_dir));
-        Self::with_runner(config, runner)
+    pub fn new(mut config: FastPathConfig) -> Self {
+        let mut warnings = Vec::new();
+        if config.enabled
+            && let Err(reason) = validate_or_create_private_cache_dir(&config.cache_dir)
+        {
+            eprintln!("tine warning: disabling fast path: {reason}");
+            warnings.push(reason);
+            config.enabled = false;
+        }
+        let runner: Arc<dyn CompiledHelperRunner> = if !config.allow_native_runner {
+            #[cfg(feature = "wasm-fastpath")]
+            {
+                Arc::new(WasmFastPathRunner::new(
+                    &config.cache_dir,
+                    config.max_memory_bytes,
+                    config.fuel_limit,
+                ))
+            }
+            #[cfg(not(feature = "wasm-fastpath"))]
+            {
+                Arc::new(RustcFastPathRunner::with_limits(
+                    &config.cache_dir,
+                    config.timeout_ms,
+                    config.max_memory_bytes,
+                ))
+            }
+        } else {
+            Arc::new(RustcFastPathRunner::with_limits(
+                &config.cache_dir,
+                config.timeout_ms,
+                config.max_memory_bytes,
+            ))
+        };
+        let mut mgr = Self::with_runner(config, runner);
+        mgr.warnings.extend(warnings);
+        mgr
     }
 
-    pub fn with_runner(config: FastPathConfig, runner: Arc<dyn CompiledHelperRunner>) -> Self {
+    pub fn with_runner(mut config: FastPathConfig, runner: Arc<dyn CompiledHelperRunner>) -> Self {
+        let mut warnings = Vec::new();
+        if config.enabled
+            && let Err(reason) = validate_or_create_private_cache_dir(&config.cache_dir)
+        {
+            eprintln!("tine warning: disabling fast path: {reason}");
+            warnings.push(reason);
+            config.enabled = false;
+        }
         let verifier = Arc::new(Mutex::new(ShadowVerifier::new(
             config.shadow_calls,
             &config.cache_dir,
@@ -2165,7 +3344,12 @@ impl FastPathManager {
             verifier,
             pending_jobs: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            warnings,
         }
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn config(&self) -> &FastPathConfig {
@@ -2407,22 +3591,42 @@ impl FastPathHandler for HostFastPathHandler {
         fn_idx: FnIdx,
         args: &[TineJsonValue],
     ) -> Result<TineJsonValue, FastPathError> {
+        self.call_compiled_with_budget(
+            fn_idx,
+            args,
+            self.vm_limits.max_fuel,
+            self.vm_limits.max_memory_bytes,
+        )
+        .map(|(v, _)| v)
+    }
+
+    fn call_compiled_with_budget(
+        &mut self,
+        fn_idx: FnIdx,
+        args: &[TineJsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> Result<(TineJsonValue, u64), FastPathError> {
         let Some(cache_key) = self.fn_keys.get(&fn_idx).cloned() else {
-            return run_fn_in_vm(&self.module, fn_idx, args, &self.vm_limits);
+            return run_fn_in_vm(&self.module, fn_idx, args, &self.vm_limits).map(|v| (v, 1));
         };
 
         let mut verifier = self.verifier.lock().expect("verifier lock");
-        match verifier.verify_and_run(
+        let (outcome, fuel) = verifier.verify_and_run_with_budget(
             self.runner.as_ref(),
             &self.module,
             fn_idx,
             &cache_key,
             args,
             &self.vm_limits,
-        ) {
+            remaining_fuel,
+            remaining_memory_bytes,
+        );
+        let res = match outcome {
             ShadowOutcome::Matched(res) | ShadowOutcome::CompiledOnly(res) => res,
             ShadowOutcome::Mismatched { vm_result, .. } => vm_result,
             ShadowOutcome::AlreadyBlacklisted { vm_result } => vm_result,
-        }
+        };
+        res.map(|v| (v, fuel))
     }
 }
