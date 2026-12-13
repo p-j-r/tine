@@ -3702,9 +3702,8 @@ impl ResolvedProgram {
         }
     }
 
-    fn validate_derives(&mut self, diags: &mut Vec<Diagnostic>) {
-        for idx in 0..self.structs.len() {
-            let s = self.structs[idx].clone();
+    fn validate_derives(&self, diags: &mut Vec<Diagnostic>) {
+        for s in &self.structs {
             let has_copy = s.derives.contains(&DeriveKind::Copy);
             let has_clone = s.derives.contains(&DeriveKind::Clone);
             let has_peq = s.derives.contains(&DeriveKind::PartialEq);
@@ -3744,8 +3743,7 @@ impl ResolvedProgram {
                 ));
             }
         }
-        for idx in 0..self.enums.len() {
-            let e = self.enums[idx].clone();
+        for e in &self.enums {
             if e.derives.contains(&DeriveKind::Copy) && !e.derives.contains(&DeriveKind::Clone) {
                 diags.push(
                     Diagnostic::new(
