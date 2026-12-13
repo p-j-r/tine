@@ -19,9 +19,15 @@ pub use fastpath::{
     FastPathError, FastPathHandler, FnExecMode, PathTable, json_to_typed_value, value_to_json,
     value_to_key,
 };
-pub use format_and_traits::{alloc_result_err, alloc_result_ok, alloc_tine_error};
-pub use heap::{ClosureCapture, GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap};
-pub use iter::{IterEvalState, IterNode};
+pub use format_and_traits::{
+    alloc_result_err, alloc_result_ok, alloc_tine_error, FmtContainerKind, FmtFrame,
+    FmtValuePhase, FormatEvalState, FormatFinishTarget,
+};
+pub use heap::{
+    ClosureCapture, DebugBuilderKind, DebugBuilderState, FmtState, GrantVal, HeapObj, HeapSlot,
+    JsonRepr, MeteredHeap,
+};
+pub use iter::{IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode};
 pub use snapshot::VmSnapshotData;
 pub use value::{CapId, DiffTagVal, HeapId, OrderingVal, Place, PlaceRoot, Projection, Value, ValueKey};
 pub use vm::{CallFrame, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm};

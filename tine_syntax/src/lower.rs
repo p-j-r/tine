@@ -1116,6 +1116,7 @@ impl<'a> LowerCtx<'a> {
         let (label, label_span) = self.lower_label(block.label());
         let is_unsafe = block.unsafe_token().is_some();
         let is_async = block.async_token().is_some();
+        let is_move = block.move_token().is_some();
         let is_const = block.const_token().is_some();
         let is_try = block.try_block_modifier().is_some();
         let is_gen_block = block.gen_token().is_some();
@@ -1138,6 +1139,7 @@ impl<'a> LowerCtx<'a> {
             label_span,
             is_unsafe,
             is_async,
+            is_move,
             is_const,
             is_try,
             is_gen_block,
@@ -1616,6 +1618,7 @@ impl<'a> LowerCtx<'a> {
                 label_span: None,
                 is_unsafe: false,
                 is_async: false,
+                is_move: false,
                 is_const: false,
                 is_try: false,
                 is_gen_block: false,
@@ -1645,6 +1648,7 @@ impl<'a> LowerCtx<'a> {
                 label_span: None,
                 is_unsafe: false,
                 is_async: false,
+                is_move: false,
                 is_const: false,
                 is_try: false,
                 is_gen_block: false,

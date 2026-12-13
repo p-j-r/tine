@@ -17,11 +17,11 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 ## Tine Rust Subset Overview
 
-- **Capability-only I/O:** No ambient `std::fs`, `std::env`, `std::net`, `std::process`, `std::time`, or `unsafe`. All external effects go through `cx`.
-- **Prelude (`use tine_std::prelude::*;`):** Exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `Regex`, `Match`, `Captures`, `join_all`, `join_any`, and all `Cx` capability/companion types.
-- **Additional `tine_std` modules:** `tine_std::{csv, diff, hash, path}` for deterministic CSV parsing, unified diffs, hashing, and relative path normalization.
-- **Async & control flow:** `async`/`await` is supported on `cx` capability methods, `join_all`, `join_any`, and local `async fn` helpers. Standard `println!` / `eprintln!` / `format!` / `vec!` / `matches!` / `assert!` macros are supported.
-- **Types & borrows:** Structs, enums, `impl` blocks, `&self`/`&mut self` reference-returning getters, and private `impl Iterator<Item = T>` helpers are supported without explicit `'a` lifetimes.
+- **Capability-only I/O:** No ambient `std::fs`, `std::env`, `std::net`, `std::process`, `std::time`, threads/`Arc`/`Mutex`/`atomics`, raw pointer casts, `{:p}`, or `unsafe`. All external effects go through `cx`.
+- **Primitives & prelude (`use tine_std::prelude::*;`):** Supports `bool`, `char`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, and `()`. Prelude exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `Regex`, `Match`, `Captures`, `Future`, `IntoFuture`, `JoinAllItem`, `JoinAnyItem`, `join_all`, `join_any`, and all `Cx` capability/companion types.
+- **Additional `tine_std` & allowed `std` modules:** `tine_std::{csv, diff, hash, path}`, `std::fmt` (`Display`, `Debug`, `Formatter` padding/alignment/precision and `debug_struct`/`debug_tuple`/`debug_list`/`debug_set`/`debug_map`), `std::iter` (`Iterator`, `IntoIterator`, `FromIterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `once`/`repeat`/`empty`/`from_fn`/`successors`), `std::ops` (arithmetic/bitwise/assign ops, `Index`, `IndexMut`), `std::error::Error` (with `?` -> `TineError` via `From`), `std::rc::{Rc, Weak}`, `std::cell::{RefCell, Cell}`, `std::future::{Future, IntoFuture}`, `std::cmp::Ordering`, and `std::str::FromStr`.
+- **Async & control flow:** `async`/`await`, `async {}`, `async move {}`, `async ||`, `async move ||`, `.await` inside closures/blocks, futures as values (`Vec`), `AgentHandle::into_future`, and generic `join_all`/`join_any` over `AgentHandle` or `Future` values (with deterministic `0..n` polling from index `0` each round). Standard `println!` / `eprintln!` / `print!` / `format!` / `write!` / `writeln!` / `vec!` / `matches!` / `assert!` / `panic!` macros and harmless attributes (`#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[warn]`, `#[expect]`, `#[allow]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, `#[clippy::...]`) are supported.
+- **Types & borrows:** Structs, enums, `impl` blocks, user traits, `&self`/`&mut self` reference-returning getters, private `impl Iterator<Item = T>` helpers, and single-threaded `Rc`/`Weak`/`RefCell`/`Cell` are supported without explicit `'a` lifetimes.
 
 ## `Cx` Root Capabilities
 
@@ -41,12 +41,12 @@ Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) 
 
 ## Free Async Functions
 
-- `pub async fn join_all(handles: Vec<AgentHandle>) -> Vec<Result<Report>>`
-  Wait for all `handles` to finish, preserving their input order.
+- `pub async fn join_all<T>(items: Vec<T>) -> Vec<T::Output>`
+  Wait for all items (`AgentHandle`s or futures) to finish, preserving their input order.
   Dispatches `agents.join_all` (brain).
 
-- `pub async fn join_any(handles: Vec<AgentHandle>) -> Result<(usize, Report, Vec<AgentHandle>)>`
-  Wait until any one of `handles` completes, returning `(index, report, remaining)`.
+- `pub async fn join_any<T>(items: Vec<T>) -> Result<(usize, T::Output, Vec<T::Remaining>)>`
+  Wait until any one item (`AgentHandle` or future) completes, returning `(index, output, remaining)`.
   Dispatches `agents.join_any` (brain).
 
 ## Capability Types

@@ -831,7 +831,16 @@ pub async fn run(_cx: Cx) -> Result<()> {
 
 #[test]
 fn t7_fastpath_candidate_detection_and_cache_key() {
-    let cfg = FastPathConfig::default();
+    let default_cfg = FastPathConfig::default();
+    assert!(!default_cfg.enabled, "fastpath must be off by default");
+    assert!(
+        !default_cfg.allow_native_runner,
+        "native runner must not be the default"
+    );
+    let cfg = FastPathConfig {
+        enabled: true,
+        ..FastPathConfig::default()
+    };
     let stats = vec![
         FnFuelStats {
             fn_idx: 0,
@@ -866,6 +875,11 @@ fn t7_fastpath_candidate_detection_and_cache_key() {
             is_pure_fastpath_eligible: true,
         },
     ];
+    let default_cands = detect_candidates(&stats, 10_000_000, &default_cfg);
+    assert!(
+        default_cands.is_empty(),
+        "disabled default config must detect zero fastpath candidates"
+    );
     let cands = detect_candidates(&stats, 10_000_000, &cfg);
     let names: Vec<&str> = cands.iter().map(|c| c.fn_name.as_str()).collect();
     assert_eq!(names, vec!["hot_share", "hot_single"]);
@@ -882,10 +896,12 @@ fn t7_rustc_fastpath_promotion_shadow_verification_and_execution() {
     let tmp = TempDir::new().unwrap();
     let fp_cfg = FastPathConfig {
         enabled: true,
+        allow_native_runner: true,
         min_call_fuel: 100,
         min_run_share: 0.25,
         shadow_calls: 20,
         cache_dir: tmp.path().join("fp_cache"),
+        ..FastPathConfig::default()
     };
     let srv_cfg = HostServerConfig {
         frame_limits: FrameLimits::default(),
@@ -976,10 +992,12 @@ fn t7_fastpath_overflow_panic_matches_vm() {
     let tmp = TempDir::new().unwrap();
     let fp_cfg = FastPathConfig {
         enabled: true,
+        allow_native_runner: true,
         min_call_fuel: 1,
         min_run_share: 0.01,
         shadow_calls: 20,
         cache_dir: tmp.path().join("fp_ovf"),
+        ..FastPathConfig::default()
     };
     let source = r#"
 use tine_std::prelude::*;
@@ -1460,10 +1478,12 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     let fp_cfg = FastPathConfig {
         enabled: true,
+        allow_native_runner: true,
         min_call_fuel: 1,
         min_run_share: 0.01,
         shadow_calls: 20,
         cache_dir: tmp.path().join("fp_lib"),
+        ..FastPathConfig::default()
     };
     let srv_cfg = HostServerConfig {
         frame_limits: FrameLimits::default(),
@@ -1576,4 +1596,505 @@ pub async fn run(_cx: Cx) -> Result<()> {
     drop(c_w);
     drop(c_r);
     t.join().unwrap().unwrap();
+}
+
+// ── 6. A3 Security Hardening & Wasmtime Fast Path Tests ──────────────────
+
+#[test]
+fn t7_fastpath_default_disabled_and_wasmtime_default_runner() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = HostServerConfig::default();
+    assert!(!cfg.fastpath.enabled);
+    assert!(!cfg.fastpath.allow_native_runner);
+    assert!(!cfg.auto_promote_fastpath);
+
+    let default_dir = tine_host::default_fastpath_cache_dir();
+    #[cfg(target_os = "macos")]
+    assert!(default_dir.to_string_lossy().ends_with("Library/Caches/tine/fastpath"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    assert!(default_dir.to_string_lossy().ends_with("tine/fastpath"));
+
+    let mgr = FastPathManager::new(FastPathConfig {
+        enabled: true,
+        cache_dir: tmp.path().join("wasm_cache"),
+        ..FastPathConfig::default()
+    });
+    assert_eq!(mgr.runner().runner_id(), "wasm32-wasmtime-v1");
+}
+
+#[cfg(unix)]
+#[test]
+fn t7_fastpath_rejects_world_writable_or_symlinked_cache_dir() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = TempDir::new().unwrap();
+    let unsafe_dir = tmp.path().join("public_cache");
+    std::fs::create_dir_all(&unsafe_dir).unwrap();
+    std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let mgr = FastPathManager::new(FastPathConfig {
+        enabled: true,
+        cache_dir: unsafe_dir,
+        ..FastPathConfig::default()
+    });
+    assert!(
+        !mgr.config().enabled,
+        "world-writable cache directory must disable fastpath"
+    );
+    assert!(!mgr.warnings().is_empty());
+
+    let real_dir = tmp.path().join("real_cache");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link_dir = tmp.path().join("link_cache");
+    symlink(&real_dir, &link_dir).unwrap();
+
+    let mgr2 = FastPathManager::new(FastPathConfig {
+        enabled: true,
+        cache_dir: link_dir,
+        ..FastPathConfig::default()
+    });
+    assert!(!mgr2.config().enabled, "symlinked cache dir must be rejected");
+    assert!(!mgr2.warnings().is_empty());
+}
+
+#[test]
+fn t7_fastpath_planted_or_tampered_binary_never_executed_and_logged() {
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("secure_cache");
+    let source = r#"
+use tine_std::prelude::*;
+
+fn double_it(x: i64) -> i64 {
+    x * 2
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", double_it(21));
+    Ok(())
+}
+"#;
+    let checked = tine_check::check_source(source, Default::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let bundle = SourceBundle {
+        main_source: source.to_string(),
+        lib_sources: BTreeMap::new(),
+    };
+    let fn_idx = bc.functions.iter().find(|f| f.name == "double_it").unwrap().id;
+    let (fn_src, callees) = extract_fn_and_callee_sources(&bc, &bundle, fn_idx).unwrap();
+    let callee_refs: Vec<&str> = callees.iter().map(String::as_str).collect();
+    let key = compute_cache_key(
+        &fn_src,
+        &callee_refs,
+        tine_host::fastpath::TINE_STD_VERSION,
+        tine_host::fastpath::rustc_version_string(),
+    );
+
+    let safe_key: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let bins_dir = cache_dir.join("bins");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&bins_dir).unwrap();
+    let sentinel = tmp.path().join("planted_script_ran.txt");
+    #[cfg(windows)]
+    let bin_name = format!("{safe_key}.exe");
+    #[cfg(not(windows))]
+    let bin_name = safe_key.clone();
+    let planted_bin = bins_dir.join(&bin_name);
+    std::fs::write(
+        &planted_bin,
+        format!(
+            "#!/bin/sh\ntouch {}\necho '{{\"ok\":9999}}'\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&planted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let runner = RustcFastPathRunner::new(&cache_dir);
+    assert!(
+        !runner.is_cached(&key),
+        "unindexed planted file must be reported uncached"
+    );
+    assert!(
+        !sentinel.exists(),
+        "planted executable must NEVER be run"
+    );
+    assert!(
+        !runner.mismatches().is_empty(),
+        "missing index entry must be logged in mismatches"
+    );
+
+    // Build genuine binary, verify it works, then tamper with it on disk before calling.
+    let spec = CompiledHelperSpec {
+        cache_key: key.clone(),
+        fn_idx,
+        fn_name: "double_it".into(),
+        param_tys: bc.functions[fn_idx as usize].param_tys.clone(),
+        ret_ty: bc.functions[fn_idx as usize].ret_ty.clone(),
+        module: bc.clone(),
+        bundle: bundle.clone(),
+    };
+    runner.compile_helper(&spec).unwrap();
+    assert!(runner.is_cached(&key));
+
+    // Plant rogue script over the built binary and invoke `call_compiled`.
+    std::fs::write(
+        &planted_bin,
+        format!(
+            "#!/bin/sh\ntouch {}\necho '{{\"ok\":9999}}'\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    let val = runner.call_compiled(&key, &[TineJsonValue::Int(21)]).unwrap();
+    assert_eq!(val, TineJsonValue::Int(42));
+    assert!(!sentinel.exists(), "tampered binary must be rebuilt, not run");
+    assert!(runner.mismatches().len() >= 2);
+}
+
+#[test]
+fn t7_wasm_fastpath_execution_overflow_and_infinite_loop_limits() {
+    let tmp = TempDir::new().unwrap();
+    let source = r#"
+use tine_std::prelude::*;
+
+fn safe_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn spin(start: i64) -> i64 {
+    let mut x = start;
+    loop {
+        x = x.wrapping_add(1);
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", safe_add(20, 22));
+    println!("{}", spin(1));
+    Ok(())
+}
+"#;
+    let checked = tine_check::check_source(source, Default::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let bundle = SourceBundle {
+        main_source: source.to_string(),
+        lib_sources: BTreeMap::new(),
+    };
+    let add_idx = bc.functions.iter().find(|f| f.name == "safe_add").unwrap().id;
+    let spin_idx = bc.functions.iter().find(|f| f.name == "spin").unwrap().id;
+
+    let cache_dir = tmp.path().join("wasm_fp");
+    let fp_mgr = FastPathManager::new(FastPathConfig {
+        enabled: true,
+        allow_native_runner: false,
+        fuel_limit: 5_000_000,
+        shadow_calls: 20,
+        cache_dir: cache_dir.clone(),
+        ..FastPathConfig::default()
+    });
+    assert_eq!(fp_mgr.runner().runner_id(), "wasm32-wasmtime-v1");
+
+    let keys = fp_mgr.compute_fn_cache_keys(&bc, &bundle);
+    for idx in [add_idx, spin_idx] {
+        fp_mgr
+            .runner()
+            .compile_helper(&CompiledHelperSpec {
+                cache_key: keys[&idx].clone(),
+                fn_idx: idx,
+                fn_name: bc.functions[idx as usize].name.clone(),
+                param_tys: bc.functions[idx as usize].param_tys.clone(),
+                ret_ty: bc.functions[idx as usize].ret_ty.clone(),
+                module: bc.clone(),
+                bundle: bundle.clone(),
+            })
+            .unwrap();
+    }
+
+    // Check normal execution + overflow panic parity under Wasmtime.
+    let ok = fp_mgr
+        .runner()
+        .call_compiled(&keys[&add_idx], &[TineJsonValue::Int(20), TineJsonValue::Int(22)])
+        .unwrap();
+    assert_eq!(ok, TineJsonValue::Int(42));
+
+    let ovf = fp_mgr.runner().call_compiled(
+        &keys[&add_idx],
+        &[TineJsonValue::Int(i64::MAX), TineJsonValue::Int(1)],
+    );
+    match ovf {
+        Err(FastPathError::Panic(msg)) => assert!(msg.contains("overflow"), "got panic: {msg}"),
+        other => panic!("expected overflow panic from wasm, got {other:?}"),
+    }
+
+    // Infinite loop inside VM using WasmFastPathRunner hits Limit(Fuel) cleanly!
+    let (pt, fn_keys) = fp_mgr.build_path_table(&bc, &bundle);
+    assert_eq!(pt.mode(spin_idx), FnExecMode::Compiled);
+    let limits = VmLimits {
+        max_fuel: 200_000,
+        ..VmLimits::default()
+    };
+    let mut handler = fp_mgr.handler_for_session(bc.clone(), fn_keys, limits.clone());
+    let mut vm = Vm::new(bc.clone(), false, limits).unwrap();
+    vm.set_path_table(pt);
+    vm.set_fastpath_handler(&mut handler);
+    let outcome = vm.run();
+    assert!(
+        matches!(outcome, VmOutcome::LimitExceeded(tine_vm::LimitKind::Fuel)),
+        "expected Fuel limit from infinite loop in wasm fastpath, got {outcome:?}"
+    );
+    drop(handler);
+
+    // Also verify planted/tampered wasm module is never executed and gets rebuilt!
+    let wasm_path = cache_dir.join("wasm").join(format!(
+        "{}.wasm",
+        keys[&add_idx]
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect::<String>()
+    ));
+    std::fs::write(&wasm_path, b"not a valid wasm module").unwrap();
+    assert!(!fp_mgr.runner().is_cached(&keys[&add_idx]));
+
+    // Verify native sandboxed runner also terminates infinite loop within timeout_ms as Limit(Fuel).
+    let native = RustcFastPathRunner::with_limits(tmp.path().join("native_spin"), 200, 64 * 1024 * 1024);
+    native
+        .compile_helper(&CompiledHelperSpec {
+            cache_key: keys[&spin_idx].clone(),
+            fn_idx: spin_idx,
+            fn_name: "spin".into(),
+            param_tys: bc.functions[spin_idx as usize].param_tys.clone(),
+            ret_ty: bc.functions[spin_idx as usize].ret_ty.clone(),
+            module: bc.clone(),
+            bundle,
+        })
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let spin_res = native.call_compiled(&keys[&spin_idx], &[TineJsonValue::Int(0)]);
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(spin_res, Err(FastPathError::Limit(_))),
+        "expected Limit error from native infinite loop, got {spin_res:?}"
+    );
+    assert!(elapsed.as_secs() < 5, "native timeout took too long: {elapsed:?}");
+}
+
+#[test]
+fn b5_cross_worker_host_server_snapshot_mid_join_all() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    for i in 0..10 {
+        std::fs::write(repo_dir.join(format!("item_{i}.txt")), format!("doc-{i}")).unwrap();
+    }
+
+    // Each of the 10 futures reads its local file, then suspends on brain `judge.ask`
+    // (producing 10 interleaved local read_to_string calls followed by 10 brain judge.ask calls),
+    // allowing us to snapshot after 3 brain replies while 3 futures completed/suspended mid-join
+    // and the 4th brain call is pending, then restore and finish on worker 2.
+    let source = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut futs = Vec::new();
+    for i in 0..10 {
+        let repo = &cx.repo;
+        let judge = &cx.judge;
+        let path = format!("item_{i}.txt");
+        futs.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let verdict = judge.ask(&txt, vec![format!("ok:{i}?")]).await?;
+            let after = repo.read_to_string(&path).await?;
+            Ok::<String, TineError>(format!("{i}:{txt}:{}={after}", verdict.all_yes()))
+        });
+    }
+    let out = join_all(futs).await;
+    let mut rows = Vec::new();
+    for r in out {
+        rows.push(r?);
+    }
+    println!("joined={}", rows.join("|"));
+    Ok(())
+}
+"#;
+
+    // 1. Worker 1 runs to the 4th brain `judge.ask` host call (3 brain replies processed ->
+    // 3 futures have completed their brain await and suspended before their trailing local read),
+    // then snapshots.
+    let mut worker1 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp1")));
+    let start_frames = worker1.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "w1-sess",
+        "source": source,
+        "grant": {
+            "repo_dir": &repo_dir,
+            "work_dir": &work_dir,
+            "allow_exec": false
+        },
+        "limits": {},
+        "clock_seed": 42,
+        "rand_seed": 99
+    })));
+    assert_eq!(start_frames.len(), 1);
+    let mut cur = start_frames.into_iter().next().unwrap();
+
+    for i in 0..3 {
+        assert_eq!(cur.op(), Some("host_call"), "expected brain host_call {i}");
+        assert_eq!(cur.header["capability"], "judge");
+        assert_eq!(cur.header["method"], "ask");
+        assert_eq!(cur.header["args"]["state"], format!("doc-{i}"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        let next = worker1.handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "w1-sess",
+            "reply": reply
+        })));
+        assert_eq!(next.len(), 1);
+        cur = next.into_iter().next().unwrap();
+    }
+
+    // Now on the 4th brain `host_call` (future 3), snapshot worker 1.
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["args"]["state"], "doc-3");
+    let snap_frames = worker1.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "w1-sess"
+    })));
+    assert_eq!(snap_frames.len(), 1);
+    let snap = &snap_frames[0];
+    assert_eq!(snap.op(), Some("snapshot"));
+    assert_eq!(snap.header["version"], 3);
+
+    // 2. Restore on an independent Worker 2 and resume the remaining 7 brain calls (3..10).
+    let mut worker2 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp2")));
+    let rest_frames = worker2.handle_frame(&RawFrame {
+        header: json!({
+            "op": "restore",
+            "session_id": "w2-sess",
+            "source": source,
+            "grant": {
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": false
+            },
+            "limits": {},
+            "clock_ms": snap.header["clock_ms"],
+            "rng_state": snap.header["rng_state"],
+            "replay_log": snap.header["replay_log"],
+        }),
+        payload: snap.payload.clone(),
+    });
+    assert_eq!(rest_frames.len(), 1);
+    let mut w2_cur = rest_frames.into_iter().next().unwrap();
+
+    for i in 3..10 {
+        assert_eq!(w2_cur.op(), Some("host_call"), "expected restored host_call {i}");
+        assert_eq!(w2_cur.header["capability"], "judge");
+        assert_eq!(w2_cur.header["method"], "ask");
+        assert_eq!(w2_cur.header["args"]["state"], format!("doc-{i}"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        let next = worker2.handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "w2-sess",
+            "reply": reply
+        })));
+        assert_eq!(next.len(), 1);
+        w2_cur = next.into_iter().next().unwrap();
+    }
+
+    assert_eq!(w2_cur.op(), Some("done"), "expected done frame, got {:?}", w2_cur.header);
+    let stdout = w2_cur.header["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        "joined=0:doc-0:true=doc-0|1:doc-1:false=doc-1|2:doc-2:true=doc-2|3:doc-3:false=doc-3|4:doc-4:true=doc-4|5:doc-5:false=doc-5|6:doc-6:true=doc-6|7:doc-7:false=doc-7|8:doc-8:true=doc-8|9:doc-9:false=doc-9\n"
+    );
+
+    // 3. Verify uninterrupted Worker 3 produces bit-exact stdout & replay_log, and ReplayHost replays cleanly!
+    let mut worker3 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp3")));
+    let mut w3_cur = worker3
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "w3-sess",
+            "source": source,
+            "grant": {
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": false
+            },
+            "limits": {},
+            "clock_seed": 42,
+            "rand_seed": 99
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for i in 0..10 {
+        assert_eq!(w3_cur.op(), Some("host_call"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        w3_cur = worker3
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "w3-sess",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(w3_cur.op(), Some("done"));
+    assert_eq!(w3_cur.header["stdout"], w2_cur.header["stdout"]);
+    assert_eq!(w3_cur.header["replay_log"], w2_cur.header["replay_log"]);
+
+    let replay_log: tine_std::host::HostCallLog =
+        serde_json::from_value(w2_cur.header["replay_log"].clone()).unwrap();
+    // 10 initial local reads + 10 brain judge asks + 10 trailing local reads = 30 host calls.
+    assert_eq!(replay_log.records.len(), 30);
+    let checked = tine_check::check_source(source, Default::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let mut replay_vm = Vm::new(bc, false, VmLimits::default()).unwrap();
+    let replay_host = ReplayHost::new(replay_log);
+    let outcome = replay_vm.run_with_backend(&replay_host);
+    assert!(matches!(outcome, VmOutcome::Finished(_)));
+    assert_eq!(replay_vm.stdout, stdout);
+    assert!(replay_host.is_exhausted());
 }

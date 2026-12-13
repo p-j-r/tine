@@ -29,16 +29,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcModule, ScalarTy};
-use tine_check::hir::CapTyKind;
+use tine_check::hir::{CapTyKind, FormatMode, FormatSegment, FormatSpec};
 use tine_std::collections::HashMap as DetHashMap;
 use tine_std::json::Value as JsonValue;
 use tine_vm::VmSnapshotData;
 use tine_vm::caps::{CapEntry, CapTable, PendingHostCall, PendingHostCallKind};
 use tine_vm::error::{FnFuelStats, HostCallRequest, VmLimits};
 use tine_vm::fastpath::{FnExecMode, PathTable};
-use tine_vm::format_and_traits::MutSliceTarget;
+use tine_vm::format_and_traits::{
+    FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, MutSliceTarget,
+};
 use tine_vm::heap::{
-    ClosureCapture, CompiledRegex, GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
+    ClosureCapture, CompiledRegex, DebugBuilderKind, DebugBuilderState, FmtState, FutureState,
+    GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
 };
 use tine_vm::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, MapIntoKind, MapIterKind,
@@ -47,7 +50,9 @@ use tine_vm::iter::{
 use tine_vm::value::{
     CapId, DiffTagVal, HeapId, OrderingVal, Place, PlaceRoot, Projection, Value, ValueKey,
 };
-use tine_vm::vm::{CallFrame, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm};
+use tine_vm::vm::{
+    CallFrame, JoinEvalState, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm,
+};
 
 use crate::error::SnapError;
 
@@ -55,10 +60,12 @@ use crate::error::SnapError;
 pub const MAGIC: &[u8; 4] = b"TINE";
 /// Legacy snapshot format version (no `PathTable`).
 pub const VERSION_V1: u16 = 1;
-/// Current snapshot format version (includes `PathTable`).
+/// Intermediate snapshot format version (includes `PathTable`).
 pub const VERSION_V2: u16 = 2;
+/// Current snapshot format version (B1/B2/B4/B5 numeric, format/iterator, RC/Cell, async extensions).
+pub const VERSION_V3: u16 = 3;
 /// Latest supported snapshot format version.
-pub const LATEST_VERSION: u16 = VERSION_V2;
+pub const LATEST_VERSION: u16 = VERSION_V3;
 
 const TRAILER_LEN: usize = 32;
 const MAX_PREALLOC: usize = 4_096;
@@ -87,6 +94,11 @@ pub struct SnapshotMeta {
     pub pending_host_call: Option<PendingHostCallMeta>,
 }
 
+/// Encodes a [`VmSnapshotData`] as a V3 (latest) binary snapshot with trailing BLAKE3 checksum.
+pub fn encode_v3(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
+    encode_with_version(data, VERSION_V3)
+}
+
 /// Encodes a [`VmSnapshotData`] as a V2 binary snapshot with trailing BLAKE3 checksum.
 pub fn encode_v2(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
     encode_with_version(data, VERSION_V2)
@@ -97,7 +109,7 @@ pub fn encode_v1(data: &VmSnapshotData) -> Result<Vec<u8>, SnapError> {
     encode_with_version(data, VERSION_V1)
 }
 
-/// Decodes a V2 binary snapshot after verifying its magic, version, and BLAKE3 trailer.
+/// Decodes a V3 (latest) binary snapshot after verifying its magic, version, and BLAKE3 trailer.
 pub fn decode_latest(bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
     let (version, payload) = verify_and_split_payload(bytes)?;
     if version != LATEST_VERSION {
@@ -106,7 +118,7 @@ pub fn decode_latest(bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
     decode_payload(version, payload, 0)
 }
 
-/// Decodes a V1 or V2 binary snapshot, migrating V1 to V2 using `PathTable::all_vm(fn_count)`.
+/// Decodes a V1, V2, or V3 binary snapshot, migrating V1 to latest using `PathTable::all_vm(fn_count)`.
 pub fn decode_and_migrate(bytes: &[u8], fn_count: usize) -> Result<VmSnapshotData, SnapError> {
     if fn_count > MAX_VEC_ELEMS {
         return Err(SnapError::LimitExceeded(format!(
@@ -137,13 +149,13 @@ pub fn inspect(bytes: &[u8]) -> Result<SnapshotMeta, SnapError> {
     })
 }
 
-/// Captures the state of a [`Vm`] and encodes it as a V2 binary snapshot.
+/// Captures the state of a [`Vm`] and encodes it as a V3 binary snapshot.
 pub fn snapshot_vm(vm: &Vm<'_>) -> Result<Vec<u8>, SnapError> {
     let data = VmSnapshotData::from_vm(vm);
-    encode_v2(&data)
+    encode_v3(&data)
 }
 
-/// Restores a [`Vm`] from a V1 or V2 binary snapshot, validating bytecode hash, hasher ID, and limits.
+/// Restores a [`Vm`] from a V1, V2, or V3 binary snapshot, validating bytecode hash, hasher ID, and limits.
 pub fn restore_vm<'h>(bytes: &[u8], module: BcModule) -> Result<Vm<'h>, SnapError> {
     let data = decode_and_migrate(bytes, module.functions.len())?;
     data.into_vm(module).map_err(SnapError::Vm)
@@ -160,7 +172,7 @@ pub(crate) fn verify_and_split_payload(bytes: &[u8]) -> Result<(u16, &[u8]), Sna
         return Err(SnapError::UnexpectedEof);
     }
     let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-    if version != VERSION_V1 && version != VERSION_V2 {
+    if version != VERSION_V1 && version != VERSION_V2 && version != VERSION_V3 {
         return Err(SnapError::UnsupportedVersion(version));
     }
     if bytes.len() < 6 + TRAILER_LEN {
@@ -178,13 +190,13 @@ pub(crate) fn verify_and_split_payload(bytes: &[u8]) -> Result<(u16, &[u8]), Sna
 }
 
 fn encode_with_version(data: &VmSnapshotData, version: u16) -> Result<Vec<u8>, SnapError> {
-    let mut enc = Encoder::new();
+    let mut enc = Encoder::new(version);
     enc.raw(MAGIC);
     enc.u16(version);
     enc.str(&data.bytecode_hash)?;
     enc.str(&data.hasher_id)?;
 
-    if version == VERSION_V2 {
+    if version == VERSION_V2 || version == VERSION_V3 {
         encode_path_table(&mut enc, &data.path_table)?;
     }
 
@@ -216,13 +228,13 @@ fn decode_payload(
     payload: &[u8],
     v1_fn_count: usize,
 ) -> Result<VmSnapshotData, SnapError> {
-    let mut dec = Decoder::new(payload);
+    let mut dec = Decoder::new(version, payload);
     let bytecode_hash = dec.read_string()?;
     let hasher_id = dec.read_string()?;
 
     let path_table = match version {
         VERSION_V1 => PathTable::all_vm(v1_fn_count),
-        VERSION_V2 => decode_path_table(&mut dec)?,
+        VERSION_V2 | VERSION_V3 => decode_path_table(&mut dec)?,
         other => return Err(SnapError::UnsupportedVersion(other)),
     };
 
@@ -270,13 +282,23 @@ fn decode_payload(
 // ── Primitive Encoder & Decoder ──────────────────────────────────────────
 
 struct Encoder {
+    version: u16,
     buf: Vec<u8>,
 }
 
 impl Encoder {
-    fn new() -> Self {
+    fn new(version: u16) -> Self {
         Self {
+            version,
             buf: Vec::with_capacity(512),
+        }
+    }
+
+    fn require_v3(&self) -> Result<(), SnapError> {
+        if self.version < VERSION_V3 {
+            Err(SnapError::UnsupportedVersion(self.version))
+        } else {
+            Ok(())
         }
     }
 
@@ -288,11 +310,19 @@ impl Encoder {
         self.buf.push(v);
     }
 
+    fn i8(&mut self, v: i8) {
+        self.buf.push(v as u8);
+    }
+
     fn bool(&mut self, v: bool) {
         self.u8(u8::from(v));
     }
 
     fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn i16(&mut self, v: i16) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
@@ -316,12 +346,20 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn usize_u64(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
     fn char(&mut self, c: char) {
         self.u32(c as u32);
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
     }
 
     fn f64(&mut self, v: f64) {
@@ -427,13 +465,26 @@ impl Encoder {
 }
 
 struct Decoder<'a> {
+    version: u16,
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+    fn new(version: u16, data: &'a [u8]) -> Self {
+        Self {
+            version,
+            data,
+            pos: 0,
+        }
+    }
+
+    fn require_v3(&self) -> Result<(), SnapError> {
+        if self.version < VERSION_V3 {
+            Err(SnapError::UnsupportedVersion(self.version))
+        } else {
+            Ok(())
+        }
     }
 
     fn remaining(&self) -> usize {
@@ -475,6 +526,10 @@ impl<'a> Decoder<'a> {
         Ok(self.read_exact(1)?[0])
     }
 
+    fn read_i8(&mut self) -> Result<i8, SnapError> {
+        Ok(self.read_u8()? as i8)
+    }
+
     fn read_bool(&mut self) -> Result<bool, SnapError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -486,6 +541,11 @@ impl<'a> Decoder<'a> {
     fn read_u16(&mut self) -> Result<u16, SnapError> {
         let b = self.read_exact(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, SnapError> {
+        let b = self.read_exact(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, SnapError> {
@@ -520,6 +580,14 @@ impl<'a> Decoder<'a> {
         ]))
     }
 
+    fn read_u128(&mut self) -> Result<u128, SnapError> {
+        let b = self.read_exact(16)?;
+        Ok(u128::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+
     fn read_usize_u64(&mut self) -> Result<usize, SnapError> {
         let v = self.read_u64()?;
         usize::try_from(v).map_err(|_| SnapError::LengthOverflow)
@@ -528,6 +596,10 @@ impl<'a> Decoder<'a> {
     fn read_char(&mut self) -> Result<char, SnapError> {
         let code = self.read_u32()?;
         char::from_u32(code).ok_or(SnapError::InvalidChar(code))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, SnapError> {
+        Ok(f32::from_bits(self.read_u32()?))
     }
 
     fn read_f64(&mut self) -> Result<f64, SnapError> {
@@ -993,7 +1065,7 @@ fn encode_pending_host_call(e: &mut Encoder, p: &PendingHostCall) -> Result<(), 
     e.str(&p.request.method)?;
     encode_json_value(e, &p.request.args, 0)?;
     e.opt_u32(p.cap_id.map(|c| c.0));
-    encode_pending_host_call_kind(e, &p.kind)
+    encode_pending_host_call_kind(e, &p.kind, 0)
 }
 
 fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, SnapError> {
@@ -1002,7 +1074,7 @@ fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, Snap
     let method = d.read_string()?;
     let args = decode_json_value(d, 0)?;
     let cap_id = d.read_opt_u32()?.map(CapId);
-    let kind = decode_pending_host_call_kind(d)?;
+    let kind = decode_pending_host_call_kind(d, 0)?;
     Ok(PendingHostCall {
         dst,
         request: HostCallRequest {
@@ -1018,7 +1090,11 @@ fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, Snap
 fn encode_pending_host_call_kind(
     e: &mut Encoder,
     kind: &PendingHostCallKind,
+    depth: usize,
 ) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     match kind {
         PendingHostCallKind::DirGlob => e.u8(0),
         PendingHostCallKind::DirReadToString => e.u8(1),
@@ -1133,11 +1209,28 @@ fn encode_pending_host_call_kind(
         PendingHostCallKind::VcCommit => e.u8(35),
         PendingHostCallKind::VcCheck => e.u8(36),
         PendingHostCallKind::VcSubmit => e.u8(37),
+        PendingHostCallKind::JoinCapReply {
+            future_id,
+            join_frame_idx,
+            inner,
+        } => {
+            e.require_v3()?;
+            e.u8(38);
+            e.u32(future_id.0);
+            e.usize_u64(*join_frame_idx);
+            encode_pending_host_call_kind(e, inner, depth + 1)?;
+        }
     }
     Ok(())
 }
 
-fn decode_pending_host_call_kind(d: &mut Decoder<'_>) -> Result<PendingHostCallKind, SnapError> {
+fn decode_pending_host_call_kind(
+    d: &mut Decoder<'_>,
+    depth: usize,
+) -> Result<PendingHostCallKind, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     match d.read_u8()? {
         0 => Ok(PendingHostCallKind::DirGlob),
         1 => Ok(PendingHostCallKind::DirReadToString),
@@ -1211,6 +1304,14 @@ fn decode_pending_host_call_kind(d: &mut Decoder<'_>) -> Result<PendingHostCallK
         35 => Ok(PendingHostCallKind::VcCommit),
         36 => Ok(PendingHostCallKind::VcCheck),
         37 => Ok(PendingHostCallKind::VcSubmit),
+        38 => {
+            d.require_v3()?;
+            Ok(PendingHostCallKind::JoinCapReply {
+                future_id: HeapId(d.read_u32()?),
+                join_frame_idx: d.read_usize_u64()?,
+                inner: Box::new(decode_pending_host_call_kind(d, depth + 1)?),
+            })
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "PendingHostCallKind",
             tag,
@@ -1340,8 +1441,8 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, SnapError> {
     }
 }
 
-fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
-    e.u8(match ty {
+fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) -> Result<(), SnapError> {
+    let tag = match ty {
         ScalarTy::Bool => 0,
         ScalarTy::Char => 1,
         ScalarTy::I32 => 2,
@@ -1353,7 +1454,37 @@ fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
         ScalarTy::F64 => 8,
         ScalarTy::String => 9,
         ScalarTy::Str => 10,
-    });
+        ScalarTy::I8 => {
+            e.require_v3()?;
+            11
+        }
+        ScalarTy::I16 => {
+            e.require_v3()?;
+            12
+        }
+        ScalarTy::I128 => {
+            e.require_v3()?;
+            13
+        }
+        ScalarTy::Isize => {
+            e.require_v3()?;
+            14
+        }
+        ScalarTy::U16 => {
+            e.require_v3()?;
+            15
+        }
+        ScalarTy::U128 => {
+            e.require_v3()?;
+            16
+        }
+        ScalarTy::F32 => {
+            e.require_v3()?;
+            17
+        }
+    };
+    e.u8(tag);
+    Ok(())
 }
 
 fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, SnapError> {
@@ -1369,6 +1500,34 @@ fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, SnapError> {
         8 => Ok(ScalarTy::F64),
         9 => Ok(ScalarTy::String),
         10 => Ok(ScalarTy::Str),
+        11 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I8)
+        }
+        12 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I16)
+        }
+        13 => {
+            d.require_v3()?;
+            Ok(ScalarTy::I128)
+        }
+        14 => {
+            d.require_v3()?;
+            Ok(ScalarTy::Isize)
+        }
+        15 => {
+            d.require_v3()?;
+            Ok(ScalarTy::U16)
+        }
+        16 => {
+            d.require_v3()?;
+            Ok(ScalarTy::U128)
+        }
+        17 => {
+            d.require_v3()?;
+            Ok(ScalarTy::F32)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "ScalarTy",
             tag,
@@ -1458,6 +1617,14 @@ fn encode_projection(e: &mut Encoder, p: &Projection, depth: usize) -> Result<()
         Projection::Deref => e.u8(9),
         Projection::IterPendingItem => e.u8(10),
         Projection::IterPeekedItem => e.u8(11),
+        Projection::UserIterState => {
+            e.require_v3()?;
+            e.u8(12);
+        }
+        Projection::SuccessorsCurItem => {
+            e.require_v3()?;
+            e.u8(13);
+        }
     }
     Ok(())
 }
@@ -1480,6 +1647,14 @@ fn decode_projection(d: &mut Decoder<'_>, depth: usize) -> Result<Projection, Sn
         9 => Ok(Projection::Deref),
         10 => Ok(Projection::IterPendingItem),
         11 => Ok(Projection::IterPeekedItem),
+        12 => {
+            d.require_v3()?;
+            Ok(Projection::UserIterState)
+        }
+        13 => {
+            d.require_v3()?;
+            Ok(Projection::SuccessorsCurItem)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "Projection",
             tag,
@@ -1571,6 +1746,68 @@ fn encode_value(e: &mut Encoder, val: &Value, depth: usize) -> Result<(), SnapEr
             e.u8(15);
             encode_place(e, p, depth + 1)?;
         }
+        Value::I8(v) => {
+            e.require_v3()?;
+            e.u8(16);
+            e.i8(*v);
+        }
+        Value::I16(v) => {
+            e.require_v3()?;
+            e.u8(17);
+            e.i16(*v);
+        }
+        Value::I128(v) => {
+            e.require_v3()?;
+            e.u8(18);
+            e.i128(*v);
+        }
+        Value::Isize(v) => {
+            e.require_v3()?;
+            e.u8(19);
+            e.i64(*v);
+        }
+        Value::U16(v) => {
+            e.require_v3()?;
+            e.u8(20);
+            e.u16(*v);
+        }
+        Value::U128(v) => {
+            e.require_v3()?;
+            e.u8(21);
+            e.u128(*v);
+        }
+        Value::F32(v) => {
+            e.require_v3()?;
+            e.u8(22);
+            e.f32(*v);
+        }
+        Value::FmtAlignment(a) => {
+            e.require_v3()?;
+            e.u8(23);
+            e.u8(*a);
+        }
+        Value::FmtError => {
+            e.require_v3()?;
+            e.u8(24);
+        }
+        Value::Rc(hid) => {
+            e.require_v3()?;
+            e.u8(25);
+            e.u32(hid.0);
+        }
+        Value::Weak(opt_hid) => {
+            e.require_v3()?;
+            e.u8(26);
+            e.opt(opt_hid, |e, h| {
+                e.u32(h.0);
+                Ok(())
+            })?;
+        }
+        Value::RefGuard(ghid) => {
+            e.require_v3()?;
+            e.u8(27);
+            e.u32(ghid.0);
+        }
     }
     Ok(())
 }
@@ -1594,6 +1831,54 @@ fn decode_value(d: &mut Decoder<'_>, depth: usize) -> Result<Value, SnapError> {
         13 => Ok(Value::Cap(CapId(d.read_u32()?))),
         14 => Ok(Value::Heap(HeapId(d.read_u32()?))),
         15 => Ok(Value::Ref(decode_place(d, depth + 1)?)),
+        16 => {
+            d.require_v3()?;
+            Ok(Value::I8(d.read_i8()?))
+        }
+        17 => {
+            d.require_v3()?;
+            Ok(Value::I16(d.read_i16()?))
+        }
+        18 => {
+            d.require_v3()?;
+            Ok(Value::I128(d.read_i128()?))
+        }
+        19 => {
+            d.require_v3()?;
+            Ok(Value::Isize(d.read_i64()?))
+        }
+        20 => {
+            d.require_v3()?;
+            Ok(Value::U16(d.read_u16()?))
+        }
+        21 => {
+            d.require_v3()?;
+            Ok(Value::U128(d.read_u128()?))
+        }
+        22 => {
+            d.require_v3()?;
+            Ok(Value::F32(d.read_f32()?))
+        }
+        23 => {
+            d.require_v3()?;
+            Ok(Value::FmtAlignment(d.read_u8()?))
+        }
+        24 => {
+            d.require_v3()?;
+            Ok(Value::FmtError)
+        }
+        25 => {
+            d.require_v3()?;
+            Ok(Value::Rc(HeapId(d.read_u32()?)))
+        }
+        26 => {
+            d.require_v3()?;
+            Ok(Value::Weak(d.read_opt(|d| Ok(HeapId(d.read_u32()?)))?))
+        }
+        27 => {
+            d.require_v3()?;
+            Ok(Value::RefGuard(HeapId(d.read_u32()?)))
+        }
         tag => Err(SnapError::InvalidTag { kind: "Value", tag }),
     }
 }
@@ -1712,6 +1997,45 @@ fn encode_value_key(e: &mut Encoder, vk: &ValueKey, depth: usize) -> Result<(), 
                 |e, v| encode_value_key(e, v, depth + 1),
             )?;
         }
+        ValueKey::I8(v) => {
+            e.require_v3()?;
+            e.u8(22);
+            e.i8(*v);
+        }
+        ValueKey::I16(v) => {
+            e.require_v3()?;
+            e.u8(23);
+            e.i16(*v);
+        }
+        ValueKey::I128(v) => {
+            e.require_v3()?;
+            e.u8(24);
+            e.i128(*v);
+        }
+        ValueKey::Isize(v) => {
+            e.require_v3()?;
+            e.u8(25);
+            e.i64(*v);
+        }
+        ValueKey::U16(v) => {
+            e.require_v3()?;
+            e.u8(26);
+            e.u16(*v);
+        }
+        ValueKey::U128(v) => {
+            e.require_v3()?;
+            e.u8(27);
+            e.u128(*v);
+        }
+        ValueKey::FmtAlignment(a) => {
+            e.require_v3()?;
+            e.u8(28);
+            e.u8(*a);
+        }
+        ValueKey::FmtError => {
+            e.require_v3()?;
+            e.u8(29);
+        }
     }
     Ok(())
 }
@@ -1778,6 +2102,38 @@ fn decode_value_key(d: &mut Decoder<'_>, depth: usize) -> Result<ValueKey, SnapE
             kind: decode_cap_ty_kind(d)?,
             fields: d.read_btree_map(Decoder::read_string, |d| decode_value_key(d, depth + 1))?,
         }),
+        22 => {
+            d.require_v3()?;
+            Ok(ValueKey::I8(d.read_i8()?))
+        }
+        23 => {
+            d.require_v3()?;
+            Ok(ValueKey::I16(d.read_i16()?))
+        }
+        24 => {
+            d.require_v3()?;
+            Ok(ValueKey::I128(d.read_i128()?))
+        }
+        25 => {
+            d.require_v3()?;
+            Ok(ValueKey::Isize(d.read_i64()?))
+        }
+        26 => {
+            d.require_v3()?;
+            Ok(ValueKey::U16(d.read_u16()?))
+        }
+        27 => {
+            d.require_v3()?;
+            Ok(ValueKey::U128(d.read_u128()?))
+        }
+        28 => {
+            d.require_v3()?;
+            Ok(ValueKey::FmtAlignment(d.read_u8()?))
+        }
+        29 => {
+            d.require_v3()?;
+            Ok(ValueKey::FmtError)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "ValueKey",
             tag,
@@ -2045,23 +2401,178 @@ fn encode_heap_obj(e: &mut Encoder, obj: &HeapObj) -> Result<(), SnapError> {
         HeapObj::Closure { fn_idx, captures } => {
             e.u8(24);
             e.u32(*fn_idx);
-            e.vec(captures, |e, cap| match cap {
-                ClosureCapture::Owned(v) => {
-                    e.u8(0);
-                    encode_value(e, v, 0)
-                }
-                ClosureCapture::Ref(p) => {
-                    e.u8(1);
-                    encode_place(e, p, 0)
-                }
-            })?;
+            e.vec(captures, encode_closure_capture)?;
         }
         HeapObj::Iter(node) => {
             e.u8(25);
             encode_iter_node(e, node)?;
         }
+        HeapObj::Formatter(st) => {
+            e.require_v3()?;
+            e.u8(26);
+            encode_fmt_state(e, st)?;
+        }
+        HeapObj::DebugBuilder(st) => {
+            e.require_v3()?;
+            e.u8(27);
+            encode_debug_builder_state(e, st)?;
+        }
+        HeapObj::DynError(v) => {
+            e.require_v3()?;
+            e.u8(28);
+            encode_value(e, v, 0)?;
+        }
+        HeapObj::RcBox { val, strong, weak } => {
+            e.require_v3()?;
+            e.u8(29);
+            e.opt(val, |e, v| encode_value(e, v, 0))?;
+            e.usize_u64(*strong);
+            e.usize_u64(*weak);
+        }
+        HeapObj::RefCell { val, borrow_state } => {
+            e.require_v3()?;
+            e.u8(30);
+            encode_value(e, val, 0)?;
+            e.i64(*borrow_state);
+        }
+        HeapObj::RefGuard {
+            cell_hid,
+            is_mut,
+            active,
+        } => {
+            e.require_v3()?;
+            e.u8(31);
+            e.u32(cell_hid.0);
+            e.bool(*is_mut);
+            e.bool(*active);
+        }
+        HeapObj::Cell(val) => {
+            e.require_v3()?;
+            e.u8(32);
+            encode_value(e, val, 0)?;
+        }
+        HeapObj::BorrowError => {
+            e.require_v3()?;
+            e.u8(33);
+        }
+        HeapObj::BorrowMutError => {
+            e.require_v3()?;
+            e.u8(34);
+        }
+        HeapObj::Future(state) => {
+            e.require_v3()?;
+            e.u8(35);
+            encode_future_state(e, state, 0)?;
+        }
     }
     Ok(())
+}
+
+fn encode_closure_capture(e: &mut Encoder, c: &ClosureCapture) -> Result<(), SnapError> {
+    match c {
+        ClosureCapture::Owned(v) => {
+            e.u8(0);
+            encode_value(e, v, 0)?;
+        }
+        ClosureCapture::Ref(p) => {
+            e.u8(1);
+            encode_place(e, p, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_closure_capture(d: &mut Decoder<'_>) -> Result<ClosureCapture, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(ClosureCapture::Owned(decode_value(d, 0)?)),
+        1 => Ok(ClosureCapture::Ref(decode_place(d, 0)?)),
+        tag => Err(SnapError::InvalidTag {
+            kind: "ClosureCapture",
+            tag,
+        }),
+    }
+}
+
+fn encode_future_state(
+    e: &mut Encoder,
+    state: &FutureState,
+    depth: usize,
+) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
+    match state {
+        FutureState::PendingFn {
+            fn_idx,
+            captures,
+            args,
+        } => {
+            e.u8(0);
+            e.u32(*fn_idx);
+            e.vec(captures, encode_closure_capture)?;
+            e.vec(args, |e, v| encode_value(e, v, 0))?;
+        }
+        FutureState::PendingCapCall {
+            receiver,
+            cap_type,
+            method,
+            host_method,
+            args,
+        } => {
+            e.u8(1);
+            e.opt(receiver, |e, v| encode_value(e, v, 0))?;
+            e.str(cap_type)?;
+            e.str(method)?;
+            e.opt(host_method, |e, s| e.str(s))?;
+            e.vec(args, |e, v| encode_value(e, v, 0))?;
+        }
+        FutureState::Suspended {
+            base_frame_idx,
+            frames,
+        } => {
+            e.u8(2);
+            e.usize_u64(*base_frame_idx);
+            e.vec(frames, |e, f| encode_call_frame_depth(e, f, depth + 1))?;
+        }
+        FutureState::AwaitingCapReply => e.u8(3),
+        FutureState::Ready(v) => {
+            e.u8(4);
+            encode_value(e, v, 0)?;
+        }
+        FutureState::Completed => e.u8(5),
+    }
+    Ok(())
+}
+
+fn decode_future_state(d: &mut Decoder<'_>, depth: usize) -> Result<FutureState, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
+    match d.read_u8()? {
+        0 => Ok(FutureState::PendingFn {
+            fn_idx: d.read_u32()?,
+            captures: d.read_vec(decode_closure_capture)?,
+            args: d.read_vec(|d| decode_value(d, 0))?,
+        }),
+        1 => Ok(FutureState::PendingCapCall {
+            receiver: d.read_opt(|d| decode_value(d, 0))?,
+            cap_type: d.read_string()?,
+            method: d.read_string()?,
+            host_method: d.read_opt(Decoder::read_string)?,
+            args: d.read_vec(|d| decode_value(d, 0))?,
+        }),
+        2 => Ok(FutureState::Suspended {
+            base_frame_idx: d.read_usize_u64()?,
+            frames: d.read_vec(|d| decode_call_frame_depth(d, depth + 1))?,
+        }),
+        3 => Ok(FutureState::AwaitingCapReply),
+        4 => Ok(FutureState::Ready(decode_value(d, 0)?)),
+        5 => Ok(FutureState::Completed),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FutureState",
+            tag,
+        }),
+    }
 }
 
 fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
@@ -2212,16 +2723,60 @@ fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
         }),
         24 => Ok(HeapObj::Closure {
             fn_idx: d.read_u32()?,
-            captures: d.read_vec(|d| match d.read_u8()? {
-                0 => Ok(ClosureCapture::Owned(decode_value(d, 0)?)),
-                1 => Ok(ClosureCapture::Ref(decode_place(d, 0)?)),
-                tag => Err(SnapError::InvalidTag {
-                    kind: "ClosureCapture",
-                    tag,
-                }),
-            })?,
+            captures: d.read_vec(decode_closure_capture)?,
         }),
         25 => Ok(HeapObj::Iter(decode_iter_node(d)?)),
+        26 => {
+            d.require_v3()?;
+            Ok(HeapObj::Formatter(decode_fmt_state(d)?))
+        }
+        27 => {
+            d.require_v3()?;
+            Ok(HeapObj::DebugBuilder(decode_debug_builder_state(d)?))
+        }
+        28 => {
+            d.require_v3()?;
+            Ok(HeapObj::DynError(decode_value(d, 0)?))
+        }
+        29 => {
+            d.require_v3()?;
+            Ok(HeapObj::RcBox {
+                val: d.read_opt(|d| decode_value(d, 0))?,
+                strong: d.read_usize_u64()?,
+                weak: d.read_usize_u64()?,
+            })
+        }
+        30 => {
+            d.require_v3()?;
+            Ok(HeapObj::RefCell {
+                val: decode_value(d, 0)?,
+                borrow_state: d.read_i64()?,
+            })
+        }
+        31 => {
+            d.require_v3()?;
+            Ok(HeapObj::RefGuard {
+                cell_hid: HeapId(d.read_u32()?),
+                is_mut: d.read_bool()?,
+                active: d.read_bool()?,
+            })
+        }
+        32 => {
+            d.require_v3()?;
+            Ok(HeapObj::Cell(decode_value(d, 0)?))
+        }
+        33 => {
+            d.require_v3()?;
+            Ok(HeapObj::BorrowError)
+        }
+        34 => {
+            d.require_v3()?;
+            Ok(HeapObj::BorrowMutError)
+        }
+        35 => {
+            d.require_v3()?;
+            Ok(HeapObj::Future(decode_future_state(d, 0)?))
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "HeapObj",
             tag,
@@ -2499,7 +3054,7 @@ fn encode_iter_node(e: &mut Encoder, node: &IterNode) -> Result<(), SnapError> {
             e.u8(16);
             e.i128(*cur_front);
             e.i128(*cur_back);
-            encode_scalar_ty(e, *ty);
+            encode_scalar_ty(e, *ty)?;
             e.bool(*empty);
         }
         IterNode::Map { inner, func } => {
@@ -2597,6 +3152,49 @@ fn encode_iter_node(e: &mut Encoder, node: &IterNode) -> Result<(), SnapError> {
             e.u32(inner.0);
             encode_value(e, func, 0)?;
             e.opt(pending_item, |e, v| encode_value(e, v, 0))?;
+        }
+        IterNode::Once { item } => {
+            e.require_v3()?;
+            e.u8(32);
+            e.opt(item, |e, v| encode_value(e, v, 0))?;
+        }
+        IterNode::Repeat { item } => {
+            e.require_v3()?;
+            e.u8(33);
+            encode_value(e, item, 0)?;
+        }
+        IterNode::Empty => {
+            e.require_v3()?;
+            e.u8(34);
+        }
+        IterNode::FromFn { closure } => {
+            e.require_v3()?;
+            e.u8(35);
+            encode_value(e, closure, 0)?;
+        }
+        IterNode::Successors {
+            next,
+            cur_item,
+            func,
+        } => {
+            e.require_v3()?;
+            e.u8(36);
+            e.opt(next, |e, v| encode_value(e, v, 0))?;
+            e.opt(cur_item, |e, v| encode_value(e, v, 0))?;
+            encode_value(e, func, 0)?;
+        }
+        IterNode::UserIter {
+            state,
+            next_fn,
+            next_back_fn,
+            len_fn,
+        } => {
+            e.require_v3()?;
+            e.u8(37);
+            encode_value(e, state, 0)?;
+            e.u32(*next_fn);
+            e.opt_u32(*next_back_fn);
+            e.opt_u32(*len_fn);
         }
     }
     Ok(())
@@ -2790,6 +3388,45 @@ fn decode_iter_node(d: &mut Decoder<'_>) -> Result<IterNode, SnapError> {
             func: decode_value(d, 0)?,
             pending_item: d.read_opt(|d| decode_value(d, 0))?,
         }),
+        32 => {
+            d.require_v3()?;
+            Ok(IterNode::Once {
+                item: d.read_opt(|d| decode_value(d, 0))?,
+            })
+        }
+        33 => {
+            d.require_v3()?;
+            Ok(IterNode::Repeat {
+                item: decode_value(d, 0)?,
+            })
+        }
+        34 => {
+            d.require_v3()?;
+            Ok(IterNode::Empty)
+        }
+        35 => {
+            d.require_v3()?;
+            Ok(IterNode::FromFn {
+                closure: decode_value(d, 0)?,
+            })
+        }
+        36 => {
+            d.require_v3()?;
+            Ok(IterNode::Successors {
+                next: d.read_opt(|d| decode_value(d, 0))?,
+                cur_item: d.read_opt(|d| decode_value(d, 0))?,
+                func: decode_value(d, 0)?,
+            })
+        }
+        37 => {
+            d.require_v3()?;
+            Ok(IterNode::UserIter {
+                state: decode_value(d, 0)?,
+                next_fn: d.read_u32()?,
+                next_back_fn: d.read_opt_u32()?,
+                len_fn: d.read_opt_u32()?,
+            })
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "IterNode",
             tag,
@@ -2811,6 +3448,10 @@ fn encode_iter_eval_state(e: &mut Encoder, state: &IterEvalState) -> Result<(), 
             e.u32(peekable_id.0);
             e.u16(*dst_opt);
         }
+        IterFinishTarget::FeedFormat => {
+            e.require_v3()?;
+            e.u8(2);
+        }
     }
     e.vec(&state.stack, encode_iter_frame)?;
     e.opt(&state.pending_value, |e, inner| {
@@ -2827,6 +3468,10 @@ fn decode_iter_eval_state(d: &mut Decoder<'_>) -> Result<IterEvalState, SnapErro
             peekable_id: HeapId(d.read_u32()?),
             dst_opt: d.read_u16()?,
         },
+        2 => {
+            d.require_v3()?;
+            IterFinishTarget::FeedFormat
+        }
         tag => {
             return Err(SnapError::InvalidTag {
                 kind: "IterFinishTarget",
@@ -2874,6 +3519,18 @@ fn encode_iter_frame(e: &mut Encoder, frame: &IterFrame) -> Result<(), SnapError
         IterFramePhase::FlatMapWaitOuter => e.u8(21),
         IterFramePhase::FlatMapWaitClosure => e.u8(22),
         IterFramePhase::FlatMapWaitSub => e.u8(23),
+        IterFramePhase::FromFnWaitClosure => {
+            e.require_v3()?;
+            e.u8(24);
+        }
+        IterFramePhase::SuccessorsWaitClosure => {
+            e.require_v3()?;
+            e.u8(25);
+        }
+        IterFramePhase::UserIterWait => {
+            e.require_v3()?;
+            e.u8(26);
+        }
     }
     Ok(())
 }
@@ -2908,6 +3565,18 @@ fn decode_iter_frame(d: &mut Decoder<'_>) -> Result<IterFrame, SnapError> {
         21 => IterFramePhase::FlatMapWaitOuter,
         22 => IterFramePhase::FlatMapWaitClosure,
         23 => IterFramePhase::FlatMapWaitSub,
+        24 => {
+            d.require_v3()?;
+            IterFramePhase::FromFnWaitClosure
+        }
+        25 => {
+            d.require_v3()?;
+            IterFramePhase::SuccessorsWaitClosure
+        }
+        26 => {
+            d.require_v3()?;
+            IterFramePhase::UserIterWait
+        }
         tag => {
             return Err(SnapError::InvalidTag {
                 kind: "IterFramePhase",
@@ -3058,6 +3727,19 @@ fn encode_return_target(e: &mut Encoder, rt: &ReturnTarget) -> Result<(), SnapEr
             encode_value_key(e, key, 0)?;
             e.bool(*is_btree);
         }
+        ReturnTarget::FmtAdvance => {
+            e.require_v3()?;
+            e.u8(8);
+        }
+        ReturnTarget::JoinSlot {
+            join_frame_idx,
+            slot_idx,
+        } => {
+            e.require_v3()?;
+            e.u8(9);
+            e.usize_u64(*join_frame_idx);
+            e.usize_u64(*slot_idx);
+        }
     }
     Ok(())
 }
@@ -3086,6 +3768,17 @@ fn decode_return_target(d: &mut Decoder<'_>) -> Result<ReturnTarget, SnapError> 
             key: decode_value_key(d, 0)?,
             is_btree: d.read_bool()?,
         }),
+        8 => {
+            d.require_v3()?;
+            Ok(ReturnTarget::FmtAdvance)
+        }
+        9 => {
+            d.require_v3()?;
+            Ok(ReturnTarget::JoinSlot {
+                join_frame_idx: d.read_usize_u64()?,
+                slot_idx: d.read_usize_u64()?,
+            })
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "ReturnTarget",
             tag,
@@ -3093,7 +3786,530 @@ fn decode_return_target(d: &mut Decoder<'_>) -> Result<ReturnTarget, SnapError> 
     }
 }
 
+fn encode_fmt_state(e: &mut Encoder, st: &FmtState) -> Result<(), SnapError> {
+    e.str(&st.buf)?;
+    e.opt(&st.width, |e, w| {
+        e.usize_u64(*w);
+        Ok(())
+    })?;
+    e.opt(&st.precision, |e, p| {
+        e.usize_u64(*p);
+        Ok(())
+    })?;
+    e.char(st.fill);
+    e.opt(&st.align, |e, a| {
+        e.u8(*a);
+        Ok(())
+    })?;
+    e.bool(st.alternate);
+    e.bool(st.sign_plus);
+    e.bool(st.sign_zero);
+    Ok(())
+}
+
+fn decode_fmt_state(d: &mut Decoder<'_>) -> Result<FmtState, SnapError> {
+    Ok(FmtState {
+        buf: d.read_string()?,
+        width: d.read_opt(Decoder::read_usize_u64)?,
+        precision: d.read_opt(Decoder::read_usize_u64)?,
+        fill: d.read_char()?,
+        align: d.read_opt(Decoder::read_u8)?,
+        alternate: d.read_bool()?,
+        sign_plus: d.read_bool()?,
+        sign_zero: d.read_bool()?,
+    })
+}
+
+fn encode_debug_builder_state(e: &mut Encoder, st: &DebugBuilderState) -> Result<(), SnapError> {
+    e.u8(match st.kind {
+        DebugBuilderKind::Struct => 0,
+        DebugBuilderKind::Tuple => 1,
+        DebugBuilderKind::List => 2,
+        DebugBuilderKind::Set => 3,
+        DebugBuilderKind::Map => 4,
+    });
+    e.u32(st.fmt_hid.0);
+    e.str(&st.name)?;
+    e.vec(&st.entries, |e, (k, v)| {
+        e.opt(k, |e, ks| e.str(ks))?;
+        e.str(v)
+    })?;
+    e.opt(&st.pending_key, |e, ks| e.str(ks))?;
+    e.bool(st.non_exhaustive);
+    e.bool(st.alternate);
+    Ok(())
+}
+
+fn decode_debug_builder_state(d: &mut Decoder<'_>) -> Result<DebugBuilderState, SnapError> {
+    let kind = match d.read_u8()? {
+        0 => DebugBuilderKind::Struct,
+        1 => DebugBuilderKind::Tuple,
+        2 => DebugBuilderKind::List,
+        3 => DebugBuilderKind::Set,
+        4 => DebugBuilderKind::Map,
+        tag => {
+            return Err(SnapError::InvalidTag {
+                kind: "DebugBuilderKind",
+                tag,
+            });
+        }
+    };
+    let fmt_hid = HeapId(d.read_u32()?);
+    let name = d.read_string()?;
+    let entries = d.read_vec(|d| Ok((d.read_opt(Decoder::read_string)?, d.read_string()?)))?;
+    let pending_key = d.read_opt(Decoder::read_string)?;
+    let non_exhaustive = d.read_bool()?;
+    let alternate = d.read_bool()?;
+    Ok(DebugBuilderState {
+        kind,
+        fmt_hid,
+        name,
+        entries,
+        pending_key,
+        non_exhaustive,
+        alternate,
+    })
+}
+
+fn encode_format_mode(e: &mut Encoder, mode: FormatMode) {
+    e.u8(match mode {
+        FormatMode::Display => 0,
+        FormatMode::Debug => 1,
+        FormatMode::DebugPretty => 2,
+        FormatMode::LowerHex => 3,
+        FormatMode::UpperHex => 4,
+        FormatMode::Binary => 5,
+        FormatMode::Octal => 6,
+        FormatMode::LowerExp => 7,
+        FormatMode::UpperExp => 8,
+        FormatMode::Pointer => 9,
+    });
+}
+
+fn decode_format_mode(d: &mut Decoder<'_>) -> Result<FormatMode, SnapError> {
+    Ok(match d.read_u8()? {
+        0 => FormatMode::Display,
+        1 => FormatMode::Debug,
+        2 => FormatMode::DebugPretty,
+        3 => FormatMode::LowerHex,
+        4 => FormatMode::UpperHex,
+        5 => FormatMode::Binary,
+        6 => FormatMode::Octal,
+        7 => FormatMode::LowerExp,
+        8 => FormatMode::UpperExp,
+        9 => FormatMode::Pointer,
+        tag => {
+            return Err(SnapError::InvalidTag {
+                kind: "FormatMode",
+                tag,
+            });
+        }
+    })
+}
+
+fn encode_format_spec(e: &mut Encoder, spec: &FormatSpec) -> Result<(), SnapError> {
+    encode_format_mode(e, spec.mode);
+    e.str(&spec.raw_spec)
+}
+
+fn decode_format_spec(d: &mut Decoder<'_>) -> Result<FormatSpec, SnapError> {
+    Ok(FormatSpec {
+        mode: decode_format_mode(d)?,
+        raw_spec: d.read_string()?,
+    })
+}
+
+fn encode_format_segment(e: &mut Encoder, seg: &FormatSegment) -> Result<(), SnapError> {
+    match seg {
+        FormatSegment::Literal(s) => {
+            e.u8(0);
+            e.str(s)
+        }
+        FormatSegment::Placeholder { arg_index, spec } => {
+            e.u8(1);
+            e.usize_u64(*arg_index);
+            encode_format_spec(e, spec)
+        }
+    }
+}
+
+fn decode_format_segment(d: &mut Decoder<'_>) -> Result<FormatSegment, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(FormatSegment::Literal(d.read_string()?)),
+        1 => Ok(FormatSegment::Placeholder {
+            arg_index: d.read_usize_u64()?,
+            spec: decode_format_spec(d)?,
+        }),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FormatSegment",
+            tag,
+        }),
+    }
+}
+
+fn encode_format_finish_target(e: &mut Encoder, ft: &FormatFinishTarget) -> Result<(), SnapError> {
+    match ft {
+        FormatFinishTarget::WriteStringReg { dst } => {
+            e.u8(0);
+            e.u16(*dst);
+        }
+        FormatFinishTarget::WriteBuilderRef { ret_ref, dst } => {
+            e.u8(1);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugStructField {
+            builder_hid,
+            field_name,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(2);
+            e.u32(builder_hid.0);
+            e.str(field_name)?;
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugTupleField {
+            builder_hid,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(3);
+            e.u32(builder_hid.0);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugListOrSetEntry {
+            builder_hid,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(4);
+            e.u32(builder_hid.0);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugMapKey {
+            builder_hid,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(5);
+            e.u32(builder_hid.0);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugMapValue {
+            builder_hid,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(6);
+            e.u32(builder_hid.0);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+        FormatFinishTarget::DebugMapEntry {
+            builder_hid,
+            key_str,
+            val_v,
+            alternate,
+            ret_ref,
+            dst,
+        } => {
+            e.u8(7);
+            e.u32(builder_hid.0);
+            e.opt(key_str, |e, s| e.str(s))?;
+            encode_value(e, val_v, 0)?;
+            e.bool(*alternate);
+            encode_value(e, ret_ref, 0)?;
+            e.u16(*dst);
+        }
+    }
+    Ok(())
+}
+
+fn decode_format_finish_target(d: &mut Decoder<'_>) -> Result<FormatFinishTarget, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(FormatFinishTarget::WriteStringReg { dst: d.read_u16()? }),
+        1 => Ok(FormatFinishTarget::WriteBuilderRef {
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        2 => Ok(FormatFinishTarget::DebugStructField {
+            builder_hid: HeapId(d.read_u32()?),
+            field_name: d.read_string()?,
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        3 => Ok(FormatFinishTarget::DebugTupleField {
+            builder_hid: HeapId(d.read_u32()?),
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        4 => Ok(FormatFinishTarget::DebugListOrSetEntry {
+            builder_hid: HeapId(d.read_u32()?),
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        5 => Ok(FormatFinishTarget::DebugMapKey {
+            builder_hid: HeapId(d.read_u32()?),
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        6 => Ok(FormatFinishTarget::DebugMapValue {
+            builder_hid: HeapId(d.read_u32()?),
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        7 => Ok(FormatFinishTarget::DebugMapEntry {
+            builder_hid: HeapId(d.read_u32()?),
+            key_str: d.read_opt(Decoder::read_string)?,
+            val_v: decode_value(d, 0)?,
+            alternate: d.read_bool()?,
+            ret_ref: decode_value(d, 0)?,
+            dst: d.read_u16()?,
+        }),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FormatFinishTarget",
+            tag,
+        }),
+    }
+}
+
+fn encode_fmt_container_kind(e: &mut Encoder, k: &FmtContainerKind) -> Result<(), SnapError> {
+    match k {
+        FmtContainerKind::Tuple => e.u8(0),
+        FmtContainerKind::List => e.u8(1),
+        FmtContainerKind::Set => e.u8(2),
+        FmtContainerKind::Map => e.u8(3),
+        FmtContainerKind::Struct { name, field_names } => {
+            e.u8(4);
+            e.str(name)?;
+            e.vec(field_names, |e, s| e.str(s))?;
+        }
+        FmtContainerKind::TupleStruct { name } => {
+            e.u8(5);
+            e.str(name)?;
+        }
+        FmtContainerKind::OptionSome => e.u8(6),
+        FmtContainerKind::ResultVariant(b) => {
+            e.u8(7);
+            e.bool(*b);
+        }
+    }
+    Ok(())
+}
+
+fn decode_fmt_container_kind(d: &mut Decoder<'_>) -> Result<FmtContainerKind, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(FmtContainerKind::Tuple),
+        1 => Ok(FmtContainerKind::List),
+        2 => Ok(FmtContainerKind::Set),
+        3 => Ok(FmtContainerKind::Map),
+        4 => Ok(FmtContainerKind::Struct {
+            name: d.read_string()?,
+            field_names: d.read_vec(Decoder::read_string)?,
+        }),
+        5 => Ok(FmtContainerKind::TupleStruct {
+            name: d.read_string()?,
+        }),
+        6 => Ok(FmtContainerKind::OptionSome),
+        7 => Ok(FmtContainerKind::ResultVariant(d.read_bool()?)),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FmtContainerKind",
+            tag,
+        }),
+    }
+}
+
+fn encode_fmt_frame(e: &mut Encoder, frame: &FmtFrame) -> Result<(), SnapError> {
+    match frame {
+        FmtFrame::Template {
+            segments,
+            args,
+            seg_idx,
+            waiting_child,
+            buf,
+        } => {
+            e.u8(0);
+            e.vec(segments, encode_format_segment)?;
+            e.vec(args, |e, (v, spec)| {
+                encode_value(e, v, 0)?;
+                encode_format_spec(e, spec)
+            })?;
+            e.usize_u64(*seg_idx);
+            e.bool(*waiting_child);
+            e.str(buf)?;
+        }
+        FmtFrame::Value {
+            val,
+            spec,
+            apply_outer_pad,
+            phase,
+        } => {
+            e.u8(1);
+            encode_value(e, val, 0)?;
+            encode_format_spec(e, spec)?;
+            e.bool(*apply_outer_pad);
+            match phase {
+                FmtValuePhase::Start => e.u8(0),
+                FmtValuePhase::WaitUserFmt { fmt_hid } => {
+                    e.u8(1);
+                    e.u32(fmt_hid.0);
+                }
+                FmtValuePhase::WaitChild => e.u8(2),
+            }
+        }
+        FmtFrame::Container {
+            kind,
+            items,
+            next_idx,
+            rendered,
+            alternate,
+        } => {
+            e.u8(2);
+            encode_fmt_container_kind(e, kind)?;
+            e.vec(items, |e, v| encode_value(e, v, 0))?;
+            e.usize_u64(*next_idx);
+            e.vec(rendered, |e, s| e.str(s))?;
+            e.bool(*alternate);
+        }
+        FmtFrame::DebugEntries {
+            builder_hid,
+            iter_hid,
+            is_map,
+            alternate,
+            step,
+            pending_key,
+            pending_val,
+        } => {
+            e.u8(3);
+            e.u32(builder_hid.0);
+            e.u32(iter_hid.0);
+            e.bool(*is_map);
+            e.bool(*alternate);
+            e.u8(*step);
+            e.opt(pending_key, |e, s| e.str(s))?;
+            e.opt(pending_val, |e, v| encode_value(e, v, 0))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_fmt_frame(d: &mut Decoder<'_>) -> Result<FmtFrame, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(FmtFrame::Template {
+            segments: d.read_vec(decode_format_segment)?,
+            args: d.read_vec(|d| Ok((decode_value(d, 0)?, decode_format_spec(d)?)))?,
+            seg_idx: d.read_usize_u64()?,
+            waiting_child: d.read_bool()?,
+            buf: d.read_string()?,
+        }),
+        1 => {
+            let val = decode_value(d, 0)?;
+            let spec = decode_format_spec(d)?;
+            let apply_outer_pad = d.read_bool()?;
+            let phase = match d.read_u8()? {
+                0 => FmtValuePhase::Start,
+                1 => FmtValuePhase::WaitUserFmt {
+                    fmt_hid: HeapId(d.read_u32()?),
+                },
+                2 => FmtValuePhase::WaitChild,
+                tag => {
+                    return Err(SnapError::InvalidTag {
+                        kind: "FmtValuePhase",
+                        tag,
+                    });
+                }
+            };
+            Ok(FmtFrame::Value {
+                val,
+                spec,
+                apply_outer_pad,
+                phase,
+            })
+        }
+        2 => Ok(FmtFrame::Container {
+            kind: decode_fmt_container_kind(d)?,
+            items: d.read_vec(|d| decode_value(d, 0))?,
+            next_idx: d.read_usize_u64()?,
+            rendered: d.read_vec(Decoder::read_string)?,
+            alternate: d.read_bool()?,
+        }),
+        3 => Ok(FmtFrame::DebugEntries {
+            builder_hid: HeapId(d.read_u32()?),
+            iter_hid: HeapId(d.read_u32()?),
+            is_map: d.read_bool()?,
+            alternate: d.read_bool()?,
+            step: d.read_u8()?,
+            pending_key: d.read_opt(Decoder::read_string)?,
+            pending_val: d.read_opt(|d| decode_value(d, 0))?,
+        }),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FmtFrame",
+            tag,
+        }),
+    }
+}
+
+fn encode_format_eval_state(e: &mut Encoder, state: &FormatEvalState) -> Result<(), SnapError> {
+    e.require_v3()?;
+    encode_format_finish_target(e, &state.finish)?;
+    e.vec(&state.stack, encode_fmt_frame)?;
+    e.opt(&state.last_str, |e, s| e.str(s))?;
+    e.opt(&state.pending_user_ret, |e, v| encode_value(e, v, 0))?;
+    e.opt(&state.pending_iter_item, |e, inner| {
+        e.opt(inner, |e, v| encode_value(e, v, 0))
+    })
+}
+
+fn decode_format_eval_state(d: &mut Decoder<'_>) -> Result<FormatEvalState, SnapError> {
+    d.require_v3()?;
+    Ok(FormatEvalState {
+        finish: decode_format_finish_target(d)?,
+        stack: d.read_vec(decode_fmt_frame)?,
+        last_str: d.read_opt(Decoder::read_string)?,
+        pending_user_ret: d.read_opt(|d| decode_value(d, 0))?,
+        pending_iter_item: d.read_opt(|d| d.read_opt(|d| decode_value(d, 0)))?,
+    })
+}
+
+fn encode_join_eval_state(e: &mut Encoder, j: &JoinEvalState) -> Result<(), SnapError> {
+    e.u16(j.dst);
+    e.bool(j.is_any);
+    e.vec(&j.slots, |e, h| {
+        e.u32(h.0);
+        Ok(())
+    })?;
+    e.vec(&j.results, |e, opt| e.opt(opt, |e, v| encode_value(e, v, 0)))?;
+    e.usize_u64(j.cursor);
+    Ok(())
+}
+
+fn decode_join_eval_state(d: &mut Decoder<'_>) -> Result<JoinEvalState, SnapError> {
+    Ok(JoinEvalState {
+        dst: d.read_u16()?,
+        is_any: d.read_bool()?,
+        slots: d.read_vec(|d| Ok(HeapId(d.read_u32()?)))?,
+        results: d.read_vec(|d| d.read_opt(|d| decode_value(d, 0)))?,
+        cursor: d.read_usize_u64()?,
+    })
+}
+
 fn encode_call_frame(e: &mut Encoder, f: &CallFrame) -> Result<(), SnapError> {
+    encode_call_frame_depth(e, f, 0)
+}
+
+fn encode_call_frame_depth(
+    e: &mut Encoder,
+    f: &CallFrame,
+    depth: usize,
+) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     e.u32(f.fn_idx);
     e.usize_u64(f.pc);
     e.vec(&f.regs, |e, v| encode_value(e, v, 0))?;
@@ -3104,20 +4320,53 @@ fn encode_call_frame(e: &mut Encoder, f: &CallFrame) -> Result<(), SnapError> {
     e.u64(f.fn_fuel);
     e.opt(&f.active_iter, encode_iter_eval_state)?;
     e.opt(&f.active_sort_by, encode_sort_by_state)?;
-    e.opt(&f.active_sort_key, encode_sort_key_state)
+    e.opt(&f.active_sort_key, encode_sort_key_state)?;
+    if e.version >= VERSION_V3 {
+        e.opt(&f.active_fmt, encode_format_eval_state)?;
+        e.opt(&f.active_join, encode_join_eval_state)?;
+    } else if f.active_fmt.is_some() || f.active_join.is_some() {
+        return Err(SnapError::UnsupportedVersion(e.version));
+    }
+    Ok(())
 }
 
 fn decode_call_frame(d: &mut Decoder<'_>) -> Result<CallFrame, SnapError> {
+    decode_call_frame_depth(d, 0)
+}
+
+fn decode_call_frame_depth(d: &mut Decoder<'_>, depth: usize) -> Result<CallFrame, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
+    let fn_idx = d.read_u32()?;
+    let pc = d.read_usize_u64()?;
+    let regs = d.read_vec(|d| decode_value(d, 0))?;
+    let capture_aliases = d.read_vec(|d| d.read_opt(|d| decode_place(d, 0)))?;
+    let return_target = decode_return_target(d)?;
+    let fn_fuel = d.read_u64()?;
+    let active_iter = d.read_opt(decode_iter_eval_state)?;
+    let active_sort_by = d.read_opt(decode_sort_by_state)?;
+    let active_sort_key = d.read_opt(decode_sort_key_state)?;
+    let (active_fmt, active_join) = if d.version >= VERSION_V3 {
+        (
+            d.read_opt(decode_format_eval_state)?,
+            d.read_opt(decode_join_eval_state)?,
+        )
+    } else {
+        (None, None)
+    };
     Ok(CallFrame {
-        fn_idx: d.read_u32()?,
-        pc: d.read_usize_u64()?,
-        regs: d.read_vec(|d| decode_value(d, 0))?,
-        capture_aliases: d.read_vec(|d| d.read_opt(|d| decode_place(d, 0)))?,
-        return_target: decode_return_target(d)?,
-        fn_fuel: d.read_u64()?,
-        active_iter: d.read_opt(decode_iter_eval_state)?,
-        active_sort_by: d.read_opt(decode_sort_by_state)?,
-        active_sort_key: d.read_opt(decode_sort_key_state)?,
+        fn_idx,
+        pc,
+        regs,
+        capture_aliases,
+        return_target,
+        fn_fuel,
+        active_iter,
+        active_fmt,
+        active_sort_by,
+        active_sort_key,
+        active_join,
     })
 }
 
@@ -3135,4 +4384,12 @@ pub(crate) fn decode_v1_for_migration(
         return Err(SnapError::UnsupportedVersion(version));
     }
     decode_payload(VERSION_V1, payload, fn_count)
+}
+
+pub(crate) fn decode_v2_for_migration(v2_bytes: &[u8]) -> Result<VmSnapshotData, SnapError> {
+    let (version, payload) = verify_and_split_payload(v2_bytes)?;
+    if version != VERSION_V2 {
+        return Err(SnapError::UnsupportedVersion(version));
+    }
+    decode_payload(VERSION_V2, payload, 0)
 }

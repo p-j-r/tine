@@ -169,12 +169,20 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn usize_u64(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
     fn char(&mut self, c: char) {
         self.u32(c as u32);
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
     }
 
     fn f64(&mut self, v: f64) {
@@ -292,6 +300,14 @@ impl<'a> Decoder<'a> {
         ]))
     }
 
+    fn u128(&mut self) -> Result<u128, CodecError> {
+        let b = self.read_exact(16)?;
+        Ok(u128::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+            b[14], b[15],
+        ]))
+    }
+
     fn usize_u64(&mut self) -> Result<usize, CodecError> {
         let v = self.u64()?;
         usize::try_from(v).map_err(|_| CodecError::LengthOverflow)
@@ -300,6 +316,10 @@ impl<'a> Decoder<'a> {
     fn char(&mut self) -> Result<char, CodecError> {
         let code = self.u32()?;
         char::from_u32(code).ok_or(CodecError::InvalidChar(code))
+    }
+
+    fn f32(&mut self) -> Result<f32, CodecError> {
+        Ok(f32::from_bits(self.u32()?))
     }
 
     fn f64(&mut self) -> Result<f64, CodecError> {
@@ -361,6 +381,12 @@ fn encode_struct_desc(e: &mut Encoder, s: &BcStructDesc) {
     e.vec(&s.field_tys, encode_checked_ty);
     e.vec(&s.derives, encode_derive);
     e.bool(s.is_copy);
+    e.opt(&s.display_fn, |e, x| e.u32(*x));
+    e.opt(&s.debug_fn, |e, x| e.u32(*x));
+    e.opt(&s.error_source_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_next_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_next_back_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_len_fn, |e, x| e.u32(*x));
 }
 
 fn decode_struct_desc(d: &mut Decoder<'_>) -> Result<BcStructDesc, CodecError> {
@@ -372,6 +398,12 @@ fn decode_struct_desc(d: &mut Decoder<'_>) -> Result<BcStructDesc, CodecError> {
         field_tys: d.vec(decode_checked_ty)?,
         derives: d.vec(decode_derive)?,
         is_copy: d.bool()?,
+        display_fn: d.opt(Decoder::u32)?,
+        debug_fn: d.opt(Decoder::u32)?,
+        error_source_fn: d.opt(Decoder::u32)?,
+        iter_next_fn: d.opt(Decoder::u32)?,
+        iter_next_back_fn: d.opt(Decoder::u32)?,
+        iter_len_fn: d.opt(Decoder::u32)?,
     })
 }
 
@@ -380,6 +412,12 @@ fn encode_enum_desc(e: &mut Encoder, en: &BcEnumDesc) {
     e.vec(&en.variants, encode_variant_desc);
     e.vec(&en.derives, encode_derive);
     e.bool(en.is_copy);
+    e.opt(&en.display_fn, |e, x| e.u32(*x));
+    e.opt(&en.debug_fn, |e, x| e.u32(*x));
+    e.opt(&en.error_source_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_next_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_next_back_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_len_fn, |e, x| e.u32(*x));
 }
 
 fn decode_enum_desc(d: &mut Decoder<'_>) -> Result<BcEnumDesc, CodecError> {
@@ -388,6 +426,12 @@ fn decode_enum_desc(d: &mut Decoder<'_>) -> Result<BcEnumDesc, CodecError> {
         variants: d.vec(decode_variant_desc)?,
         derives: d.vec(decode_derive)?,
         is_copy: d.bool()?,
+        display_fn: d.opt(Decoder::u32)?,
+        debug_fn: d.opt(Decoder::u32)?,
+        error_source_fn: d.opt(Decoder::u32)?,
+        iter_next_fn: d.opt(Decoder::u32)?,
+        iter_next_back_fn: d.opt(Decoder::u32)?,
+        iter_len_fn: d.opt(Decoder::u32)?,
     })
 }
 
@@ -528,7 +572,6 @@ fn encode_derive(e: &mut Encoder, d: &DeriveKind) {
         DeriveKind::Copy => 0,
         DeriveKind::Clone => 1,
         DeriveKind::Debug => 2,
-        DeriveKind::Display => 3,
         DeriveKind::PartialEq => 4,
         DeriveKind::Eq => 5,
         DeriveKind::PartialOrd => 6,
@@ -544,7 +587,6 @@ fn decode_derive(d: &mut Decoder<'_>) -> Result<DeriveKind, CodecError> {
         0 => Ok(DeriveKind::Copy),
         1 => Ok(DeriveKind::Clone),
         2 => Ok(DeriveKind::Debug),
-        3 => Ok(DeriveKind::Display),
         4 => Ok(DeriveKind::PartialEq),
         5 => Ok(DeriveKind::Eq),
         6 => Ok(DeriveKind::PartialOrd),
@@ -680,6 +722,12 @@ fn encode_iter_kind(e: &mut Encoder, k: &IterKind) {
         IterKind::Cloned => 36,
         IterKind::Inspect => 37,
         IterKind::OpaqueFnIter => 38,
+        IterKind::Once => 39,
+        IterKind::Repeat => 40,
+        IterKind::Empty => 41,
+        IterKind::FromFn => 42,
+        IterKind::Successors => 43,
+        IterKind::UserIter => 44,
     };
     e.u8(tag);
 }
@@ -725,6 +773,12 @@ fn decode_iter_kind(d: &mut Decoder<'_>) -> Result<IterKind, CodecError> {
         36 => Ok(IterKind::Cloned),
         37 => Ok(IterKind::Inspect),
         38 => Ok(IterKind::OpaqueFnIter),
+        39 => Ok(IterKind::Once),
+        40 => Ok(IterKind::Repeat),
+        41 => Ok(IterKind::Empty),
+        42 => Ok(IterKind::FromFn),
+        43 => Ok(IterKind::Successors),
+        44 => Ok(IterKind::UserIter),
         tag => Err(CodecError::InvalidTag {
             kind: "IterKind",
             tag,
@@ -863,6 +917,45 @@ fn encode_checked_ty(e: &mut Encoder, ty: &CheckedTy) {
             e.str(name);
             e.bool(*is_copy);
         }
+        CheckedTy::I8 => e.u8(45),
+        CheckedTy::I16 => e.u8(46),
+        CheckedTy::I128 => e.u8(47),
+        CheckedTy::Isize => e.u8(48),
+        CheckedTy::U16 => e.u8(49),
+        CheckedTy::U128 => e.u8(50),
+        CheckedTy::F32 => e.u8(51),
+        CheckedTy::FmtFormatter => e.u8(52),
+        CheckedTy::FmtError => e.u8(53),
+        CheckedTy::FmtAlignment => e.u8(54),
+        CheckedTy::FmtDebugStruct => e.u8(55),
+        CheckedTy::FmtDebugTuple => e.u8(56),
+        CheckedTy::FmtDebugList => e.u8(57),
+        CheckedTy::FmtDebugSet => e.u8(58),
+        CheckedTy::FmtDebugMap => e.u8(59),
+        CheckedTy::DynError => e.u8(60),
+        CheckedTy::Rc(t) => {
+            e.u8(61);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::Weak(t) => {
+            e.u8(62);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::RefCell(t) => {
+            e.u8(63);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::Cell(t) => {
+            e.u8(64);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::RefGuard { mut_borrow, inner } => {
+            e.u8(65);
+            e.bool(*mut_borrow);
+            encode_checked_ty(e, inner);
+        }
+        CheckedTy::BorrowError => e.u8(66),
+        CheckedTy::BorrowMutError => e.u8(67),
     }
 }
 
@@ -945,6 +1038,32 @@ fn decode_checked_ty(d: &mut Decoder<'_>) -> Result<CheckedTy, CodecError> {
             name: d.string()?,
             is_copy: d.bool()?,
         }),
+        45 => Ok(CheckedTy::I8),
+        46 => Ok(CheckedTy::I16),
+        47 => Ok(CheckedTy::I128),
+        48 => Ok(CheckedTy::Isize),
+        49 => Ok(CheckedTy::U16),
+        50 => Ok(CheckedTy::U128),
+        51 => Ok(CheckedTy::F32),
+        52 => Ok(CheckedTy::FmtFormatter),
+        53 => Ok(CheckedTy::FmtError),
+        54 => Ok(CheckedTy::FmtAlignment),
+        55 => Ok(CheckedTy::FmtDebugStruct),
+        56 => Ok(CheckedTy::FmtDebugTuple),
+        57 => Ok(CheckedTy::FmtDebugList),
+        58 => Ok(CheckedTy::FmtDebugSet),
+        59 => Ok(CheckedTy::FmtDebugMap),
+        60 => Ok(CheckedTy::DynError),
+        61 => Ok(CheckedTy::Rc(Box::new(decode_checked_ty(d)?))),
+        62 => Ok(CheckedTy::Weak(Box::new(decode_checked_ty(d)?))),
+        63 => Ok(CheckedTy::RefCell(Box::new(decode_checked_ty(d)?))),
+        64 => Ok(CheckedTy::Cell(Box::new(decode_checked_ty(d)?))),
+        65 => Ok(CheckedTy::RefGuard {
+            mut_borrow: d.bool()?,
+            inner: Box::new(decode_checked_ty(d)?),
+        }),
+        66 => Ok(CheckedTy::BorrowError),
+        67 => Ok(CheckedTy::BorrowMutError),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedTy",
             tag,
@@ -965,6 +1084,13 @@ fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {
         ScalarTy::F64 => 8,
         ScalarTy::String => 9,
         ScalarTy::Str => 10,
+        ScalarTy::I8 => 11,
+        ScalarTy::I16 => 12,
+        ScalarTy::I128 => 13,
+        ScalarTy::Isize => 14,
+        ScalarTy::U16 => 15,
+        ScalarTy::U128 => 16,
+        ScalarTy::F32 => 17,
     };
     e.u8(tag);
 }
@@ -982,6 +1108,13 @@ fn decode_scalar_ty(d: &mut Decoder<'_>) -> Result<ScalarTy, CodecError> {
         8 => Ok(ScalarTy::F64),
         9 => Ok(ScalarTy::String),
         10 => Ok(ScalarTy::Str),
+        11 => Ok(ScalarTy::I8),
+        12 => Ok(ScalarTy::I16),
+        13 => Ok(ScalarTy::I128),
+        14 => Ok(ScalarTy::Isize),
+        15 => Ok(ScalarTy::U16),
+        16 => Ok(ScalarTy::U128),
+        17 => Ok(ScalarTy::F32),
         tag => Err(CodecError::InvalidTag {
             kind: "ScalarTy",
             tag,
@@ -1134,6 +1267,10 @@ fn encode_builtin_variant_kind(e: &mut Encoder, k: &BuiltinVariantKind) {
             e.str(name);
         }
         BuiltinVariantKind::GrantVc => e.u8(20),
+        BuiltinVariantKind::FmtAlignmentLeft => e.u8(21),
+        BuiltinVariantKind::FmtAlignmentRight => e.u8(22),
+        BuiltinVariantKind::FmtAlignmentCenter => e.u8(23),
+        BuiltinVariantKind::FmtError => e.u8(24),
     }
 }
 
@@ -1160,6 +1297,10 @@ fn decode_builtin_variant_kind(d: &mut Decoder<'_>) -> Result<BuiltinVariantKind
         18 => Ok(BuiltinVariantKind::OrderingGreater),
         19 => Ok(BuiltinVariantKind::TineError(d.string()?)),
         20 => Ok(BuiltinVariantKind::GrantVc),
+        21 => Ok(BuiltinVariantKind::FmtAlignmentLeft),
+        22 => Ok(BuiltinVariantKind::FmtAlignmentRight),
+        23 => Ok(BuiltinVariantKind::FmtAlignmentCenter),
+        24 => Ok(BuiltinVariantKind::FmtError),
         tag => Err(CodecError::InvalidTag {
             kind: "BuiltinVariantKind",
             tag,
@@ -1388,6 +1529,14 @@ fn encode_lit(e: &mut Encoder, lit: &CheckedLit) {
             e.u8(6);
             e.bytes(bs);
         }
+        CheckedLit::UInt(v) => {
+            e.u8(7);
+            e.u128(*v);
+        }
+        CheckedLit::Float32(v) => {
+            e.u8(8);
+            e.f32(*v);
+        }
     }
 }
 
@@ -1403,6 +1552,8 @@ fn decode_lit(d: &mut Decoder<'_>) -> Result<CheckedLit, CodecError> {
         4 => Ok(CheckedLit::Str(d.string()?)),
         5 => Ok(CheckedLit::Byte(d.u8()?)),
         6 => Ok(CheckedLit::ByteStr(d.bytes_vec()?)),
+        7 => Ok(CheckedLit::UInt(d.u128()?)),
+        8 => Ok(CheckedLit::Float32(d.f32()?)),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedLit",
             tag,
@@ -2023,6 +2174,72 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             e.u16(*dst_opt);
             e.u16(*iter);
         }
+        Op::LoadU128 { dst, val } => {
+            e.u8(72);
+            e.u16(*dst);
+            e.u128(*val);
+        }
+        Op::LoadF32 { dst, bits } => {
+            e.u8(73);
+            e.u16(*dst);
+            e.u32(*bits);
+        }
+        Op::DropVal { src } => {
+            e.u8(74);
+            e.u16(*src);
+        }
+        Op::ClearMoved {
+            base,
+            field_idx,
+            dyn_idx,
+        } => {
+            e.u8(75);
+            e.u16(*base);
+            e.u32(*field_idx);
+            e.opt(dyn_idx, |e, r| e.u16(*r));
+        }
+        Op::MakeFuture {
+            dst,
+            fn_idx,
+            captures,
+            args,
+        } => {
+            e.u8(76);
+            e.u16(*dst);
+            e.u32(*fn_idx);
+            e.vec(captures, |e, (r, m)| {
+                e.u16(*r);
+                encode_capture_mode(e, *m);
+            });
+            encode_regs(e, args);
+        }
+        Op::MakeCapFuture {
+            dst,
+            receiver,
+            cap_type,
+            method,
+            host_method,
+            args,
+        } => {
+            e.u8(77);
+            e.u16(*dst);
+            e.opt(receiver, |e, r| e.u16(*r));
+            e.str(cap_type);
+            e.str(method);
+            e.opt(host_method, |e, s| e.str(s));
+            encode_regs(e, args);
+        }
+        Op::AwaitFuture { dst, future } => {
+            e.u8(78);
+            e.u16(*dst);
+            e.u16(*future);
+        }
+        Op::JoinFutures { dst, items, is_any } => {
+            e.u8(79);
+            e.u16(*dst);
+            e.u16(*items);
+            e.bool(*is_any);
+        }
     }
 }
 
@@ -2387,6 +2604,43 @@ fn decode_op(d: &mut Decoder<'_>) -> Result<Op, CodecError> {
             dst_opt: d.u16()?,
             iter: d.u16()?,
         }),
+        72 => Ok(Op::LoadU128 {
+            dst: d.u16()?,
+            val: d.u128()?,
+        }),
+        73 => Ok(Op::LoadF32 {
+            dst: d.u16()?,
+            bits: d.u32()?,
+        }),
+        74 => Ok(Op::DropVal { src: d.u16()? }),
+        75 => Ok(Op::ClearMoved {
+            base: d.u16()?,
+            field_idx: d.u32()?,
+            dyn_idx: d.opt(Decoder::u16)?,
+        }),
+        76 => Ok(Op::MakeFuture {
+            dst: d.u16()?,
+            fn_idx: d.u32()?,
+            captures: d.vec(|d| Ok((d.u16()?, decode_capture_mode(d)?)))?,
+            args: decode_regs(d)?,
+        }),
+        77 => Ok(Op::MakeCapFuture {
+            dst: d.u16()?,
+            receiver: d.opt(Decoder::u16)?,
+            cap_type: d.string()?,
+            method: d.string()?,
+            host_method: d.opt(Decoder::string)?,
+            args: decode_regs(d)?,
+        }),
+        78 => Ok(Op::AwaitFuture {
+            dst: d.u16()?,
+            future: d.u16()?,
+        }),
+        79 => Ok(Op::JoinFutures {
+            dst: d.u16()?,
+            items: d.u16()?,
+            is_any: d.bool()?,
+        }),
         tag => Err(CodecError::InvalidTag { kind: "Op", tag }),
     }
 }
@@ -2742,6 +2996,32 @@ mod tests {
                 dst_opt: 0,
                 iter: 1,
             },
+            Op::DropVal { src: 0 },
+            Op::ClearMoved {
+                base: 0,
+                field_idx: 2,
+                dyn_idx: Some(1),
+            },
+            Op::MakeFuture {
+                dst: 2,
+                fn_idx: 0,
+                captures: vec![(0, CaptureMode::ByValue)],
+                args: vec![1],
+            },
+            Op::MakeCapFuture {
+                dst: 2,
+                receiver: Some(0),
+                cap_type: "Dir".to_owned(),
+                method: "read_to_string".to_owned(),
+                host_method: Some("read_to_string".to_owned()),
+                args: vec![1],
+            },
+            Op::AwaitFuture { dst: 0, future: 2 },
+            Op::JoinFutures {
+                dst: 0,
+                items: 1,
+                is_any: true,
+            },
         ];
 
         let spans = vec![Span::new(1, 5); ops.len()];
@@ -2756,6 +3036,12 @@ mod tests {
                 field_tys: vec![CheckedTy::I32],
                 derives: vec![DeriveKind::Copy, DeriveKind::Clone],
                 is_copy: true,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
             }],
             enums: vec![BcEnumDesc {
                 name: "E".to_owned(),
@@ -2769,6 +3055,12 @@ mod tests {
                 }],
                 derives: vec![DeriveKind::Debug],
                 is_copy: false,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
             }],
             traits: vec![BcTraitDesc {
                 name: "T".to_owned(),

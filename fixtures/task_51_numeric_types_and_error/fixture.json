@@ -1,0 +1,28 @@
+{
+  "id": "task_51_numeric_types_and_error",
+  "category": "collect_summarize",
+  "prompt": "Read `packets.csv`, parse each row (`id,tag,delta,port,nano,scale`) using a custom `std::error::Error` type with `From` into `TineError` and `?`, compute `i8`/`i16`/`u16`/`isize`/`i128`/`u128`/`f32` aggregations (including byte-swap/LE roundtrip and saturating arithmetic), write `numeric_summary.txt` in `cx.work`, and print `packets=<n> sum_i128=<s> last_f32=<f>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 151,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "packets=4 sum_i128=1051234567890123456788 last_f32=1.1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "numeric_summary.txt"
+    ],
+    "work_file_contains": {
+      "numeric_summary.txt": "sum_i128=1051234567890123456788"
+    }
+  }
+}

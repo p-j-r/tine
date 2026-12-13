@@ -61,6 +61,19 @@ pub trait FastPathHandler {
         fn_idx: FnIdx,
         args: &[JsonValue],
     ) -> std::result::Result<JsonValue, FastPathError>;
+
+    /// Executes a compiled helper bounded by remaining VM fuel and heap memory, returning
+    /// `(result_json, fuel_consumed)`.
+    fn call_compiled_with_budget(
+        &mut self,
+        fn_idx: FnIdx,
+        args: &[JsonValue],
+        remaining_fuel: u64,
+        remaining_memory_bytes: u64,
+    ) -> std::result::Result<(JsonValue, u64), FastPathError> {
+        let _ = (remaining_fuel, remaining_memory_bytes);
+        self.call_compiled(fn_idx, args).map(|v| (v, 0))
+    }
 }
 
 /// Converts a VM [`Value`] to a [`tine_std::json::Value`] according to `ty` (or structurally if `ty` is `None`).
@@ -78,9 +91,19 @@ pub fn value_to_json(
         Value::Unit => Ok(JsonValue::Null),
         Value::Bool(b) => Ok(JsonValue::Bool(*b)),
         Value::Char(c) => Ok(JsonValue::String(c.to_string())),
+        Value::I8(v) => Ok(JsonValue::Int(*v as i64)),
+        Value::I16(v) => Ok(JsonValue::Int(*v as i64)),
         Value::I32(v) => Ok(JsonValue::Int(*v as i64)),
-        Value::I64(v) => Ok(JsonValue::Int(*v)),
+        Value::I64(v) | Value::Isize(v) => Ok(JsonValue::Int(*v)),
+        Value::I128(v) => {
+            if let Ok(i) = i64::try_from(*v) {
+                Ok(JsonValue::Int(i))
+            } else {
+                Ok(JsonValue::String(v.to_string()))
+            }
+        }
         Value::U8(v) => Ok(JsonValue::Int(*v as i64)),
+        Value::U16(v) => Ok(JsonValue::Int(*v as i64)),
         Value::U32(v) => Ok(JsonValue::Int(*v as i64)),
         Value::U64(v) | Value::Usize(v) => {
             if let Ok(i) = i64::try_from(*v) {
@@ -89,6 +112,14 @@ pub fn value_to_json(
                 Ok(JsonValue::String(v.to_string()))
             }
         }
+        Value::U128(v) => {
+            if let Ok(i) = i64::try_from(*v) {
+                Ok(JsonValue::Int(i))
+            } else {
+                Ok(JsonValue::String(v.to_string()))
+            }
+        }
+        Value::F32(f) => Ok(JsonValue::Float(*f as f64)),
         Value::F64(f) => Ok(JsonValue::Float(*f)),
         Value::Ordering(o) => Ok(JsonValue::String(
             match o {
@@ -404,6 +435,12 @@ pub fn value_to_json(
         Value::Cap(_) | Value::FnPtr(_) | Value::Ref(_) => Err(VmError::FastPath(
             "capability handle, fn pointer, or reference cannot cross fast-path boundary".into(),
         )),
+        Value::Rc(_) | Value::Weak(_) | Value::RefGuard(_) => Err(VmError::FastPath(
+            "shared/interior-mutability cell handle cannot cross fast-path boundary".into(),
+        )),
+        Value::FmtAlignment(_) | Value::FmtError => Err(VmError::FastPath(
+            "formatting state value cannot cross fast-path boundary".into(),
+        )),
     }
 }
 
@@ -585,6 +622,22 @@ pub fn json_to_typed_value(
             }
             Ok(Value::Char(ch))
         }
+        CheckedTy::I8 => {
+            let i = val
+                .as_i64()
+                .ok_or_else(|| VmError::FastPath("expected i8".into()))?;
+            i8::try_from(i)
+                .map(Value::I8)
+                .map_err(|_| VmError::FastPath("i8 overflow".into()))
+        }
+        CheckedTy::I16 => {
+            let i = val
+                .as_i64()
+                .ok_or_else(|| VmError::FastPath("expected i16".into()))?;
+            i16::try_from(i)
+                .map(Value::I16)
+                .map_err(|_| VmError::FastPath("i16 overflow".into()))
+        }
         CheckedTy::I32 => {
             let i = val
                 .as_i64()
@@ -597,11 +650,32 @@ pub fn json_to_typed_value(
             .as_i64()
             .map(Value::I64)
             .ok_or_else(|| VmError::FastPath("expected i64".into())),
+        CheckedTy::I128 => {
+            if let Some(i) = val.as_i64() {
+                Ok(Value::I128(i as i128))
+            } else if let Some(s) = val.as_str() {
+                s.parse::<i128>()
+                    .map(Value::I128)
+                    .map_err(|_| VmError::FastPath("expected i128".into()))
+            } else {
+                Err(VmError::FastPath("expected i128".into()))
+            }
+        }
+        CheckedTy::Isize => val
+            .as_i64()
+            .map(Value::Isize)
+            .ok_or_else(|| VmError::FastPath("expected isize".into())),
         CheckedTy::U8 => {
             let u = decode_json_u64(val)?;
             u8::try_from(u)
                 .map(Value::U8)
                 .map_err(|_| VmError::FastPath("u8 overflow".into()))
+        }
+        CheckedTy::U16 => {
+            let u = decode_json_u64(val)?;
+            u16::try_from(u)
+                .map(Value::U16)
+                .map_err(|_| VmError::FastPath("u16 overflow".into()))
         }
         CheckedTy::U32 => {
             let u = decode_json_u64(val)?;
@@ -610,7 +684,20 @@ pub fn json_to_typed_value(
                 .map_err(|_| VmError::FastPath("u32 overflow".into()))
         }
         CheckedTy::U64 => Ok(Value::U64(decode_json_u64(val)?)),
+        CheckedTy::U128 => {
+            if let Some(s) = val.as_str() {
+                s.parse::<u128>()
+                    .map(Value::U128)
+                    .map_err(|_| VmError::FastPath("expected u128".into()))
+            } else {
+                Ok(Value::U128(decode_json_u64(val)? as u128))
+            }
+        }
         CheckedTy::Usize => Ok(Value::Usize(decode_json_u64(val)?)),
+        CheckedTy::F32 => val
+            .as_f64()
+            .map(|f| Value::F32(f as f32))
+            .ok_or_else(|| VmError::FastPath("expected f32".into())),
         CheckedTy::F64 => val
             .as_f64()
             .map(Value::F64)
@@ -1160,15 +1247,44 @@ fn value_to_key_depth(heap: &MeteredHeap, val: &Value, depth: usize) -> Result<V
         Value::Unit => Ok(ValueKey::Unit),
         Value::Bool(b) => Ok(ValueKey::Bool(*b)),
         Value::Char(c) => Ok(ValueKey::Char(*c)),
+        Value::I8(v) => Ok(ValueKey::I8(*v)),
+        Value::I16(v) => Ok(ValueKey::I16(*v)),
         Value::I32(v) => Ok(ValueKey::I32(*v)),
         Value::I64(v) => Ok(ValueKey::I64(*v)),
+        Value::I128(v) => Ok(ValueKey::I128(*v)),
+        Value::Isize(v) => Ok(ValueKey::Isize(*v)),
         Value::U8(v) => Ok(ValueKey::U8(*v)),
+        Value::U16(v) => Ok(ValueKey::U16(*v)),
         Value::U32(v) => Ok(ValueKey::U32(*v)),
         Value::U64(v) => Ok(ValueKey::U64(*v)),
+        Value::U128(v) => Ok(ValueKey::U128(*v)),
         Value::Usize(v) => Ok(ValueKey::Usize(*v)),
         Value::Ordering(o) => Ok(ValueKey::Ordering(*o)),
         Value::DiffTag(t) => Ok(ValueKey::DiffTag(*t)),
+        Value::FmtAlignment(a) => Ok(ValueKey::FmtAlignment(*a)),
+        Value::FmtError => Ok(ValueKey::FmtError),
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => value_to_key_depth(heap, inner, depth + 1),
+            other => Err(VmError::InvalidBytecode(format!(
+                "invalid RcBox for Value::Rc: {other:?}"
+            ))),
+        },
         Value::Heap(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => value_to_key_depth(heap, inner, depth + 1),
+            HeapObj::RefCell { val, borrow_state } => {
+                if *borrow_state < 0 {
+                    return Err(VmError::Panic(crate::error::VmPanic {
+                        message: "RefCell already mutably borrowed".to_owned(),
+                        fn_idx: None,
+                        pc: None,
+                    }));
+                }
+                value_to_key_depth(heap, val, depth + 1)
+            }
             HeapObj::String(s) => Ok(ValueKey::String(s.clone())),
             HeapObj::Tuple(elems) => Ok(ValueKey::Tuple(
                 elems

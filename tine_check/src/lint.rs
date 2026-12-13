@@ -28,7 +28,6 @@ pub const ALLOWED_DERIVES: &[&str] = &[
     "Copy",
     "Clone",
     "Debug",
-    "Display",
     "PartialEq",
     "Eq",
     "PartialOrd",
@@ -38,11 +37,7 @@ pub const ALLOWED_DERIVES: &[&str] = &[
 ];
 
 const FORBIDDEN_SYNC_CONCURRENCY_TYPES: &[&str] = &[
-    "Rc",
     "Arc",
-    "Weak",
-    "RefCell",
-    "Cell",
     "UnsafeCell",
     "Mutex",
     "RwLock",
@@ -104,8 +99,7 @@ struct Linter<'a> {
     diags: &'a mut Vec<Diagnostic>,
     lib_exports: &'a BTreeMap<String, Vec<String>>,
     scopes: Vec<BTreeSet<String>>,
-    in_async_fn: bool,
-    closure_depth: usize,
+    in_async_ctx: bool,
 }
 
 impl<'a> Linter<'a> {
@@ -127,12 +121,19 @@ impl<'a> Linter<'a> {
             // Built-in & prelude types / traits / primitives
             "bool",
             "char",
+            "i8",
+            "i16",
             "i32",
             "i64",
+            "i128",
+            "isize",
             "u8",
+            "u16",
             "u32",
             "u64",
+            "u128",
             "usize",
+            "f32",
             "f64",
             "str",
             "String",
@@ -162,6 +163,11 @@ impl<'a> Linter<'a> {
             "Ord",
             "Hash",
             "Default",
+            "DoubleEndedIterator",
+            "ExactSizeIterator",
+            "FromIterator",
+            "Future",
+            "IntoFuture",
             "Fn",
             "FnMut",
             "FnOnce",
@@ -185,8 +191,7 @@ impl<'a> Linter<'a> {
             diags,
             lib_exports,
             scopes: vec![root],
-            in_async_fn: false,
-            closure_depth: 0,
+            in_async_ctx: false,
         }
     }
 
@@ -262,6 +267,79 @@ impl<'a> Linter<'a> {
                             && flat.segments.get(1).map(String::as_str) == Some("cmp")
                         {
                             self.insert_name("Ordering");
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("fmt")
+                        {
+                            for n in [
+                                "Display",
+                                "Debug",
+                                "Formatter",
+                                "Write",
+                                "Alignment",
+                                "Result",
+                                "Error",
+                                "DebugStruct",
+                                "DebugTuple",
+                                "DebugList",
+                                "DebugSet",
+                                "DebugMap",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("ops")
+                        {
+                            for n in [
+                                "Add",
+                                "Sub",
+                                "Mul",
+                                "Div",
+                                "Rem",
+                                "Neg",
+                                "Not",
+                                "BitAnd",
+                                "BitOr",
+                                "BitXor",
+                                "Shl",
+                                "Shr",
+                                "AddAssign",
+                                "SubAssign",
+                                "MulAssign",
+                                "DivAssign",
+                                "RemAssign",
+                                "BitAndAssign",
+                                "BitOrAssign",
+                                "BitXorAssign",
+                                "ShlAssign",
+                                "ShrAssign",
+                                "Index",
+                                "IndexMut",
+                                "Deref",
+                                "DerefMut",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("iter")
+                        {
+                            for n in [
+                                "Iterator",
+                                "IntoIterator",
+                                "FromIterator",
+                                "DoubleEndedIterator",
+                                "ExactSizeIterator",
+                                "once",
+                                "repeat",
+                                "empty",
+                                "from_fn",
+                                "successors",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("error")
+                        {
+                            self.insert_name("Error");
                         }
                     } else if let Some(alias) = &flat.alias {
                         self.insert_name(alias);
@@ -276,65 +354,123 @@ impl<'a> Linter<'a> {
 
     fn check_attrs(&mut self, attrs: &[Attr], target: AttrTarget) {
         for attr in attrs {
-            if attr.name == "allow" {
-                if attr.meta_list_items().is_none() {
-                    self.emit(
-                        "T0009",
-                        "malformed `#[allow(...)]` attribute",
-                        attr.span,
-                        "expected `#[allow(lint_name)]`",
-                    );
-                }
-                continue;
-            }
-            if attr.name == "derive" && !attr.is_inner {
-                if target != AttrTarget::StructOrEnum {
-                    self.emit(
-                        "T0009",
-                        "`#[derive(...)]` is only allowed on struct and enum definitions",
-                        attr.span,
-                        "move `#[derive(...)]` onto a `struct` or `enum`",
-                    );
-                    continue;
-                }
-                let Some(items) = attr.meta_list_items() else {
-                    self.emit(
-                        "T0009",
-                        "malformed `#[derive(...)]` attribute",
-                        attr.span,
-                        "provide one or more supported traits such as `#[derive(Debug, Clone)]`",
-                    );
-                    continue;
-                };
-                if items.is_empty() {
-                    self.emit(
-                        "T0009",
-                        "empty `#[derive()]` attribute is not allowed",
-                        attr.span,
-                        "specify at least one supported trait or remove `#[derive()]`",
-                    );
-                    continue;
-                }
-                for raw_trait in items {
-                    let trimmed = raw_trait.trim();
-                    let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
-                    if !ALLOWED_DERIVES.contains(&simple) {
+            let norm_name: String = attr.name.chars().filter(|c| !c.is_whitespace()).collect();
+            let simple_name = norm_name.as_str();
+            match simple_name {
+                "allow" | "warn" | "expect" => {
+                    if attr.meta_list_items().is_none() {
                         self.emit(
                             "T0009",
-                            format!("unsupported derive trait `{trimmed}` in Tine"),
+                            format!("malformed `#[{simple_name}(...)]` attribute"),
                             attr.span,
-                            "supported derive traits are `Copy`, `Clone`, `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`",
+                            format!("expected `#[{simple_name}(lint_name)]`"),
                         );
                     }
+                    continue;
                 }
-                continue;
+                "inline" => {
+                    let ok = if attr.tokens_text.trim().is_empty() {
+                        true
+                    } else if let Some(items) = attr.meta_list_items() {
+                        items.len() == 1 && matches!(items[0].trim(), "always" | "never")
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        self.emit(
+                            "T0009",
+                            "malformed `#[inline]` attribute",
+                            attr.span,
+                            "use `#[inline]`, `#[inline(always)]`, or `#[inline(never)]`",
+                        );
+                    }
+                    continue;
+                }
+                "must_use" | "cold" | "non_exhaustive" | "doc" => {
+                    continue;
+                }
+                "rustfmt::skip" => {
+                    continue;
+                }
+                _ if simple_name.starts_with("clippy::") => {
+                    continue;
+                }
+                "deny" | "forbid" => {
+                    self.emit(
+                        "T0009",
+                        format!("attribute `#[{simple_name}]` is forbidden in Tine"),
+                        attr.span,
+                        format!(
+                            "`#[{simple_name}(...)]` turns warnings into errors so `rustc` could reject a program the VM accepts; use `#[warn(...)]` or `#[allow(...)]` instead"
+                        ),
+                    );
+                    continue;
+                }
+                "track_caller" => {
+                    self.emit(
+                        "T0009",
+                        "attribute `#[track_caller]` is forbidden in Tine",
+                        attr.span,
+                        "`#[track_caller]` changes panic file and line locations so VM panic output would differ from `rustc`",
+                    );
+                    continue;
+                }
+                "derive" if !attr.is_inner => {
+                    if target != AttrTarget::StructOrEnum {
+                        self.emit(
+                            "T0009",
+                            "`#[derive(...)]` is only allowed on struct and enum definitions",
+                            attr.span,
+                            "move `#[derive(...)]` onto a `struct` or `enum`",
+                        );
+                        continue;
+                    }
+                    let Some(items) = attr.meta_list_items() else {
+                        self.emit(
+                            "T0009",
+                            "malformed `#[derive(...)]` attribute",
+                            attr.span,
+                            "provide one or more supported traits such as `#[derive(Debug, Clone)]`",
+                        );
+                        continue;
+                    };
+                    if items.is_empty() {
+                        self.emit(
+                            "T0009",
+                            "empty `#[derive()]` attribute is not allowed",
+                            attr.span,
+                            "specify at least one supported trait or remove `#[derive()]`",
+                        );
+                        continue;
+                    }
+                    for raw_trait in items {
+                        let trimmed = raw_trait.trim();
+                        let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+                        if !ALLOWED_DERIVES.contains(&simple) {
+                            let help = if simple == "Display" {
+                                "Rust has no `Display` derive: implement `std::fmt::Display` via `impl fmt::Display for ...`, or use `#[derive(Debug)]`"
+                            } else {
+                                "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
+                            };
+                            self.emit(
+                                "T0009",
+                                format!("unsupported derive trait `{trimmed}` in Tine"),
+                                attr.span,
+                                help,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    self.emit(
+                        "T0009",
+                        format!("attribute `#[{}]` is forbidden in Tine", attr.name),
+                        attr.span,
+                        "only `#[derive(...)]`, `#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[allow]`/`#[warn]`/`#[expect]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, and `#[clippy::...]` are allowed",
+                    );
+                }
             }
-            self.emit(
-                "T0009",
-                format!("attribute `#[{}]` is forbidden in Tine", attr.name),
-                attr.span,
-                "only `#[derive(...)]` for supported traits and `#[allow(...)]` are allowed",
-            );
         }
     }
 
@@ -547,13 +683,10 @@ impl<'a> Linter<'a> {
         self.check_where_clause(&f.where_clause);
 
         if let Some(body) = &f.body {
-            let prev_async = self.in_async_fn;
-            let prev_closure = self.closure_depth;
-            self.in_async_fn = f.is_async;
-            self.closure_depth = 0;
+            let prev_async = self.in_async_ctx;
+            self.in_async_ctx = f.is_async;
             self.check_block(body);
-            self.in_async_fn = prev_async;
-            self.closure_depth = prev_closure;
+            self.in_async_ctx = prev_async;
         }
         self.pop_scope();
     }
@@ -944,7 +1077,15 @@ impl<'a> Linter<'a> {
                 }
             }
             Ty::DynTrait { bounds, .. } => {
+                let has_error_bound = bounds.iter().any(|b| {
+                    matches!(b, TypeBound::Trait { path, .. } if path.segments.last().is_some_and(|s| s.ident == "Error"))
+                });
                 for b in bounds {
+                    if has_error_bound
+                        && matches!(b, TypeBound::Lifetime { name, .. } if matches!(name.as_str(), "static" | "'static"))
+                    {
+                        continue;
+                    }
                     self.check_type_bound(b);
                 }
             }
@@ -1083,12 +1224,22 @@ impl<'a> Linter<'a> {
                             match arg {
                                 GenericArg::Type(t) => self.check_ty(t, nested_pos),
                                 GenericArg::Lifetime { name, span } => {
-                                    self.emit(
-                                        "T0002",
-                                        format!("explicit lifetime argument `'{name}` is forbidden in Tine"),
-                                        *span,
-                                        "remove explicit lifetime arguments",
-                                    );
+                                    let allow_fmt_anon = matches!(name.as_str(), "_" | "'_")
+                                        && path
+                                            .segments
+                                            .last()
+                                            .is_some_and(|s| s.ident == "Formatter");
+                                    if !allow_fmt_anon {
+                                        let display_name = name.trim_start_matches('\'');
+                                        self.emit(
+                                            "T0002",
+                                            format!(
+                                                "explicit lifetime argument `'{display_name}` is forbidden in Tine"
+                                            ),
+                                            *span,
+                                            "remove explicit lifetime arguments",
+                                        );
+                                    }
                                 }
                                 GenericArg::Const { expr, span } => {
                                     self.emit(
@@ -1129,10 +1280,10 @@ impl<'a> Linter<'a> {
                 self.emit(
                     "T0006",
                     format!(
-                        "shared ownership or interior/atomic mutability (`{seg}`) is forbidden in Tine"
+                        "thread or atomic synchronization primitive (`{seg}`) is forbidden in Tine"
                     ),
                     span,
-                    "use owned values, `let mut` bindings, `&mut` borrows, or `cx.agents` message passing instead",
+                    "Tine runs single-threaded; use `Rc`, `Weak`, `RefCell`, `Cell`, owned values, or `cx.agents` message passing instead",
                 );
                 break;
             }
@@ -1183,12 +1334,28 @@ impl<'a> Linter<'a> {
             "net" => Some("direct network access is forbidden; use `cx.agents` or `cx.exec` capabilities"),
             "process" => Some("use `cx.exec.run(cmd, timeout_s).await` instead of `std::process`"),
             "thread" => Some("use `cx.agents.spawn` with `join_all`/`join_any` instead of `std::thread`"),
-            "sync" => Some("use owned values or `cx.agents` coordination instead of `std::sync`"),
-            "rc" => Some("use owned values or `Box<T>` instead of `std::rc`"),
-            "cell" => Some("use `let mut` and `&mut` instead of interior mutability in `std::cell`"),
+            "sync" => Some("use owned values, `Rc`/`RefCell`, or `cx.agents` coordination instead of `std::sync`"),
+            "rc" if segs.get(2).is_some_and(|s| !matches!(*s, "Rc" | "Weak")) => {
+                Some("only `Rc` and `Weak` are allowed in `std::rc`")
+            }
+            "cell"
+                if segs.get(2).is_some_and(|s| {
+                    !matches!(
+                        *s,
+                        "RefCell" | "Cell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "UnsafeCell"
+                    )
+                }) =>
+            {
+                Some("only `RefCell`, `Cell`, `Ref`, `RefMut`, `BorrowError`, and `BorrowMutError` are allowed in `std::cell`")
+            }
             "ptr" => Some("raw pointers in `ptr` are forbidden; use safe references, slices, or `Box<T>`"),
             "io" => Some("use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"),
-            "os" | "ffi" | "arch" | "alloc" | "task" | "future" | "pin" | "hint" | "panic" => {
+            "future"
+                if segs.get(2).is_some_and(|s| !matches!(*s, "Future" | "IntoFuture")) =>
+            {
+                Some("only `Future` and `IntoFuture` are allowed in `std::future`")
+            }
+            "os" | "ffi" | "arch" | "alloc" | "task" | "pin" | "hint" | "panic" => {
                 Some("low-level runtime modules are forbidden in Tine; use `tine_std::prelude::*` and `cx.*`")
             }
             "collections" => {
@@ -1233,13 +1400,9 @@ impl<'a> Linter<'a> {
                 "remove the `unsafe` block and write safe Rust",
             );
         }
+        let prev_async = self.in_async_ctx;
         if block.is_async {
-            self.emit(
-                "T0011",
-                "`async` blocks are forbidden in Tine",
-                block.span,
-                "use an `async fn` and `.await` directly instead of `async { ... }`",
-            );
+            self.in_async_ctx = true;
         }
         if block.is_gen_block {
             self.emit(
@@ -1289,6 +1452,7 @@ impl<'a> Linter<'a> {
             self.check_expr(tail);
         }
         self.pop_scope();
+        self.in_async_ctx = prev_async;
     }
 
     fn check_expr(&mut self, expr: &Expr) {
@@ -1406,19 +1570,12 @@ impl<'a> Linter<'a> {
                 self.check_ty(ty, TyPos::Other);
             }
             Expr::Await { expr, span } => {
-                if self.closure_depth > 0 {
+                if !self.in_async_ctx {
                     self.emit(
                         "T0011",
-                        "`.await` inside closures or iterator adapters is forbidden in Tine",
+                        "`.await` can only be used inside an `async` function, block, or closure",
                         *span,
-                        "collect items first and `.await` inside a `for` loop in the enclosing `async fn`",
-                    );
-                } else if !self.in_async_fn {
-                    self.emit(
-                        "T0011",
-                        "`.await` can only be used inside an `async fn`",
-                        *span,
-                        "mark the enclosing function `async fn` or perform synchronous work here",
+                        "mark the enclosing function `async fn` or wrap in an `async` block/closure",
                     );
                 }
                 self.check_expr(expr);
@@ -1481,14 +1638,6 @@ impl<'a> Linter<'a> {
                 span,
                 ..
             } => {
-                if *is_async {
-                    self.emit(
-                        "T0011",
-                        "`async` closures are forbidden in Tine",
-                        *span,
-                        "use a synchronous closure or loop with `.await` in an `async fn`",
-                    );
-                }
                 if *is_gen_closure {
                     self.emit(
                         "T0011",
@@ -1515,9 +1664,10 @@ impl<'a> Linter<'a> {
                 if let Some(rt) = ret_ty {
                     self.check_ty(rt, TyPos::Other);
                 }
-                self.closure_depth += 1;
+                let prev_async = self.in_async_ctx;
+                self.in_async_ctx = *is_async;
                 self.check_expr(body);
-                self.closure_depth -= 1;
+                self.in_async_ctx = prev_async;
             }
             Expr::Range { start, end, .. } => {
                 if let Some(s) = start {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tine_bc::{Reg, ScalarTy};
+use tine_bc::{FnIdx, Reg, ScalarTy};
 
 use crate::error::VmError;
 use crate::value::{HeapId, Place, PlaceRoot, Projection, Value, ValueKey};
@@ -277,6 +277,28 @@ pub enum IterNode {
         func: Value,
         pending_item: Option<Value>,
     },
+    // B2 sources & user iterators
+    Once {
+        item: Option<Value>,
+    },
+    Repeat {
+        item: Value,
+    },
+    Empty,
+    FromFn {
+        closure: Value,
+    },
+    Successors {
+        next: Option<Value>,
+        cur_item: Option<Value>,
+        func: Value,
+    },
+    UserIter {
+        state: Value,
+        next_fn: FnIdx,
+        next_back_fn: Option<FnIdx>,
+        len_fn: Option<FnIdx>,
+    },
 }
 
 /// What the VM should do once an [`IterEvalState`] completes pulling one `Option<Value>`.
@@ -284,6 +306,7 @@ pub enum IterNode {
 pub enum IterFinishTarget {
     WriteIterNext { dst_opt: Reg },
     WritePeek { peekable_id: HeapId, dst_opt: Reg },
+    FeedFormat,
 }
 
 /// Phase of a single frame on the non-recursive iterator pipeline stack.
@@ -313,6 +336,9 @@ pub enum IterFramePhase {
     FlatMapWaitOuter,
     FlatMapWaitClosure,
     FlatMapWaitSub,
+    FromFnWaitClosure,
+    SuccessorsWaitClosure,
+    UserIterWait,
 }
 
 /// Explicit frame in [`IterEvalState`] representing one adapter in a chained iterator pipeline.
@@ -358,16 +384,34 @@ impl IterEvalState {
             pending_value: None,
         }
     }
+
+    pub fn for_fmt(iter_id: HeapId) -> Self {
+        Self {
+            target: IterFinishTarget::FeedFormat,
+            stack: vec![IterFrame {
+                iter_id,
+                reverse: false,
+                phase: IterFramePhase::Start,
+            }],
+            pending_value: None,
+        }
+    }
 }
 
 /// Constructs an integer [`Value`] from an `i128` for `Range` / `RangeInclusive` iteration.
 pub fn int_value_for_scalar(val: i128, ty: ScalarTy) -> Result<Value, VmError> {
     match ty {
+        ScalarTy::I8 => Ok(Value::I8(val as i8)),
+        ScalarTy::I16 => Ok(Value::I16(val as i16)),
         ScalarTy::I32 => Ok(Value::I32(val as i32)),
         ScalarTy::I64 => Ok(Value::I64(val as i64)),
+        ScalarTy::I128 => Ok(Value::I128(val)),
+        ScalarTy::Isize => Ok(Value::Isize(val as i64)),
         ScalarTy::U8 => Ok(Value::U8(val as u8)),
+        ScalarTy::U16 => Ok(Value::U16(val as u16)),
         ScalarTy::U32 => Ok(Value::U32(val as u32)),
         ScalarTy::U64 => Ok(Value::U64(val as u64)),
+        ScalarTy::U128 => Ok(Value::U128(val as u128)),
         ScalarTy::Usize => Ok(Value::Usize(val as u64)),
         ScalarTy::Char => char::from_u32(val as u32)
             .map(Value::Char)

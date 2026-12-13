@@ -950,7 +950,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 fn verify_fixture_range(start: usize, end: usize) {
     let root = fixtures_dir();
     let dirs = collect_task_dirs(&root);
-    assert_eq!(dirs.len(), 50, "expected 50 fixtures in {root:?}");
+    assert_eq!(dirs.len(), 55, "expected 55 fixtures in {root:?}");
 
     for dir in &dirs[start..end] {
         let name = dir
@@ -1047,6 +1047,11 @@ fn fixtures_37_to_44_coordination_differential() {
 #[test]
 fn fixtures_45_to_50_pure_compute_differential() {
     verify_fixture_range(44, 50);
+}
+
+#[test]
+fn fixtures_51_to_55_new_features_differential() {
+    verify_fixture_range(50, 55);
 }
 
 #[test]
@@ -1305,4 +1310,1225 @@ pub async fn run(cx: Cx) -> Result<()> {
         report.vm.stdout,
         "grants=1;rep=1;ro=true;len=36;entries=1;kind=file;diff=true;log=1;blame=1;find=1;acl=true;prot=true;cas=true;st=open;chk=true;sub=landed:Some(77)\n"
     );
+}
+
+#[test]
+fn allowed_derives_all_compile_under_rustc() {
+    for &derive_name in tine_check::lint::ALLOWED_DERIVES {
+        let derive_list = match derive_name {
+            "Copy" => "Copy, Clone".to_string(),
+            "Eq" => "PartialEq, Eq".to_string(),
+            "PartialOrd" => "PartialEq, PartialOrd".to_string(),
+            "Ord" => "PartialEq, Eq, PartialOrd, Ord".to_string(),
+            other => other.to_string(),
+        };
+        let enum_section = if derive_name == "Default" {
+            String::new()
+        } else {
+            format!(
+                "#[derive({derive_list})]\nenum Color {{\n    Red,\n    Green,\n}}\n"
+            )
+        };
+        let enum_bind = if derive_name == "Default" {
+            ""
+        } else {
+            "    let _c = Color::Red;\n"
+        };
+        let src = format!(
+            r#"use tine_std::prelude::*;
+
+#[derive({derive_list})]
+struct Pair {{
+    x: i32,
+    y: i32,
+}}
+
+{enum_section}
+pub async fn run(_cx: Cx) -> Result<()> {{
+    let _p = Pair {{ x: 1, y: 2 }};
+{enum_bind}    println!("derived={derive_name}");
+    Ok(())
+}}
+"#
+        );
+        let report = run_differential(&src, HostCallLog::default())
+            .unwrap_or_else(|e| panic!("ALLOWED_DERIVES entry `{derive_name}` failed oracle: {e}"));
+        assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+        assert_eq!(report.vm.stdout, format!("derived={derive_name}\n"));
+    }
+}
+
+#[test]
+fn derive_display_rejected_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Display)]
+enum Color { Red, Green }
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", Color::Red);
+    Ok(())
+}
+"#;
+    let rep = verify_entrypoint_rejection_parity(src)
+        .expect("rustc and tine_check must both reject #[derive(Display)]");
+    assert!(
+        rep.tine_diagnostics.iter().any(|d| d.code == "T0009"),
+        "expected T0009 in diagnostics: {:?}",
+        rep.tine_diagnostics
+    );
+}
+
+#[test]
+fn b3_harmless_attributes_accepted_with_rustc_parity() {
+    let src = r#"
+#![allow(dead_code)]
+#![doc = "Crate-level doc attribute"]
+use tine_std::prelude::*;
+
+#[doc = "Custom struct documentation"]
+/// Line doc comment on struct
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[rustfmt::skip]
+struct Packet {
+    #[doc = "Field doc"]
+    kind: u32,
+}
+
+#[allow(clippy::needless_return)]
+#[warn(unused_variables)]
+#[expect(unused_variables)]
+#[must_use]
+#[inline(always)]
+fn add_fast(a: i32, b: i32) -> i32 {
+    let temp = 999;
+    return a + b;
+}
+
+#[inline]
+#[inline(never)]
+#[cold]
+fn slow_branch(flag: bool) -> String {
+    if flag { "cold".to_string() } else { "warm".to_string() }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let p = Packet { kind: 7 };
+    let v = add_fast(20, 22);
+    let tag = slow_branch(p.kind > 0);
+    println!("p={:?};v={v};tag={tag}", p);
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default())
+        .expect("B3 harmless attributes must behave identically under VM and rustc");
+    assert_eq!(rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(rep.vm.stdout, "p=Packet { kind: 7 };v=42;tag=cold\n");
+}
+
+#[test]
+fn b1_missing_number_types_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // Literals, MIN/MAX/BITS, arithmetic, bitwise, shifts
+    let a8: i8 = -128i8;
+    let b8: i8 = 127;
+    let c16: i16 = -32768;
+    let u16v: u16 = 65535;
+    let i128v: i128 = -170141183460469231731687303715884105728;
+    let u128v: u128 = 340282366920938463463374607431768211455;
+    let iszv: isize = -42isize;
+
+    println!(
+        "bounds={}|{}|{}|{}|{}|{}|{}",
+        i8::BITS, i16::BITS, u16::BITS, i128::BITS, u128::BITS, isize::BITS, f32::MIN_POSITIVE
+    );
+    println!(
+        "minmax={}|{}|{}|{}|{}|{}",
+        a8 == i8::MIN, b8 == i8::MAX, c16 == i16::MIN, u16v == u16::MAX, i128v == i128::MIN, u128v == u128::MAX
+    );
+
+    // Arithmetic & bit methods
+    let sum16 = 1000i16 + 234i16 - 50;
+    let sh_u128 = (1u128 << 127) >> 3u8;
+    let rot = 0x1234u16.rotate_left(4).swap_bytes().reverse_bits();
+    let w8 = 120i8.wrapping_add(20);
+    let sat16 = (-30000i16).saturating_sub(5000);
+    let (ov_val, ov_flag) = 250u8.overflowing_add(10);
+    let (ov128, ov128_f) = u128::MAX.overflowing_add(1);
+    let chk = 100i16.checked_mul(400);
+    let abs_u8 = a8.unsigned_abs();
+    let adiff = (-5i8).abs_diff(3i8);
+    let sgn = iszv.signum();
+    println!(
+        "ops={sum16}|{sh_u128}|{rot}|{w8}|{sat16}|{ov_val}:{ov_flag}|{ov128}:{ov128_f}|{chk:?}|{abs_u8}|{adiff}|{sgn}"
+    );
+    println!(
+        "bits={}|{}|{}|{}",
+        0xF0u8.leading_ones(), 0x0Fu8.trailing_ones(), 1024u16.trailing_zeros(), 1u128.leading_zeros()
+    );
+
+    // Byte & radix conversions
+    let le16 = (-1234i16).to_le_bytes();
+    let be128 = (0x0102030405060708090a0b0c0d0e0f10u128).to_be_bytes();
+    let back16 = i16::from_le_bytes(le16);
+    let back128 = u128::from_be_bytes(be128);
+    let rad = i8::from_str_radix("-7f", 16)?;
+    let rad_u128 = u128::from_str_radix("ffffffffffffffffffffffffffffffff", 16)?;
+    println!("bytes={back16}|{back128:x}|{rad}|{rad_u128}");
+
+    // f32 native formatting (1.1f32), precision, subnormals, total_cmp, bytes/bits
+    let f1: f32 = 1.1f32;
+    let f2 = 2.2f32;
+    let fsum = f1 + f2;
+    let neg_zero = -0.0f32;
+    let sub: f32 = 1.4e-45f32;
+    let nan32 = f32::NAN;
+    let inf32 = f32::INFINITY;
+    println!(
+        "f32={f1}|{f1:?}|{fsum}|{:.6e}|{}|{}|{}|{}|{}|{}|{:?}",
+        f1,
+        f1.is_normal(),
+        sub.is_subnormal(),
+        neg_zero.is_sign_negative(),
+        nan32.is_nan(),
+        inf32.is_infinite(),
+        f1.to_bits(),
+        neg_zero.total_cmp(&0.0f32)
+    );
+    let f_bytes = f1.to_le_bytes();
+    let f_round = f32::from_le_bytes(f_bytes);
+    println!(
+        "f32m={}|{}|{}|{}|{}|{}",
+        f_round == f1,
+        (-3.2f32).abs(),
+        2.0f32.recip(),
+        (-2.5f32).copysign(1.0f32),
+        180.0f32.to_radians().round(),
+        1.0f32.to_degrees().round()
+    );
+
+    // As casts (including saturating float -> int) & From
+    let wide = i128::from(iszv as i64) + i128::from(c16);
+    let sat_cast_i8 = 999.9f32 as i8;
+    let sat_cast_u16 = f32::NAN as u16;
+    let sat_neg = (-50.0f32) as u16;
+    let f_trunc = 1.123456789012345f64 as f32;
+    println!("casts={wide}|{sat_cast_i8}|{sat_cast_u16}|{sat_neg}|{f_trunc}|{}", u16::from(200u8));
+
+    // Parsing, ranges (including high u128), BTreeMap/HashSet, formatting flags
+    let p8: i8 = "-128".parse()?;
+    let p128: u128 = "340282366920938463463374607431768211455".parse()?;
+    let pf32: f32 = "1.1".parse()?;
+    let mut range_sum = 0u128;
+    for x in (u128::MAX - 2)..=u128::MAX {
+        range_sum = range_sum.wrapping_add(x);
+    }
+    let mut map: BTreeMap<i128, u16> = BTreeMap::new();
+    map.insert(i128::MIN, 1u16);
+    map.insert(42, 9u16);
+    println!("misc={p8}|{p128}|{pf32}|{range_sum}|{}|{:04x}", map.len(), -1i8);
+    Ok(())
+}
+"#;
+    let rep = assert_ok_differential("b1_missing_number_types_parity", src);
+    assert!(rep.vm.stdout.contains("f32=1.1|1.1|"));
+
+    // Verify overflow & panic parity across new number types
+    for (label, panic_src) in [
+        (
+            "i8_add_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: i8 = 127; let _y = x + 1; Ok(()) }",
+        ),
+        (
+            "i8_neg_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x = i8::MIN; let _y = -x; Ok(()) }",
+        ),
+        (
+            "u16_shift_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: u16 = 1; let s: u32 = 16; let _y = x << s; Ok(()) }",
+        ),
+        (
+            "i128_mul_overflow",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let x: i128 = i128::MAX; let _y = x * 2; Ok(()) }",
+        ),
+        (
+            "invalid_radix_panic",
+            "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { let _ = i8::from_str_radix(\"10\", 1); Ok(()) }",
+        ),
+    ] {
+        let rep = run_differential(panic_src, HostCallLog::default())
+            .unwrap_or_else(|e| panic!("{label}: panic parity failed: {e}"));
+        assert!(
+            matches!(rep.vm.outcome, ExecutionOutcome::Panic(_)),
+            "{label}: expected Panic, got {:?}",
+            rep.vm.outcome
+        );
+    }
+}
+
+#[test]
+fn b2_group1_std_fmt_and_debug_builders_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Alignment, Debug, Display, Formatter};
+
+struct PadTester {
+    tag: String,
+    val: i32,
+}
+
+impl Display for PadTester {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let align_code = match f.align() {
+            Some(Alignment::Left) => "L",
+            Some(Alignment::Right) => "R",
+            Some(Alignment::Center) => "C",
+            None => "N",
+        };
+        if f.alternate() {
+            let s = format!(
+                "{}:{}|w={:?},p={:?},fill={},al={}",
+                self.tag,
+                self.val,
+                f.width(),
+                f.precision(),
+                f.fill(),
+                align_code
+            );
+            f.pad(&s)
+        } else if self.tag == "raw" {
+            // Plain write! ignores outer width/align just like Rust
+            write!(f, "{}:{}", self.tag, self.val)
+        } else {
+            let msg = format!("{}:{}", self.tag, self.val);
+            f.pad(&msg)
+        }
+    }
+}
+
+impl Debug for PadTester {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("PadTester")
+            .field("tag", &self.tag)
+            .field("val", &self.val)
+            .finish()
+    }
+}
+
+struct TupleBox(i32, String);
+impl Debug for TupleBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_tuple("TupleBox").field(&self.0).field(&self.1).finish()
+    }
+}
+struct ListBox;
+impl Debug for ListBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_list().entry(&10).entries([20, 30].into_iter()).finish()
+    }
+}
+struct SetBox;
+impl Debug for SetBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_set().entry(&"alpha").entries(["beta"].into_iter()).finish()
+    }
+}
+struct MapBox;
+impl Debug for MapBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_map()
+            .entry(&"k1", &1)
+            .key(&"k2")
+            .value(&2)
+            .entries([("k3", 3)].into_iter())
+            .finish()
+    }
+}
+struct NonEx;
+impl Debug for NonEx {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("NonEx").field("a", &1).finish_non_exhaustive()
+    }
+}
+
+struct AllBuilders {
+    items: Vec<PadTester>,
+}
+
+impl Debug for AllBuilders {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("AllBuilders")
+            .field("tuple", &TupleBox(7, "hi".to_string()))
+            .field("list", &ListBox)
+            .field("set", &SetBox)
+            .field("map", &MapBox)
+            .field("nonex", &NonEx)
+            .field("items", &self.items)
+            .finish()
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let raw = PadTester { tag: "raw".to_string(), val: 5 };
+    let padded = PadTester { tag: "hi".to_string(), val: 9 };
+    let alt = PadTester { tag: "abcdef".to_string(), val: 12 };
+    println!("raw=[{:>8}]", raw);
+    println!("pad=[{:>8}]", padded);
+    println!("fill=[{:*^9}]", padded);
+    println!("prec=[{:.4}]", padded);
+    println!("alt=[{:#>25.20}]", alt);
+    println!("tostr={}|{}", raw.to_string(), padded.to_string());
+
+    let ab = AllBuilders {
+        items: vec![
+            PadTester { tag: "x".to_string(), val: 1 },
+            PadTester { tag: "y".to_string(), val: 2 },
+        ],
+    };
+    println!("dbg={:?}", ab);
+    println!("pretty={:#?}", ab);
+    println!("nested={:#?}", (Some(&ab), vec![&padded]));
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group1_std_fmt_and_debug_builders_parity", src);
+
+    // Returning Err(fmt::Error) inside Display::fmt must panic identically
+    let err_fmt_src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Display, Formatter};
+
+struct Boom;
+impl Display for Boom {
+    fn fmt(&self, _f: &mut Formatter) -> fmt::Result {
+        Err(fmt::Error)
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let _ = format!("{}", Boom);
+    Ok(())
+}
+"#;
+    let rep = run_differential(err_fmt_src, HostCallLog::default()).expect("err_fmt_src");
+    assert!(matches!(rep.vm.outcome, ExecutionOutcome::Panic(_)));
+}
+
+#[test]
+fn b2_group2_iterator_and_friends_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+
+struct Counter {
+    cur: i32,
+    end: i32,
+}
+
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.cur < self.end {
+            let v = self.cur;
+            self.cur += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl DoubleEndedIterator for Counter {
+    fn next_back(&mut self) -> Option<i32> {
+        if self.cur < self.end {
+            self.end -= 1;
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+
+impl ExactSizeIterator for Counter {
+    fn len(&self) -> usize {
+        (self.end - self.cur) as usize
+    }
+}
+
+struct Bag {
+    xs: Vec<i32>,
+}
+
+struct BagIter {
+    items: Vec<i32>,
+    idx: usize,
+}
+
+impl Iterator for BagIter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.idx < self.items.len() {
+            let v = self.items[self.idx];
+            self.idx += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl IntoIterator for Bag {
+    type Item = i32;
+    type IntoIter = BagIter;
+    fn into_iter(self) -> Self::IntoIter {
+        BagIter { items: self.xs, idx: 0 }
+    }
+}
+
+impl IntoIterator for &Bag {
+    type Item = i32;
+    type IntoIter = BagIter;
+    fn into_iter(self) -> Self::IntoIter {
+        BagIter { items: self.xs.clone(), idx: 0 }
+    }
+}
+
+struct AccSum(i32);
+
+impl FromIterator<i32> for AccSum {
+    fn from_iter<I: IntoIterator<Item = i32>>(iter: I) -> Self {
+        let mut total = 0;
+        for v in iter {
+            total += v;
+        }
+        AccSum(total)
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut c = Counter { cur: 1, end: 6 };
+    println!("len0={}", c.len());
+    let first = c.next();
+    let back = c.next_back();
+    println!("ends={:?}|{:?}|len1={}", first, back, c.len());
+    let rev_tail: Vec<i32> = Counter { cur: 10, end: 14 }.rev().collect();
+    let piped: Vec<i32> = Counter { cur: 1, end: 8 }
+        .filter(|x| *x % 2 == 1)
+        .map(|x| x * 10)
+        .collect();
+    println!("rev={:?}|piped={:?}", rev_tail, piped);
+
+    let acc: AccSum = Counter { cur: 1, end: 5 }.map(|x| x * 3).collect();
+    println!("from_iter={}", acc.0);
+
+    let bag = Bag { xs: vec![2, 4, 6] };
+    let mut rsum = 0;
+    for v in &bag {
+        rsum += v;
+    }
+    let mut osum = 0;
+    for v in bag {
+        osum += v;
+    }
+    println!("bags={rsum}|{osum}");
+
+    // std::iter::{once, repeat, empty, from_fn, successors}
+    let o: Vec<i32> = std::iter::once(42).rev().collect();
+    let e: Vec<i32> = std::iter::empty().rev().collect();
+    let r: Vec<i32> = std::iter::repeat(7).take(4).collect();
+    let mut n = 1;
+    let f: Vec<i32> = std::iter::from_fn(|| {
+        if n > 4 {
+            None
+        } else {
+            let out = n * n;
+            n += 1;
+            Some(out)
+        }
+    }).collect();
+    let s: Vec<i32> = std::iter::successors(Some(1), |prev| {
+        println!("succ({})", *prev);
+        if *prev >= 8 { None } else { Some(*prev * 2) }
+    })
+    .take(3)
+    .collect();
+    println!("iters={:?}|{:?}|{:?}|{:?}|{:?}", o, e, r, f, s);
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group2_iterator_and_friends_parity", src);
+}
+
+#[test]
+fn b2_group3_std_ops_and_indexing_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::ops::{
+    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div,
+    DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Not, Rem, RemAssign, Shl, ShlAssign, Shr,
+    ShrAssign, Sub, SubAssign,
+};
+
+#[derive(Debug, PartialEq)]
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+impl Add for Vec2 {
+    type Output = Vec2;
+    fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x + rhs.x, y: self.y + rhs.y } }
+}
+impl Sub for Vec2 {
+    type Output = Vec2;
+    fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x - rhs.x, y: self.y - rhs.y } }
+}
+impl Mul for Vec2 {
+    type Output = Vec2;
+    fn mul(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x * rhs.x, y: self.y * rhs.y } }
+}
+impl Div for Vec2 {
+    type Output = Vec2;
+    fn div(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x / rhs.x, y: self.y / rhs.y } }
+}
+impl Rem for Vec2 {
+    type Output = Vec2;
+    fn rem(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x % rhs.x, y: self.y % rhs.y } }
+}
+impl Neg for Vec2 {
+    type Output = Vec2;
+    fn neg(self) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+}
+impl Not for Vec2 {
+    type Output = Vec2;
+    fn not(self) -> Vec2 { Vec2 { x: !self.x, y: !self.y } }
+}
+impl BitAnd for Vec2 {
+    type Output = Vec2;
+    fn bitand(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x & rhs.x, y: self.y & rhs.y } }
+}
+impl BitOr for Vec2 {
+    type Output = Vec2;
+    fn bitor(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x | rhs.x, y: self.y | rhs.y } }
+}
+impl BitXor for Vec2 {
+    type Output = Vec2;
+    fn bitxor(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x ^ rhs.x, y: self.y ^ rhs.y } }
+}
+impl Shl<u32> for Vec2 {
+    type Output = Vec2;
+    fn shl(self, rhs: u32) -> Vec2 { Vec2 { x: self.x << rhs, y: self.y << rhs } }
+}
+impl Shr<u32> for Vec2 {
+    type Output = Vec2;
+    fn shr(self, rhs: u32) -> Vec2 { Vec2 { x: self.x >> rhs, y: self.y >> rhs } }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Vec2) { self.x += rhs.x; self.y += rhs.y; }
+}
+impl SubAssign for Vec2 {
+    fn sub_assign(&mut self, rhs: Vec2) { self.x -= rhs.x; self.y -= rhs.y; }
+}
+impl MulAssign for Vec2 {
+    fn mul_assign(&mut self, rhs: Vec2) { self.x *= rhs.x; self.y *= rhs.y; }
+}
+impl DivAssign for Vec2 {
+    fn div_assign(&mut self, rhs: Vec2) { self.x /= rhs.x; self.y /= rhs.y; }
+}
+impl RemAssign for Vec2 {
+    fn rem_assign(&mut self, rhs: Vec2) { self.x %= rhs.x; self.y %= rhs.y; }
+}
+impl BitAndAssign for Vec2 {
+    fn bitand_assign(&mut self, rhs: Vec2) { self.x &= rhs.x; self.y &= rhs.y; }
+}
+impl BitOrAssign for Vec2 {
+    fn bitor_assign(&mut self, rhs: Vec2) { self.x |= rhs.x; self.y |= rhs.y; }
+}
+impl BitXorAssign for Vec2 {
+    fn bitxor_assign(&mut self, rhs: Vec2) { self.x ^= rhs.x; self.y ^= rhs.y; }
+}
+impl ShlAssign<u32> for Vec2 {
+    fn shl_assign(&mut self, rhs: u32) { self.x <<= rhs; self.y <<= rhs; }
+}
+impl ShrAssign<u32> for Vec2 {
+    fn shr_assign(&mut self, rhs: u32) { self.x >>= rhs; self.y >>= rhs; }
+}
+
+impl Index<usize> for Vec2 {
+    type Output = i32;
+    fn index(&self, idx: usize) -> &i32 {
+        if idx == 0 { &self.x } else { &self.y }
+    }
+}
+impl IndexMut<usize> for Vec2 {
+    fn index_mut(&mut self, idx: usize) -> &mut i32 {
+        if idx == 0 { &mut self.x } else { &mut self.y }
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let a = Vec2 { x: 10, y: 20 } + Vec2 { x: 3, y: 4 };
+    let b = Vec2 { x: 15, y: 7 } - Vec2 { x: 5, y: 2 };
+    let c = Vec2 { x: 3, y: 4 } * Vec2 { x: 5, y: 6 };
+    let d = Vec2 { x: 20, y: 9 } / Vec2 { x: 4, y: 2 };
+    let e = Vec2 { x: 17, y: 10 } % Vec2 { x: 5, y: 3 };
+    let f = -Vec2 { x: 7, y: -8 };
+    let g = !Vec2 { x: 0, y: 1 };
+    let h = ((Vec2 { x: 0b1100, y: 0b1010 } & Vec2 { x: 0b1010, y: 0b0110 })
+        | Vec2 { x: 1, y: 0 })
+        ^ Vec2 { x: 3, y: 3 };
+    let sh = (Vec2 { x: 3, y: 5 } << 2u32) >> 1u32;
+
+    let mut acc = Vec2 { x: 10, y: 20 };
+    acc += Vec2 { x: 2, y: 3 };
+    acc -= Vec2 { x: 1, y: 1 };
+    acc *= Vec2 { x: 2, y: 2 };
+    acc /= Vec2 { x: 2, y: 2 };
+    acc %= Vec2 { x: 7, y: 9 };
+    acc &= Vec2 { x: 0xff, y: 0xff };
+    acc |= Vec2 { x: 8, y: 0 };
+    acc ^= Vec2 { x: 1, y: 2 };
+    acc <<= 1u32;
+    acc >>= 1u32;
+    println!("before_idx={}|{}", acc[0], acc[1]);
+    acc[0] += 5;
+    acc[1] = 99;
+    println!("ops={:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", a, b, c, d, e, f, g, h, sh, acc);
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group3_std_ops_and_indexing_parity", src);
+}
+
+#[test]
+fn b2_group4_std_error_and_rejections_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::error::Error;
+use std::fmt::{self, Debug, Display, Formatter};
+
+#[derive(Debug)]
+struct InnerErr {
+    code: i32,
+}
+
+impl Display for InnerErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "inner({})", self.code)
+    }
+}
+
+impl Error for InnerErr {}
+
+struct OuterErr {
+    msg: String,
+    inner: InnerErr,
+}
+
+impl Display for OuterErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "outer: {}", self.msg)
+    }
+}
+
+impl Debug for OuterErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("OuterErr")
+            .field("msg", &self.msg)
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl Error for OuterErr {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+impl From<OuterErr> for TineError {
+    fn from(e: OuterErr) -> TineError {
+        TineError::Custom(format!("{} <- {}", e, e.source().unwrap()))
+    }
+}
+
+fn fallible() -> std::result::Result<(), OuterErr> {
+    Err(OuterErr {
+        msg: "bad".to_string(),
+        inner: InnerErr { code: 404 },
+    })
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let sample = OuterErr {
+        msg: "ok".to_string(),
+        inner: InnerErr { code: 7 },
+    };
+    let sref = sample.source().unwrap();
+    println!("src={}|none={}", sref, sref.source().is_none());
+    fallible()?;
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default()).expect("b2_group4_std_error_and_rejections_parity");
+    assert_eq!(rep.vm.stdout, rep.rustc.stdout);
+    assert!(matches!(rep.vm.outcome, ExecutionOutcome::Err(TineError::Custom(ref s)) if s == "outer: bad <- inner(404)"));
+    assert_eq!(rep.vm.outcome, rep.rustc.outcome);
+
+    // Rejection parity: implementing std::error::Error without Display or Debug must be rejected
+    verify_rejection_parity(
+        r#"
+use tine_std::prelude::*;
+struct BadErr;
+impl std::error::Error for BadErr {}
+pub async fn run(_cx: Cx) -> Result<()> { let _ = BadErr; Ok(()) }
+"#,
+    )
+    .expect("rejection parity for Error without Display/Debug");
+}
+
+#[test]
+fn b4_rc_weak_refcell_cell_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+use std::cell::{RefCell, Cell};
+use std::error::Error;
+
+#[derive(Debug)]
+struct Node {
+    name: String,
+    parent: Weak<RefCell<Node>>,
+    children: Vec<Rc<RefCell<Node>>>,
+    score: Cell<i32>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // Tree with Weak parents & Rc<RefCell<Node>> children
+    let root = Rc::new(RefCell::new(Node {
+        name: "root".to_string(),
+        parent: Weak::new(),
+        children: Vec::new(),
+        score: Cell::new(10),
+    }));
+    let child = Rc::new(RefCell::new(Node {
+        name: "child".to_string(),
+        parent: Rc::downgrade(&root),
+        children: Vec::new(),
+        score: Cell::new(25),
+    }));
+    root.borrow_mut().children.push(Rc::clone(&child));
+
+    let s1 = Rc::strong_count(&root);
+    let w1 = Rc::weak_count(&root);
+    let up_name = child.borrow().parent.upgrade().map(|p| p.borrow().name.clone()).unwrap();
+    let weak_ref = Rc::downgrade(&child);
+    let ws1 = weak_ref.strong_count();
+    let ww1 = weak_ref.weak_count();
+    let eq_self = Rc::ptr_eq(&root.borrow().children[0], &child);
+
+    // Drop strong refs to child and confirm Weak fails upgrade and reports 0 weak_count
+    root.borrow_mut().children.clear();
+    drop(child);
+    let up_after = weak_ref.upgrade().is_none();
+    let ws2 = weak_ref.strong_count();
+    let ww2 = weak_ref.weak_count();
+
+    // try_borrow / try_borrow_mut & BorrowError / BorrowMutError
+    let cell = RefCell::new(Pair { a: 3, b: 4 });
+    let dbg_unborrowed = format!("{:?}", cell);
+    let g_mut = cell.borrow_mut();
+    let dbg_borrowed = format!("{:?}", cell);
+    let e_read = match cell.try_borrow() {
+        Err(e) => e,
+        Ok(_) => panic!("expected borrow error"),
+    };
+    let e_write = match cell.try_borrow_mut() {
+        Err(e) => e,
+        Ok(_) => panic!("expected borrow_mut error"),
+    };
+    let err_msgs = format!(
+        "{}|{:?}|{}|{:?}|{}",
+        e_read,
+        e_read,
+        e_write,
+        e_write,
+        e_read.source().is_none()
+    );
+    drop(g_mut);
+
+    let old_rep = cell.replace(Pair { a: 7, b: 8 });
+    let taken = cell.take();
+    let cur_after_take = cell.borrow().clone();
+    let cell_cloned = cell.clone();
+    *cell_cloned.borrow_mut() = Pair { a: 9, b: 10 };
+    let eq_cells = cell == cell_cloned;
+    let moved_out = cell.into_inner();
+
+    // Rc::get_mut / Rc::make_mut / Rc::try_unwrap
+    let mut cow = Rc::new(String::from("hi"));
+    let can_get_alive = Rc::get_mut(&mut cow).is_some();
+    let cow_w = Rc::downgrade(&cow);
+    let can_get_weak = Rc::get_mut(&mut cow).is_some();
+    Rc::make_mut(&mut cow).push('!');
+    let cow_weak_alive = cow_w.upgrade().is_some();
+
+    let mut cow2 = Rc::clone(&cow);
+    Rc::make_mut(&mut cow2).push('?');
+    let ptr_diff = !Rc::ptr_eq(&cow, &cow2);
+    let unwrap_err = Rc::try_unwrap(Rc::clone(&cow));
+    let got_err = unwrap_err.is_err();
+    drop(unwrap_err);
+    let cow_s = cow.to_string();
+    let unwrapped = Rc::try_unwrap(cow).unwrap();
+
+    // Cell operations + Debug + destructuring temp drops
+    let c = Cell::new(100);
+    c.set(200);
+    let prev = c.replace(300);
+    let took = c.take();
+    let c_clone = c.clone();
+    c_clone.set(42);
+    let mut c_dbg_val = Cell::new(5);
+    *c_dbg_val.get_mut() += 2;
+    let c_dbg = format!("{:?}", c_dbg_val);
+    let c_inner = c_dbg_val.into_inner();
+
+    // BTreeMap with Rc<String> keys & tuple destructure `(a, _)` temp drop
+    let mut map: BTreeMap<Rc<String>, i32> = BTreeMap::new();
+    let k1 = Rc::new("alpha".to_string());
+    map.insert(Rc::clone(&k1), 11);
+    map.insert(Rc::new("beta".to_string()), 22);
+    let map_got = map[&k1];
+
+    let rc_keep = Rc::new(55);
+    let rc_drop = Rc::new(66);
+    let (kept, _) = (Rc::clone(&rc_keep), Rc::clone(&rc_drop));
+    let sc_keep_before = Rc::strong_count(&rc_keep);
+    let sc_drop_after = Rc::strong_count(&rc_drop);
+    drop(kept);
+    let sc_keep_after = Rc::strong_count(&rc_keep);
+
+    // Borrow temporary in if condition must drop before mut borrow in body
+    let flag = RefCell::new(true);
+    if *flag.borrow() {
+        *flag.borrow_mut() = false;
+    }
+
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        s1, w1, up_name, ws1, ww1, eq_self, up_after, ws2, ww2,
+        dbg_unborrowed, dbg_borrowed, err_msgs,
+        old_rep, taken, cur_after_take, eq_cells, moved_out,
+        can_get_alive, can_get_weak, cow_s, cow_weak_alive,
+        cow2, ptr_diff, got_err, unwrapped,
+        prev, took, c_clone.get(), c_dbg, c_inner,
+        map_got, sc_keep_before, sc_drop_after, sc_keep_after, *flag.borrow()
+    );
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default()).expect("b4_rc_weak_refcell_cell_parity");
+    assert_eq!(rep.vm.stdout, rep.rustc.stdout);
+    assert_eq!(rep.vm.outcome, rep.rustc.outcome);
+}
+
+#[test]
+fn b4_refcell_borrow_panic_parity() {
+    for (label, stmt, expected) in [
+        (
+            "double_borrow_mut",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _b = c.borrow_mut();",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_then_borrow_mut",
+            "let c = RefCell::new(1); let _a = c.borrow(); let _b = c.borrow_mut();",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_mut_then_borrow",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _b = c.borrow();",
+            "RefCell already mutably borrowed",
+        ),
+        (
+            "borrow_mut_then_replace",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _ = c.replace(2);",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_mut_then_clone",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _ = c.clone();",
+            "RefCell already mutably borrowed",
+        ),
+    ] {
+        let src = format!(
+            "use tine_std::prelude::*;\nuse std::cell::RefCell;\npub async fn run(_cx: Cx) -> Result<()> {{ {stmt} Ok(()) }}"
+        );
+        assert_panic_differential(label, &src, expected);
+    }
+
+    // Rejection parity for B4 address-exposure and thread-sync rejections
+    for bad in [
+        r#"
+use tine_std::prelude::*;
+use std::rc::Rc;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let r = Rc::new(1);
+    let _p = Rc::as_ptr(&r);
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let x = 1;
+    let _ = format!("{:p}", &x);
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let x = 1;
+    let _p = &x as *const i32;
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+use std::sync::Arc;
+pub async fn run(_cx: Cx) -> Result<()> { let _ = Arc::new(1); Ok(()) }
+"#,
+        r#"
+use tine_std::prelude::*;
+use std::cell::UnsafeCell;
+pub async fn run(_cx: Cx) -> Result<()> { let _ = UnsafeCell::new(1); Ok(()) }
+"#,
+    ] {
+        let res = run_differential(bad, HostCallLog::default());
+        assert!(res.is_err(), "expected rejection for:\n{bad}");
+    }
+}
+
+#[test]
+fn b5_ten_repo_read_futures_join_all_and_replay() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for i in 0..10 {
+        std::fs::write(tmp.path().join(format!("f{i}.txt")), format!("val-{i}\n")).unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let names: Vec<String> = (0..10).map(|i| format!("f{i}.txt")).collect();
+    let mut futs = Vec::new();
+    for p in &names {
+        futs.push(cx.repo.read_to_string(p));
+    }
+    let results = join_all(futs).await;
+    let mut parts = Vec::new();
+    for r in results {
+        let s = r?;
+        parts.push(s.trim().to_string());
+    }
+    println!("joined={}", parts.join(","));
+    Ok(())
+}
+"#;
+    let report = run_differential_sim(src, tmp.path(), SimFixture::default())
+        .expect("b5_ten_repo_read_futures_join_all_and_replay");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(
+        report.vm.stdout,
+        "joined=val-0,val-1,val-2,val-3,val-4,val-5,val-6,val-7,val-8,val-9\n"
+    );
+    assert_eq!(report.vm.host_log.records.len(), 10);
+
+    // Also verify bit-exact VM replay via ReplayHost.
+    let checked = tine_check::check_source(src, Default::default());
+    assert!(!checked.has_errors(), "{}", checked.render("<b5>"));
+    let module = tine_bc::compile_program(&checked.program).unwrap();
+    let mut vm = tine_vm::Vm::new(module, false, tine_vm::VmLimits::default()).unwrap();
+    let replay_host = tine_std::host::ReplayHost::new(report.vm.host_log.clone());
+    let outcome = vm.run_with_backend(&replay_host);
+    assert!(matches!(outcome, tine_vm::VmOutcome::Finished(_)));
+    assert_eq!(vm.stdout, report.vm.stdout);
+    assert!(replay_host.is_exhausted());
+}
+
+#[test]
+fn b5_async_blocks_closures_interleaving_join_any_and_agent_await() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for i in 0..5 {
+        std::fs::write(
+            tmp.path().join(format!("p{i}.txt")),
+            format!("item-{i}:{}", "x".repeat(i + 1)),
+        )
+        .unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+async fn nested_pair(repo: &Dir, idx: usize) -> Result<String> {
+    let mut inner = Vec::new();
+    for k in 0..2 {
+        let p = format!("p{}.txt", (idx + k) % 5);
+        inner.push(async move { repo.read_to_string(&p).await });
+    }
+    let vals = join_all(inner).await;
+    Ok(format!("{}|{}", vals[0].as_ref().unwrap(), vals[1].as_ref().unwrap()))
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    // 1. Plain async {} block + async move {} multi-await interleaving (read_to_string then metadata)
+    let inline_fut = async {
+        let first = cx.repo.read_to_string("p0.txt").await?;
+        Ok::<String, TineError>(format!("blk:{first}"))
+    };
+    let inline_res = inline_fut.await?;
+
+    let mut multi = Vec::new();
+    for i in 0..4 {
+        let repo = &cx.repo;
+        let path = format!("p{i}.txt");
+        multi.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let meta = repo.metadata(&path).await?;
+            Ok::<String, TineError>(format!("{txt}:{}", meta.len))
+        });
+    }
+    let multi_res = join_all(multi).await;
+    let mut multi_strs = Vec::new();
+    for r in multi_res {
+        multi_strs.push(r?);
+    }
+
+    // 2. async || and async move || closures, plus || async move { ... } returning futures
+    let ac = async |i: usize| -> Result<String> {
+        let txt = cx.repo.read_to_string(&format!("p{i}.txt")).await?;
+        let now = cx.clock.now().await?;
+        Ok(format!("ac({i})={txt}@{now}"))
+    };
+    let mut ac_futs = Vec::new();
+    for i in 0..3 {
+        ac_futs.push(ac(i));
+    }
+    let ac_res = join_all(ac_futs).await;
+    let mut ac_strs = Vec::new();
+    for r in ac_res {
+        ac_strs.push(r?);
+    }
+
+    let seed = String::from("mv");
+    let repo_mv = &cx.repo;
+    let ac_move = async move |tag: usize| -> Result<String> {
+        let r = repo_mv.read_to_string(&format!("p{tag}.txt")).await?;
+        Ok(format!("{seed}-{tag}:{r}"))
+    };
+    let ac_move_out = ac_move(4).await?;
+
+    let ret_blk = |i: usize| {
+        let repo = &cx.repo;
+        async move {
+            repo.exists(&format!("p{i}.txt")).await
+        }
+    };
+    let exists_0 = ret_blk(0).await?;
+
+    // 3. join_any over mixed pure + I/O futures, then join_all(remaining)
+    let mut race_futs = Vec::new();
+    for i in 0..4 {
+        let repo = &cx.repo;
+        race_futs.push(async move {
+            if i == 2 {
+                Ok::<String, TineError>(format!("pure-{i}"))
+            } else {
+                let s = repo.read_to_string(&format!("p{i}.txt")).await?;
+                Ok::<String, TineError>(format!("io-{i}:{s}"))
+            }
+        });
+    }
+    let (win_idx, win_res, remaining) = join_any(race_futs).await?;
+    let rest_res = join_all(remaining).await;
+    let mut rest_strs = Vec::new();
+    for r in rest_res {
+        rest_strs.push(r?);
+    }
+
+    // 4. Nested join_all
+    let mut outer = Vec::new();
+    for i in 0..2 {
+        let repo = &cx.repo;
+        outer.push(async move { nested_pair(repo, i).await });
+    }
+    let outer_res = join_all(outer).await;
+    let mut outer_strs = Vec::new();
+    for r in outer_res {
+        outer_strs.push(r?);
+    }
+
+    // 5. AgentHandle.await via IntoFuture
+    let handle = cx.agents.spawn(Task::new("check-b5")).await?;
+    let rep = handle.await?;
+
+    println!(
+        "{inline_res}#{}#{}#{ac_move_out}#{exists_0}#win={win_idx}:{},rest={}#{}#{}",
+        multi_strs.join(","),
+        ac_strs.join(","),
+        win_res?,
+        rest_strs.join(","),
+        outer_strs.join(";"),
+        rep.summary()
+    );
+    Ok(())
+}
+"#;
+    let sim = SimFixture {
+        clock_seed: 1_700_000_000_000,
+        agents: vec![AgentReplyRule {
+            prompt_contains: "check-b5".to_string(),
+            found: true,
+            summary: "agent-awaited".to_string(),
+            text: "done".to_string(),
+            status: "ok".to_string(),
+            ok: true,
+            data: JsonValue::Int(7),
+        }],
+        ..SimFixture::default()
+    };
+
+    let report = run_differential_sim(src, tmp.path(), sim)
+        .expect("b5_async_blocks_closures_interleaving_join_any_and_agent_await");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert!(report.vm.stdout.contains("win=2:pure-2"));
+    assert!(report.vm.stdout.contains("agent-awaited"));
+    // Verify multi-await host-call interleaving was round-robin 0..4 read_to_string before 0..4 metadata:
+    let read_positions: Vec<_> = report
+        .vm
+        .host_log
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.capability == "repo" && (r.method == "read_to_string" || r.method == "metadata"))
+        .map(|(_, r)| (r.method.as_str(), r.args["path"].as_str().unwrap_or("")))
+        .collect();
+    assert!(read_positions.windows(2).any(|w| {
+        w == [("read_to_string", "p0.txt"), ("read_to_string", "p1.txt")]
+    }));
 }

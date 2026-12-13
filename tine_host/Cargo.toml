@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-wasm-fastpath = []
+default = ["wasm-fastpath"]
+wasm-fastpath = ["dep:wasmtime"]
 
 [dependencies]
 tine_syntax.workspace = true
@@ -20,3 +20,4 @@ globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+wasmtime = { workspace = true, optional = true }

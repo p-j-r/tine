@@ -31,9 +31,11 @@ use crate::overlay::{
 };
 
 /// Configuration for [`HostServer`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostServerConfig {
     pub frame_limits: FrameLimits,
+    #[serde(alias = "fast_path")]
     pub fastpath: FastPathConfig,
     /// Optional content-addressed directory (`FsBlobStore`) for spilled CoW overlay blobs.
     /// When `None`, an in-memory [`MemoryBlobStore`] is used.

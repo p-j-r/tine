@@ -632,28 +632,68 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                         mut_ok = is_mut;
                         cur_ty = *inner;
                     }
+                    CheckedTy::RefGuard { mut_borrow, inner } => {
+                        if !mut_borrow {
+                            mut_ok = false;
+                        }
+                        cur_ty = *inner;
+                    }
+                    CheckedTy::Rc(inner) => {
+                        mut_ok = false;
+                        cur_ty = *inner;
+                    }
                     CheckedTy::Box(inner) => {
                         cur_ty = *inner;
                     }
                     _ => {}
                 },
                 PlaceElem::Field(name) => {
-                    while let CheckedTy::Ref { is_mut, inner } = cur_ty {
-                        mut_ok = is_mut;
-                        cur_ty = *inner;
-                    }
-                    while let CheckedTy::Box(inner) = cur_ty {
-                        cur_ty = *inner;
+                    loop {
+                        match cur_ty {
+                            CheckedTy::Ref { is_mut, inner } => {
+                                mut_ok = is_mut;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::RefGuard { mut_borrow, inner } => {
+                                if !mut_borrow {
+                                    mut_ok = false;
+                                }
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Rc(inner) => {
+                                mut_ok = false;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Box(inner) => {
+                                cur_ty = *inner;
+                            }
+                            _ => break,
+                        }
                     }
                     cur_ty = field_ty_of(&cur_ty, name, self.checker.structs);
                 }
                 PlaceElem::Index => {
-                    while let CheckedTy::Ref { is_mut, inner } = cur_ty {
-                        mut_ok = is_mut;
-                        cur_ty = *inner;
-                    }
-                    while let CheckedTy::Box(inner) = cur_ty {
-                        cur_ty = *inner;
+                    loop {
+                        match cur_ty {
+                            CheckedTy::Ref { is_mut, inner } => {
+                                mut_ok = is_mut;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::RefGuard { mut_borrow, inner } => {
+                                if !mut_borrow {
+                                    mut_ok = false;
+                                }
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Rc(inner) => {
+                                mut_ok = false;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Box(inner) => {
+                                cur_ty = *inner;
+                            }
+                            _ => break,
+                        }
                     }
                     cur_ty = index_elem_ty(&cur_ty);
                 }
@@ -689,7 +729,12 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             for elem in &place.proj {
                 match elem {
                     PlaceElem::Deref => {
-                        if matches!(cur_ty, CheckedTy::Ref { .. }) {
+                        if matches!(
+                            cur_ty,
+                            CheckedTy::Ref { .. }
+                                | CheckedTy::Rc(_)
+                                | CheckedTy::RefGuard { .. }
+                        ) {
                             behind_ref_or_index = true;
                             break;
                         }
@@ -899,21 +944,24 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
 
             CheckedExprKind::Field { base, .. } => {
                 if let Some(place) = extract_place(expr) {
-                    if consume_by_value
-                        && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
-                    {
+                    let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
+                    if consume_by_value && !is_copy {
                         self.move_place(&place, &expr.ty, expr.span);
                         return Vec::new();
                     }
                     self.check_place_readable(&place, expr.span);
+                    if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                        return Vec::new();
+                    }
                     return self.borrow_place_origin(expr);
                 }
                 self.visit_expr(base, false)
             }
 
             CheckedExprKind::Index { base, index, .. } => {
+                let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
                 if consume_by_value
-                    && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
+                    && !is_copy
                     && let Some(place) = extract_place(expr)
                 {
                     let _ = self.visit_expr(index, true);
@@ -922,19 +970,29 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 }
                 let origins = self.visit_expr(base, false);
                 let _ = self.visit_expr(index, true);
-                origins
+                if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                    Vec::new()
+                } else {
+                    origins
+                }
             }
 
             CheckedExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Deref => {
+                    let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
                     if consume_by_value
-                        && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
+                        && !is_copy
                         && let Some(place) = extract_place(expr)
                     {
                         self.move_place(&place, &expr.ty, expr.span);
                         return Vec::new();
                     }
-                    self.visit_expr(inner, false)
+                    let origins = self.visit_expr(inner, false);
+                    if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                        Vec::new()
+                    } else {
+                        origins
+                    }
                 }
                 UnaryOp::Neg | UnaryOp::Not => {
                     let _ = self.visit_expr(inner, false);
@@ -1179,7 +1237,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 Vec::new()
             }
 
-            CheckedExprKind::Closure(cid) => {
+            CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
                 let mut capture_origins = Vec::new();
                 let closures = self.checker.closures;
                 if let Some(cl) = closures.get(cid.0) {
@@ -1844,7 +1902,7 @@ fn compute_expr_last_use(
         CheckedExprKind::Var(vid) => {
             last_use.insert(*vid, cur);
         }
-        CheckedExprKind::Closure(cid) => {
+        CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
             if let Some(cl) = closures.get(cid.0) {
                 for cap in &cl.captures {
                     last_use.insert(cap.outer_var, cur);

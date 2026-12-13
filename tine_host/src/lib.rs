@@ -12,11 +12,13 @@ pub mod overlay;
 pub mod server;
 
 pub use fastpath::{
-    BugReport, CompiledArtifact, CompiledHelperRunner, CompiledHelperSpec, DEFAULT_MIN_CALL_FUEL,
-    DEFAULT_MIN_RUN_SHARE, DEFAULT_SHADOW_CALLS, FastPathCandidate, FastPathConfig,
-    FastPathManager, HostFastPathHandler, RustcFastPathRunner, ShadowOutcome, ShadowResultRecord,
-    ShadowVerifier, SourceBundle, compute_cache_key, detect_candidates,
-    extract_fn_and_callee_sources, run_fn_in_vm, rustc_version_string,
+    BugReport, CompiledArtifact, CompiledHelperRunner, CompiledHelperSpec,
+    DEFAULT_FASTPATH_FUEL_LIMIT, DEFAULT_FASTPATH_MAX_MEMORY_BYTES, DEFAULT_FASTPATH_TIMEOUT_MS,
+    DEFAULT_MIN_CALL_FUEL, DEFAULT_MIN_RUN_SHARE, DEFAULT_SHADOW_CALLS, FastPathCandidate,
+    FastPathConfig, FastPathManager, HostFastPathHandler, RustcFastPathRunner, ShadowOutcome,
+    ShadowResultRecord, ShadowVerifier, SourceBundle, compute_cache_key,
+    default_fastpath_cache_dir, detect_candidates, extract_fn_and_callee_sources, run_fn_in_vm,
+    rustc_version_string, validate_or_create_private_cache_dir,
 };
 #[cfg(feature = "wasm-fastpath")]
 pub use fastpath::WasmFastPathRunner;

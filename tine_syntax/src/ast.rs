@@ -758,7 +758,7 @@ pub struct LetStmt {
     pub span: Span,
 }
 
-/// Block expression (`{ ... }`, `unsafe { ... }`, `'label: { ... }`, `async { ... }`).
+/// Block expression (`{ ... }`, `unsafe { ... }`, `'label: { ... }`, `async { ... }`, `async move { ... }`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub attrs: Vec<Attr>,
@@ -766,6 +766,7 @@ pub struct Block {
     pub label_span: Option<Span>,
     pub is_unsafe: bool,
     pub is_async: bool,
+    pub is_move: bool,
     pub is_const: bool,
     pub is_try: bool,
     /// True if `gen { ... }` (Edition 2024 generator block, forbidden in Tine).

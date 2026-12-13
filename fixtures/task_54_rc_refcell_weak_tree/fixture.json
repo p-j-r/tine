@@ -1,0 +1,28 @@
+{
+  "id": "task_54_rc_refcell_weak_tree",
+  "category": "collect_summarize",
+  "prompt": "Read `tree.csv` (`id,parent,weight`) to build an `Rc<RefCell<TreeNode>>` hierarchy with `Weak<RefCell<TreeNode>>` parent pointers and per-node `Cell<i64>` counters, read `scale.txt` while the shared tree is live, scale weights in-place via `borrow_mut()`, walk `Weak::upgrade()` parent links to accumulate subtree totals, write `tree_rollup.json` in `cx.work`, and print `nodes=<n> root_total=<r> leaf_parent=<p>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 154,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "nodes=4 root_total=160 leaf_parent=api"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "tree_rollup.json"
+    ],
+    "work_file_contains": {
+      "tree_rollup.json": "\"root_total\":160"
+    }
+  }
+}

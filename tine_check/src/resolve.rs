@@ -33,12 +33,19 @@ pub enum ResolvedTypeTarget {
 pub enum BuiltinTypeTarget {
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     Str,
     String,
@@ -59,6 +66,23 @@ pub enum BuiltinTypeTarget {
     Captures,
     DiffLine,
     DiffTag,
+    FmtFormatter,
+    FmtError,
+    FmtAlignment,
+    FmtResult,
+    FmtDebugStruct,
+    FmtDebugTuple,
+    FmtDebugList,
+    FmtDebugSet,
+    FmtDebugMap,
+    Rc,
+    Weak,
+    RefCell,
+    Cell,
+    Ref,
+    RefMut,
+    BorrowError,
+    BorrowMutError,
     Cap(CapTyKind),
 }
 
@@ -100,6 +124,10 @@ pub enum BuiltinVariantRef {
     GrantFile,
     GrantVc,
     TineError(String),
+    FmtAlignmentLeft,
+    FmtAlignmentRight,
+    FmtAlignmentCenter,
+    FmtError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -265,6 +293,7 @@ pub struct RawFnDef {
     pub body: Option<Block>,
     pub owner_self_ty: Option<InferTy>,
     pub impl_trait: Option<ResolvedTraitTarget>,
+    pub assoc_types: BTreeMap<String, InferTy>,
     pub span: Span,
 }
 
@@ -293,6 +322,7 @@ pub struct RawTraitImpl {
     pub trait_args: Vec<InferTy>,
     pub self_ty: InferTy,
     pub generic_params: Vec<RawGenericParam>,
+    pub assoc_types: BTreeMap<String, InferTy>,
     pub methods: BTreeMap<String, RawFnId>,
     pub span: Span,
 }
@@ -546,7 +576,7 @@ pub fn load_and_resolve(
             match it {
                 Item::Fn(f) => {
                     if let Some(&(fid, _)) = res.modules[mod_id.0].fns.get(&f.name) {
-                        res.resolve_fn_sig(mod_id, fid, f, None, &[], None, diags);
+                        res.resolve_fn_sig(mod_id, fid, f, None, &[], None, None, diags);
                     }
                 }
                 Item::Const(c) => {
@@ -755,6 +785,7 @@ impl ResolvedProgram {
                         body: f.body.clone(),
                         owner_self_ty: None,
                         impl_trait: None,
+                        assoc_types: BTreeMap::new(),
                         span: f.span,
                     });
                     if self.modules[mod_id.0]
@@ -955,6 +986,148 @@ impl ResolvedProgram {
         if segs == ["std", "cmp"] || segs == ["core", "cmp"] {
             self.modules[mod_id.0].imported_types.insert("Ordering".to_string(), (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ordering), is_reexport));
             self.modules[mod_id.0].imported_mods.insert("Ordering".to_string(), (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Ordering), is_reexport));
+            return true;
+        }
+        if segs == ["std", "fmt"] || segs == ["core", "fmt"] {
+            for (n, bt) in [
+                ("Formatter", BuiltinTypeTarget::FmtFormatter),
+                ("Error", BuiltinTypeTarget::FmtError),
+                ("Alignment", BuiltinTypeTarget::FmtAlignment),
+                ("Result", BuiltinTypeTarget::FmtResult),
+                ("DebugStruct", BuiltinTypeTarget::FmtDebugStruct),
+                ("DebugTuple", BuiltinTypeTarget::FmtDebugTuple),
+                ("DebugList", BuiltinTypeTarget::FmtDebugList),
+                ("DebugSet", BuiltinTypeTarget::FmtDebugSet),
+                ("DebugMap", BuiltinTypeTarget::FmtDebugMap),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_types
+                    .insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+            }
+            self.modules[mod_id.0].imported_values.insert(
+                "Error".to_string(),
+                (
+                    ResolvedValueTarget::BuiltinVariant {
+                        kind: BuiltinVariantRef::FmtError,
+                    },
+                    is_reexport,
+                ),
+            );
+            self.modules[mod_id.0].imported_mods.insert(
+                "Alignment".to_string(),
+                (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::FmtAlignment), is_reexport),
+            );
+            for (n, tr) in [
+                ("Display", BuiltinTrait::Display),
+                ("Debug", BuiltinTrait::Debug),
+                ("Write", BuiltinTrait::FmtWrite),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_traits
+                    .insert(n.to_string(), (ResolvedTraitTarget::Builtin(tr), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["std", "rc"] || segs == ["core", "rc"] {
+            for (n, bt) in [
+                ("Rc", BuiltinTypeTarget::Rc),
+                ("Weak", BuiltinTypeTarget::Weak),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_types
+                    .insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+                self.modules[mod_id.0]
+                    .imported_mods
+                    .insert(n.to_string(), (ResolvedModTarget::BuiltinEnum(bt), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["std", "cell"] || segs == ["core", "cell"] {
+            for (n, bt) in [
+                ("RefCell", BuiltinTypeTarget::RefCell),
+                ("Cell", BuiltinTypeTarget::Cell),
+                ("Ref", BuiltinTypeTarget::Ref),
+                ("RefMut", BuiltinTypeTarget::RefMut),
+                ("BorrowError", BuiltinTypeTarget::BorrowError),
+                ("BorrowMutError", BuiltinTypeTarget::BorrowMutError),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_types
+                    .insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+                self.modules[mod_id.0]
+                    .imported_mods
+                    .insert(n.to_string(), (ResolvedModTarget::BuiltinEnum(bt), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["std", "ops"] || segs == ["core", "ops"] {
+            for tr in [
+                BuiltinTrait::Add,
+                BuiltinTrait::Sub,
+                BuiltinTrait::Mul,
+                BuiltinTrait::Div,
+                BuiltinTrait::Rem,
+                BuiltinTrait::Neg,
+                BuiltinTrait::Not,
+                BuiltinTrait::BitAnd,
+                BuiltinTrait::BitOr,
+                BuiltinTrait::BitXor,
+                BuiltinTrait::Shl,
+                BuiltinTrait::Shr,
+                BuiltinTrait::AddAssign,
+                BuiltinTrait::SubAssign,
+                BuiltinTrait::MulAssign,
+                BuiltinTrait::DivAssign,
+                BuiltinTrait::RemAssign,
+                BuiltinTrait::BitAndAssign,
+                BuiltinTrait::BitOrAssign,
+                BuiltinTrait::BitXorAssign,
+                BuiltinTrait::ShlAssign,
+                BuiltinTrait::ShrAssign,
+                BuiltinTrait::Index,
+                BuiltinTrait::IndexMut,
+                BuiltinTrait::Deref,
+                BuiltinTrait::DerefMut,
+            ] {
+                self.modules[mod_id.0]
+                    .imported_traits
+                    .insert(tr.name().to_string(), (ResolvedTraitTarget::Builtin(tr), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["std", "iter"] || segs == ["core", "iter"] {
+            for tr in [
+                BuiltinTrait::Iterator,
+                BuiltinTrait::IntoIterator,
+                BuiltinTrait::FromIterator,
+                BuiltinTrait::DoubleEndedIterator,
+                BuiltinTrait::ExactSizeIterator,
+            ] {
+                self.modules[mod_id.0]
+                    .imported_traits
+                    .insert(tr.name().to_string(), (ResolvedTraitTarget::Builtin(tr), is_reexport));
+            }
+            for f in ["once", "repeat", "empty", "from_fn", "successors"] {
+                self.modules[mod_id.0].imported_values.insert(
+                    f.to_string(),
+                    (ResolvedValueTarget::BuiltinFn(format!("std::iter::{f}")), is_reexport),
+                );
+            }
+            return true;
+        }
+        if segs == ["std", "error"] || segs == ["core", "error"] {
+            self.modules[mod_id.0].imported_traits.insert(
+                "Error".to_string(),
+                (ResolvedTraitTarget::Builtin(BuiltinTrait::Error), is_reexport),
+            );
+            return true;
+        }
+        if segs == ["std", "future"] || segs == ["core", "future"] {
+            for tr in [BuiltinTrait::Future, BuiltinTrait::IntoFuture] {
+                self.modules[mod_id.0]
+                    .imported_traits
+                    .insert(tr.name().to_string(), (ResolvedTraitTarget::Builtin(tr), is_reexport));
+            }
             return true;
         }
 
@@ -1535,16 +1708,214 @@ impl ResolvedProgram {
                 );
                 true
             }
-            "fmt" | "cmp" | "collections" | "iter" | "ops" => {
+            "fmt::Formatter" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtFormatter), is_reexport),
+                );
+                true
+            }
+            "fmt::Error" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtError), is_reexport),
+                );
+                self.modules[mod_id.0].imported_values.insert(
+                    bind_name.to_string(),
+                    (
+                        ResolvedValueTarget::BuiltinVariant {
+                            kind: BuiltinVariantRef::FmtError,
+                        },
+                        is_reexport,
+                    ),
+                );
+                true
+            }
+            "fmt::Alignment" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtAlignment), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::FmtAlignment), is_reexport),
+                );
+                true
+            }
+            "fmt::Result" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtResult), is_reexport),
+                );
+                true
+            }
+            "fmt::DebugStruct" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugStruct), is_reexport),
+                );
+                true
+            }
+            "fmt::DebugTuple" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugTuple), is_reexport),
+                );
+                true
+            }
+            "fmt::DebugList" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugList), is_reexport),
+                );
+                true
+            }
+            "fmt::DebugSet" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugSet), is_reexport),
+                );
+                true
+            }
+            "fmt::DebugMap" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugMap), is_reexport),
+                );
+                true
+            }
+            "iter::once" | "iter::repeat" | "iter::empty" | "iter::from_fn"
+            | "iter::successors" => {
+                self.modules[mod_id.0].imported_values.insert(
+                    bind_name.to_string(),
+                    (ResolvedValueTarget::BuiltinFn(format!("std::{joined}")), is_reexport),
+                );
+                true
+            }
+            "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" | "rc" | "cell" => {
                 self.modules[mod_id.0].imported_mods.insert(
                     bind_name.to_string(),
                     (ResolvedModTarget::StdMod(format!("std::{joined}")), is_reexport),
                 );
                 true
             }
+            "rc::Rc" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Rc), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Rc), is_reexport),
+                );
+                true
+            }
+            "rc::Weak" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Weak), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Weak), is_reexport),
+                );
+                true
+            }
+            "cell::RefCell" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefCell), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::RefCell), is_reexport),
+                );
+                true
+            }
+            "cell::Cell" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cell), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Cell), is_reexport),
+                );
+                true
+            }
+            "cell::Ref" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ref), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Ref), is_reexport),
+                );
+                true
+            }
+            "cell::RefMut" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefMut), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::RefMut), is_reexport),
+                );
+                true
+            }
+            "cell::BorrowError" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowError), is_reexport),
+                );
+                true
+            }
+            "cell::BorrowMutError" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowMutError), is_reexport),
+                );
+                true
+            }
             _ => {
-                let leaf = rest.last().copied().unwrap_or("");
-                if let Some(bt) = BuiltinTrait::from_name(leaf) {
+                let trait_hit = match joined.as_str() {
+                    "fmt::Display" => Some(BuiltinTrait::Display),
+                    "fmt::Debug" => Some(BuiltinTrait::Debug),
+                    "fmt::Write" => Some(BuiltinTrait::FmtWrite),
+                    "error::Error" => Some(BuiltinTrait::Error),
+                    "future::Future" => Some(BuiltinTrait::Future),
+                    "future::IntoFuture" => Some(BuiltinTrait::IntoFuture),
+                    "cmp::PartialEq" => Some(BuiltinTrait::PartialEq),
+                    "cmp::Eq" => Some(BuiltinTrait::Eq),
+                    "cmp::PartialOrd" => Some(BuiltinTrait::PartialOrd),
+                    "cmp::Ord" => Some(BuiltinTrait::Ord),
+                    "clone::Clone" => Some(BuiltinTrait::Clone),
+                    "marker::Copy" => Some(BuiltinTrait::Copy),
+                    "default::Default" => Some(BuiltinTrait::Default),
+                    "hash::Hash" => Some(BuiltinTrait::Hash),
+                    "convert::From" => Some(BuiltinTrait::From),
+                    "convert::Into" => Some(BuiltinTrait::Into),
+                    "str::FromStr" => Some(BuiltinTrait::FromStr),
+                    "string::ToString" => Some(BuiltinTrait::ToString),
+                    "iter::Iterator" => Some(BuiltinTrait::Iterator),
+                    "iter::IntoIterator" => Some(BuiltinTrait::IntoIterator),
+                    "iter::FromIterator" => Some(BuiltinTrait::FromIterator),
+                    "iter::DoubleEndedIterator" => Some(BuiltinTrait::DoubleEndedIterator),
+                    "iter::ExactSizeIterator" => Some(BuiltinTrait::ExactSizeIterator),
+                    "ops::Add" | "ops::Sub" | "ops::Mul" | "ops::Div" | "ops::Rem"
+                    | "ops::Neg" | "ops::Not" | "ops::BitAnd" | "ops::BitOr" | "ops::BitXor"
+                    | "ops::Shl" | "ops::Shr" | "ops::AddAssign" | "ops::SubAssign"
+                    | "ops::MulAssign" | "ops::DivAssign" | "ops::RemAssign"
+                    | "ops::BitAndAssign" | "ops::BitOrAssign" | "ops::BitXorAssign"
+                    | "ops::ShlAssign" | "ops::ShrAssign" | "ops::Index" | "ops::IndexMut"
+                    | "ops::Deref" | "ops::DerefMut" => {
+                        BuiltinTrait::from_name(rest.last().copied().unwrap_or(""))
+                    }
+                    _ => None,
+                };
+                if let Some(bt) = trait_hit {
                     self.modules[mod_id.0].imported_traits.insert(
                         bind_name.to_string(),
                         (ResolvedTraitTarget::Builtin(bt), is_reexport),
@@ -1888,6 +2259,18 @@ impl ResolvedProgram {
         self_ty: Option<&InferTy>,
         diags: &mut Vec<Diagnostic>,
     ) -> InferTy {
+        self.resolve_type_path_with_assoc(mod_id, path, generic_params, self_ty, None, diags)
+    }
+
+    pub fn resolve_type_path_with_assoc(
+        &self,
+        mod_id: ModuleId,
+        path: &Path,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        assoc_types: Option<&BTreeMap<String, InferTy>>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> InferTy {
         let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
         if segs.is_empty() {
             return InferTy::Error;
@@ -1903,6 +2286,20 @@ impl ResolvedProgram {
                     name: gp.name.clone(),
                 };
             }
+        }
+        if segs.len() == 2 && !path.leading_colon && segs[0] == "Self" {
+            let assoc = segs[1];
+            if let Some(map) = assoc_types
+                && let Some(ty) = map.get(assoc)
+            {
+                return ty.clone();
+            }
+            diags.push(Diagnostic::new(
+                "T0101",
+                format!("associated type `Self::{assoc}` not found in this scope"),
+                path.span,
+            ));
+            return InferTy::Error;
         }
 
         let target = if segs.len() == 1 && !path.leading_colon {
@@ -1977,6 +2374,23 @@ impl ResolvedProgram {
                         "std::boxed::Box" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Box)),
                         "std::option::Option" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Option)),
                         "std::result::Result" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Result)),
+                        "std::fmt::Formatter" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtFormatter)),
+                        "std::fmt::Error" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtError)),
+                        "std::fmt::Alignment" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtAlignment)),
+                        "std::fmt::Result" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtResult)),
+                        "std::fmt::DebugStruct" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugStruct)),
+                        "std::fmt::DebugTuple" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugTuple)),
+                        "std::fmt::DebugList" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugList)),
+                        "std::fmt::DebugSet" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugSet)),
+                        "std::fmt::DebugMap" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugMap)),
+                        "std::rc::Rc" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Rc)),
+                        "std::rc::Weak" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Weak)),
+                        "std::cell::RefCell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefCell)),
+                        "std::cell::Cell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cell)),
+                        "std::cell::Ref" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ref)),
+                        "std::cell::RefMut" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefMut)),
+                        "std::cell::BorrowError" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowError)),
+                        "std::cell::BorrowMutError" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowMutError)),
                         _ => leaf
                             .strip_prefix("")
                             .and_then(CapTyKind::from_name)
@@ -1998,7 +2412,14 @@ impl ResolvedProgram {
         };
 
         let last_seg = path.segments.last().unwrap();
-        let type_args = self.resolve_segment_type_args(mod_id, last_seg, generic_params, self_ty, diags);
+        let type_args = self.resolve_segment_type_args_with_assoc(
+            mod_id,
+            last_seg,
+            generic_params,
+            self_ty,
+            assoc_types,
+            diags,
+        );
         self.instantiate_type_target(target, type_args, path.span, diags)
     }
 
@@ -2010,13 +2431,32 @@ impl ResolvedProgram {
         self_ty: Option<&InferTy>,
         diags: &mut Vec<Diagnostic>,
     ) -> Vec<InferTy> {
+        self.resolve_segment_type_args_with_assoc(mod_id, seg, generic_params, self_ty, None, diags)
+    }
+
+    fn resolve_segment_type_args_with_assoc(
+        &self,
+        mod_id: ModuleId,
+        seg: &PathSegment,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        assoc_types: Option<&BTreeMap<String, InferTy>>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Vec<InferTy> {
         let Some(PathArgs::AngleBracketed { args, .. }) = &seg.args else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for a in args {
             if let GenericArg::Type(t) = a {
-                out.push(self.resolve_ty(mod_id, t, generic_params, self_ty, diags));
+                out.push(self.resolve_ty_with_assoc(
+                    mod_id,
+                    t,
+                    generic_params,
+                    self_ty,
+                    assoc_types,
+                    diags,
+                ));
             }
         }
         out
@@ -2071,12 +2511,19 @@ impl ResolvedProgram {
             ResolvedTypeTarget::Builtin(bt) => match bt {
                 BuiltinTypeTarget::Bool => InferTy::Bool,
                 BuiltinTypeTarget::Char => InferTy::Char,
+                BuiltinTypeTarget::I8 => InferTy::I8,
+                BuiltinTypeTarget::I16 => InferTy::I16,
                 BuiltinTypeTarget::I32 => InferTy::I32,
                 BuiltinTypeTarget::I64 => InferTy::I64,
+                BuiltinTypeTarget::I128 => InferTy::I128,
+                BuiltinTypeTarget::Isize => InferTy::Isize,
                 BuiltinTypeTarget::U8 => InferTy::U8,
+                BuiltinTypeTarget::U16 => InferTy::U16,
                 BuiltinTypeTarget::U32 => InferTy::U32,
                 BuiltinTypeTarget::U64 => InferTy::U64,
+                BuiltinTypeTarget::U128 => InferTy::U128,
                 BuiltinTypeTarget::Usize => InferTy::Usize,
+                BuiltinTypeTarget::F32 => InferTy::F32,
                 BuiltinTypeTarget::F64 => InferTy::F64,
                 BuiltinTypeTarget::Str => InferTy::Str,
                 BuiltinTypeTarget::String => InferTy::String,
@@ -2088,6 +2535,18 @@ impl ResolvedProgram {
                 BuiltinTypeTarget::Captures => InferTy::Captures,
                 BuiltinTypeTarget::DiffLine => InferTy::DiffLine,
                 BuiltinTypeTarget::DiffTag => InferTy::DiffTag,
+                BuiltinTypeTarget::FmtFormatter => InferTy::FmtFormatter,
+                BuiltinTypeTarget::FmtError => InferTy::FmtError,
+                BuiltinTypeTarget::FmtAlignment => InferTy::FmtAlignment,
+                BuiltinTypeTarget::FmtResult => InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                },
+                BuiltinTypeTarget::FmtDebugStruct => InferTy::FmtDebugStruct,
+                BuiltinTypeTarget::FmtDebugTuple => InferTy::FmtDebugTuple,
+                BuiltinTypeTarget::FmtDebugList => InferTy::FmtDebugList,
+                BuiltinTypeTarget::FmtDebugSet => InferTy::FmtDebugSet,
+                BuiltinTypeTarget::FmtDebugMap => InferTy::FmtDebugMap,
                 BuiltinTypeTarget::Cap(c) => InferTy::Cap(c),
                 BuiltinTypeTarget::Vec => InferTy::Vec(Box::new(
                     args.into_iter().next().unwrap_or(InferTy::Error),
@@ -2098,6 +2557,28 @@ impl ResolvedProgram {
                 BuiltinTypeTarget::Box => InferTy::Box(Box::new(
                     args.into_iter().next().unwrap_or(InferTy::Error),
                 )),
+                BuiltinTypeTarget::Rc => InferTy::Rc(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Weak => InferTy::Weak(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::RefCell => InferTy::RefCell(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Cell => InferTy::Cell(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Ref => InferTy::RefGuard {
+                    mut_borrow: false,
+                    inner: Box::new(args.into_iter().next().unwrap_or(InferTy::Error)),
+                },
+                BuiltinTypeTarget::RefMut => InferTy::RefGuard {
+                    mut_borrow: true,
+                    inner: Box::new(args.into_iter().next().unwrap_or(InferTy::Error)),
+                },
+                BuiltinTypeTarget::BorrowError => InferTy::BorrowError,
+                BuiltinTypeTarget::BorrowMutError => InferTy::BorrowMutError,
                 BuiltinTypeTarget::BTreeSet => InferTy::BTreeSet(Box::new(
                     args.into_iter().next().unwrap_or(InferTy::Error),
                 )),
@@ -2160,11 +2641,37 @@ impl ResolvedProgram {
         self_ty: Option<&InferTy>,
         diags: &mut Vec<Diagnostic>,
     ) -> InferTy {
+        self.resolve_ty_with_assoc(mod_id, ty, generic_params, self_ty, None, diags)
+    }
+
+    pub fn resolve_ty_with_assoc(
+        &self,
+        mod_id: ModuleId,
+        ty: &Ty,
+        generic_params: &[RawGenericParam],
+        self_ty: Option<&InferTy>,
+        assoc_types: Option<&BTreeMap<String, InferTy>>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> InferTy {
         match ty {
-            Ty::Path(p) => self.resolve_type_path(mod_id, p, generic_params, self_ty, diags),
+            Ty::Path(p) => self.resolve_type_path_with_assoc(
+                mod_id,
+                p,
+                generic_params,
+                self_ty,
+                assoc_types,
+                diags,
+            ),
             Ty::Ref { is_mut, inner, .. } => InferTy::Ref {
                 is_mut: *is_mut,
-                inner: Box::new(self.resolve_ty(mod_id, inner, generic_params, self_ty, diags)),
+                inner: Box::new(self.resolve_ty_with_assoc(
+                    mod_id,
+                    inner,
+                    generic_params,
+                    self_ty,
+                    assoc_types,
+                    diags,
+                )),
             },
             Ty::Tuple { elems, .. } => {
                 if elems.is_empty() {
@@ -2173,20 +2680,37 @@ impl ResolvedProgram {
                     InferTy::Tuple(
                         elems
                             .iter()
-                            .map(|e| self.resolve_ty(mod_id, e, generic_params, self_ty, diags))
+                            .map(|e| {
+                                self.resolve_ty_with_assoc(
+                                    mod_id,
+                                    e,
+                                    generic_params,
+                                    self_ty,
+                                    assoc_types,
+                                    diags,
+                                )
+                            })
                             .collect(),
                     )
                 }
             }
-            Ty::Slice { inner, .. } => InferTy::Slice(Box::new(self.resolve_ty(
+            Ty::Slice { inner, .. } => InferTy::Slice(Box::new(self.resolve_ty_with_assoc(
                 mod_id,
                 inner,
                 generic_params,
                 self_ty,
+                assoc_types,
                 diags,
             ))),
             Ty::Array { inner, len, span } => {
-                let elem = self.resolve_ty(mod_id, inner, generic_params, self_ty, diags);
+                let elem = self.resolve_ty_with_assoc(
+                    mod_id,
+                    inner,
+                    generic_params,
+                    self_ty,
+                    assoc_types,
+                    diags,
+                );
                 let count = len
                     .as_ref()
                     .and_then(|e| eval_const_usize(e))
@@ -2208,27 +2732,46 @@ impl ResolvedProgram {
                     return InferTy::Error;
                 };
                 if let TypeBound::Trait { path, .. } = first {
-                    let Some(ResolvedTraitTarget::User(tid)) =
-                        self.resolve_trait_path(mod_id, path, diags)
-                    else {
-                        diags.push(Diagnostic::new(
-                            "T0109",
-                            format!("only user-defined object-safe traits can be used in `dyn {}`", path.joined_names()),
-                            *span,
-                        ));
-                        return InferTy::Error;
-                    };
-                    if !self.traits[tid.0].is_object_safe {
-                        diags.push(Diagnostic::new(
-                            "T0109",
-                            format!("trait `{}` cannot be made into a trait object (`dyn {}`)", self.traits[tid.0].name, self.traits[tid.0].name),
-                            *span,
-                        ).with_help("ensure all trait methods take `&self` or `&mut self`, have no generic parameters, and do not mention `Self` in arguments/return"));
-                        return InferTy::Error;
+                    match self.resolve_trait_path(mod_id, path, diags) {
+                        Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error)) => InferTy::DynError,
+                        Some(ResolvedTraitTarget::User(tid)) => {
+                            if !self.traits[tid.0].is_object_safe {
+                                diags.push(
+                                    Diagnostic::new(
+                                        "T0109",
+                                        format!(
+                                            "trait `{}` cannot be made into a trait object (`dyn {}`)",
+                                            self.traits[tid.0].name, self.traits[tid.0].name
+                                        ),
+                                        *span,
+                                    )
+                                    .with_help("ensure all trait methods take `&self` or `&mut self`, have no generic parameters, and do not mention `Self` in arguments/return"),
+                                );
+                                return InferTy::Error;
+                            }
+                            let last_seg = path.segments.last().unwrap();
+                            let args = self.resolve_segment_type_args_with_assoc(
+                                mod_id,
+                                last_seg,
+                                generic_params,
+                                self_ty,
+                                assoc_types,
+                                diags,
+                            );
+                            InferTy::DynTrait { id: tid, args }
+                        }
+                        _ => {
+                            diags.push(Diagnostic::new(
+                                "T0109",
+                                format!(
+                                    "only user-defined object-safe traits or `std::error::Error` can be used in `dyn {}`",
+                                    path.joined_names()
+                                ),
+                                *span,
+                            ));
+                            InferTy::Error
+                        }
                     }
-                    let last_seg = path.segments.last().unwrap();
-                    let args = self.resolve_segment_type_args(mod_id, last_seg, generic_params, self_ty, diags);
-                    InferTy::DynTrait { id: tid, args }
                 } else {
                     InferTy::Error
                 }
@@ -2236,16 +2779,34 @@ impl ResolvedProgram {
             Ty::FnPtr { params, ret, .. } => InferTy::FnPtr {
                 params: params
                     .iter()
-                    .map(|p| self.resolve_ty(mod_id, p, generic_params, self_ty, diags))
+                    .map(|p| {
+                        self.resolve_ty_with_assoc(
+                            mod_id,
+                            p,
+                            generic_params,
+                            self_ty,
+                            assoc_types,
+                            diags,
+                        )
+                    })
                     .collect(),
                 ret: Box::new(
                     ret.as_ref()
-                        .map(|r| self.resolve_ty(mod_id, r, generic_params, self_ty, diags))
+                        .map(|r| {
+                            self.resolve_ty_with_assoc(
+                                mod_id,
+                                r,
+                                generic_params,
+                                self_ty,
+                                assoc_types,
+                                diags,
+                            )
+                        })
                         .unwrap_or(InferTy::Unit),
                 ),
             },
             Ty::Paren { inner, .. } => {
-                self.resolve_ty(mod_id, inner, generic_params, self_ty, diags)
+                self.resolve_ty_with_assoc(mod_id, inner, generic_params, self_ty, assoc_types, diags)
             }
             Ty::Unit(_) => InferTy::Unit,
             Ty::Never(_) => InferTy::Never,
@@ -2264,11 +2825,12 @@ impl ResolvedProgram {
                             } = a
                                 && name == "Item"
                             {
-                                let item = self.resolve_ty(
+                                let item = self.resolve_ty_with_assoc(
                                     mod_id,
                                     item_ty,
                                     generic_params,
                                     self_ty,
+                                    assoc_types,
                                     diags,
                                 );
                                 return InferTy::ImplIter {
@@ -2310,7 +2872,31 @@ impl ResolvedProgram {
                 "FnOnce" => return Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::FnOnce)),
                 _ => {}
             }
-            if let Some(bt) = BuiltinTrait::from_name(leaf) {
+            if let Some(bt) = BuiltinTrait::from_name(leaf)
+                && matches!(
+                    bt,
+                    BuiltinTrait::Copy
+                        | BuiltinTrait::Clone
+                        | BuiltinTrait::PartialEq
+                        | BuiltinTrait::Eq
+                        | BuiltinTrait::PartialOrd
+                        | BuiltinTrait::Ord
+                        | BuiltinTrait::Hash
+                        | BuiltinTrait::Default
+                        | BuiltinTrait::TineJson
+                        | BuiltinTrait::FromStr
+                        | BuiltinTrait::ToString
+                        | BuiltinTrait::From
+                        | BuiltinTrait::Into
+                        | BuiltinTrait::Iterator
+                        | BuiltinTrait::IntoIterator
+                        | BuiltinTrait::FromIterator
+                        | BuiltinTrait::DoubleEndedIterator
+                        | BuiltinTrait::ExactSizeIterator
+                        | BuiltinTrait::Future
+                        | BuiltinTrait::IntoFuture
+                )
+            {
                 return Some(ResolvedTraitTarget::Builtin(bt));
             }
             return None;
@@ -2331,7 +2917,64 @@ impl ResolvedProgram {
                 }
                 None
             }
-            Some(ResolvedModTarget::StdMod(_)) => BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin),
+            Some(ResolvedModTarget::StdMod(prefix)) => {
+                match (prefix.as_str(), leaf) {
+                    ("std::fmt", "Display" | "Debug" | "Write") => {
+                        BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
+                    }
+                    ("std::error", "Error") => {
+                        Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error))
+                    }
+                    ("std::iter", "Iterator" | "IntoIterator" | "FromIterator" | "DoubleEndedIterator" | "ExactSizeIterator") => {
+                        BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
+                    }
+                    ("std::ops", _)
+                        if matches!(
+                            leaf,
+                            "Add"
+                                | "Sub"
+                                | "Mul"
+                                | "Div"
+                                | "Rem"
+                                | "Neg"
+                                | "Not"
+                                | "BitAnd"
+                                | "BitOr"
+                                | "BitXor"
+                                | "Shl"
+                                | "Shr"
+                                | "AddAssign"
+                                | "SubAssign"
+                                | "MulAssign"
+                                | "DivAssign"
+                                | "RemAssign"
+                                | "BitAndAssign"
+                                | "BitOrAssign"
+                                | "BitXorAssign"
+                                | "ShlAssign"
+                                | "ShrAssign"
+                                | "Index"
+                                | "IndexMut"
+                                | "Deref"
+                                | "DerefMut"
+                        ) =>
+                    {
+                        BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
+                    }
+                    ("std::cmp", "PartialEq" | "Eq" | "PartialOrd" | "Ord")
+                    | ("std::clone", "Clone")
+                    | ("std::marker", "Copy")
+                    | ("std::default", "Default")
+                    | ("std::hash", "Hash")
+                    | ("std::convert", "From" | "Into")
+                    | ("std::str", "FromStr")
+                    | ("std::string", "ToString")
+                    | ("tine_std::json", "TineJson") => {
+                        BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -2640,6 +3283,7 @@ impl ResolvedProgram {
                         body: f.body.clone(),
                         owner_self_ty: Some(InferTy::SelfTy),
                         impl_trait: Some(ResolvedTraitTarget::User(tid)),
+                        assoc_types: BTreeMap::new(),
                         span: f.span,
                     });
                     self.resolve_fn_sig(
@@ -2649,6 +3293,7 @@ impl ResolvedProgram {
                         Some(&InferTy::SelfTy),
                         &gp,
                         Some(ResolvedTraitTarget::User(tid)),
+                        None,
                         diags,
                     );
                     Some(fid)
@@ -2682,6 +3327,7 @@ impl ResolvedProgram {
         owner_self_ty: Option<&InferTy>,
         parent_gp: &[RawGenericParam],
         impl_trait: Option<ResolvedTraitTarget>,
+        assoc_types: Option<&BTreeMap<String, InferTy>>,
         diags: &mut Vec<Diagnostic>,
     ) {
         let mut gp = parent_gp.to_vec();
@@ -2756,7 +3402,7 @@ impl ResolvedProgram {
                             name: gname,
                         }
                     } else {
-                        self.resolve_ty(mod_id, &tp.ty, &gp, owner_self_ty, diags)
+                        self.resolve_ty_with_assoc(mod_id, &tp.ty, &gp, owner_self_ty, assoc_types, diags)
                     };
                     params.push(RawFnParam {
                         pat: tp.pat.clone(),
@@ -2772,7 +3418,8 @@ impl ResolvedProgram {
         let mut impl_iter_ret = None;
         let ret_ty = match &f.ret_ty {
             Some(rt) => {
-                let resolved = self.resolve_ty(mod_id, rt, &gp, owner_self_ty, diags);
+                let resolved =
+                    self.resolve_ty_with_assoc(mod_id, rt, &gp, owner_self_ty, assoc_types, diags);
                 if let InferTy::ImplIter { item, .. } = resolved {
                     let id = self.next_impl_iter_id;
                     self.next_impl_iter_id += 1;
@@ -2797,6 +3444,7 @@ impl ResolvedProgram {
         def.impl_iter_ret = impl_iter_ret;
         def.owner_self_ty = owner_self_ty.cloned();
         def.impl_trait = impl_trait;
+        def.assoc_types = assoc_types.cloned().unwrap_or_default();
     }
 
     fn resolve_impl_block(&mut self, mod_id: ModuleId, imp: &ImplBlock, diags: &mut Vec<Diagnostic>) {
@@ -2814,6 +3462,40 @@ impl ResolvedProgram {
             };
             let last_seg = trait_path.segments.last().unwrap();
             let trait_args = self.resolve_segment_type_args(mod_id, last_seg, &gp, Some(&self_ty), diags);
+            let mut assoc_types = BTreeMap::new();
+            let inherit_supertrait = match &trait_target {
+                ResolvedTraitTarget::Builtin(
+                    BuiltinTrait::DoubleEndedIterator | BuiltinTrait::ExactSizeIterator,
+                ) => Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Iterator)),
+                ResolvedTraitTarget::Builtin(BuiltinTrait::IndexMut) => {
+                    Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Index))
+                }
+                ResolvedTraitTarget::Builtin(BuiltinTrait::DerefMut) => {
+                    Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Deref))
+                }
+                _ => None,
+            };
+            if let Some(super_target) = inherit_supertrait {
+                for existing in &self.trait_impls {
+                    if existing.self_ty == self_ty
+                        && existing.trait_target == super_target
+                        && (super_target != ResolvedTraitTarget::Builtin(BuiltinTrait::Index)
+                            || existing.trait_args == trait_args)
+                    {
+                        for (k, v) in &existing.assoc_types {
+                            assoc_types.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+            }
+            for it in &imp.items {
+                if let Item::TypeAlias(ta) = it
+                    && let Some(ref ty) = ta.ty
+                {
+                    let rty = self.resolve_ty(mod_id, ty, &gp, Some(&self_ty), diags);
+                    assoc_types.insert(ta.name.clone(), rty);
+                }
+            }
             let mut methods = BTreeMap::new();
             for it in &imp.items {
                 if let Item::Fn(f) = it {
@@ -2834,6 +3516,7 @@ impl ResolvedProgram {
                         body: f.body.clone(),
                         owner_self_ty: Some(self_ty.clone()),
                         impl_trait: Some(trait_target.clone()),
+                        assoc_types: assoc_types.clone(),
                         span: f.span,
                     });
                     self.resolve_fn_sig(
@@ -2843,9 +3526,68 @@ impl ResolvedProgram {
                         Some(&self_ty),
                         &gp,
                         Some(trait_target.clone()),
+                        Some(&assoc_types),
                         diags,
                     );
                     methods.insert(f.name.clone(), fid);
+                }
+            }
+            if let ResolvedTraitTarget::Builtin(bt) = &trait_target {
+                let (req_assoc, req_method): (&[&str], Option<&str>) = match bt {
+                    BuiltinTrait::Iterator => (&["Item"], Some("next")),
+                    BuiltinTrait::IntoIterator => (&["Item", "IntoIter"], Some("into_iter")),
+                    BuiltinTrait::FromIterator => (&[], Some("from_iter")),
+                    BuiltinTrait::DoubleEndedIterator => (&[], Some("next_back")),
+                    BuiltinTrait::ExactSizeIterator => (&[], Some("len")),
+                    BuiltinTrait::Display => (&[], Some("fmt")),
+                    BuiltinTrait::Debug => (&[], Some("fmt")),
+                    BuiltinTrait::Add => (&["Output"], Some("add")),
+                    BuiltinTrait::Sub => (&["Output"], Some("sub")),
+                    BuiltinTrait::Mul => (&["Output"], Some("mul")),
+                    BuiltinTrait::Div => (&["Output"], Some("div")),
+                    BuiltinTrait::Rem => (&["Output"], Some("rem")),
+                    BuiltinTrait::Neg => (&["Output"], Some("neg")),
+                    BuiltinTrait::Not => (&["Output"], Some("not")),
+                    BuiltinTrait::BitAnd => (&["Output"], Some("bitand")),
+                    BuiltinTrait::BitOr => (&["Output"], Some("bitor")),
+                    BuiltinTrait::BitXor => (&["Output"], Some("bitxor")),
+                    BuiltinTrait::Shl => (&["Output"], Some("shl")),
+                    BuiltinTrait::Shr => (&["Output"], Some("shr")),
+                    BuiltinTrait::AddAssign => (&[], Some("add_assign")),
+                    BuiltinTrait::SubAssign => (&[], Some("sub_assign")),
+                    BuiltinTrait::MulAssign => (&[], Some("mul_assign")),
+                    BuiltinTrait::DivAssign => (&[], Some("div_assign")),
+                    BuiltinTrait::RemAssign => (&[], Some("rem_assign")),
+                    BuiltinTrait::BitAndAssign => (&[], Some("bitand_assign")),
+                    BuiltinTrait::BitOrAssign => (&[], Some("bitor_assign")),
+                    BuiltinTrait::BitXorAssign => (&[], Some("bitxor_assign")),
+                    BuiltinTrait::ShlAssign => (&[], Some("shl_assign")),
+                    BuiltinTrait::ShrAssign => (&[], Some("shr_assign")),
+                    BuiltinTrait::Index => (&["Output"], Some("index")),
+                    BuiltinTrait::IndexMut => (&[], Some("index_mut")),
+                    BuiltinTrait::Deref => (&["Target"], Some("deref")),
+                    BuiltinTrait::DerefMut => (&[], Some("deref_mut")),
+                    BuiltinTrait::From => (&[], Some("from")),
+                    BuiltinTrait::Into => (&[], Some("into")),
+                    _ => (&[], None),
+                };
+                for a in req_assoc {
+                    if !assoc_types.contains_key(*a) {
+                        diags.push(Diagnostic::new(
+                            "T0107",
+                            format!("not all trait items implemented, missing: `{a}` in `impl {}`", bt.name()),
+                            imp.span,
+                        ));
+                    }
+                }
+                if let Some(m) = req_method
+                    && !methods.contains_key(m)
+                {
+                    diags.push(Diagnostic::new(
+                        "T0107",
+                        format!("not all trait items implemented, missing: `{m}` in `impl {}`", bt.name()),
+                        imp.span,
+                    ));
                 }
             }
             if let ResolvedTraitTarget::User(tid) = trait_target {
@@ -2900,6 +3642,7 @@ impl ResolvedProgram {
                 trait_args,
                 self_ty,
                 generic_params: gp,
+                assoc_types,
                 methods,
                 span: imp.span,
             });
@@ -2938,9 +3681,10 @@ impl ResolvedProgram {
                         body: f.body.clone(),
                         owner_self_ty: Some(self_ty.clone()),
                         impl_trait: None,
+                        assoc_types: BTreeMap::new(),
                         span: f.span,
                     });
-                    self.resolve_fn_sig(mod_id, fid, f, Some(&self_ty), &gp, None, diags);
+                    self.resolve_fn_sig(mod_id, fid, f, Some(&self_ty), &gp, None, None, diags);
                     if self.inherent_methods
                         .entry(key.clone())
                         .or_default()
@@ -3323,12 +4067,19 @@ pub fn lookup_builtin_type_name(name: &str, has_prelude: bool) -> Option<Builtin
     match name {
         "bool" => Some(BuiltinTypeTarget::Bool),
         "char" => Some(BuiltinTypeTarget::Char),
+        "i8" => Some(BuiltinTypeTarget::I8),
+        "i16" => Some(BuiltinTypeTarget::I16),
         "i32" => Some(BuiltinTypeTarget::I32),
         "i64" => Some(BuiltinTypeTarget::I64),
+        "i128" => Some(BuiltinTypeTarget::I128),
+        "isize" => Some(BuiltinTypeTarget::Isize),
         "u8" => Some(BuiltinTypeTarget::U8),
+        "u16" => Some(BuiltinTypeTarget::U16),
         "u32" => Some(BuiltinTypeTarget::U32),
         "u64" => Some(BuiltinTypeTarget::U64),
+        "u128" => Some(BuiltinTypeTarget::U128),
         "usize" => Some(BuiltinTypeTarget::Usize),
+        "f32" => Some(BuiltinTypeTarget::F32),
         "f64" => Some(BuiltinTypeTarget::F64),
         "str" => Some(BuiltinTypeTarget::Str),
         "String" => Some(BuiltinTypeTarget::String),
@@ -3372,6 +4123,12 @@ pub fn lookup_builtin_enum_variant(bt: BuiltinTypeTarget, name: &str) -> Option<
             "Less" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingLess }),
             "Equal" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingEqual }),
             "Greater" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::OrderingGreater }),
+            _ => None,
+        },
+        BuiltinTypeTarget::FmtAlignment => match name {
+            "Left" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::FmtAlignmentLeft }),
+            "Right" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::FmtAlignmentRight }),
+            "Center" => Some(ResolvedValueTarget::BuiltinVariant { kind: BuiltinVariantRef::FmtAlignmentCenter }),
             _ => None,
         },
         BuiltinTypeTarget::DiffTag => match name {
@@ -3418,6 +4175,11 @@ fn infer_ty_mentions_self(ty: &InferTy) -> bool {
         | InferTy::Vec(t)
         | InferTy::Option(t)
         | InferTy::Box(t)
+        | InferTy::Rc(t)
+        | InferTy::Weak(t)
+        | InferTy::RefCell(t)
+        | InferTy::Cell(t)
+        | InferTy::RefGuard { inner: t, .. }
         | InferTy::BTreeSet(t)
         | InferTy::HashSet(t)
         | InferTy::Future(t) => infer_ty_mentions_self(t),

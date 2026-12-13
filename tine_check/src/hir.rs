@@ -31,7 +31,6 @@ pub enum DeriveKind {
     Copy,
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     PartialOrd,
@@ -46,7 +45,6 @@ impl DeriveKind {
             "Copy" => Some(Self::Copy),
             "Clone" => Some(Self::Clone),
             "Debug" => Some(Self::Debug),
-            "Display" => Some(Self::Display),
             "PartialEq" => Some(Self::PartialEq),
             "Eq" => Some(Self::Eq),
             "PartialOrd" => Some(Self::PartialOrd),
@@ -235,6 +233,12 @@ pub enum IterKind {
     Cloned,
     Inspect,
     OpaqueFnIter,
+    Once,
+    Repeat,
+    Empty,
+    FromFn,
+    Successors,
+    UserIter,
 }
 
 /// Concrete, monomorphized type in [`CheckedProgram`].
@@ -242,12 +246,19 @@ pub enum IterKind {
 pub enum CheckedTy {
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     Unit,
     Never,
@@ -296,6 +307,25 @@ pub enum CheckedTy {
     Captures,
     DiffLine,
     DiffTag,
+    FmtFormatter,
+    FmtError,
+    FmtAlignment,
+    FmtDebugStruct,
+    FmtDebugTuple,
+    FmtDebugList,
+    FmtDebugSet,
+    FmtDebugMap,
+    DynError,
+    Rc(Box<CheckedTy>),
+    Weak(Box<CheckedTy>),
+    RefCell(Box<CheckedTy>),
+    Cell(Box<CheckedTy>),
+    RefGuard {
+        mut_borrow: bool,
+        inner: Box<CheckedTy>,
+    },
+    BorrowError,
+    BorrowMutError,
     Struct(StructId),
     Enum(EnumId),
     DynTrait(TraitId),
@@ -322,7 +352,7 @@ pub enum CheckedTy {
 impl CheckedTy {
     pub fn contains_ref(&self) -> bool {
         match self {
-            CheckedTy::Ref { .. } => true,
+            CheckedTy::Ref { .. } | CheckedTy::RefGuard { .. } => true,
             CheckedTy::Slice(inner)
             | CheckedTy::Array { elem: inner, .. }
             | CheckedTy::Vec(inner)
@@ -364,6 +394,11 @@ impl CheckedTy {
                 key.contains_cap_handle() || val.contains_cap_handle()
             }
             CheckedTy::Tuple(elems) => elems.iter().any(CheckedTy::contains_cap_handle),
+            CheckedTy::Rc(inner)
+            | CheckedTy::Weak(inner)
+            | CheckedTy::RefCell(inner)
+            | CheckedTy::Cell(inner)
+            | CheckedTy::RefGuard { inner, .. } => inner.contains_cap_handle(),
             CheckedTy::Iterator { item, .. } => item.contains_cap_handle(),
             CheckedTy::FnPtr { params, ret } | CheckedTy::Closure { params, ret, .. } => {
                 params.iter().any(CheckedTy::contains_cap_handle) || ret.contains_cap_handle()
@@ -375,16 +410,30 @@ impl CheckedTy {
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::Usize
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
         )
     }
 
     pub fn is_signed_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64)
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize
+        )
     }
 
     pub fn is_numeric(&self) -> bool {
-        self.is_integer() || matches!(self, Self::F64)
+        self.is_integer() || matches!(self, Self::F32 | Self::F64)
     }
 }
 
@@ -408,6 +457,12 @@ pub struct CheckedStruct {
     pub kind: CheckedStructKind,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnId>,
+    pub debug_fn: Option<FnId>,
+    pub error_source_fn: Option<FnId>,
+    pub iter_next_fn: Option<FnId>,
+    pub iter_next_back_fn: Option<FnId>,
+    pub iter_len_fn: Option<FnId>,
     pub span: Span,
 }
 
@@ -433,6 +488,12 @@ pub struct CheckedEnum {
     pub variants: Vec<CheckedVariant>,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnId>,
+    pub debug_fn: Option<FnId>,
+    pub error_source_fn: Option<FnId>,
+    pub iter_next_fn: Option<FnId>,
+    pub iter_next_back_fn: Option<FnId>,
+    pub iter_len_fn: Option<FnId>,
     pub span: Span,
 }
 
@@ -540,6 +601,7 @@ pub struct CheckedClosure {
     pub id: ClosureId,
     pub kind: ClosureKind,
     pub is_move: bool,
+    pub is_async: bool,
     pub captures: Vec<CheckedCapture>,
     pub params: Vec<CheckedParam>,
     pub ret_ty: CheckedTy,
@@ -585,7 +647,9 @@ pub enum CheckedLit {
     Bool(bool),
     Char(char),
     Int { val: i128, ty: CheckedTy },
+    UInt(u128),
     Float(f64),
+    Float32(f32),
     Str(String),
     Byte(u8),
     ByteStr(Vec<u8>),
@@ -641,6 +705,10 @@ pub enum BuiltinVariantKind {
     OrderingLess,
     OrderingEqual,
     OrderingGreater,
+    FmtAlignmentLeft,
+    FmtAlignmentRight,
+    FmtAlignmentCenter,
+    FmtError,
     TineError(String),
 }
 
@@ -663,11 +731,15 @@ pub enum UnsizeKind {
     DerefStr,
     DerefSlice,
     RefMutToRef,
+    ToDynError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TryKind {
-    Result { convert_err_from: bool },
+    Result {
+        convert_err_from: bool,
+        from_fn: Option<FnId>,
+    },
     Option,
 }
 
@@ -828,6 +900,7 @@ pub enum CheckedExprKind {
         args: Vec<CheckedExpr>,
     },
     Closure(ClosureId),
+    AsyncBlock(ClosureId),
     Range {
         start: Option<Box<CheckedExpr>>,
         end: Option<Box<CheckedExpr>>,

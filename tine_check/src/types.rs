@@ -38,6 +38,41 @@ pub enum BuiltinTrait {
     ToString,
     From,
     Into,
+    FmtWrite,
+    Iterator,
+    IntoIterator,
+    FromIterator,
+    DoubleEndedIterator,
+    ExactSizeIterator,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Neg,
+    Not,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    Index,
+    IndexMut,
+    Deref,
+    DerefMut,
+    Error,
+    Future,
+    IntoFuture,
 }
 
 impl BuiltinTrait {
@@ -59,6 +94,41 @@ impl BuiltinTrait {
             "ToString" => Some(Self::ToString),
             "From" => Some(Self::From),
             "Into" => Some(Self::Into),
+            "Write" => Some(Self::FmtWrite),
+            "Iterator" => Some(Self::Iterator),
+            "IntoIterator" => Some(Self::IntoIterator),
+            "FromIterator" => Some(Self::FromIterator),
+            "DoubleEndedIterator" => Some(Self::DoubleEndedIterator),
+            "ExactSizeIterator" => Some(Self::ExactSizeIterator),
+            "Add" => Some(Self::Add),
+            "Sub" => Some(Self::Sub),
+            "Mul" => Some(Self::Mul),
+            "Div" => Some(Self::Div),
+            "Rem" => Some(Self::Rem),
+            "Neg" => Some(Self::Neg),
+            "Not" => Some(Self::Not),
+            "BitAnd" => Some(Self::BitAnd),
+            "BitOr" => Some(Self::BitOr),
+            "BitXor" => Some(Self::BitXor),
+            "Shl" => Some(Self::Shl),
+            "Shr" => Some(Self::Shr),
+            "AddAssign" => Some(Self::AddAssign),
+            "SubAssign" => Some(Self::SubAssign),
+            "MulAssign" => Some(Self::MulAssign),
+            "DivAssign" => Some(Self::DivAssign),
+            "RemAssign" => Some(Self::RemAssign),
+            "BitAndAssign" => Some(Self::BitAndAssign),
+            "BitOrAssign" => Some(Self::BitOrAssign),
+            "BitXorAssign" => Some(Self::BitXorAssign),
+            "ShlAssign" => Some(Self::ShlAssign),
+            "ShrAssign" => Some(Self::ShrAssign),
+            "Index" => Some(Self::Index),
+            "IndexMut" => Some(Self::IndexMut),
+            "Deref" => Some(Self::Deref),
+            "DerefMut" => Some(Self::DerefMut),
+            "Error" => Some(Self::Error),
+            "Future" => Some(Self::Future),
+            "IntoFuture" => Some(Self::IntoFuture),
             _ => None,
         }
     }
@@ -68,7 +138,6 @@ impl BuiltinTrait {
             DeriveKind::Copy => Self::Copy,
             DeriveKind::Clone => Self::Clone,
             DeriveKind::Debug => Self::Debug,
-            DeriveKind::Display => Self::Display,
             DeriveKind::PartialEq => Self::PartialEq,
             DeriveKind::Eq => Self::Eq,
             DeriveKind::PartialOrd => Self::PartialOrd,
@@ -95,6 +164,41 @@ impl BuiltinTrait {
             Self::ToString => "ToString",
             Self::From => "From",
             Self::Into => "Into",
+            Self::FmtWrite => "Write",
+            Self::Iterator => "Iterator",
+            Self::IntoIterator => "IntoIterator",
+            Self::FromIterator => "FromIterator",
+            Self::DoubleEndedIterator => "DoubleEndedIterator",
+            Self::ExactSizeIterator => "ExactSizeIterator",
+            Self::Add => "Add",
+            Self::Sub => "Sub",
+            Self::Mul => "Mul",
+            Self::Div => "Div",
+            Self::Rem => "Rem",
+            Self::Neg => "Neg",
+            Self::Not => "Not",
+            Self::BitAnd => "BitAnd",
+            Self::BitOr => "BitOr",
+            Self::BitXor => "BitXor",
+            Self::Shl => "Shl",
+            Self::Shr => "Shr",
+            Self::AddAssign => "AddAssign",
+            Self::SubAssign => "SubAssign",
+            Self::MulAssign => "MulAssign",
+            Self::DivAssign => "DivAssign",
+            Self::RemAssign => "RemAssign",
+            Self::BitAndAssign => "BitAndAssign",
+            Self::BitOrAssign => "BitOrAssign",
+            Self::BitXorAssign => "BitXorAssign",
+            Self::ShlAssign => "ShlAssign",
+            Self::ShrAssign => "ShrAssign",
+            Self::Index => "Index",
+            Self::IndexMut => "IndexMut",
+            Self::Deref => "Deref",
+            Self::DerefMut => "DerefMut",
+            Self::Error => "Error",
+            Self::Future => "Future",
+            Self::IntoFuture => "IntoFuture",
         }
     }
 }
@@ -112,12 +216,19 @@ pub enum InferTy {
     SelfTy,
     Bool,
     Char,
+    I8,
+    I16,
     I32,
     I64,
+    I128,
+    Isize,
     U8,
+    U16,
     U32,
     U64,
+    U128,
     Usize,
+    F32,
     F64,
     Unit,
     Never,
@@ -166,6 +277,25 @@ pub enum InferTy {
     Captures,
     DiffLine,
     DiffTag,
+    FmtFormatter,
+    FmtError,
+    FmtAlignment,
+    FmtDebugStruct,
+    FmtDebugTuple,
+    FmtDebugList,
+    FmtDebugSet,
+    FmtDebugMap,
+    DynError,
+    Rc(Box<InferTy>),
+    Weak(Box<InferTy>),
+    RefCell(Box<InferTy>),
+    Cell(Box<InferTy>),
+    RefGuard {
+        mut_borrow: bool,
+        inner: Box<InferTy>,
+    },
+    BorrowError,
+    BorrowMutError,
     Struct {
         id: RawStructId,
         args: Vec<InferTy>,
@@ -220,11 +350,17 @@ impl InferTy {
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32
+            Self::I8
+                | Self::I16
+                | Self::I32
                 | Self::I64
+                | Self::I128
+                | Self::Isize
                 | Self::U8
+                | Self::U16
                 | Self::U32
                 | Self::U64
+                | Self::U128
                 | Self::Usize
                 | Self::IntVar(_)
         )
@@ -233,16 +369,36 @@ impl InferTy {
     pub fn is_concrete_integer(&self) -> bool {
         matches!(
             self,
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::Usize
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
         )
     }
 
     pub fn is_signed_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::IntVar(_))
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::Isize
+                | Self::IntVar(_)
+        )
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Self::F64 | Self::FloatVar(_))
+        matches!(self, Self::F32 | Self::F64 | Self::FloatVar(_))
     }
 
     pub fn is_numeric(&self) -> bool {
@@ -339,6 +495,14 @@ impl TypeCtx {
                 err: Box::new(self.resolve_deep(&err)),
             },
             InferTy::Box(t) => InferTy::Box(Box::new(self.resolve_deep(&t))),
+            InferTy::Rc(t) => InferTy::Rc(Box::new(self.resolve_deep(&t))),
+            InferTy::Weak(t) => InferTy::Weak(Box::new(self.resolve_deep(&t))),
+            InferTy::RefCell(t) => InferTy::RefCell(Box::new(self.resolve_deep(&t))),
+            InferTy::Cell(t) => InferTy::Cell(Box::new(self.resolve_deep(&t))),
+            InferTy::RefGuard { mut_borrow, inner } => InferTy::RefGuard {
+                mut_borrow,
+                inner: Box::new(self.resolve_deep(&inner)),
+            },
             InferTy::BTreeMap { key, val } => InferTy::BTreeMap {
                 key: Box::new(self.resolve_deep(&key)),
                 val: Box::new(self.resolve_deep(&val)),
@@ -439,6 +603,11 @@ impl TypeCtx {
             | InferTy::Vec(t)
             | InferTy::Option(t)
             | InferTy::Box(t)
+            | InferTy::Rc(t)
+            | InferTy::Weak(t)
+            | InferTy::RefCell(t)
+            | InferTy::Cell(t)
+            | InferTy::RefGuard { inner: t, .. }
             | InferTy::BTreeSet(t)
             | InferTy::HashSet(t)
             | InferTy::Range(t)
@@ -540,11 +709,25 @@ impl TypeCtx {
             | (InferTy::Vec(x), InferTy::Vec(y))
             | (InferTy::Option(x), InferTy::Option(y))
             | (InferTy::Box(x), InferTy::Box(y))
+            | (InferTy::Rc(x), InferTy::Rc(y))
+            | (InferTy::Weak(x), InferTy::Weak(y))
+            | (InferTy::RefCell(x), InferTy::RefCell(y))
+            | (InferTy::Cell(x), InferTy::Cell(y))
             | (InferTy::BTreeSet(x), InferTy::BTreeSet(y))
             | (InferTy::HashSet(x), InferTy::HashSet(y))
             | (InferTy::Range(x), InferTy::Range(y))
             | (InferTy::RangeInclusive(x), InferTy::RangeInclusive(y))
             | (InferTy::Future(x), InferTy::Future(y)) => self.unify(x, y),
+            (
+                InferTy::RefGuard {
+                    mut_borrow: m1,
+                    inner: i1,
+                },
+                InferTy::RefGuard {
+                    mut_borrow: m2,
+                    inner: i2,
+                },
+            ) if m1 == m2 => self.unify(i1, i2),
 
             (InferTy::Array { elem: x, len: lx }, InferTy::Array { elem: y, len: ly }) => {
                 if lx != ly {
@@ -806,6 +989,14 @@ pub fn substitute_infer_ty(ty: &InferTy, generics: &[InferTy], self_ty: Option<&
             err: Box::new(substitute_infer_ty(err, generics, self_ty)),
         },
         InferTy::Box(t) => InferTy::Box(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Rc(t) => InferTy::Rc(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Weak(t) => InferTy::Weak(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::RefCell(t) => InferTy::RefCell(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Cell(t) => InferTy::Cell(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::RefGuard { mut_borrow, inner } => InferTy::RefGuard {
+            mut_borrow: *mut_borrow,
+            inner: Box::new(substitute_infer_ty(inner, generics, self_ty)),
+        },
         InferTy::BTreeMap { key, val } => InferTy::BTreeMap {
             key: Box::new(substitute_infer_ty(key, generics, self_ty)),
             val: Box::new(substitute_infer_ty(val, generics, self_ty)),
@@ -892,12 +1083,19 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
         InferTy::SelfTy => "Self".to_string(),
         InferTy::Bool => "bool".to_string(),
         InferTy::Char => "char".to_string(),
+        InferTy::I8 => "i8".to_string(),
+        InferTy::I16 => "i16".to_string(),
         InferTy::I32 => "i32".to_string(),
         InferTy::I64 => "i64".to_string(),
+        InferTy::I128 => "i128".to_string(),
+        InferTy::Isize => "isize".to_string(),
         InferTy::U8 => "u8".to_string(),
+        InferTy::U16 => "u16".to_string(),
         InferTy::U32 => "u32".to_string(),
         InferTy::U64 => "u64".to_string(),
+        InferTy::U128 => "u128".to_string(),
         InferTy::Usize => "usize".to_string(),
+        InferTy::F32 => "f32".to_string(),
         InferTy::F64 => "f64".to_string(),
         InferTy::Unit => "()".to_string(),
         InferTy::Never => "!".to_string(),
@@ -922,6 +1120,14 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
             format!("Result<{}, {}>", format_infer_ty(ok), format_infer_ty(err))
         }
         InferTy::Box(t) => format!("Box<{}>", format_infer_ty(t)),
+        InferTy::Rc(t) => format!("Rc<{}>", format_infer_ty(t)),
+        InferTy::Weak(t) => format!("Weak<{}>", format_infer_ty(t)),
+        InferTy::RefCell(t) => format!("RefCell<{}>", format_infer_ty(t)),
+        InferTy::Cell(t) => format!("Cell<{}>", format_infer_ty(t)),
+        InferTy::RefGuard { mut_borrow: false, inner } => format!("Ref<{}>", format_infer_ty(inner)),
+        InferTy::RefGuard { mut_borrow: true, inner } => format!("RefMut<{}>", format_infer_ty(inner)),
+        InferTy::BorrowError => "BorrowError".to_string(),
+        InferTy::BorrowMutError => "BorrowMutError".to_string(),
         InferTy::BTreeMap { key, val } => {
             format!("BTreeMap<{}, {}>", format_infer_ty(key), format_infer_ty(val))
         }
@@ -944,6 +1150,15 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
         InferTy::Captures => "Captures".to_string(),
         InferTy::DiffLine => "DiffLine".to_string(),
         InferTy::DiffTag => "DiffTag".to_string(),
+        InferTy::FmtFormatter => "Formatter".to_string(),
+        InferTy::FmtError => "fmt::Error".to_string(),
+        InferTy::FmtAlignment => "Alignment".to_string(),
+        InferTy::FmtDebugStruct => "DebugStruct".to_string(),
+        InferTy::FmtDebugTuple => "DebugTuple".to_string(),
+        InferTy::FmtDebugList => "DebugList".to_string(),
+        InferTy::FmtDebugSet => "DebugSet".to_string(),
+        InferTy::FmtDebugMap => "DebugMap".to_string(),
+        InferTy::DynError => "dyn Error + 'static".to_string(),
         InferTy::Struct { id, args } => {
             if args.is_empty() {
                 format!("struct#{}", id.0)
@@ -1408,12 +1623,19 @@ pub fn parse_cap_ty_str(raw: &str, self_ty: Option<&InferTy>, generics: &[&str])
     match s {
         "bool" => InferTy::Bool,
         "char" => InferTy::Char,
+        "i8" => InferTy::I8,
+        "i16" => InferTy::I16,
         "i32" => InferTy::I32,
         "i64" => InferTy::I64,
+        "i128" => InferTy::I128,
+        "isize" => InferTy::Isize,
         "u8" => InferTy::U8,
+        "u16" => InferTy::U16,
         "u32" => InferTy::U32,
         "u64" => InferTy::U64,
+        "u128" => InferTy::U128,
         "usize" => InferTy::Usize,
+        "f32" => InferTy::F32,
         "f64" => InferTy::F64,
         "str" => InferTy::Str,
         "String" => InferTy::String,
@@ -1475,17 +1697,26 @@ pub fn is_checked_ty_copy(
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::Never
         | CheckedTy::Ordering
         | CheckedTy::DiffTag
+        | CheckedTy::FmtError
+        | CheckedTy::FmtAlignment
         | CheckedTy::FnPtr { .. } => true,
         CheckedTy::Ref { is_mut, .. } => !is_mut,
         CheckedTy::Array { elem, .. } => is_checked_ty_copy(elem, structs, enums),
@@ -1525,12 +1756,19 @@ fn is_owned_ser_rec(
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::String
@@ -1540,7 +1778,9 @@ fn is_owned_ser_rec(
         | CheckedTy::RegexMatch
         | CheckedTy::Captures
         | CheckedTy::DiffLine
-        | CheckedTy::DiffTag => true,
+        | CheckedTy::DiffTag
+        | CheckedTy::FmtError
+        | CheckedTy::FmtAlignment => true,
         CheckedTy::Cap(c) => !c.is_capability_handle(),
         CheckedTy::Array { elem, .. }
         | CheckedTy::Vec(elem)

@@ -181,13 +181,13 @@ async function run(cx) {{
 }
 
 #[test]
-fn full_50_fixture_suite_parity_and_report() {
+fn full_55_fixture_suite_parity_and_report() {
     let fixtures_dir = workspace_fixtures_dir();
     let discovered = discover_fixtures(&fixtures_dir).expect("discover fixtures");
-    assert_eq!(discovered.len(), 50, "expected 50 fixtures");
+    assert_eq!(discovered.len(), 55, "expected 55 fixtures");
 
     let report: BenchReport = run_suite(&fixtures_dir, true).expect("run_suite");
-    assert_eq!(report.total_tasks, 50);
+    assert_eq!(report.total_tasks, 55);
 
     let mut vm_failures = Vec::new();
     let mut rustc_failures = Vec::new();
@@ -272,16 +272,17 @@ fn full_50_fixture_suite_parity_and_report() {
     // Check report JSON roundtrip and Markdown rendering
     let json = serde_json::to_string_pretty(&report).expect("serialize BenchReport");
     let roundtrip: BenchReport = serde_json::from_str(&json).expect("deserialize BenchReport");
-    assert_eq!(roundtrip.total_tasks, 50);
+    assert_eq!(roundtrip.total_tasks, 55);
     assert_eq!(roundtrip.runner_summaries.len(), 4);
     assert_eq!(roundtrip.category_summaries.len(), 5);
-    assert_eq!(roundtrip.fuel_profiles.len(), 50);
+    assert_eq!(roundtrip.fuel_profiles.len(), 55);
 
     let md = render_markdown(&report);
-    assert!(md.contains("50/50"));
+    assert!(md.contains("55/55"));
     assert!(md.contains("pure_compute"));
     assert!(md.contains("task_01_sql_audit"));
     assert!(md.contains("task_50_log_clustering"));
+    assert!(md.contains("task_55_async_join_ten_reads"));
 
     // Print Markdown report when running with --nocapture so metrics can be inspected.
     eprintln!("\n{md}\n");

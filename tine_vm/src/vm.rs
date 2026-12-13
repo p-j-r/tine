@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcModule, CapStructKind, FnIdx, Op, Reg, ScalarTy, UnsizeRefKind};
 use tine_check::hir::{
-    BuiltinVariantKind, CapTyKind, CaptureMode, CheckedLit, CheckedTy, FormatSpec, IndexKind,
-    MethodReceiverKind, PanicKind,
+    BuiltinVariantKind, CapTyKind, CaptureMode, CheckedLit, CheckedTy, FormatMode, FormatSegment,
+    FormatSpec, IndexKind, MethodReceiverKind, PanicKind,
 };
 use tine_std::TineError;
 use tine_std::host::HostBackend;
@@ -26,13 +26,16 @@ use crate::fastpath::{
     FastPathError, FastPathHandler, FnExecMode, PathTable, json_to_typed_value, value_to_json,
 };
 use crate::format_and_traits::{
-    LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err, alloc_result_ok,
-    append_place_proj, borrow_resolved_str, format_debug, format_template, read_place_value,
-    read_slice_elem_at, read_str, resolve_mut_slice, resolve_slice, resolve_str, val_eq,
-    val_partial_cmp, write_place_value,
+    FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, LocalReader,
+    LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err, alloc_result_ok,
+    append_place_proj, apply_spec_alignment_if_needed, borrow_resolved_str, fmt_state_from_spec,
+    format_debug, format_template, format_value_with_spec, peel_for_cmp, read_place_value,
+    read_slice_elem_at, read_slice_elems, read_str, render_debug_builder, resolve_mut_slice,
+    resolve_slice, resolve_str, val_eq, val_partial_cmp, value_needs_vm_format, write_place_value,
 };
 use crate::heap::{
-    ClosureCapture, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
+    ClosureCapture, DebugBuilderKind, FutureState, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES,
+    MeteredHeap, SLOT_BYTES,
 };
 use crate::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, StrPat, StrSliceRef,
@@ -56,6 +59,11 @@ pub enum ReturnTarget {
         key_val: Value,
         key: ValueKey,
         is_btree: bool,
+    },
+    FmtAdvance,
+    JoinSlot {
+        join_frame_idx: usize,
+        slot_idx: usize,
     },
 }
 
@@ -99,6 +107,16 @@ pub struct SortKeyState {
     pub keys: Vec<Value>,
 }
 
+/// Explicit state machine for deterministic `0..n` polling in `join_all` / `join_any` over futures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinEvalState {
+    pub dst: Reg,
+    pub is_any: bool,
+    pub slots: Vec<HeapId>,
+    pub results: Vec<Option<Value>>,
+    pub cursor: usize,
+}
+
 /// Heap-allocated VM activation record (zero Rust call-stack recursion).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallFrame {
@@ -109,8 +127,10 @@ pub struct CallFrame {
     pub return_target: ReturnTarget,
     pub fn_fuel: u64,
     pub active_iter: Option<IterEvalState>,
+    pub active_fmt: Option<FormatEvalState>,
     pub active_sort_by: Option<SortByState>,
     pub active_sort_key: Option<SortKeyState>,
+    pub active_join: Option<JoinEvalState>,
 }
 
 struct ReadonlyLocals<'a> {
@@ -323,8 +343,10 @@ impl<'h> Vm<'h> {
             return_target: ReturnTarget::TopLevel,
             fn_fuel: 0,
             active_iter: None,
+            active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
+            active_join: None,
         };
 
         Ok(Self {
@@ -419,6 +441,24 @@ impl<'h> Vm<'h> {
             return Err(VmError::AlreadyFinished);
         }
 
+        if let PendingHostCallKind::JoinCapReply {
+            future_id,
+            join_frame_idx,
+            inner,
+        } = pending.kind
+        {
+            let val = self.decode_pending_reply(&inner, reply)?;
+            if let HeapObj::Future(st) = self.heap.get_mut(future_id)? {
+                *st = FutureState::Ready(val);
+            }
+            if let Some(frame) = self.frames.get_mut(join_frame_idx)
+                && let Some(ref mut j) = frame.active_join
+            {
+                j.cursor += 1;
+            }
+            return Ok(());
+        }
+
         if let PendingHostCallKind::RandShuffle {
             rand_cap_id,
             slice_place,
@@ -430,6 +470,7 @@ impl<'h> Vm<'h> {
                 Err(e) => {
                     let res = alloc_result_err(&mut self.heap, &e)?;
                     self.write_current_reg(pending.dst, res)?;
+                    self.yield_join_slot_after_host_call()?;
                     return Ok(());
                 }
                 Ok(val) => {
@@ -444,11 +485,13 @@ impl<'h> Vm<'h> {
                                 )),
                             )?;
                             self.write_current_reg(pending.dst, res)?;
+                            self.yield_join_slot_after_host_call()?;
                             return Ok(());
                         }
                         Err(e) => {
                             let res = alloc_result_err(&mut self.heap, &e)?;
                             self.write_current_reg(pending.dst, res)?;
+                            self.yield_join_slot_after_host_call()?;
                             return Ok(());
                         }
                     };
@@ -502,6 +545,7 @@ impl<'h> Vm<'h> {
                     }
                     let res = alloc_result_ok(&mut self.heap, Value::Unit)?;
                     self.write_current_reg(pending.dst, res)?;
+                    self.yield_join_slot_after_host_call()?;
                     return Ok(());
                 }
             }
@@ -509,6 +553,7 @@ impl<'h> Vm<'h> {
 
         let result_val = self.decode_pending_reply(&pending.kind, reply)?;
         self.write_current_reg(pending.dst, result_val)?;
+        self.yield_join_slot_after_host_call()?;
         Ok(())
     }
 
@@ -797,7 +842,9 @@ impl<'h> Vm<'h> {
                     Err(e) => Err(e),
                 }
             }
-            PendingHostCallKind::AgentsJoinAll { .. } | PendingHostCallKind::RandShuffle { .. } => {
+            PendingHostCallKind::AgentsJoinAll { .. }
+            | PendingHostCallKind::RandShuffle { .. }
+            | PendingHostCallKind::JoinCapReply { .. } => {
                 unreachable!()
             }
             PendingHostCallKind::VcRepo {
@@ -1155,12 +1202,20 @@ impl<'h> Vm<'h> {
                 self.drive_active_iter()?;
                 continue;
             }
+            if self.frames[top_idx].active_fmt.is_some() {
+                self.drive_active_fmt()?;
+                continue;
+            }
             if self.frames[top_idx].active_sort_by.is_some() {
                 self.drive_active_sort_by()?;
                 continue;
             }
             if self.frames[top_idx].active_sort_key.is_some() {
                 self.drive_active_sort_key()?;
+                continue;
+            }
+            if self.frames[top_idx].active_join.is_some() {
+                self.drive_active_join()?;
                 continue;
             }
 
@@ -1327,8 +1382,10 @@ impl<'h> Vm<'h> {
             return_target,
             fn_fuel: 0,
             active_iter: None,
+            active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
+            active_join: None,
         });
         Ok(())
     }
@@ -1356,23 +1413,38 @@ impl<'h> Vm<'h> {
                     0,
                 )?);
             }
+            let remaining_fuel = self.limits.max_fuel.saturating_sub(self.fuel_used);
+            let remaining_mem = self
+                .heap
+                .max_memory_bytes
+                .saturating_sub(self.heap.used_bytes);
             let Some(handler) = self.fastpath_handler.as_deref_mut() else {
                 return Err(VmError::FastPath(format!(
                     "function {fn_idx} configured as Compiled without FastPathHandler"
                 )));
             };
-            let ret_json = match handler.call_compiled(fn_idx, &jargs) {
-                Ok(jv) => jv,
+            let (ret_json, consumed_fuel) = match handler.call_compiled_with_budget(
+                fn_idx,
+                &jargs,
+                remaining_fuel,
+                remaining_mem,
+            ) {
+                Ok(pair) => pair,
                 Err(FastPathError::Panic(msg)) => return Err(vm_panic(msg)),
                 Err(FastPathError::Limit(k)) => return Err(VmError::Limit(k)),
                 Err(FastPathError::Runtime(msg)) => return Err(VmError::FastPath(msg)),
             };
+            let fuel_delta = consumed_fuel.max(1);
+            self.fuel_used = self.fuel_used.saturating_add(fuel_delta);
+            if self.fuel_used > self.limits.max_fuel {
+                return Err(VmError::Limit(LimitKind::Fuel));
+            }
             let ret_val = json_to_typed_value(&self.module, &mut self.heap, &ret_ty, &ret_json, 0)?;
             if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
                 stats.calls += 1;
-                stats.total_fuel = stats.total_fuel.saturating_add(1);
-                if stats.max_single_call_fuel == 0 {
-                    stats.max_single_call_fuel = 1;
+                stats.total_fuel = stats.total_fuel.saturating_add(fuel_delta);
+                if fuel_delta > stats.max_single_call_fuel {
+                    stats.max_single_call_fuel = fuel_delta;
                 }
             }
             return self.deliver_inline_return(dst, return_target, ret_val);
@@ -1487,6 +1559,45 @@ impl<'h> Vm<'h> {
                     }),
                 )
             }
+            ReturnTarget::FmtAdvance => {
+                if let Some(fmt_state) = self.frames[top_idx].active_fmt.as_mut() {
+                    fmt_state.pending_user_ret = Some(ret_val);
+                    Ok(())
+                } else {
+                    Err(VmError::InvalidBytecode(
+                        "ReturnTarget::FmtAdvance without active_fmt".into(),
+                    ))
+                }
+            }
+            ReturnTarget::JoinSlot {
+                join_frame_idx,
+                slot_idx,
+            } => {
+                if join_frame_idx != top_idx {
+                    return Err(VmError::InvalidBytecode(
+                        "JoinSlot frame mismatch on return".into(),
+                    ));
+                }
+                let Some(mut join) = self.frames[top_idx].active_join.take() else {
+                    return Err(VmError::InvalidBytecode(
+                        "ReturnTarget::JoinSlot without active_join".into(),
+                    ));
+                };
+                let fid = *join.slots.get(slot_idx).ok_or_else(|| {
+                    VmError::InvalidBytecode("JoinSlot index out of bounds".into())
+                })?;
+                if let HeapObj::Future(st) = self.heap.get_mut(fid)? {
+                    *st = FutureState::Completed;
+                }
+                if join.is_any {
+                    self.finish_join_any(join, slot_idx, ret_val)
+                } else {
+                    join.results[slot_idx] = Some(ret_val);
+                    join.cursor += 1;
+                    self.frames[top_idx].active_join = Some(join);
+                    Ok(())
+                }
+            }
             ReturnTarget::TopLevel => Err(VmError::InvalidBytecode(
                 "unexpected inline TopLevel return".into(),
             )),
@@ -1501,11 +1612,17 @@ impl<'h> Vm<'h> {
             Op::LoadChar { dst, val } => self.write_current_reg(dst, Value::Char(val))?,
             Op::LoadInt { dst, val, ty } => {
                 let v = match ty {
+                    ScalarTy::I8 => Value::I8(val as i8),
+                    ScalarTy::I16 => Value::I16(val as i16),
                     ScalarTy::I32 => Value::I32(val as i32),
                     ScalarTy::I64 => Value::I64(val as i64),
+                    ScalarTy::I128 => Value::I128(val),
+                    ScalarTy::Isize => Value::Isize(val as i64),
                     ScalarTy::U8 => Value::U8(val as u8),
+                    ScalarTy::U16 => Value::U16(val as u16),
                     ScalarTy::U32 => Value::U32(val as u32),
                     ScalarTy::U64 => Value::U64(val as u64),
+                    ScalarTy::U128 => Value::U128(val as u128),
                     ScalarTy::Usize => Value::Usize(val as u64),
                     other => {
                         return Err(VmError::InvalidBytecode(format!(
@@ -1515,8 +1632,14 @@ impl<'h> Vm<'h> {
                 };
                 self.write_current_reg(dst, v)?;
             }
+            Op::LoadU128 { dst, val } => {
+                self.write_current_reg(dst, Value::U128(val))?;
+            }
             Op::LoadFloat { dst, bits } => {
                 self.write_current_reg(dst, Value::F64(f64::from_bits(bits)))?;
+            }
+            Op::LoadF32 { dst, bits } => {
+                self.write_current_reg(dst, Value::F32(f32::from_bits(bits)))?;
             }
             Op::LoadStr { dst, pool_idx } => {
                 self.write_current_reg(dst, Value::Ref(Place::static_str(pool_idx)))?;
@@ -1824,6 +1947,23 @@ impl<'h> Vm<'h> {
                         p.is_mut = is_mut;
                         Value::Ref(p)
                     }
+                    Value::Rc(hid) => Value::Ref(Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Deref],
+                        is_mut,
+                    }),
+                    Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => Value::Ref(Place {
+                            root: PlaceRoot::Heap(*cell_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut,
+                        }),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "RefDeref on invalid RefGuard {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => match self.heap.get(hid)? {
                         HeapObj::DynTrait { .. } => Value::Ref(Place::heap(hid, is_mut)),
                         _ => Value::Ref(Place {
@@ -1851,6 +1991,23 @@ impl<'h> Vm<'h> {
                 let new_val = self.read_current_reg(val)?;
                 let target_place = match pv {
                     Value::Ref(p) => p,
+                    Value::Rc(hid) => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Deref],
+                        is_mut: true,
+                    },
+                    Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => Place {
+                            root: PlaceRoot::Heap(*cell_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut: true,
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "DerefWrite on invalid RefGuard {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => Place {
                         root: PlaceRoot::Heap(hid),
                         proj: vec![Projection::Deref],
@@ -2334,13 +2491,13 @@ impl<'h> Vm<'h> {
                     avals.push(self.read_current_reg(r)?);
                 }
                 let (val, extra_fuel) = {
-                    let locals = ReadonlyLocals {
-                        frames: &self.frames,
+                    let mut locals = MutLocals {
+                        frames: &mut self.frames,
                     };
                     eval_builtin(
                         &self.module,
                         &mut self.heap,
-                        &locals,
+                        &mut locals,
                         &self.caps,
                         &path,
                         &type_args,
@@ -2457,6 +2614,50 @@ impl<'h> Vm<'h> {
                         self.charge_fuel(fuel)?;
                         self.init_sort_by_key(dst, target, closure)?;
                     }
+                    MethodAction::StartFormatSingle {
+                        mut finish,
+                        val,
+                        spec,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        match &mut finish {
+                            FormatFinishTarget::WriteStringReg { dst: d }
+                            | FormatFinishTarget::WriteBuilderRef { dst: d, .. }
+                            | FormatFinishTarget::DebugStructField { dst: d, .. }
+                            | FormatFinishTarget::DebugTupleField { dst: d, .. }
+                            | FormatFinishTarget::DebugListOrSetEntry { dst: d, .. }
+                            | FormatFinishTarget::DebugMapKey { dst: d, .. }
+                            | FormatFinishTarget::DebugMapValue { dst: d, .. }
+                            | FormatFinishTarget::DebugMapEntry { dst: d, .. } => *d = dst,
+                        }
+                        self.frames[top_idx].active_fmt =
+                            Some(FormatEvalState::for_single(finish, val, spec));
+                    }
+                    MethodAction::StartDebugEntries {
+                        builder_hid,
+                        iter_hid,
+                        is_map,
+                        alternate,
+                        ret_ref,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.frames[top_idx].active_fmt = Some(
+                            FormatEvalState::for_debug_entries(
+                                builder_hid,
+                                iter_hid,
+                                is_map,
+                                alternate,
+                                ret_ref,
+                                dst,
+                            ),
+                        );
+                    }
+                    MethodAction::CallUserFn { fn_idx, args, fuel } => {
+                        self.charge_fuel(fuel)?;
+                        self.invoke_fn(dst, fn_idx, args, ReturnTarget::WriteReg { dst })?;
+                    }
                 }
             }
             Op::CapCall {
@@ -2491,6 +2692,34 @@ impl<'h> Vm<'h> {
                 let mut pairs: Vec<(Value, FormatSpec)> = Vec::with_capacity(args.len());
                 for (r, spec) in args {
                     pairs.push((self.read_current_reg(r)?, spec));
+                }
+                let needs_vm = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let mut needed = false;
+                    for (val, spec) in &pairs {
+                        if value_needs_vm_format(
+                            &self.module,
+                            &self.heap,
+                            &locals,
+                            val,
+                            matches!(spec.mode, FormatMode::Display),
+                            0,
+                        )? {
+                            needed = true;
+                            break;
+                        }
+                    }
+                    needed
+                };
+                if needs_vm {
+                    self.frames[top_idx].active_fmt = Some(FormatEvalState::for_template(
+                        dst,
+                        template.segments,
+                        pairs,
+                    ));
+                    return Ok(None);
                 }
                 let formatted = {
                     let locals = ReadonlyLocals {
@@ -2639,6 +2868,203 @@ impl<'h> Vm<'h> {
                 };
                 self.frames[top_idx].active_iter = Some(IterEvalState::for_next(iter_id, dst_opt));
             }
+            Op::DropVal { src } => {
+                let old = self.read_current_reg(src)?;
+                self.write_current_reg(src, Value::Unit)?;
+                self.heap.drop_value(old)?;
+            }
+            Op::ClearMoved {
+                base,
+                field_idx,
+                dyn_idx,
+            } => {
+                let bv = self.read_current_reg(base)?;
+                if let Value::Heap(hid) = bv {
+                    let idx = match dyn_idx {
+                        Some(dreg) => {
+                            let iv = self.read_current_reg(dreg)?;
+                            as_usize_vm(&iv, "ClearMoved")?
+                        }
+                        None => field_idx as usize,
+                    };
+                    self.heap.clear_moved_slot(hid, idx)?;
+                }
+            }
+            Op::MakeFuture {
+                dst,
+                fn_idx,
+                captures,
+                args,
+            } => {
+                let mut cap_vals = Vec::with_capacity(captures.len());
+                for (reg, mode) in captures {
+                    match mode {
+                        CaptureMode::ByValue => {
+                            let v = self.read_current_reg(reg)?;
+                            let copied = self.heap.copy_if_copy_aggregate(&self.module, &v)?;
+                            cap_vals.push(ClosureCapture::Owned(copied));
+                        }
+                        CaptureMode::ByRef => {
+                            let p = self.make_reg_place(top_idx, reg, false);
+                            cap_vals.push(ClosureCapture::Ref(p));
+                        }
+                        CaptureMode::ByRefMut => {
+                            let p = self.make_reg_place(top_idx, reg, true);
+                            cap_vals.push(ClosureCapture::Ref(p));
+                        }
+                    }
+                }
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for r in args {
+                    arg_vals.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Future(FutureState::PendingFn {
+                    fn_idx,
+                    captures: cap_vals,
+                    args: arg_vals,
+                }))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::MakeCapFuture {
+                dst,
+                receiver,
+                cap_type,
+                method,
+                host_method,
+                args,
+            } => {
+                let recv_val = receiver.map(|r| self.read_current_reg(r)).transpose()?;
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for r in args {
+                    arg_vals.push(self.read_current_reg(r)?);
+                }
+                let hid = self.heap.alloc(HeapObj::Future(FutureState::PendingCapCall {
+                    receiver: recv_val,
+                    cap_type,
+                    method,
+                    host_method,
+                    args: arg_vals,
+                }))?;
+                self.write_current_reg(dst, Value::Heap(hid))?;
+            }
+            Op::AwaitFuture { dst, future } => {
+                let fv = self.read_current_reg(future)?;
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &fv)?;
+                match peeled {
+                    Value::Cap(cap_id) => {
+                        let CapEntry::AgentHandle { id } = self.caps.get(cap_id)? else {
+                            return Err(VmError::InvalidBytecode(
+                                "AwaitFuture on non-AgentHandle capability".into(),
+                            ));
+                        };
+                        let id = id.clone();
+                        self.charge_global_host_call(None, "agents")?;
+                        let mut req_args = BTreeMap::new();
+                        req_args.insert("id".to_string(), JsonValue::String(id));
+                        self.pending_host_call = Some(PendingHostCall {
+                            dst,
+                            request: HostCallRequest {
+                                capability: "agents".to_string(),
+                                method: "wait".to_string(),
+                                args: JsonValue::Object(req_args),
+                            },
+                            cap_id: None,
+                            kind: PendingHostCallKind::AgentsWait,
+                        });
+                    }
+                    Value::Heap(fid) => {
+                        let state = match self.heap.get_mut(fid)? {
+                            HeapObj::Future(st) => std::mem::replace(st, FutureState::Completed),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "AwaitFuture on non-Future {other:?}"
+                                )));
+                            }
+                        };
+                        match state {
+                            FutureState::PendingFn {
+                                fn_idx,
+                                captures,
+                                args,
+                            } => {
+                                self.start_pending_fn_future(
+                                    fn_idx,
+                                    captures,
+                                    args,
+                                    ReturnTarget::WriteReg { dst },
+                                )?;
+                            }
+                            FutureState::PendingCapCall {
+                                receiver,
+                                cap_type,
+                                method,
+                                host_method,
+                                args,
+                            } => {
+                                self.exec_cap_call(
+                                    dst,
+                                    receiver.as_ref(),
+                                    &cap_type,
+                                    &method,
+                                    host_method.as_deref(),
+                                    true,
+                                    &args,
+                                )?;
+                            }
+                            FutureState::Suspended {
+                                base_frame_idx,
+                                mut frames,
+                            } => {
+                                let new_base = self.frames.len();
+                                self.rebase_suspended_frames(&mut frames, base_frame_idx, new_base)?;
+                                if let Some(first) = frames.first_mut() {
+                                    first.return_target = ReturnTarget::WriteReg { dst };
+                                }
+                                if self.frames.len() + frames.len() > self.limits.max_recursion_depth {
+                                    return Err(VmError::Limit(LimitKind::RecursionDepth));
+                                }
+                                self.frames.extend(frames);
+                            }
+                            FutureState::Ready(v) => {
+                                self.write_current_reg(dst, v)?;
+                            }
+                            FutureState::AwaitingCapReply | FutureState::Completed => {
+                                return Err(vm_panic("`async fn` resumed after completion"));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "AwaitFuture on {other:?}"
+                        )));
+                    }
+                }
+            }
+            Op::JoinFutures { dst, items, is_any } => {
+                let iv = self.read_current_reg(items)?;
+                let slots = extract_futures_vec(&self.module, &self.heap, &self.frames, &iv)?;
+                if slots.is_empty() {
+                    if is_any {
+                        let err_val = alloc_result_err(
+                            &mut self.heap,
+                            &TineError::InvalidInput("join_any requires at least one future".into()),
+                        )?;
+                        self.write_current_reg(dst, err_val)?;
+                    } else {
+                        let empty = self.heap.alloc(HeapObj::Vec(Vec::new()))?;
+                        self.write_current_reg(dst, Value::Heap(empty))?;
+                    }
+                } else {
+                    let n = slots.len();
+                    self.frames[top_idx].active_join = Some(JoinEvalState {
+                        dst,
+                        is_any,
+                        slots,
+                        results: vec![None; n],
+                        cursor: 0,
+                    });
+                }
+            }
         }
         Ok(None)
     }
@@ -2649,8 +3075,31 @@ impl<'h> Vm<'h> {
         };
         match val {
             Value::Ref(p) => read_place_value(&self.module, &self.heap, &locals, p),
+            Value::Rc(hid) => match self.heap.get(*hid)? {
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => Ok(inner.clone()),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "DerefRead on empty/invalid RcBox {other:?}"
+                ))),
+            },
+            Value::RefGuard(ghid) => match self.heap.get(*ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => match self.heap.get(*cell_hid)? {
+                    HeapObj::RefCell { val, .. } => Ok(val.clone()),
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "DerefRead RefGuard target not RefCell: {other:?}"
+                    ))),
+                },
+                other => Err(VmError::InvalidBytecode(format!(
+                    "DerefRead invalid RefGuard: {other:?}"
+                ))),
+            },
             Value::Heap(hid) => match self.heap.get(*hid)? {
-                HeapObj::Box(inner) => Ok(inner.clone()),
+                HeapObj::Box(inner) | HeapObj::Cell(inner) => Ok(inner.clone()),
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => Ok(inner.clone()),
+                HeapObj::RefCell { val, .. } => Ok(val.clone()),
                 _ => Err(VmError::InvalidBytecode(
                     "DerefRead on non-pointer Heap object".into(),
                 )),
@@ -2739,6 +3188,23 @@ impl<'h> Vm<'h> {
         };
         let base_place = match base_val {
             Value::Ref(p) => append_place_proj(p, proj, is_mut),
+            Value::Rc(rhid) => Place {
+                root: PlaceRoot::Heap(rhid),
+                proj: vec![Projection::Deref, proj],
+                is_mut,
+            },
+            Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => Place {
+                    root: PlaceRoot::Heap(*cell_hid),
+                    proj: vec![Projection::Deref, proj],
+                    is_mut,
+                },
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "build_field_place invalid RefGuard {other:?}"
+                    )));
+                }
+            },
             Value::Heap(_) => {
                 let mut bp = self.make_reg_place(frame_idx, base_reg, is_mut);
                 bp.proj.push(proj);
@@ -3251,6 +3717,10 @@ impl<'h> Vm<'h> {
             BuiltinVariantKind::OrderingLess => Value::Ordering(OrderingVal::Less),
             BuiltinVariantKind::OrderingEqual => Value::Ordering(OrderingVal::Equal),
             BuiltinVariantKind::OrderingGreater => Value::Ordering(OrderingVal::Greater),
+            BuiltinVariantKind::FmtAlignmentLeft => Value::FmtAlignment(0),
+            BuiltinVariantKind::FmtAlignmentRight => Value::FmtAlignment(1),
+            BuiltinVariantKind::FmtAlignmentCenter => Value::FmtAlignment(2),
+            BuiltinVariantKind::FmtError => Value::FmtError,
             BuiltinVariantKind::TineError(variant) => {
                 let msg = {
                     let locals = ReadonlyLocals {
@@ -3281,6 +3751,10 @@ impl<'h> Vm<'h> {
             (Value::Ordering(o), BuiltinVariantKind::OrderingGreater) => {
                 Ok(*o == OrderingVal::Greater)
             }
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentLeft) => Ok(*a == 0),
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentRight) => Ok(*a == 1),
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentCenter) => Ok(*a == 2),
+            (Value::FmtError, BuiltinVariantKind::FmtError) => Ok(true),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagEqual) => Ok(*t == DiffTagVal::Equal),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagDelete) => Ok(*t == DiffTagVal::Delete),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagInsert) => Ok(*t == DiffTagVal::Insert),
@@ -3562,17 +4036,26 @@ impl<'h> Vm<'h> {
             CheckedLit::Bool(b) => Ok(peeled.as_bool() == Some(*b)),
             CheckedLit::Char(c) => Ok(matches!(peeled, Value::Char(v) if v == *c)),
             CheckedLit::Int { val, .. } => Ok(match peeled {
+                Value::I8(x) => (x as i128) == *val,
+                Value::I16(x) => (x as i128) == *val,
                 Value::I32(x) => (x as i128) == *val,
-                Value::I64(x) => (x as i128) == *val,
+                Value::I64(x) | Value::Isize(x) => (x as i128) == *val,
+                Value::I128(x) => x == *val,
                 Value::U8(x) => (x as i128) == *val,
+                Value::U16(x) => (x as i128) == *val,
                 Value::U32(x) => (x as i128) == *val,
-                Value::U64(x) => (x as i128) == *val,
-                Value::Usize(x) => (x as i128) == *val,
+                Value::U64(x) | Value::Usize(x) => (x as i128) == *val,
+                Value::U128(x) => *val >= 0 && x == (*val as u128),
                 _ => false,
             }),
+            CheckedLit::UInt(target) => Ok(matches!(peeled, Value::U128(x) if x == *target)),
             CheckedLit::Float(bits) => {
                 let target = *bits;
                 Ok(matches!(peeled, Value::F64(f) if f == target))
+            }
+            CheckedLit::Float32(bits) => {
+                let target = *bits;
+                Ok(matches!(peeled, Value::F32(f) if f == target))
             }
             CheckedLit::Str(s) => {
                 let locals = ReadonlyLocals {
@@ -5094,6 +5577,718 @@ impl<'h> Vm<'h> {
         }
     }
 
+    // ── Non-Recursive Active Formatter Pipeline ───────────────────────────────
+
+    fn drive_active_fmt(&mut self) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        let mut state = self.frames[top_idx].active_fmt.take().ok_or_else(|| {
+            VmError::InvalidBytecode("drive_active_fmt called without active_fmt".into())
+        })?;
+        loop {
+            self.charge_fuel(1)?;
+            if state.stack.is_empty() {
+                let final_str = state.last_str.take().unwrap_or_default();
+                match state.finish {
+                    FormatFinishTarget::WriteStringReg { dst } => {
+                        self.charge_fuel(4 + (final_str.len() as u64) / 16)?;
+                        let shid = self.heap.alloc_string(final_str)?;
+                        return self.write_current_reg(dst, Value::Heap(shid));
+                    }
+                    FormatFinishTarget::WriteBuilderRef { ret_ref, dst } => {
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugStructField {
+                        builder_hid,
+                        field_name,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        let add = (field_name.len() + final_str.len() + 32) as u64;
+                        self.heap.ensure_growth(builder_hid, add)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => {
+                                st.entries.push((Some(field_name), final_str));
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugTupleField {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    }
+                    | FormatFinishTarget::DebugListOrSetEntry {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((None, final_str)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapKey {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 16) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.pending_key = Some(final_str),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapValue {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => {
+                                let k = st.pending_key.take();
+                                st.entries.push((k, final_str));
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: None,
+                        val_v,
+                        alternate,
+                        ret_ref,
+                        dst,
+                    } => {
+                        let spec = fmt_debug_spec(alternate);
+                        state.finish = FormatFinishTarget::DebugMapEntry {
+                            builder_hid,
+                            key_str: Some(final_str),
+                            val_v: val_v.clone(),
+                            alternate,
+                            ret_ref,
+                            dst,
+                        };
+                        state.stack.push(FmtFrame::Value {
+                            val: val_v,
+                            spec,
+                            apply_outer_pad: true,
+                            phase: FmtValuePhase::Start,
+                        });
+                        continue;
+                    }
+                    FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: Some(k),
+                        ret_ref,
+                        dst,
+                        ..
+                    } => {
+                        self.charge_fuel(3 + ((k.len() + final_str.len()) as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (k.len() + final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((Some(k), final_str)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                }
+            }
+
+            let frame_idx = state.stack.len() - 1;
+            enum StepAction {
+                Continue,
+                InvokeUserFmt {
+                    fn_idx: FnIdx,
+                    self_ref: Value,
+                    fmt_ref: Value,
+                },
+                PullIter {
+                    iter_hid: HeapId,
+                },
+            }
+            let action = match &mut state.stack[frame_idx] {
+                FmtFrame::Template {
+                    segments,
+                    args,
+                    seg_idx,
+                    waiting_child,
+                    buf,
+                } => {
+                    if *waiting_child {
+                        buf.push_str(&state.last_str.take().unwrap_or_default());
+                        *waiting_child = false;
+                        *seg_idx += 1;
+                        StepAction::Continue
+                    } else if *seg_idx >= segments.len() {
+                        let out = std::mem::take(buf);
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    } else {
+                        match segments[*seg_idx].clone() {
+                            FormatSegment::Literal(lit) => {
+                                buf.push_str(&lit);
+                                *seg_idx += 1;
+                                StepAction::Continue
+                            }
+                            FormatSegment::Placeholder { arg_index, spec } => {
+                                let (val, _) = args[arg_index].clone();
+                                let is_display = matches!(spec.mode, FormatMode::Display);
+                                let needs = {
+                                    let locals = ReadonlyLocals {
+                                        frames: &self.frames,
+                                    };
+                                    value_needs_vm_format(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        &val,
+                                        is_display,
+                                        0,
+                                    )?
+                                };
+                                if needs {
+                                    *waiting_child = true;
+                                    state.stack.push(FmtFrame::Value {
+                                        val,
+                                        spec,
+                                        apply_outer_pad: true,
+                                        phase: FmtValuePhase::Start,
+                                    });
+                                    StepAction::Continue
+                                } else {
+                                    let locals = ReadonlyLocals {
+                                        frames: &self.frames,
+                                    };
+                                    let s = format_value_with_spec(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        &val,
+                                        &spec,
+                                    )?;
+                                    buf.push_str(&s);
+                                    *seg_idx += 1;
+                                    StepAction::Continue
+                                }
+                            }
+                        }
+                    }
+                }
+                FmtFrame::Value {
+                    val,
+                    spec,
+                    apply_outer_pad,
+                    phase,
+                } => match *phase {
+                    FmtValuePhase::WaitUserFmt { fmt_hid } => {
+                        let ret_val = state.pending_user_ret.take().ok_or_else(|| {
+                            VmError::InvalidBytecode("WaitUserFmt missing return value".into())
+                        })?;
+                        let is_err = matches!(
+                            peel_val_ref(&self.module, &self.heap, &self.frames, &ret_val)?,
+                            Value::Heap(rhid) if matches!(self.heap.get(rhid)?, HeapObj::Result(Err(_)))
+                        );
+                        if is_err {
+                            return Err(VmError::Panic(VmPanic {
+                                message: "a formatting trait implementation returned an error when the underlying stream did not: Error"
+                                    .to_string(),
+                                fn_idx: Some(self.frames[top_idx].fn_idx),
+                                pc: Some(self.frames[top_idx].pc as u32),
+                            }));
+                        }
+                        let out = match self.heap.get(fmt_hid)? {
+                            HeapObj::Formatter(fs) => fs.buf.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected Formatter, got {other:?}"
+                                )));
+                            }
+                        };
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    }
+                    FmtValuePhase::WaitChild => {
+                        let mut s = state.last_str.take().unwrap_or_default();
+                        if *apply_outer_pad {
+                            s = apply_spec_alignment_if_needed(&s, spec);
+                        }
+                        state.stack.pop();
+                        state.last_str = Some(s);
+                        StepAction::Continue
+                    }
+                    FmtValuePhase::Start => {
+                        let is_display = matches!(spec.mode, FormatMode::Display);
+                        let needs = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            value_needs_vm_format(
+                                &self.module,
+                                &self.heap,
+                                &locals,
+                                val,
+                                is_display,
+                                0,
+                            )?
+                        };
+                        if !needs {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            let s = format_value_with_spec(
+                                &self.module,
+                                &self.heap,
+                                &locals,
+                                val,
+                                spec,
+                            )?;
+                            state.stack.pop();
+                            state.last_str = Some(s);
+                            StepAction::Continue
+                        } else {
+                            let mut cur = val.clone();
+                            let mut resolved_fn: Option<(FnIdx, HeapId)> = None;
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            for _ in 0..32 {
+                                cur = peel_for_cmp(&self.module, &self.heap, &locals, &cur)?;
+                                if let Value::Heap(hid) = cur {
+                                    match self.heap.get(hid)? {
+                                        HeapObj::Box(inner) | HeapObj::DynError(inner) => {
+                                            cur = inner.clone();
+                                        }
+                                        HeapObj::DynTrait { box_hid, .. } => {
+                                            cur = Value::Heap(*box_hid);
+                                        }
+                                        HeapObj::Struct { struct_id, .. } => {
+                                            if let Some(d) =
+                                                self.module.structs.get(*struct_id as usize)
+                                            {
+                                                let fopt = if is_display {
+                                                    d.display_fn
+                                                } else {
+                                                    d.debug_fn
+                                                };
+                                                if let Some(fn_idx) = fopt {
+                                                    resolved_fn = Some((fn_idx, hid));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        HeapObj::Enum { enum_id, .. } => {
+                                            if let Some(d) =
+                                                self.module.enums.get(*enum_id as usize)
+                                            {
+                                                let fopt = if is_display {
+                                                    d.display_fn
+                                                } else {
+                                                    d.debug_fn
+                                                };
+                                                if let Some(fn_idx) = fopt {
+                                                    resolved_fn = Some((fn_idx, hid));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        _ => break,
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some((fn_idx, target_hid)) = resolved_fn {
+                                let fmt_st = fmt_state_from_spec(spec);
+                                let fmt_hid = self.heap.alloc(HeapObj::Formatter(fmt_st))?;
+                                *phase = FmtValuePhase::WaitUserFmt { fmt_hid };
+                                StepAction::InvokeUserFmt {
+                                    fn_idx,
+                                    self_ref: Value::Ref(Place::heap(target_hid, false)),
+                                    fmt_ref: Value::Ref(Place::heap(fmt_hid, true)),
+                                }
+                            } else if !is_display {
+                                let alternate = fmt_state_from_spec(spec).alternate;
+                                let container_opt = match &cur {
+                                    Value::Ref(p) => {
+                                        if let Ok(rs) =
+                                            resolve_slice(&self.module, &self.heap, &locals, &cur)
+                                            && (p.proj.iter().any(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Projection::SliceRange { .. }
+                                                        | Projection::AsBytes
+                                                )
+                                            }) || matches!(p.root, PlaceRoot::StaticBytes(_)))
+                                        {
+                                            let elems =
+                                                read_slice_elems(&self.module, &self.heap, &rs)?;
+                                            Some((FmtContainerKind::List, elems))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Value::Heap(hid) => match self.heap.get(*hid)? {
+                                        HeapObj::Vec(v) | HeapObj::Array(v) => {
+                                            Some((FmtContainerKind::List, v.clone()))
+                                        }
+                                        HeapObj::Tuple(elems) => {
+                                            Some((FmtContainerKind::Tuple, elems.clone()))
+                                        }
+                                        HeapObj::Option(Some(v)) => {
+                                            Some((FmtContainerKind::OptionSome, vec![v.clone()]))
+                                        }
+                                        HeapObj::Result(Ok(v)) => Some((
+                                            FmtContainerKind::ResultVariant(true),
+                                            vec![v.clone()],
+                                        )),
+                                        HeapObj::Result(Err(v)) => Some((
+                                            FmtContainerKind::ResultVariant(false),
+                                            vec![v.clone()],
+                                        )),
+                                        HeapObj::RefCell { val, borrow_state }
+                                            if *borrow_state >= 0 =>
+                                        {
+                                            Some((
+                                                FmtContainerKind::Struct {
+                                                    name: "RefCell".to_string(),
+                                                    field_names: vec!["value".to_string()],
+                                                },
+                                                vec![val.clone()],
+                                            ))
+                                        }
+                                        HeapObj::Cell(val) => Some((
+                                            FmtContainerKind::Struct {
+                                                name: "Cell".to_string(),
+                                                field_names: vec!["value".to_string()],
+                                            },
+                                            vec![val.clone()],
+                                        )),
+                                        HeapObj::BTreeSet(s) => Some((
+                                            FmtContainerKind::Set,
+                                            s.values().cloned().collect(),
+                                        )),
+                                        HeapObj::HashSet(s) => Some((
+                                            FmtContainerKind::Set,
+                                            s.values().cloned().collect(),
+                                        )),
+                                        HeapObj::BTreeMap(m) => Some((
+                                            FmtContainerKind::Map,
+                                            m.values()
+                                                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                                                .collect(),
+                                        )),
+                                        HeapObj::HashMap(m) => Some((
+                                            FmtContainerKind::Map,
+                                            m.values()
+                                                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                                                .collect(),
+                                        )),
+                                        HeapObj::Struct { struct_id, fields } => {
+                                            let desc = &self.module.structs[*struct_id as usize];
+                                            if desc.is_tuple {
+                                                Some((
+                                                    FmtContainerKind::TupleStruct {
+                                                        name: desc.name.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            } else {
+                                                Some((
+                                                    FmtContainerKind::Struct {
+                                                        name: desc.name.clone(),
+                                                        field_names: desc.field_names.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            }
+                                        }
+                                        HeapObj::Enum {
+                                            enum_id,
+                                            variant_idx,
+                                            fields,
+                                        } => {
+                                            let vdesc = &self.module.enums[*enum_id as usize]
+                                                .variants[*variant_idx];
+                                            if vdesc.is_tuple {
+                                                Some((
+                                                    FmtContainerKind::TupleStruct {
+                                                        name: vdesc.name.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            } else {
+                                                Some((
+                                                    FmtContainerKind::Struct {
+                                                        name: vdesc.name.clone(),
+                                                        field_names: vdesc.field_names.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            }
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some((kind, items)) = container_opt {
+                                    *phase = FmtValuePhase::WaitChild;
+                                    state.stack.push(FmtFrame::Container {
+                                        kind,
+                                        items,
+                                        next_idx: 0,
+                                        rendered: Vec::new(),
+                                        alternate,
+                                    });
+                                    StepAction::Continue
+                                } else {
+                                    let s = format_value_with_spec(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        val,
+                                        spec,
+                                    )?;
+                                    state.stack.pop();
+                                    state.last_str = Some(s);
+                                    StepAction::Continue
+                                }
+                            } else {
+                                let s = format_value_with_spec(
+                                    &self.module,
+                                    &self.heap,
+                                    &locals,
+                                    val,
+                                    spec,
+                                )?;
+                                state.stack.pop();
+                                state.last_str = Some(s);
+                                StepAction::Continue
+                            }
+                        }
+                    }
+                },
+                FmtFrame::Container {
+                    kind,
+                    items,
+                    next_idx,
+                    rendered,
+                    alternate,
+                } => {
+                    if rendered.len() < *next_idx {
+                        rendered.push(state.last_str.take().unwrap_or_default());
+                    }
+                    if *next_idx < items.len() {
+                        let child = items[*next_idx].clone();
+                        *next_idx += 1;
+                        let child_spec = fmt_debug_spec(*alternate);
+                        state.stack.push(FmtFrame::Value {
+                            val: child,
+                            spec: child_spec,
+                            apply_outer_pad: false,
+                            phase: FmtValuePhase::Start,
+                        });
+                        StepAction::Continue
+                    } else {
+                        let out = render_container_debug(kind, rendered, *alternate);
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    }
+                }
+                FmtFrame::DebugEntries {
+                    builder_hid,
+                    iter_hid,
+                    is_map,
+                    alternate,
+                    step,
+                    pending_key,
+                    pending_val,
+                } => match *step {
+                    0 => {
+                        if let Some(opt_item) = state.pending_iter_item.take() {
+                            match opt_item {
+                                None => {
+                                    state.stack.pop();
+                                    state.last_str = Some(String::new());
+                                    StepAction::Continue
+                                }
+                                Some(item) => {
+                                    let spec = fmt_debug_spec(*alternate);
+                                    if !*is_map {
+                                        *step = 1;
+                                        state.stack.push(FmtFrame::Value {
+                                            val: item,
+                                            spec,
+                                            apply_outer_pad: true,
+                                            phase: FmtValuePhase::Start,
+                                        });
+                                        StepAction::Continue
+                                    } else {
+                                        let peeled = peel_val_ref(
+                                            &self.module,
+                                            &self.heap,
+                                            &self.frames,
+                                            &item,
+                                        )?;
+                                        let (k, v) = match peeled {
+                                            Value::Heap(thid) => match self.heap.get(thid)? {
+                                                HeapObj::Tuple(kv) if kv.len() >= 2 => {
+                                                    (kv[0].clone(), kv[1].clone())
+                                                }
+                                                other => {
+                                                    return Err(VmError::InvalidBytecode(
+                                                        format!(
+                                                            "DebugMap::entries expects tuple, got {other:?}"
+                                                        ),
+                                                    ));
+                                                }
+                                            },
+                                            other => {
+                                                return Err(VmError::InvalidBytecode(format!(
+                                                    "DebugMap::entries expects tuple, got {other:?}"
+                                                )));
+                                            }
+                                        };
+                                        *pending_val = Some(v);
+                                        *step = 1;
+                                        state.stack.push(FmtFrame::Value {
+                                            val: k,
+                                            spec,
+                                            apply_outer_pad: true,
+                                            phase: FmtValuePhase::Start,
+                                        });
+                                        StepAction::Continue
+                                    }
+                                }
+                            }
+                        } else {
+                            StepAction::PullIter {
+                                iter_hid: *iter_hid,
+                            }
+                        }
+                    }
+                    1 => {
+                        let s = state.last_str.take().unwrap_or_default();
+                        if !*is_map {
+                            self.heap
+                                .ensure_growth(*builder_hid, (s.len() + 32) as u64)?;
+                            match self.heap.get_mut(*builder_hid)? {
+                                HeapObj::DebugBuilder(st) => st.entries.push((None, s)),
+                                other => {
+                                    return Err(VmError::InvalidBytecode(format!(
+                                        "expected DebugBuilder, got {other:?}"
+                                    )));
+                                }
+                            }
+                            self.heap.sync_slot_cost(*builder_hid)?;
+                            *step = 0;
+                            StepAction::Continue
+                        } else {
+                            *pending_key = Some(s);
+                            let v = pending_val.take().ok_or_else(|| {
+                                VmError::InvalidBytecode("DebugEntries missing map value".into())
+                            })?;
+                            *step = 2;
+                            let val_spec = fmt_debug_spec(*alternate);
+                            state.stack.push(FmtFrame::Value {
+                                val: v,
+                                spec: val_spec,
+                                apply_outer_pad: true,
+                                phase: FmtValuePhase::Start,
+                            });
+                            StepAction::Continue
+                        }
+                    }
+                    2 => {
+                        let vs = state.last_str.take().unwrap_or_default();
+                        let ks = pending_key.take();
+                        let add = ks.as_ref().map_or(0, |k| k.len()) + vs.len() + 32;
+                        self.heap.ensure_growth(*builder_hid, add as u64)?;
+                        match self.heap.get_mut(*builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((ks, vs)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(*builder_hid)?;
+                        *step = 0;
+                        StepAction::Continue
+                    }
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "invalid DebugEntries step {other}"
+                        )));
+                    }
+                },
+            };
+
+            match action {
+                StepAction::Continue => continue,
+                StepAction::InvokeUserFmt {
+                    fn_idx,
+                    self_ref,
+                    fmt_ref,
+                } => {
+                    self.frames[top_idx].active_fmt = Some(state);
+                    return self.invoke_fn(
+                        0,
+                        fn_idx,
+                        vec![self_ref, fmt_ref],
+                        ReturnTarget::FmtAdvance,
+                    );
+                }
+                StepAction::PullIter { iter_hid } => {
+                    self.frames[top_idx].active_fmt = Some(state);
+                    self.frames[top_idx].active_iter = Some(IterEvalState::for_fmt(iter_hid));
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // ── Non-Recursive Iterator Pipeline State Machine ────────────────────────
 
     fn start_iterator_peek(&mut self, dst_opt: Reg, recv: &Value) -> Result<(), VmError> {
@@ -5169,6 +6364,16 @@ impl<'h> Vm<'h> {
                         let ohid = self.heap.alloc(HeapObj::Option(opt))?;
                         self.write_current_reg(dst_opt, Value::Heap(ohid))?;
                     }
+                    IterFinishTarget::FeedFormat => {
+                        if let Some(fmt_state) = self.frames[top_idx].active_fmt.as_mut() {
+                            fmt_state.pending_iter_item = Some(res_opt);
+                        } else {
+                            return Err(VmError::InvalidBytecode(
+                                "IterFinishTarget::FeedFormat without active_fmt".into(),
+                            ));
+                        }
+                        return Ok(());
+                    }
                 }
                 return Ok(());
             };
@@ -5204,7 +6409,10 @@ impl<'h> Vm<'h> {
                         | IterNode::SetIntoIter { .. }
                         | IterNode::OptionIter { .. }
                         | IterNode::OptionIntoIter { .. }
-                        | IterNode::Range { .. } => {
+                        | IterNode::Range { .. }
+                        | IterNode::Once { .. }
+                        | IterNode::Repeat { .. }
+                        | IterNode::Empty => {
                             let v = self.step_source_iter(iter_id, reverse)?;
                             state.stack.pop();
                             state.pending_value = Some(v);
@@ -5444,6 +6652,75 @@ impl<'h> Vm<'h> {
                                 });
                             }
                             self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::FromFn { closure } => {
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::FromFnWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                closure,
+                                Vec::new(),
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                        IterNode::Successors { mut next, func, .. } => {
+                            let Some(item) = next.take() else {
+                                state.pending_value = Some(None);
+                                state.stack.pop();
+                                self.frames[top_idx].active_iter = Some(state);
+                                continue;
+                            };
+                            if let HeapObj::Iter(IterNode::Successors {
+                                next: ns,
+                                cur_item: cs,
+                                ..
+                            }) = self.heap.get_mut(iter_id)?
+                            {
+                                *ns = None;
+                                *cs = Some(item);
+                            }
+                            let item_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::SuccessorsCurItem],
+                                is_mut: false,
+                            });
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::SuccessorsWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                        IterNode::UserIter {
+                            next_fn,
+                            next_back_fn,
+                            ..
+                        } => {
+                            let fn_idx = if reverse {
+                                next_back_fn.ok_or_else(|| {
+                                    VmError::InvalidBytecode(
+                                        "DoubleEndedIterator::rev on UserIter without next_back_fn"
+                                            .into(),
+                                    )
+                                })?
+                            } else {
+                                next_fn
+                            };
+                            let state_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::UserIterState],
+                                is_mut: true,
+                            });
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::UserIterWait;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_fn(
+                                0,
+                                fn_idx,
+                                vec![state_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
                         }
                     }
                 }
@@ -5972,6 +7249,86 @@ impl<'h> Vm<'h> {
                     });
                     self.frames[top_idx].active_iter = Some(state);
                 }
+                IterFramePhase::FromFnWaitClosure => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("FromFnWaitClosure missing return value".into())
+                    })?;
+                    let item = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "from_fn closure must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "from_fn closure must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    state.pending_value = Some(item);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::SuccessorsWaitClosure => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode(
+                            "SuccessorsWaitClosure missing return value".into(),
+                        )
+                    })?;
+                    let next_opt = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "successors closure must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "successors closure must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    let yielded = if let HeapObj::Iter(IterNode::Successors {
+                        next, cur_item, ..
+                    }) = self.heap.get_mut(iter_id)?
+                    {
+                        *next = next_opt;
+                        cur_item.take()
+                    } else {
+                        return Err(VmError::InvalidBytecode("expected Successors".into()));
+                    };
+                    state.pending_value = Some(yielded);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::UserIterWait => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("UserIterWait missing return value".into())
+                    })?;
+                    let item = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "Iterator::next must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Iterator::next must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    state.pending_value = Some(item);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
             }
         }
     }
@@ -5995,6 +7352,26 @@ impl<'h> Vm<'h> {
                 } else {
                     tine_check::hir::IterKind::Range
                 }),
+                HeapObj::Struct { struct_id, .. }
+                    if self
+                        .module
+                        .structs
+                        .get(*struct_id as usize)
+                        .and_then(|s| s.iter_next_fn)
+                        .is_some() =>
+                {
+                    Some(tine_check::hir::IterKind::UserIter)
+                }
+                HeapObj::Enum { enum_id, .. }
+                    if self
+                        .module
+                        .enums
+                        .get(*enum_id as usize)
+                        .and_then(|e| e.iter_next_fn)
+                        .is_some() =>
+                {
+                    Some(tine_check::hir::IterKind::UserIter)
+                }
                 HeapObj::String(_) => None,
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
@@ -6645,7 +8022,29 @@ impl<'h> Vm<'h> {
                 if empty {
                     return Ok(None);
                 }
-                let val = if !reverse {
+                let val = if ty == ScalarTy::U128 {
+                    let mut uf = cur_front as u128;
+                    let mut ub = cur_back as u128;
+                    if !reverse {
+                        let out = Value::U128(uf);
+                        if uf >= ub {
+                            empty = true;
+                        } else {
+                            uf = uf.wrapping_add(1);
+                            cur_front = uf as i128;
+                        }
+                        out
+                    } else {
+                        let out = Value::U128(ub);
+                        if uf >= ub {
+                            empty = true;
+                        } else {
+                            ub = ub.wrapping_sub(1);
+                            cur_back = ub as i128;
+                        }
+                        out
+                    }
+                } else if !reverse {
                     let v = int_value_for_scalar(cur_front, ty)?;
                     if cur_front >= cur_back {
                         empty = true;
@@ -6675,6 +8074,16 @@ impl<'h> Vm<'h> {
                 }
                 Ok(Some(val))
             }
+            IterNode::Once { .. } => match self.heap.get_mut(iter_id)? {
+                HeapObj::Iter(IterNode::Once { item }) => Ok(item.take()),
+                _ => unreachable!(),
+            },
+            IterNode::Repeat { item } => {
+                self.charge_fuel(1)?;
+                let cloned = self.heap.deep_clone_value(&item)?;
+                Ok(Some(cloned))
+            }
+            IterNode::Empty => Ok(None),
             other => Err(VmError::InvalidBytecode(format!(
                 "step_source_iter called on adapter {other:?}"
             ))),
@@ -6926,6 +8335,453 @@ impl<'h> Vm<'h> {
         self.charge_fuel(((n as u64) * ((n as u64).ilog2() as u64 + 1)) / 2)?;
         self.write_current_reg(sk.dst, Value::Unit)
     }
+
+    fn start_pending_fn_future(
+        &mut self,
+        fn_idx: FnIdx,
+        captures: Vec<ClosureCapture>,
+        args: Vec<Value>,
+        return_target: ReturnTarget,
+    ) -> Result<(), VmError> {
+        if self.frames.len() >= self.limits.max_recursion_depth {
+            return Err(VmError::Limit(LimitKind::RecursionDepth));
+        }
+        let fdesc = self.module.functions.get(fn_idx as usize).ok_or_else(|| {
+            VmError::InvalidBytecode(format!("invalid fn_idx {fn_idx}"))
+        })?;
+        let mut regs = vec![Value::Unit; fdesc.reg_count as usize];
+        let mut aliases = vec![None; fdesc.reg_count as usize];
+        let cap_cnt = fdesc.capture_count as usize;
+        for (i, cap) in captures.into_iter().enumerate() {
+            if i < regs.len() {
+                match cap {
+                    ClosureCapture::Owned(v) => regs[i] = v,
+                    ClosureCapture::Ref(p) => aliases[i] = Some(p),
+                }
+            }
+        }
+        for (i, arg) in args.into_iter().enumerate() {
+            let reg_idx = if fdesc.is_closure { cap_cnt + i } else { i };
+            if let Some(slot) = regs.get_mut(reg_idx) {
+                *slot = arg;
+            }
+        }
+        if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
+            stats.calls += 1;
+        }
+        self.frames.push(CallFrame {
+            fn_idx,
+            pc: 0,
+            regs,
+            capture_aliases: aliases,
+            return_target,
+            fn_fuel: 0,
+            active_iter: None,
+            active_fmt: None,
+            active_sort_by: None,
+            active_sort_key: None,
+            active_join: None,
+        });
+        Ok(())
+    }
+
+    fn finish_join_any(
+        &mut self,
+        mut join: JoinEvalState,
+        winner_idx: usize,
+        winner_val: Value,
+    ) -> Result<(), VmError> {
+        if winner_idx >= join.slots.len() {
+            return Err(VmError::InvalidBytecode("join_any winner index out of bounds".into()));
+        }
+        let _ = join.slots.remove(winner_idx);
+        let remaining: Vec<Value> = join.slots.into_iter().map(Value::Heap).collect();
+        let rem_hid = self.heap.alloc(HeapObj::Vec(remaining))?;
+        let tup_hid = self.heap.alloc(HeapObj::Tuple(vec![
+            Value::Usize(winner_idx as u64),
+            winner_val,
+            Value::Heap(rem_hid),
+        ]))?;
+        let res_val = alloc_result_ok(&mut self.heap, Value::Heap(tup_hid))?;
+        self.write_current_reg(join.dst, res_val)
+    }
+
+    fn yield_join_slot_after_host_call(&mut self) -> Result<(), VmError> {
+        for idx in (0..self.frames.len()).rev() {
+            if let ReturnTarget::JoinSlot {
+                join_frame_idx,
+                slot_idx,
+            } = self.frames[idx].return_target
+            {
+                let _ = idx;
+                return self.yield_join_slice(join_frame_idx, slot_idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn yield_join_slice(&mut self, join_frame_idx: usize, slot_idx: usize) -> Result<(), VmError> {
+        let fid = self
+            .frames
+            .get(join_frame_idx)
+            .and_then(|f| f.active_join.as_ref())
+            .and_then(|j| j.slots.get(slot_idx).copied())
+            .ok_or_else(|| VmError::InvalidBytecode("JoinSlot out of bounds".into()))?;
+        let slice = self.frames.split_off(join_frame_idx + 1);
+        if let HeapObj::Future(st) = self.heap.get_mut(fid)? {
+            *st = FutureState::Suspended {
+                base_frame_idx: join_frame_idx + 1,
+                frames: slice,
+            };
+        }
+        if let Some(ref mut j) = self.frames[join_frame_idx].active_join {
+            j.cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn drive_active_join(&mut self) -> Result<(), VmError> {
+        self.charge_fuel(1)?;
+        let top_idx = self.frames.len() - 1;
+        let Some(mut join) = self.frames[top_idx].active_join.take() else {
+            return Ok(());
+        };
+        loop {
+            while join.cursor < join.slots.len() && join.results[join.cursor].is_some() {
+                join.cursor += 1;
+            }
+            if join.cursor >= join.slots.len() {
+                if !join.is_any && join.results.iter().all(Option::is_some) {
+                    let vals: Vec<Value> = join
+                        .results
+                        .into_iter()
+                        .map(|o| o.expect("completed slot"))
+                        .collect();
+                    let vhid = self.heap.alloc(HeapObj::Vec(vals))?;
+                    return self.write_current_reg(join.dst, Value::Heap(vhid));
+                }
+                join.cursor = 0;
+                if let ReturnTarget::JoinSlot {
+                    join_frame_idx,
+                    slot_idx,
+                } = self.frames[top_idx].return_target
+                {
+                    self.frames[top_idx].active_join = Some(join);
+                    return self.yield_join_slice(join_frame_idx, slot_idx);
+                }
+                continue;
+            }
+
+            let cur = join.cursor;
+            let fid = join.slots[cur];
+            let state = match self.heap.get_mut(fid)? {
+                HeapObj::Future(st) => std::mem::replace(st, FutureState::AwaitingCapReply),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "JoinFutures slot is not Future: {other:?}"
+                    )));
+                }
+            };
+            match state {
+                FutureState::Ready(val) => {
+                    if let HeapObj::Future(st) = self.heap.get_mut(fid)? {
+                        *st = FutureState::Completed;
+                    }
+                    if join.is_any {
+                        return self.finish_join_any(join, cur, val);
+                    }
+                    join.results[cur] = Some(val);
+                    join.cursor += 1;
+                }
+                FutureState::PendingFn {
+                    fn_idx,
+                    captures,
+                    args,
+                } => {
+                    self.frames[top_idx].active_join = Some(join);
+                    return self.start_pending_fn_future(
+                        fn_idx,
+                        captures,
+                        args,
+                        ReturnTarget::JoinSlot {
+                            join_frame_idx: top_idx,
+                            slot_idx: cur,
+                        },
+                    );
+                }
+                FutureState::Suspended {
+                    base_frame_idx,
+                    mut frames,
+                } => {
+                    let new_base = self.frames.len();
+                    self.rebase_suspended_frames(&mut frames, base_frame_idx, new_base)?;
+                    if let Some(first) = frames.first_mut() {
+                        first.return_target = ReturnTarget::JoinSlot {
+                            join_frame_idx: top_idx,
+                            slot_idx: cur,
+                        };
+                    }
+                    if self.frames.len() + frames.len() > self.limits.max_recursion_depth {
+                        return Err(VmError::Limit(LimitKind::RecursionDepth));
+                    }
+                    self.frames[top_idx].active_join = Some(join);
+                    self.frames.extend(frames);
+                    return Ok(());
+                }
+                FutureState::PendingCapCall {
+                    receiver,
+                    cap_type,
+                    method,
+                    host_method,
+                    args,
+                } => {
+                    let scratch_reg = self.frames[top_idx].regs.len() as Reg;
+                    self.frames[top_idx].regs.push(Value::Unit);
+                    let call_res = self.exec_cap_call(
+                        scratch_reg,
+                        receiver.as_ref(),
+                        &cap_type,
+                        &method,
+                        host_method.as_deref(),
+                        true,
+                        &args,
+                    );
+                    let sync_val = self.frames[top_idx].regs.pop().unwrap_or(Value::Unit);
+                    call_res?;
+                    if let Some(mut p) = self.pending_host_call.take() {
+                        p.kind = PendingHostCallKind::JoinCapReply {
+                            future_id: fid,
+                            join_frame_idx: top_idx,
+                            inner: Box::new(p.kind),
+                        };
+                        self.pending_host_call = Some(p);
+                        self.frames[top_idx].active_join = Some(join);
+                        return Ok(());
+                    }
+                    if let HeapObj::Future(st) = self.heap.get_mut(fid)? {
+                        *st = FutureState::Completed;
+                    }
+                    if join.is_any {
+                        return self.finish_join_any(join, cur, sync_val);
+                    }
+                    join.results[cur] = Some(sync_val);
+                    join.cursor += 1;
+                }
+                FutureState::AwaitingCapReply | FutureState::Completed => {
+                    return Err(vm_panic("`async fn` resumed after completion"));
+                }
+            }
+        }
+    }
+
+    fn rebase_suspended_frames(
+        &mut self,
+        frames: &mut [CallFrame],
+        old_base: usize,
+        new_base: usize,
+    ) -> Result<(), VmError> {
+        if old_base == new_base {
+            return Ok(());
+        }
+        let delta = new_base as isize - old_base as isize;
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+
+        fn shift_idx(idx: &mut usize, old_base: usize, delta: isize) {
+            if *idx >= old_base {
+                *idx = ((*idx as isize) + delta) as usize;
+            }
+        }
+        fn rebase_place(
+            p: &mut Place,
+            old_base: usize,
+            delta: isize,
+            queue: &mut VecDeque<HeapId>,
+            visited: &mut BTreeSet<HeapId>,
+        ) {
+            if let PlaceRoot::Local {
+                ref mut frame_idx, ..
+            } = p.root
+            {
+                shift_idx(frame_idx, old_base, delta);
+            } else if let PlaceRoot::Heap(hid) = p.root
+                && visited.insert(hid)
+            {
+                queue.push_back(hid);
+            }
+        }
+        fn rebase_value(
+            v: &mut Value,
+            old_base: usize,
+            delta: isize,
+            queue: &mut VecDeque<HeapId>,
+            visited: &mut BTreeSet<HeapId>,
+        ) {
+            match v {
+                Value::Ref(p) => rebase_place(p, old_base, delta, queue, visited),
+                Value::Heap(hid) | Value::Rc(hid) | Value::RefGuard(hid) => {
+                    if visited.insert(*hid) {
+                        queue.push_back(*hid);
+                    }
+                }
+                Value::Weak(Some(hid)) => {
+                    if visited.insert(*hid) {
+                        queue.push_back(*hid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn rebase_frame_slice(
+            frames: &mut [CallFrame],
+            old_base: usize,
+            delta: isize,
+            queue: &mut VecDeque<HeapId>,
+            visited: &mut BTreeSet<HeapId>,
+        ) {
+            for f in frames {
+                for v in &mut f.regs {
+                    rebase_value(v, old_base, delta, queue, visited);
+                }
+                for p in f.capture_aliases.iter_mut().flatten() {
+                    rebase_place(p, old_base, delta, queue, visited);
+                }
+                match &mut f.return_target {
+                    ReturnTarget::JoinSlot { join_frame_idx, .. } => {
+                        shift_idx(join_frame_idx, old_base, delta);
+                    }
+                    ReturnTarget::MapEntryAndModify { self_val, .. } => {
+                        rebase_value(self_val, old_base, delta, queue, visited);
+                    }
+                    ReturnTarget::MapEntryOrInsert {
+                        map_hid, key_val, ..
+                    } => {
+                        if visited.insert(*map_hid) {
+                            queue.push_back(*map_hid);
+                        }
+                        rebase_value(key_val, old_base, delta, queue, visited);
+                    }
+                    _ => {}
+                }
+                if let Some(ref mut j) = f.active_join {
+                    for &hid in &j.slots {
+                        if visited.insert(hid) {
+                            queue.push_back(hid);
+                        }
+                    }
+                    for v in j.results.iter_mut().flatten() {
+                        rebase_value(v, old_base, delta, queue, visited);
+                    }
+                }
+                if let Some(ref mut sb) = f.active_sort_by {
+                    rebase_value(&mut sb.closure, old_base, delta, queue, visited);
+                }
+                if let Some(ref mut sk) = f.active_sort_key {
+                    rebase_value(&mut sk.closure, old_base, delta, queue, visited);
+                    for v in &mut sk.keys {
+                        rebase_value(v, old_base, delta, queue, visited);
+                    }
+                }
+            }
+        }
+
+        rebase_frame_slice(frames, old_base, delta, &mut queue, &mut visited);
+        while let Some(hid) = queue.pop_front() {
+            match self.heap.get_mut(hid)? {
+                HeapObj::Tuple(vs) | HeapObj::Array(vs) | HeapObj::Vec(vs) => {
+                    for v in vs {
+                        rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                    }
+                }
+                HeapObj::Struct { fields, .. } | HeapObj::Enum { fields, .. } => {
+                    for v in fields {
+                        rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                    }
+                }
+                HeapObj::CapStruct { fields, .. } => {
+                    for v in fields.values_mut() {
+                        rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                    }
+                }
+                HeapObj::Option(Some(v))
+                | HeapObj::Result(Ok(v) | Err(v))
+                | HeapObj::Box(v)
+                | HeapObj::Cell(v)
+                | HeapObj::DynError(v)
+                | HeapObj::RefCell { val: v, .. } => {
+                    rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                }
+                HeapObj::RcBox { val: Some(v), .. } => {
+                    rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                }
+                HeapObj::RefGuard { cell_hid, .. } => {
+                    if visited.insert(*cell_hid) {
+                        queue.push_back(*cell_hid);
+                    }
+                }
+                HeapObj::DynTrait { box_hid, .. } => {
+                    if visited.insert(*box_hid) {
+                        queue.push_back(*box_hid);
+                    }
+                }
+                HeapObj::BTreeMap(m) => {
+                    for (_, v) in m.values_mut() {
+                        rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                    }
+                }
+                HeapObj::Closure { captures, .. } => {
+                    for cap in captures {
+                        match cap {
+                            ClosureCapture::Owned(v) => {
+                                rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                            }
+                            ClosureCapture::Ref(p) => {
+                                rebase_place(p, old_base, delta, &mut queue, &mut visited);
+                            }
+                        }
+                    }
+                }
+                HeapObj::Future(state) => match state {
+                    FutureState::PendingFn { captures, args, .. } => {
+                        for cap in captures {
+                            match cap {
+                                ClosureCapture::Owned(v) => {
+                                    rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                                }
+                                ClosureCapture::Ref(p) => {
+                                    rebase_place(p, old_base, delta, &mut queue, &mut visited);
+                                }
+                            }
+                        }
+                        for v in args {
+                            rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                        }
+                    }
+                    FutureState::PendingCapCall { receiver, args, .. } => {
+                        if let Some(r) = receiver {
+                            rebase_value(r, old_base, delta, &mut queue, &mut visited);
+                        }
+                        for v in args {
+                            rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                        }
+                    }
+                    FutureState::Suspended {
+                        base_frame_idx,
+                        frames: inner_frames,
+                    } => {
+                        shift_idx(base_frame_idx, old_base, delta);
+                        rebase_frame_slice(inner_frames, old_base, delta, &mut queue, &mut visited);
+                    }
+                    FutureState::Ready(v) => {
+                        rebase_value(v, old_base, delta, &mut queue, &mut visited);
+                    }
+                    FutureState::AwaitingCapReply | FutureState::Completed => {}
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 // ── Free VM Semantics Helpers ─────────────────────────────────────────────
@@ -6981,6 +8837,25 @@ fn peel_val_ref(
                     return Ok(cur);
                 }
                 cur = next;
+            }
+            Value::Rc(hid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(*hid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Ok(cur);
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Ok(cur);
+                }
             }
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {
@@ -7112,6 +8987,33 @@ fn extract_agent_handles_vec(
     Ok(out)
 }
 
+fn extract_futures_vec(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    frames: &[CallFrame],
+    val: &Value,
+) -> Result<Vec<HeapId>, VmError> {
+    let peeled = peel_val_ref(module, heap, frames, val)?;
+    let Value::Heap(vhid) = peeled else {
+        return Err(VmError::InvalidBytecode("expected Vec<Future>".into()));
+    };
+    let HeapObj::Vec(items) = heap.get(vhid)? else {
+        return Err(VmError::InvalidBytecode("expected Vec<Future>".into()));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let p = peel_val_ref(module, heap, frames, item)?;
+        let Value::Heap(fid) = p else {
+            return Err(VmError::InvalidBytecode(format!("expected Future in Vec, got {p:?}")));
+        };
+        if !matches!(heap.get(fid)?, HeapObj::Future(_)) {
+            return Err(VmError::InvalidBytecode("expected HeapObj::Future".into()));
+        }
+        out.push(fid);
+    }
+    Ok(out)
+}
+
 fn task_val_to_json(
     module: &BcModule,
     heap: &MeteredHeap,
@@ -7209,15 +9111,29 @@ fn eval_unary_op(op: UnaryOp, ty: ScalarTy, sv: &Value) -> Result<Value, VmError
     match op {
         UnaryOp::Not => match (ty, sv) {
             (ScalarTy::Bool, Value::Bool(b)) => Ok(Value::Bool(!b)),
+            (ScalarTy::I8, Value::I8(x)) => Ok(Value::I8(!x)),
+            (ScalarTy::I16, Value::I16(x)) => Ok(Value::I16(!x)),
             (ScalarTy::I32, Value::I32(x)) => Ok(Value::I32(!x)),
             (ScalarTy::I64, Value::I64(x)) => Ok(Value::I64(!x)),
+            (ScalarTy::I128, Value::I128(x)) => Ok(Value::I128(!x)),
+            (ScalarTy::Isize, Value::Isize(x)) => Ok(Value::Isize(!x)),
             (ScalarTy::U8, Value::U8(x)) => Ok(Value::U8(!x)),
+            (ScalarTy::U16, Value::U16(x)) => Ok(Value::U16(!x)),
             (ScalarTy::U32, Value::U32(x)) => Ok(Value::U32(!x)),
             (ScalarTy::U64, Value::U64(x)) => Ok(Value::U64(!x)),
+            (ScalarTy::U128, Value::U128(x)) => Ok(Value::U128(!x)),
             (ScalarTy::Usize, Value::Usize(x)) => Ok(Value::Usize(!x)),
             other => Err(VmError::InvalidBytecode(format!("Unary::Not invalid {other:?}"))),
         },
         UnaryOp::Neg => match sv {
+            Value::I8(x) => x
+                .checked_neg()
+                .map(Value::I8)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::I16(x) => x
+                .checked_neg()
+                .map(Value::I16)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
             Value::I32(x) => x
                 .checked_neg()
                 .map(Value::I32)
@@ -7226,6 +9142,15 @@ fn eval_unary_op(op: UnaryOp, ty: ScalarTy, sv: &Value) -> Result<Value, VmError
                 .checked_neg()
                 .map(Value::I64)
                 .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::I128(x) => x
+                .checked_neg()
+                .map(Value::I128)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::Isize(x) => x
+                .checked_neg()
+                .map(Value::Isize)
+                .ok_or_else(|| vm_panic("attempt to negate with overflow")),
+            Value::F32(f) => Ok(Value::F32(-f)),
             Value::F64(f) => Ok(Value::F64(-f)),
             other => Err(VmError::InvalidBytecode(format!("Unary::Neg invalid {other:?}"))),
         },
@@ -7273,12 +9198,19 @@ enum ParseWrap {
 
 fn scalar_to_checked_ty(st: ScalarTy) -> Option<CheckedTy> {
     match st {
+        ScalarTy::I8 => Some(CheckedTy::I8),
+        ScalarTy::I16 => Some(CheckedTy::I16),
         ScalarTy::I32 => Some(CheckedTy::I32),
         ScalarTy::I64 => Some(CheckedTy::I64),
+        ScalarTy::I128 => Some(CheckedTy::I128),
+        ScalarTy::Isize => Some(CheckedTy::Isize),
         ScalarTy::U8 => Some(CheckedTy::U8),
+        ScalarTy::U16 => Some(CheckedTy::U16),
         ScalarTy::U32 => Some(CheckedTy::U32),
         ScalarTy::U64 => Some(CheckedTy::U64),
+        ScalarTy::U128 => Some(CheckedTy::U128),
         ScalarTy::Usize => Some(CheckedTy::Usize),
+        ScalarTy::F32 => Some(CheckedTy::F32),
         ScalarTy::F64 => Some(CheckedTy::F64),
         ScalarTy::Bool => Some(CheckedTy::Bool),
         ScalarTy::Char => Some(CheckedTy::Char),
@@ -7295,12 +9227,19 @@ fn unwrap_ty_for_parse(ty: &CheckedTy, wrap: ParseWrap) -> Option<CheckedTy> {
         _ => return None,
     };
     match inner {
-        CheckedTy::I32
+        CheckedTy::I8
+        | CheckedTy::I16
+        | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Bool
         | CheckedTy::Char
@@ -7316,7 +9255,9 @@ fn def_reg_scalar_ty(code: &[Op], target_reg: Reg) -> Option<CheckedTy> {
             Op::LoadBool { dst, .. } if *dst == target_reg => return Some(CheckedTy::Bool),
             Op::LoadChar { dst, .. } if *dst == target_reg => return Some(CheckedTy::Char),
             Op::LoadInt { dst, ty, .. } if *dst == target_reg => return scalar_to_checked_ty(*ty),
+            Op::LoadU128 { dst, .. } if *dst == target_reg => return Some(CheckedTy::U128),
             Op::LoadFloat { dst, .. } if *dst == target_reg => return Some(CheckedTy::F64),
+            Op::LoadF32 { dst, .. } if *dst == target_reg => return Some(CheckedTy::F32),
             Op::LoadStr { dst, .. } if *dst == target_reg => return Some(CheckedTy::String),
             _ => {}
         }
@@ -7474,6 +9415,25 @@ fn infer_str_parse_target(
 }
 
 fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Value, VmError> {
+    if ty == ScalarTy::F32 {
+        let (Value::F32(a), Value::F32(b)) = (lv, rv) else {
+            return Err(VmError::InvalidBytecode("Binary F32 type mismatch".into()));
+        };
+        return Ok(match op {
+            BinOp::Add => Value::F32(a + b),
+            BinOp::Sub => Value::F32(a - b),
+            BinOp::Mul => Value::F32(a * b),
+            BinOp::Div => Value::F32(a / b),
+            BinOp::Rem => Value::F32(a % b),
+            BinOp::Eq => Value::Bool(a == b),
+            BinOp::Ne => Value::Bool(a != b),
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            other => return Err(VmError::InvalidBytecode(format!("F32 invalid op {other:?}"))),
+        });
+    }
     if ty == ScalarTy::F64 {
         let (Value::F64(a), Value::F64(b)) = (lv, rv) else {
             return Err(VmError::InvalidBytecode("Binary F64 type mismatch".into()));
@@ -7529,29 +9489,24 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
 
     let shift_amt = || -> Result<u32, VmError> {
         let width: u32 = match ty {
-            ScalarTy::U8 => 8,
+            ScalarTy::I8 | ScalarTy::U8 => 8,
+            ScalarTy::I16 | ScalarTy::U16 => 16,
             ScalarTy::I32 | ScalarTy::U32 => 32,
-            ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Usize => 64,
+            ScalarTy::I64 | ScalarTy::Isize | ScalarTy::U64 | ScalarTy::Usize => 64,
+            ScalarTy::I128 | ScalarTy::U128 => 128,
             _ => 64,
         };
         let raw: u128 = match rv {
-            Value::I32(x) => {
-                if *x < 0 {
-                    width as u128
-                } else {
-                    *x as u128
-                }
-            }
-            Value::I64(x) => {
-                if *x < 0 {
-                    width as u128
-                } else {
-                    *x as u128
-                }
-            }
+            Value::I8(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I16(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I32(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I64(x) | Value::Isize(x) => if *x < 0 { width as u128 } else { *x as u128 },
+            Value::I128(x) => if *x < 0 { width as u128 } else { *x as u128 },
             Value::U8(x) => *x as u128,
+            Value::U16(x) => *x as u128,
             Value::U32(x) => *x as u128,
             Value::U64(x) | Value::Usize(x) => *x as u128,
+            Value::U128(x) => *x,
             other => {
                 return Err(VmError::InvalidBytecode(format!(
                     "shift rhs must be integer, got {other:?}"
@@ -7662,36 +9617,18 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
     if matches!(op, BinOp::Shl | BinOp::Shr) {
         let s = shift_amt()?;
         return match (ty, lv) {
-            (ScalarTy::I32, Value::I32(a)) => Ok(Value::I32(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::I64, Value::I64(a)) => Ok(Value::I64(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U8, Value::U8(a)) => Ok(Value::U8(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U32, Value::U32(a)) => Ok(Value::U32(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::U64, Value::U64(a)) => Ok(Value::U64(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
-            (ScalarTy::Usize, Value::Usize(a)) => Ok(Value::Usize(if op == BinOp::Shl {
-                a.wrapping_shl(s)
-            } else {
-                a.wrapping_shr(s)
-            })),
+            (ScalarTy::I8, Value::I8(a)) => Ok(Value::I8(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I16, Value::I16(a)) => Ok(Value::I16(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I32, Value::I32(a)) => Ok(Value::I32(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I64, Value::I64(a)) => Ok(Value::I64(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::I128, Value::I128(a)) => Ok(Value::I128(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::Isize, Value::Isize(a)) => Ok(Value::Isize(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U8, Value::U8(a)) => Ok(Value::U8(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U16, Value::U16(a)) => Ok(Value::U16(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U32, Value::U32(a)) => Ok(Value::U32(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U64, Value::U64(a)) => Ok(Value::U64(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::U128, Value::U128(a)) => Ok(Value::U128(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
+            (ScalarTy::Usize, Value::Usize(a)) => Ok(Value::Usize(if op == BinOp::Shl { a.wrapping_shl(s) } else { a.wrapping_shr(s) })),
             other => Err(VmError::InvalidBytecode(format!(
                 "shift lhs type mismatch {other:?}"
             ))),
@@ -7699,14 +9636,18 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
     }
 
     match (ty, lv, rv) {
+        (ScalarTy::I8, Value::I8(a), Value::I8(b)) => signed_ops!(i8, *a, *b, Value::I8),
+        (ScalarTy::I16, Value::I16(a), Value::I16(b)) => signed_ops!(i16, *a, *b, Value::I16),
         (ScalarTy::I32, Value::I32(a), Value::I32(b)) => signed_ops!(i32, *a, *b, Value::I32),
         (ScalarTy::I64, Value::I64(a), Value::I64(b)) => signed_ops!(i64, *a, *b, Value::I64),
+        (ScalarTy::I128, Value::I128(a), Value::I128(b)) => signed_ops!(i128, *a, *b, Value::I128),
+        (ScalarTy::Isize, Value::Isize(a), Value::Isize(b)) => signed_ops!(i64, *a, *b, Value::Isize),
         (ScalarTy::U8, Value::U8(a), Value::U8(b)) => unsigned_ops!(u8, *a, *b, Value::U8),
+        (ScalarTy::U16, Value::U16(a), Value::U16(b)) => unsigned_ops!(u16, *a, *b, Value::U16),
         (ScalarTy::U32, Value::U32(a), Value::U32(b)) => unsigned_ops!(u32, *a, *b, Value::U32),
         (ScalarTy::U64, Value::U64(a), Value::U64(b)) => unsigned_ops!(u64, *a, *b, Value::U64),
-        (ScalarTy::Usize, Value::Usize(a), Value::Usize(b)) => {
-            unsigned_ops!(u64, *a, *b, Value::Usize)
-        }
+        (ScalarTy::U128, Value::U128(a), Value::U128(b)) => unsigned_ops!(u128, *a, *b, Value::U128),
+        (ScalarTy::Usize, Value::Usize(a), Value::Usize(b)) => unsigned_ops!(u64, *a, *b, Value::Usize),
         other => Err(VmError::InvalidBytecode(format!(
             "Binary type mismatch for {ty:?}: {other:?}"
         ))),
@@ -7714,129 +9655,150 @@ fn eval_binary_op(op: BinOp, ty: ScalarTy, lv: &Value, rv: &Value) -> Result<Val
 }
 
 fn eval_cast(_from: ScalarTy, to: ScalarTy, sv: &Value) -> Result<Value, VmError> {
+    macro_rules! cast_num {
+        ($x:expr, $allow_u8_char:expr) => {{
+            let x = $x;
+            match to {
+                ScalarTy::I8 => Ok(Value::I8(x as i8)),
+                ScalarTy::I16 => Ok(Value::I16(x as i16)),
+                ScalarTy::I32 => Ok(Value::I32(x as i32)),
+                ScalarTy::I64 => Ok(Value::I64(x as i64)),
+                ScalarTy::I128 => Ok(Value::I128(x as i128)),
+                ScalarTy::Isize => Ok(Value::Isize(x as i64)),
+                ScalarTy::U8 => Ok(Value::U8(x as u8)),
+                ScalarTy::U16 => Ok(Value::U16(x as u16)),
+                ScalarTy::U32 => Ok(Value::U32(x as u32)),
+                ScalarTy::U64 => Ok(Value::U64(x as u64)),
+                ScalarTy::U128 => Ok(Value::U128(x as u128)),
+                ScalarTy::Usize => Ok(Value::Usize(x as usize as u64)),
+                ScalarTy::F32 => Ok(Value::F32(x as f32)),
+                ScalarTy::F64 => Ok(Value::F64(x as f64)),
+                ScalarTy::Char if $allow_u8_char => Ok(Value::Char((x as u8) as char)),
+                other => Err(VmError::InvalidBytecode(format!("unsupported cast to {other:?}"))),
+            }
+        }};
+    }
+    macro_rules! cast_int_only {
+        ($x:expr, $self_ty:ident) => {{
+            let x = $x;
+            match to {
+                ScalarTy::$self_ty => Ok(sv.clone()),
+                ScalarTy::I8 => Ok(Value::I8(x as i8)),
+                ScalarTy::I16 => Ok(Value::I16(x as i16)),
+                ScalarTy::I32 => Ok(Value::I32(x as i32)),
+                ScalarTy::I64 => Ok(Value::I64(x as i64)),
+                ScalarTy::I128 => Ok(Value::I128(x as i128)),
+                ScalarTy::Isize => Ok(Value::Isize(x as i64)),
+                ScalarTy::U8 => Ok(Value::U8(x as u8)),
+                ScalarTy::U16 => Ok(Value::U16(x as u16)),
+                ScalarTy::U32 => Ok(Value::U32(x as u32)),
+                ScalarTy::U64 => Ok(Value::U64(x as u64)),
+                ScalarTy::U128 => Ok(Value::U128(x as u128)),
+                ScalarTy::Usize => Ok(Value::Usize(x as usize as u64)),
+                other => Err(VmError::InvalidBytecode(format!("unsupported cast to {other:?}"))),
+            }
+        }};
+    }
     match sv {
-        Value::Bool(b) => {
-            let n = u8::from(*b);
-            Ok(match to {
-                ScalarTy::Bool => Value::Bool(*b),
-                ScalarTy::U8 => Value::U8(n),
-                ScalarTy::I32 => Value::I32(n as i32),
-                ScalarTy::I64 => Value::I64(n as i64),
-                ScalarTy::U32 => Value::U32(n as u32),
-                ScalarTy::U64 => Value::U64(n as u64),
-                ScalarTy::Usize => Value::Usize(n as u64),
-                other => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "unsupported bool as {other:?}"
-                    )));
-                }
-            })
-        }
-        Value::Char(c) => {
-            let code = *c as u32;
-            Ok(match to {
-                ScalarTy::Char => Value::Char(*c),
-                ScalarTy::U8 => Value::U8(code as u8),
-                ScalarTy::U32 => Value::U32(code),
-                ScalarTy::U64 => Value::U64(code as u64),
-                ScalarTy::Usize => Value::Usize(code as u64),
-                ScalarTy::I32 => Value::I32(code as i32),
-                ScalarTy::I64 => Value::I64(code as i64),
-                other => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "unsupported char as {other:?}"
-                    )));
-                }
-            })
-        }
-        Value::I32(x) => Ok(match to {
-            ScalarTy::I32 => Value::I32(*x),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as usize as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported i32 as {other:?}"
-                )));
-            }
-        }),
-        Value::I64(x) => Ok(match to {
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as usize as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported i64 as {other:?}"
-                )));
-            }
-        }),
-        Value::U8(x) => Ok(match to {
-            ScalarTy::U8 => Value::U8(*x),
-            ScalarTy::Char => Value::Char(*x as char),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u8 as {other:?}"
-                )));
-            }
-        }),
-        Value::U32(x) => Ok(match to {
-            ScalarTy::U32 => Value::U32(*x),
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U64 => Value::U64(*x as u64),
-            ScalarTy::Usize => Value::Usize(*x as u64),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u32 as {other:?}"
-                )));
-            }
-        }),
-        Value::U64(x) | Value::Usize(x) => Ok(match to {
-            ScalarTy::U8 => Value::U8(*x as u8),
-            ScalarTy::I32 => Value::I32(*x as i32),
-            ScalarTy::I64 => Value::I64(*x as i64),
-            ScalarTy::U32 => Value::U32(*x as u32),
-            ScalarTy::U64 => Value::U64(*x),
-            ScalarTy::Usize => Value::Usize(*x),
-            ScalarTy::F64 => Value::F64(*x as f64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported u64/usize as {other:?}"
-                )));
-            }
-        }),
-        Value::F64(f) => Ok(match to {
-            ScalarTy::F64 => Value::F64(*f),
-            // Saturating float-to-int casts matching Rust semantics
-            ScalarTy::I32 => Value::I32(*f as i32),
-            ScalarTy::I64 => Value::I64(*f as i64),
-            ScalarTy::U8 => Value::U8(*f as u8),
-            ScalarTy::U32 => Value::U32(*f as u32),
-            ScalarTy::U64 => Value::U64(*f as u64),
-            ScalarTy::Usize => Value::Usize(*f as usize as u64),
-            other => {
-                return Err(VmError::InvalidBytecode(format!(
-                    "unsupported f64 as {other:?}"
-                )));
-            }
-        }),
+        Value::Bool(b) => cast_int_only!(u8::from(*b), Bool),
+        Value::Char(c) => cast_int_only!(*c as u32, Char),
+        Value::I8(x) => cast_num!(*x, false),
+        Value::I16(x) => cast_num!(*x, false),
+        Value::I32(x) => cast_num!(*x, false),
+        Value::I64(x) | Value::Isize(x) => cast_num!(*x, false),
+        Value::I128(x) => cast_num!(*x, false),
+        Value::U8(x) => cast_num!(*x, true),
+        Value::U16(x) => cast_num!(*x, false),
+        Value::U32(x) => cast_num!(*x, false),
+        Value::U64(x) | Value::Usize(x) => cast_num!(*x, false),
+        Value::U128(x) => cast_num!(*x, false),
+        Value::F32(f) => cast_num!(*f, false),
+        Value::F64(f) => cast_num!(*f, false),
         other => Err(VmError::InvalidBytecode(format!(
             "cannot Cast non-scalar {other:?}"
         ))),
+    }
+}
+
+fn fmt_debug_spec(alternate: bool) -> FormatSpec {
+    if alternate {
+        FormatSpec {
+            mode: FormatMode::DebugPretty,
+            raw_spec: "#?".to_string(),
+        }
+    } else {
+        FormatSpec {
+            mode: FormatMode::Debug,
+            raw_spec: "?".to_string(),
+        }
+    }
+}
+
+fn render_container_debug(
+    kind: &FmtContainerKind,
+    rendered: &[String],
+    alternate: bool,
+) -> String {
+    match kind {
+        FmtContainerKind::Tuple => {
+            if rendered.is_empty() {
+                return "()".to_string();
+            }
+            if rendered.len() == 1 {
+                if alternate {
+                    let indented = rendered[0]
+                        .split('\n')
+                        .map(|l| format!("    {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return format!("(\n{indented},\n)");
+                }
+                return format!("({},)", rendered[0]);
+            }
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, "", &entries, false, alternate)
+        }
+        FmtContainerKind::List => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::List, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Set => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Set, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Map => {
+            let entries: Vec<(Option<String>, String)> = rendered
+                .chunks_exact(2)
+                .map(|c| (Some(c[0].clone()), c[1].clone()))
+                .collect();
+            render_debug_builder(DebugBuilderKind::Map, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Struct { name, field_names } => {
+            let entries: Vec<(Option<String>, String)> = field_names
+                .iter()
+                .zip(rendered.iter())
+                .map(|(n, v)| (Some(n.clone()), v.clone()))
+                .collect();
+            render_debug_builder(DebugBuilderKind::Struct, name, &entries, false, alternate)
+        }
+        FmtContainerKind::TupleStruct { name } => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, name, &entries, false, alternate)
+        }
+        FmtContainerKind::OptionSome => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, "Some", &entries, false, alternate)
+        }
+        FmtContainerKind::ResultVariant(is_ok) => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            let vname = if *is_ok { "Ok" } else { "Err" };
+            render_debug_builder(DebugBuilderKind::Tuple, vname, &entries, false, alternate)
+        }
     }
 }

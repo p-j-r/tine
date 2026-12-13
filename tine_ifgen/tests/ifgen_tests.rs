@@ -167,20 +167,22 @@ fn parse_real_cx_extracts_all_fields_types_methods_and_routing() {
     assert_eq!(iface.free_fns.len(), 2);
     let join_all = iface.find_free_fn("join_all").unwrap();
     assert!(join_all.is_async);
-    assert_eq!(join_all.params[0].name, "handles");
-    assert_eq!(join_all.params[0].ty, "Vec<AgentHandle>");
-    assert_eq!(join_all.ret_ty, "Vec<Result<Report>>");
+    assert_eq!(join_all.generics, vec!["T".to_string()]);
+    assert_eq!(join_all.params[0].name, "items");
+    assert_eq!(join_all.params[0].ty, "Vec<T>");
+    assert_eq!(join_all.ret_ty, "Vec<T::Output>");
     assert_eq!(join_all.host_capability.as_deref(), Some("agents"));
     assert_eq!(join_all.host_method.as_deref(), Some("join_all"));
     assert_eq!(join_all.routing, Some(CapRouting::Brain));
 
     let join_any = iface.find_free_fn("join_any").unwrap();
     assert!(join_any.is_async);
-    assert_eq!(join_any.params[0].name, "handles");
-    assert_eq!(join_any.params[0].ty, "Vec<AgentHandle>");
+    assert_eq!(join_any.generics, vec!["T".to_string()]);
+    assert_eq!(join_any.params[0].name, "items");
+    assert_eq!(join_any.params[0].ty, "Vec<T>");
     assert_eq!(
         join_any.ret_ty,
-        "Result<(usize, Report, Vec<AgentHandle>)>"
+        "Result<(usize, T::Output, Vec<T::Remaining>)>"
     );
     assert_eq!(join_any.host_capability.as_deref(), Some("agents"));
     assert_eq!(join_any.host_method.as_deref(), Some("join_any"));

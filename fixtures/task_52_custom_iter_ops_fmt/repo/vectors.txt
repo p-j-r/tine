@@ -1,0 +1,3 @@
+alpha 10 20
+beta 5 15
+gamma -3 8

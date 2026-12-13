@@ -67,18 +67,25 @@ fn t1_lint_rules_t0001_through_t0015() {
     let hm_out = check_source("use std::collections::HashMap;", lib_opts());
     assert!(hm_out.diagnostics.iter().any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("tine_std::collections::HashMap")));
     assert_has_code("use std::collections::HashSet;", "T0005");
-    assert_has_code("use std::rc::Rc;", "T0005");
-    assert_has_code("use std::cell::RefCell;", "T0005");
     assert_has_code("use std::ptr;", "T0005");
 
-    // T0006: Rc, Arc, RefCell, Cell, Mutex, RwLock, atomics
-    assert_has_code("fn f() { let _ = Rc::new(1); }", "T0006");
+    // T0006: Arc, Mutex, RwLock, atomics, UnsafeCell (threads/atomics remain forbidden)
     assert_has_code("fn f() { let _ = Arc::new(1); }", "T0006");
-    assert_has_code("fn f() { let _ = RefCell::new(1); }", "T0006");
-    assert_has_code("fn f() { let _ = Cell::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = UnsafeCell::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = Mutex::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = RwLock::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = AtomicUsize::new(0); }", "T0006");
+
+    // B4 address-exposure rejections: Rc::as_ptr, {:p}, raw pointer cast
+    assert_has_code(
+        "use std::rc::Rc; fn f() { let r = Rc::new(1); let _ = Rc::as_ptr(&r); }",
+        "T0004",
+    );
+    assert_has_code(
+        "use std::rc::Rc; fn f() { let r = Rc::new(1); let _ = format!(\"{:p}\", r); }",
+        "T0110",
+    );
+    assert_has_code("fn f() { let x = 1; let _ = &x as *const i32; }", "T0004");
 
     // T0007: extern blocks, extern fn, extern crate, static mut
     assert_has_code("extern \"C\" { fn puts(s: *const u8); }", "T0007");
@@ -93,18 +100,59 @@ fn t1_lint_rules_t0001_through_t0015() {
 
     // T0009: disallowed attributes
     assert_has_code("#[derive(Serialize)] struct S { x: i32 }", "T0009");
+    let display_derive_src = r#"
+use tine_std::prelude::*;
+
+#[derive(Debug, Display)]
+enum Color { Red, Green }
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", Color::Red);
+    Ok(())
+}
+"#;
+    let display_out = check_source(display_derive_src, entry_opts());
+    assert!(
+        display_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("no `Display` derive")),
+        "expected T0009 with Display help text, got:\n{}",
+        display_out.render("display_derive.rs")
+    );
     assert_has_code("#[test] fn f() {}", "T0009");
     assert_has_code("#[cfg(target_os = \"linux\")] fn f() {}", "T0009");
+    assert_has_code("#[repr(C)] struct R { x: i32 }", "T0009");
+    assert_has_code("#[no_mangle] fn nm() {}", "T0009");
+    assert_has_code("#[export_name = \"foo\"] fn en() {}", "T0009");
+    assert_has_code("#[path = \"other.rs\"] mod sub {}", "T0009");
+    let deny_out = check_source("#[deny(unused)] fn d() { let x = 1; }", lib_opts());
+    assert!(
+        deny_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("errors")),
+        "expected T0009 for #[deny(unused)] explaining warnings->errors, got:\n{}",
+        deny_out.render("deny.rs")
+    );
+    let forbid_out = check_source("#[forbid(unused)] fn fb() {}", lib_opts());
+    assert!(
+        forbid_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("errors")),
+        "expected T0009 for #[forbid(unused)], got:\n{}",
+        forbid_out.render("forbid.rs")
+    );
+    let tc_out = check_source("#[track_caller] fn tc() {}", lib_opts());
+    assert!(
+        tc_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("panic")),
+        "expected T0009 for #[track_caller], got:\n{}",
+        tc_out.render("track_caller.rs")
+    );
 
     // T0010: external crate paths
     assert_has_code("use serde::Deserialize;", "T0010");
     assert_has_code("fn f() { let _ = tokio::spawn(1); }", "T0010");
 
-    // T0011: .await in closures, non-async fn, async blocks/closures, gen fn/blocks
+    // T0011: .await in sync closures/fn, gen fn/blocks
     assert_has_code("async fn f() { let v = vec![1]; let _ = v.iter().map(|x| foo(x).await); } async fn foo(_x: &i32) -> i32 { 1 }", "T0011");
     assert_has_code("fn f() { let _ = bar().await; } async fn bar() -> i32 { 1 }", "T0011");
-    assert_has_code("async fn f() { let _ = async { 1 }; }", "T0011");
-    assert_has_code("async fn f() { let _ = async || 1; }", "T0011");
+    assert_has_code("async fn f() { let _ = || { bar().await }; } async fn bar() -> i32 { 1 }", "T0011");
     assert_has_code("gen fn f() -> i32 { 1 }", "T0011");
     assert_has_code("fn f() { let _ = gen { 1 }; }", "T0011");
 

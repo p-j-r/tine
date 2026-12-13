@@ -32,6 +32,12 @@ pub struct BcStructDesc {
     pub field_tys: Vec<CheckedTy>,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnIdx>,
+    pub debug_fn: Option<FnIdx>,
+    pub error_source_fn: Option<FnIdx>,
+    pub iter_next_fn: Option<FnIdx>,
+    pub iter_next_back_fn: Option<FnIdx>,
+    pub iter_len_fn: Option<FnIdx>,
 }
 
 /// Runtime descriptor for a monomorphized user `enum`.
@@ -41,6 +47,12 @@ pub struct BcEnumDesc {
     pub variants: Vec<BcVariantDesc>,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnIdx>,
+    pub debug_fn: Option<FnIdx>,
+    pub error_source_fn: Option<FnIdx>,
+    pub iter_next_fn: Option<FnIdx>,
+    pub iter_next_back_fn: Option<FnIdx>,
+    pub iter_len_fn: Option<FnIdx>,
 }
 
 /// Descriptor for one variant of a [`BcEnumDesc`].

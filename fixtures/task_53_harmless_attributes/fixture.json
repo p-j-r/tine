@@ -1,0 +1,28 @@
+{
+  "id": "task_53_harmless_attributes",
+  "category": "triage",
+  "prompt": "Parse `alerts.txt` into annotated structs/enums decorated with harmless Rust attributes (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[must_use]`, `#[cold]`, `#[doc = \"...\"]`, `#[warn(...)]`, `#[expect(...)]`, `#[allow(...)]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, `#[allow(clippy::...)]`), write `alert_triage.txt` in `cx.work`, and print `crit=<c> warn=<w> info=<i>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 153,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "crit=2 warn=1 info=1"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "alert_triage.txt"
+    ],
+    "work_file_contains": {
+      "alert_triage.txt": "CRIT: db pool exhausted"
+    }
+  }
+}

@@ -13,9 +13,10 @@ use tine_std::json::Value as JsonValue;
 use tine_vm::{HeapObj, Value, Vm, VmLimits, VmOutcome, VmSnapshotData};
 
 use tine_snap::{
-    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, decode_latest, encode_v1,
-    encode_v2, inspect, migrate_to_latest, migrate_v1_to_v2, read_replay_jsonl, restore_vm,
-    sign_snapshot, snapshot_vm, verify_snapshot, write_replay_jsonl,
+    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_latest,
+    encode_v1, encode_v2, encode_v3, inspect, migrate_to_latest, migrate_v1_to_v2, migrate_v2_to_v3,
+    read_replay_jsonl, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
+    write_replay_jsonl,
 };
 
 fn compile_tine(src: &str) -> BcModule {
@@ -216,7 +217,7 @@ fn suspension_point_roundtrip_at_every_step() {
 
                 let meta = inspect(&snap_bytes).expect("inspect");
                 assert_eq!(meta.magic, *b"TINE");
-                assert_eq!(meta.version, VERSION_V2);
+                assert_eq!(meta.version, VERSION_V3);
                 assert_eq!(meta.bytecode_hash, module.blake3_hash());
                 assert_eq!(meta.fuel_used, vm.fuel_used);
                 assert_eq!(meta.heap_bytes, vm.heap.used_bytes);
@@ -379,37 +380,75 @@ fn v1_to_v2_migration_and_resumption() {
         Err(SnapError::UnsupportedVersion(VERSION_V1))
     );
 
-    // migrate_to_latest upgrades V1 -> V2
-    let v2_bytes = migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest");
+    // migrate_v1_to_v2 upgrades V1 -> V2
+    let v2_bytes = migrate_v1_to_v2(&v1_bytes, module.functions.len()).expect("migrate_v1_to_v2");
     let meta_v2 = inspect(&v2_bytes).expect("inspect migrated V2");
-    assert_eq!(meta_v2.version, LATEST_VERSION);
+    assert_eq!(meta_v2.version, VERSION_V2);
 
-    // migrate_to_latest on V2 is a validated no-op
-    let v2_noop = migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate V2 noop");
-    assert_eq!(v2_noop, v2_bytes);
+    // decode_latest rejects V2 now that LATEST_VERSION is V3
+    assert_eq!(
+        decode_latest(&v2_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V2))
+    );
 
-    // migrate_v1_to_v2 rejects an already-V2 snapshot
+    // migrate_v2_to_v3 upgrades V2 -> V3
+    let v3_from_v2 = migrate_v2_to_v3(&v2_bytes).expect("migrate_v2_to_v3");
+    let meta_v3_from_v2 = inspect(&v3_from_v2).expect("inspect migrated V3 from V2");
+    assert_eq!(meta_v3_from_v2.version, LATEST_VERSION);
+
+    // migrate_to_latest upgrades V1 -> V2 -> V3 and V2 -> V3
+    let v3_bytes = migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest");
+    let meta_v3 = inspect(&v3_bytes).expect("inspect migrated V3");
+    assert_eq!(meta_v3.version, LATEST_VERSION);
+    assert_eq!(v3_bytes, v3_from_v2);
+    assert_eq!(
+        migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate V2 to V3"),
+        v3_bytes
+    );
+
+    // migrate_to_latest on V3 is a validated no-op
+    let v3_noop = migrate_to_latest(&v3_bytes, module.functions.len()).expect("migrate V3 noop");
+    assert_eq!(v3_noop, v3_bytes);
+
+    // migrate_v1_to_v2 rejects V2/V3; migrate_v2_to_v3 rejects V1/V3
     assert_eq!(
         migrate_v1_to_v2(&v2_bytes, module.functions.len()),
         Err(SnapError::UnsupportedVersion(VERSION_V2))
     );
+    assert_eq!(
+        migrate_v2_to_v3(&v3_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V3))
+    );
+    assert_eq!(
+        migrate_v2_to_v3(&v1_bytes),
+        Err(SnapError::UnsupportedVersion(VERSION_V1))
+    );
 
-    // Both migrated V2 and direct V1 restore cleanly and resume identically to reference
-    let mut vm_from_v2 = restore_vm(&v2_bytes, module.clone()).expect("restore migrated V2");
+    // V3, migrated V2, and direct V1 all restore cleanly and resume identically to reference
+    let mut vm_from_v3 = restore_vm(&v3_bytes, module.clone()).expect("restore migrated V3");
+    let mut vm_from_v2 = restore_vm(&v2_bytes, module.clone()).expect("restore V2 directly");
     let mut vm_from_v1 = restore_vm(&v1_bytes, module).expect("restore V1 directly");
 
-    for v in [&mut vm_ref, &mut vm_from_v2, &mut vm_from_v1] {
+    for v in [
+        &mut vm_ref,
+        &mut vm_from_v3,
+        &mut vm_from_v2,
+        &mut vm_from_v1,
+    ] {
         let mid = v.resume(Ok(JsonValue::Int(10)));
         assert!(matches!(mid, VmOutcome::HostCall(ref r) if r.capability == "rand"));
         let fin = v.resume(Ok(JsonValue::String("99".to_string())));
         assert_ok_unit(v, fin);
     }
 
-    assert_eq!(vm_from_v2.stdout, "31|99");
+    assert_eq!(vm_from_v3.stdout, "31|99");
+    assert_eq!(vm_from_v3.stdout, vm_ref.stdout);
     assert_eq!(vm_from_v1.stdout, vm_ref.stdout);
     assert_eq!(vm_from_v2.stdout, vm_ref.stdout);
+    assert_eq!(vm_from_v3.fuel_used, vm_ref.fuel_used);
     assert_eq!(vm_from_v2.fuel_used, vm_ref.fuel_used);
     assert_eq!(vm_from_v1.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_from_v3.fn_fuel_stats, vm_ref.fn_fuel_stats);
     assert_eq!(vm_from_v2.fn_fuel_stats, vm_ref.fn_fuel_stats);
 }
 
@@ -453,7 +492,7 @@ fn replay_jsonl_roundtrip_and_bit_exact_vm_replay() {
         let out = session.step_vm(&mut vm_sess).expect("step_vm");
         assert!(matches!(out, VmOutcome::HostCall(_)));
     }
-    let mid_snap = encode_v2(&VmSnapshotData::from_vm(&vm_sess)).expect("encode mid snap");
+    let mid_snap = encode_v3(&VmSnapshotData::from_vm(&vm_sess)).expect("encode mid snap");
     let mut vm_resumed = restore_vm(&mid_snap, module).expect("restore mid replay");
 
     let sess_out = session.run_vm(&mut vm_resumed).expect("run_vm");
@@ -485,4 +524,523 @@ fn replay_jsonl_roundtrip_and_bit_exact_vm_replay() {
         bad_session.run_vm(&mut vm_bad),
         Err(SnapError::Replay(_))
     ));
+}
+
+#[test]
+fn b1_v3_snapshot_preserves_new_number_types_and_v2_rejects() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let a: i8 = -128;
+    let b: i16 = 32000;
+    let c: u16 = 65500;
+    let d: isize = -999;
+    let e: i128 = i128::MIN + 7;
+    let f: u128 = u128::MAX - 5;
+    let g: f32 = -0.0f32;
+    let h: f32 = 1.1f32;
+    let mut map: BTreeMap<u16, f32> = BTreeMap::new();
+    map.insert(c, h);
+    let _t = cx.clock.now().await?;
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        a, b, c, d, e, f, g.is_sign_negative(), h, map.get(&65500u16).copied().unwrap_or(0.0)
+    );
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    let meta = inspect(&v3_bytes).expect("inspect V3");
+    assert_eq!(meta.version, VERSION_V3);
+
+    // V3-only values/keys cannot be encoded into V2
+    let mut decoded = decode_latest(&v3_bytes).expect("decode_latest V3");
+    assert_eq!(
+        encode_v2(&decoded),
+        Err(SnapError::UnsupportedVersion(VERSION_V2))
+    );
+
+    // Also verify f32 custom NaN bit pattern survives V3 snapshot roundtrip
+    let nan32 = f32::from_bits(0x7fc1_2345);
+    decoded.frames[0].regs.push(Value::F32(nan32));
+    let nan_v3 = encode_v3(&decoded).expect("encode nan f32 V3");
+    let nan_dec = decode_latest(&nan_v3).expect("decode nan f32 V3");
+    match nan_dec.frames[0].regs.last() {
+        Some(Value::F32(v)) => assert_eq!(v.to_bits(), nan32.to_bits()),
+        other => panic!("expected Value::F32, got {other:?}"),
+    }
+
+    // Restored V3 VM produces identical stdout & fuel to un-suspended VM
+    let mut vm_restored = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(1)));
+    let out_res = vm_restored.resume(Ok(JsonValue::Int(1)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_restored, out_res);
+    assert_eq!(vm_restored.stdout, vm_ref.stdout);
+    assert!(vm_ref.stdout.contains("|-128") || vm_ref.stdout.starts_with("-128|32000|65500|-999|"));
+    assert!(vm_ref.stdout.ends_with("|true|1.1|1.1\n"));
+}
+
+#[test]
+fn b2_v3_snapshot_preserves_user_iter_and_fmt_across_suspend() {
+    use tine_check::hir::{FormatMode, FormatSegment, FormatSpec};
+    use tine_snap::encode_v2;
+    use tine_vm::format_and_traits::{
+        FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget,
+    };
+    use tine_vm::heap::{DebugBuilderKind, DebugBuilderState, FmtState, HeapSlot};
+    use tine_vm::iter::{IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode};
+    use tine_vm::value::HeapId;
+    use tine_vm::vm::ReturnTarget;
+
+    let src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Debug, Display, Formatter};
+
+struct Stepper {
+    n: i32,
+}
+
+impl Iterator for Stepper {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.n <= 0 {
+            None
+        } else {
+            let v = self.n;
+            self.n -= 1;
+            Some(v)
+        }
+    }
+}
+
+impl Display for Stepper {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.pad(&format!("step={}", self.n))
+    }
+}
+
+impl Debug for Stepper {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("Stepper").field("n", &self.n).finish()
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut it = Stepper { n: 4 };
+    let first = it.next().unwrap();
+    let s1 = format!("{:>9}", it);
+    let _t = cx.clock.now().await?;
+    let rest: Vec<i32> = it.map(|x| x * 10).collect();
+    println!("{}|{}|{:?}|{:?}", first, s1, Stepper { n: 9 }, rest);
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+
+    // Restore and resume mid-run over Stepper iterator and custom Display/Debug
+    let mut vm_res = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(42)));
+    let out_res = vm_res.resume(Ok(JsonValue::Int(42)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_res, out_res);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_ref.stdout, "4|   step=3|Stepper { n: 9 }|[30, 20, 10]\n");
+
+    // Roundtrip V3 codec over all active B2 mid-pipeline states (`FormatEvalState`,
+    // `Formatter`, `DebugBuilder`, `DynError`, `Once`, `Repeat`, `Empty`, `FromFn`,
+    // `Successors`, `UserIter`, `FeedFormat`, `FmtAdvance`) and verify V2 rejects them.
+    let mut data = decode_latest(&v3_bytes).expect("decode_latest");
+    let fmt_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::Formatter(FmtState {
+            buf: "hi".to_string(),
+            width: Some(6),
+            precision: Some(3),
+            fill: '*',
+            align: Some(1),
+            alternate: true,
+            sign_plus: false,
+            sign_zero: false,
+        }),
+    });
+    let dbg_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::DebugBuilder(DebugBuilderState {
+            kind: DebugBuilderKind::Map,
+            fmt_hid,
+            name: String::new(),
+            entries: vec![(Some("k".to_string()), "1".to_string())],
+            pending_key: Some("k2".to_string()),
+            non_exhaustive: false,
+            alternate: true,
+        }),
+    });
+    let dyn_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 16,
+        obj: HeapObj::DynError(Value::FmtError),
+    });
+    let it_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::Iter(IterNode::UserIter {
+            state: Value::FmtAlignment(2),
+            next_fn: 0,
+            next_back_fn: Some(1),
+            len_fn: None,
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::Once {
+            item: Some(Value::I32(7)),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::Repeat {
+            item: Value::Bool(true),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 16,
+        obj: HeapObj::Iter(IterNode::Empty),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::FromFn {
+            closure: Value::FnPtr(0),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 48,
+        obj: HeapObj::Iter(IterNode::Successors {
+            next: Some(Value::I32(1)),
+            cur_item: Some(Value::I32(0)),
+            func: Value::FnPtr(1),
+        }),
+    });
+    data.heap.used_bytes += 64 + 64 + 16 + 64 + 32 + 32 + 16 + 32 + 48;
+    data.heap.peak_bytes = data.heap.peak_bytes.max(data.heap.used_bytes);
+    data.frames[0].active_iter = Some(IterEvalState {
+        target: IterFinishTarget::FeedFormat,
+        stack: vec![
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::UserIterWait,
+            },
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::FromFnWaitClosure,
+            },
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::SuccessorsWaitClosure,
+            },
+        ],
+        pending_value: Some(Some(Value::Heap(dyn_hid))),
+    });
+    data.frames[0].active_fmt = Some(FormatEvalState {
+        finish: FormatFinishTarget::DebugMapEntry {
+            builder_hid: dbg_hid,
+            key_str: Some("k".to_string()),
+            val_v: Value::FmtAlignment(1),
+            alternate: true,
+            ret_ref: Value::Unit,
+            dst: 0,
+        },
+        stack: vec![
+            FmtFrame::Template {
+                segments: vec![
+                    FormatSegment::Literal("a=".to_string()),
+                    FormatSegment::Placeholder {
+                        arg_index: 0,
+                        spec: FormatSpec {
+                            mode: FormatMode::DebugPretty,
+                            raw_spec: "#?".to_string(),
+                        },
+                    },
+                ],
+                args: vec![(
+                    Value::I32(1),
+                    FormatSpec {
+                        mode: FormatMode::Display,
+                        raw_spec: String::new(),
+                    },
+                )],
+                seg_idx: 1,
+                waiting_child: true,
+                buf: "a=".to_string(),
+            },
+            FmtFrame::Value {
+                val: Value::Heap(dyn_hid),
+                spec: FormatSpec {
+                    mode: FormatMode::Debug,
+                    raw_spec: "?".to_string(),
+                },
+                apply_outer_pad: true,
+                phase: FmtValuePhase::WaitUserFmt { fmt_hid },
+            },
+            FmtFrame::DebugEntries {
+                builder_hid: dbg_hid,
+                iter_hid: it_hid,
+                is_map: true,
+                alternate: true,
+                step: 1,
+                pending_key: Some("k".to_string()),
+                pending_val: Some(Value::I32(5)),
+            },
+        ],
+        last_str: Some("v".to_string()),
+        pending_user_ret: Some(Value::Unit),
+        pending_iter_item: Some(None),
+    });
+    data.frames[0].return_target = ReturnTarget::FmtAdvance;
+
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+    let encoded_b2 = encode_v3(&data).expect("encode_v3 B2 state");
+    let decoded_b2 = decode_latest(&encoded_b2).expect("decode_latest B2 state");
+    assert_eq!(decoded_b2.frames[0].active_fmt, data.frames[0].active_fmt);
+    assert_eq!(decoded_b2.frames[0].active_iter, data.frames[0].active_iter);
+    assert_eq!(decoded_b2.frames[0].return_target, ReturnTarget::FmtAdvance);
+}
+
+#[test]
+fn b4_v3_snapshot_preserves_rc_weak_refcell_sharing() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::rc::{Rc, Weak};
+use std::cell::{RefCell, Cell};
+
+#[derive(Debug)]
+struct TreeNode {
+    label: String,
+    parent: Weak<RefCell<TreeNode>>,
+    children: Vec<Rc<RefCell<TreeNode>>>,
+    count: Cell<i32>,
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let root = Rc::new(RefCell::new(TreeNode {
+        label: "root".to_string(),
+        parent: Weak::new(),
+        children: Vec::new(),
+        count: Cell::new(1),
+    }));
+    let child = Rc::new(RefCell::new(TreeNode {
+        label: "child".to_string(),
+        parent: Rc::downgrade(&root),
+        children: Vec::new(),
+        count: Cell::new(10),
+    }));
+    root.borrow_mut().children.push(Rc::clone(&child));
+    let root_alias = Rc::clone(&root);
+
+    // Hold a live immutable borrow across the host suspension point to test RefGuard snapshot too
+    let held_guard = root_alias.borrow();
+    let pre_s = Rc::strong_count(&root);
+    let pre_w = Rc::weak_count(&root);
+    let child_s = Rc::strong_count(&child);
+
+    let tag = cx.clock.now().await?;
+
+    let eq_alias = Rc::ptr_eq(&root, &root_alias);
+    drop(held_guard);
+
+    // Mutate via `root_alias`, observe via `root` and `child`'s `Weak` parent upgrade
+    root_alias.borrow_mut().count.set(99 + tag as i32);
+    let parent_up = child.borrow().parent.upgrade().unwrap();
+    let eq_up = Rc::ptr_eq(&parent_up, &root);
+    let observed = parent_up.borrow().count.get();
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        pre_s,
+        pre_w,
+        child_s,
+        eq_alias,
+        eq_up,
+        observed,
+        root.borrow().label
+    );
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+    let data = decode_latest(&v3_bytes).expect("decode_latest V3");
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+
+    let mut vm_res = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(5)));
+    let out_res = vm_res.resume(Ok(JsonValue::Int(5)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_res, out_res);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_ref.stdout, "2|1|2|true|true|104|root\n");
+}
+
+#[test]
+fn b5_v3_snapshot_mid_join_all_ten_futures_restore_and_replay() {
+    let repo_dir = TempDir::new().expect("temp repo");
+    for i in 0..10 {
+        fs::write(
+            repo_dir.path().join(format!("f{i}.txt")),
+            format!("payload-{i}-abc"),
+        )
+        .unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut futs = Vec::new();
+    for i in 0..10 {
+        let repo = &cx.repo;
+        let path = format!("f{i}.txt");
+        futs.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let meta = repo.metadata(&path).await?;
+            Ok::<String, TineError>(format!("{txt}:{}", meta.len))
+        });
+    }
+    let out = join_all(futs).await;
+    let mut parts = Vec::new();
+    for r in out {
+        parts.push(r?);
+    }
+    println!("results={}", parts.join("|"));
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let fixture = SimFixture {
+        id: "b5_snap_10".to_string(),
+        category: "snapshot_test".to_string(),
+        ..SimFixture::default()
+    };
+    let host = SimHost::new(repo_dir.path(), fixture).expect("SimHost::new");
+
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let mut outcome = vm_ref.run();
+    // Complete first 3 host calls (`f0.txt`, `f1.txt`, `f2.txt` read_to_string) so 3 futures are suspended
+    // mid-flight while the 4th host call (`f3.txt`) is awaiting its reply.
+    for _ in 0..3 {
+        let req = match outcome {
+            VmOutcome::HostCall(req) => req,
+            other => panic!("expected HostCall, got {other:?}"),
+        };
+        let reply = host.call(req.to_host_request());
+        outcome = vm_ref.resume(reply);
+    }
+    assert!(
+        matches!(outcome, VmOutcome::HostCall(_)),
+        "expected 4th HostCall pending, got {outcome:?}"
+    );
+
+    // Snapshot while 3 futures are suspended (`Suspended`) and remaining futures are pending/awaiting.
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3 mid-join");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+    let data = decode_latest(&v3_bytes).expect("decode V3");
+    assert!(data.frames[0].active_join.is_some());
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+
+    let mut vm_res = restore_vm(&v3_bytes, module.clone()).expect("restore_vm V3");
+
+    // Finish both reference VM and restored VM using the remaining replies from SimHost.
+    let mut cur_req = match outcome {
+        VmOutcome::HostCall(req) => req,
+        _ => unreachable!(),
+    };
+    let mut total_after = 0usize;
+    loop {
+        let reply = host.call(cur_req.to_host_request());
+        total_after += 1;
+        let o_ref = vm_ref.resume(reply.clone());
+        let o_res = vm_res.resume(reply);
+        match (o_ref, o_res) {
+            (VmOutcome::Finished(v1), VmOutcome::Finished(v2)) => {
+                assert_ok_unit(&vm_ref, VmOutcome::Finished(v1));
+                assert_ok_unit(&vm_res, VmOutcome::Finished(v2));
+                break;
+            }
+            (VmOutcome::HostCall(r1), VmOutcome::HostCall(r2)) => {
+                assert_eq!(r1, r2, "divergent HostCallRequest after restore");
+                cur_req = r1;
+            }
+            other => panic!("divergent VM outcomes after restore: {other:?}"),
+        }
+    }
+    // 10 read_to_string + 10 metadata = 20 total host calls; 3 ran before snapshot -> 17 after.
+    assert_eq!(total_after, 17);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+
+    // Exact replay from HostCallLog recorded by SimHost.
+    let recorded_log = host.take_log();
+    assert_eq!(recorded_log.records.len(), 20);
+    let replay_host = ReplayHost::new(recorded_log);
+    let mut vm_rep = Vm::new(module, false, VmLimits::default()).expect("Vm::new replay");
+    let rep_out = vm_rep.run_with_backend(&replay_host);
+    assert_ok_unit(&vm_rep, rep_out);
+    assert_eq!(vm_rep.stdout, vm_ref.stdout);
+    assert!(replay_host.is_exhausted());
+}
+
+#[test]
+fn b4_task54_v3_snapshot_at_every_step_preserves_live_tree() {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("fixtures/task_54_rc_refcell_weak_tree");
+    let src = fs::read_to_string(fixture_dir.join("solution.rs")).expect("read task_54 solution");
+    let module = compile_tine(&src);
+    let sim = SimHost::new(
+        fixture_dir.join("repo"),
+        SimFixture {
+            id: "task_54_snap".to_string(),
+            category: "collect_summarize".to_string(),
+            ..SimFixture::default()
+        },
+    )
+    .expect("SimHost task_54");
+
+    let mut vm = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let mut outcome = vm.run();
+    let mut steps = 0usize;
+    while let VmOutcome::HostCall(req) = outcome {
+        steps += 1;
+        let bytes = snapshot_vm(&vm).expect("snapshot task_54");
+        assert_eq!(inspect(&bytes).expect("inspect").version, VERSION_V3);
+        let mut restored = restore_vm(&bytes, module.clone()).expect("restore task_54");
+        let reply = sim.call(req.to_host_request());
+        outcome = restored.resume(reply);
+        vm = restored;
+    }
+    assert!(steps >= 3, "expected tree.csv, scale.txt, and tree_rollup.json calls");
+    assert_ok_unit(&vm, outcome);
+    assert_eq!(vm.stdout, "nodes=4 root_total=160 leaf_parent=api\n");
 }

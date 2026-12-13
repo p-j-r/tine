@@ -10,7 +10,7 @@ use tine_std::json::Value as JsonValue;
 
 use crate::error::{LimitKind, VmError};
 use crate::fastpath::{json_repr_to_std, std_json_to_heap};
-use crate::heap::{ClosureCapture, GrantVal, HeapObj, JsonRepr, MeteredHeap};
+use crate::heap::{ClosureCapture, DebugBuilderKind, FmtState, GrantVal, HeapObj, JsonRepr, MeteredHeap};
 use crate::value::{HeapId, Place, PlaceRoot, Projection, Value, ValueKey};
 
 /// Read-only access to local frame registers for resolving [`PlaceRoot::Local`].
@@ -87,12 +87,41 @@ pub fn read_place_value(
                     Value::Ref(inner_p) => {
                         cur = read_place_value(module, heap, locals, &inner_p)?;
                     }
+                    Value::Rc(hid) => match heap.get(hid)? {
+                        HeapObj::RcBox {
+                            val: Some(inner), ..
+                        } => cur = inner.clone(),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Deref projection on Rc object {other:?}"
+                            )));
+                        }
+                    },
+                    Value::RefGuard(ghid) => match heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                            HeapObj::RefCell { val, .. } => cur = val.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "RefGuard target not RefCell: {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "RefGuard projection on {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => match heap.get(hid)? {
-                        HeapObj::Box(inner) => cur = inner.clone(),
-                        _ => {
-                            return Err(VmError::InvalidBytecode(
-                                "Deref projection on non-Box heap object".into(),
-                            ));
+                        HeapObj::Box(inner) | HeapObj::Cell(inner) => cur = inner.clone(),
+                        HeapObj::RcBox {
+                            val: Some(inner), ..
+                        } => cur = inner.clone(),
+                        HeapObj::RefCell { val, .. } => cur = val.clone(),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Deref projection on non-pointer heap object {other:?}"
+                            )));
                         }
                     },
                     other => {
@@ -407,6 +436,37 @@ pub fn read_place_value(
                 };
                 i += 1;
             }
+            Projection::UserIterState => {
+                let Value::Heap(hid) = cur else {
+                    return Err(VmError::InvalidBytecode("UserIterState on non-heap".into()));
+                };
+                cur = match heap.get(hid)? {
+                    HeapObj::Iter(crate::iter::IterNode::UserIter { state, .. }) => state.clone(),
+                    _ => {
+                        return Err(VmError::InvalidBytecode(
+                            "UserIterState on non-UserIter".into(),
+                        ));
+                    }
+                };
+                i += 1;
+            }
+            Projection::SuccessorsCurItem => {
+                let Value::Heap(hid) = cur else {
+                    return Err(VmError::InvalidBytecode("SuccessorsCurItem on non-heap".into()));
+                };
+                cur = match heap.get(hid)? {
+                    HeapObj::Iter(crate::iter::IterNode::Successors {
+                        cur_item: Some(v),
+                        ..
+                    }) => v.clone(),
+                    _ => {
+                        return Err(VmError::InvalidBytecode(
+                            "SuccessorsCurItem missing on Successors".into(),
+                        ));
+                    }
+                };
+                i += 1;
+            }
         }
     }
     Ok(cur)
@@ -439,6 +499,19 @@ fn deref_to_heap_val(
                 }
                 cur = next;
             }
+            Value::Rc(hid) => match heap.get(*hid)? {
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => cur = inner.clone(),
+                _ => return Ok(cur),
+            },
+            Value::RefGuard(ghid) => match heap.get(*ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                    HeapObj::RefCell { val, .. } => cur = val.clone(),
+                    _ => return Ok(cur),
+                },
+                _ => return Ok(cur),
+            },
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {
                     cur = inner.clone();
@@ -475,6 +548,15 @@ fn read_single_step_for_write(
     let single = Place {
         root: match cur {
             Value::Heap(hid) => PlaceRoot::Heap(hid),
+            Value::Rc(hid) => PlaceRoot::Heap(hid),
+            Value::RefGuard(ghid) => match heap.get(ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => PlaceRoot::Heap(*cell_hid),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "RefGuard project target {other:?}"
+                    )));
+                }
+            },
             other => {
                 let p = match other {
                     Value::Ref(rp) => rp,
@@ -537,6 +619,41 @@ fn normalize_place_for_write<L: LocalWriter>(
                 combined.extend(rem);
                 cur_place = Place {
                     root: inner_p.root.clone(),
+                    proj: combined,
+                    is_mut: cur_place.is_mut,
+                };
+                restarted = true;
+                break;
+            }
+            if let Value::RefGuard(ghid) = cur_val
+                && !(i + 1 == cur_place.proj.len() && matches!(proj, Projection::Deref))
+                && let HeapObj::RefGuard { cell_hid, .. } = heap.get(ghid)?
+            {
+                let mut combined = vec![Projection::Deref];
+                if matches!(proj, Projection::Deref) {
+                    combined.extend(cur_place.proj[i + 1..].iter().cloned());
+                } else {
+                    combined.extend(cur_place.proj[i..].iter().cloned());
+                }
+                cur_place = Place {
+                    root: PlaceRoot::Heap(*cell_hid),
+                    proj: combined,
+                    is_mut: cur_place.is_mut,
+                };
+                restarted = true;
+                break;
+            }
+            if let Value::Rc(rhid) = cur_val
+                && !(i + 1 == cur_place.proj.len() && matches!(proj, Projection::Deref))
+            {
+                let mut combined = vec![Projection::Deref];
+                if matches!(proj, Projection::Deref) {
+                    combined.extend(cur_place.proj[i + 1..].iter().cloned());
+                } else {
+                    combined.extend(cur_place.proj[i..].iter().cloned());
+                }
+                cur_place = Place {
+                    root: PlaceRoot::Heap(rhid),
                     proj: combined,
                     is_mut: cur_place.is_mut,
                 };
@@ -643,7 +760,11 @@ pub fn write_place_value<L: LocalWriter>(
     let norm = normalize_place_for_write(module, heap, locals, place)?;
     if norm.proj.is_empty() {
         return match norm.root {
-            PlaceRoot::Local { frame_idx, reg } => locals.set_local(frame_idx, reg, new_val),
+            PlaceRoot::Local { frame_idx, reg } => {
+                let old = locals.get_local(frame_idx, reg)?.clone();
+                locals.set_local(frame_idx, reg, new_val)?;
+                heap.drop_value(old)
+            }
             PlaceRoot::Heap(_) => Err(VmError::InvalidBytecode(
                 "cannot overwrite bare Heap root without projection".into(),
             )),
@@ -667,7 +788,7 @@ pub fn write_place_value<L: LocalWriter>(
 
     let container_val = match &norm.proj[last_idx] {
         Projection::Deref => {
-            // Only deref intermediate `Value::Ref`, keep outermost `HeapObj::Box`!
+            // Only deref intermediate `Value::Ref`, keep outermost `HeapObj::Box`/`Rc`/`RefGuard`!
             let mut v = cur_val;
             for _ in 0..16 {
                 match v {
@@ -683,21 +804,37 @@ pub fn write_place_value<L: LocalWriter>(
         _ => deref_to_heap_val(module, heap, locals, cur_val)?,
     };
 
-    let Value::Heap(hid) = container_val else {
-        return Err(VmError::InvalidBytecode(format!(
-            "cannot mutate {:?} through {:?}",
-            norm.proj[last_idx], container_val
-        )));
+    let hid = match container_val {
+        Value::Heap(hid) | Value::Rc(hid) => hid,
+        Value::RefGuard(ghid) => match heap.get(ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => *cell_hid,
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "RefGuard target invalid for write: {other:?}"
+                )));
+            }
+        },
+        other => {
+            return Err(VmError::InvalidBytecode(format!(
+                "cannot mutate {:?} through {other:?}",
+                norm.proj[last_idx]
+            )));
+        }
     };
 
-    match &norm.proj[last_idx] {
+    let replaced_old = match &norm.proj[last_idx] {
         Projection::Deref => {
             let obj = heap.get_mut(hid)?;
             match obj {
-                HeapObj::Box(inner) => *inner = new_val,
+                HeapObj::Box(inner)
+                | HeapObj::RcBox {
+                    val: Some(inner), ..
+                }
+                | HeapObj::RefCell { val: inner, .. }
+                | HeapObj::Cell(inner) => Some(std::mem::replace(inner, new_val)),
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
-                        "Deref write on non-Box {other:?}"
+                        "Deref write on non-pointer container {other:?}"
                     )));
                 }
             }
@@ -711,10 +848,14 @@ pub fn write_place_value<L: LocalWriter>(
                     let slot = fs.get_mut(*fidx).ok_or_else(|| {
                         VmError::InvalidBytecode(format!("field index {fidx} out of bounds"))
                     })?;
-                    *slot = new_val;
+                    Some(std::mem::replace(slot, new_val))
                 }
-                HeapObj::Option(Some(inner)) if *fidx == 0 => *inner = new_val,
-                HeapObj::Result(Ok(inner) | Err(inner)) if *fidx == 0 => *inner = new_val,
+                HeapObj::Option(Some(inner)) if *fidx == 0 => {
+                    Some(std::mem::replace(inner, new_val))
+                }
+                HeapObj::Result(Ok(inner) | Err(inner)) if *fidx == 0 => {
+                    Some(std::mem::replace(inner, new_val))
+                }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "Field({fidx}) write on {other:?}"
@@ -726,7 +867,7 @@ pub fn write_place_value<L: LocalWriter>(
             let obj = heap.get_mut(hid)?;
             match obj {
                 HeapObj::Closure { captures, .. } => match captures.get_mut(*cidx) {
-                    Some(ClosureCapture::Owned(v)) => *v = new_val,
+                    Some(ClosureCapture::Owned(v)) => Some(std::mem::replace(v, new_val)),
                     Some(ClosureCapture::Ref(_)) => {
                         return Err(VmError::InvalidBytecode(
                             "unnormalized ClosureCapture::Ref on write".into(),
@@ -759,7 +900,7 @@ pub fn write_place_value<L: LocalWriter>(
                             pc: None,
                         })
                     })?;
-                    *slot = new_val;
+                    Some(std::mem::replace(slot, new_val))
                 }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
@@ -773,7 +914,7 @@ pub fn write_place_value<L: LocalWriter>(
             match obj {
                 HeapObj::BTreeMap(m) => {
                     if let Some((_, v)) = m.get_mut(vk) {
-                        *v = new_val;
+                        Some(std::mem::replace(v, new_val))
                     } else {
                         return Err(VmError::Panic(crate::error::VmPanic {
                             message: "no entry found for key".into(),
@@ -784,7 +925,7 @@ pub fn write_place_value<L: LocalWriter>(
                 }
                 HeapObj::HashMap(m) => {
                     if let Some((_, v)) = m.get_mut(vk) {
-                        *v = new_val;
+                        Some(std::mem::replace(v, new_val))
                     } else {
                         return Err(VmError::Panic(crate::error::VmPanic {
                             message: "no entry found for key".into(),
@@ -810,7 +951,7 @@ pub fn write_place_value<L: LocalWriter>(
                 | HeapObj::Iter(crate::iter::IterNode::Inspect {
                     pending_item: Some(v),
                     ..
-                }) => *v = new_val,
+                }) => Some(std::mem::replace(v, new_val)),
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "IterPendingItem write on invalid iter node".into(),
@@ -824,10 +965,23 @@ pub fn write_place_value<L: LocalWriter>(
                 HeapObj::Iter(crate::iter::IterNode::Peekable {
                     peeked: Some(Some(v)),
                     ..
-                }) => *v = new_val,
+                }) => Some(std::mem::replace(v, new_val)),
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "IterPeekedItem write on invalid peekable".into(),
+                    ));
+                }
+            }
+        }
+        Projection::UserIterState => {
+            let obj = heap.get_mut(hid)?;
+            match obj {
+                HeapObj::Iter(crate::iter::IterNode::UserIter { state, .. }) => {
+                    Some(std::mem::replace(state, new_val))
+                }
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "UserIterState write on non-UserIter".into(),
                     ));
                 }
             }
@@ -837,6 +991,9 @@ pub fn write_place_value<L: LocalWriter>(
                 "unsupported mutable write projection {other:?}"
             )));
         }
+    };
+    if let Some(old) = replaced_old {
+        heap.drop_value(old)?;
     }
     heap.sync_slot_cost(hid)?;
     Ok(())
@@ -862,6 +1019,25 @@ pub fn resolve_mut_heap_id<L: LocalWriter>(
             }
             Value::Ref(p) => {
                 cur = read_place_value(module, heap, locals, &p)?;
+            }
+            Value::Rc(rhid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(rhid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Err(VmError::InvalidBytecode("RcBox empty on mut resolve".into()));
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Err(VmError::InvalidBytecode("invalid RefGuard on mut resolve".into()));
+                }
             }
             other => {
                 return Err(VmError::InvalidBytecode(format!(
@@ -918,6 +1094,25 @@ pub fn resolve_str(
             HeapObj::Box(inner) => resolve_str(module, heap, locals, inner),
             other => Err(VmError::InvalidBytecode(format!(
                 "expected String heap object, found {other:?}"
+            ))),
+        },
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => resolve_str(module, heap, locals, inner),
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected Rc<String>, found {other:?}"
+            ))),
+        },
+        Value::RefGuard(ghid) => match heap.get(*ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => resolve_str(module, heap, locals, val),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "expected RefCell in RefGuard for str, found {other:?}"
+                ))),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected RefGuard for str, found {other:?}"
             ))),
         },
         Value::Ref(place) => resolve_str_from_place(module, heap, locals, place),
@@ -1089,6 +1284,25 @@ pub fn resolve_slice(
             }),
             other => Err(VmError::InvalidBytecode(format!(
                 "expected slice/Vec/Array, found {other:?}"
+            ))),
+        },
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => resolve_slice(module, heap, locals, inner),
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected Rc slice target, found {other:?}"
+            ))),
+        },
+        Value::RefGuard(ghid) => match heap.get(*ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => resolve_slice(module, heap, locals, val),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "expected RefCell in RefGuard for slice, found {other:?}"
+                ))),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected RefGuard for slice, found {other:?}"
             ))),
         },
         Value::Ref(place) => resolve_slice_from_place(module, heap, locals, place),
@@ -1359,15 +1573,24 @@ pub fn val_eq(
         (Value::Unit, Value::Unit) => Ok(true),
         (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
         (Value::Char(a), Value::Char(b)) => Ok(a == b),
+        (Value::I8(a), Value::I8(b)) => Ok(a == b),
+        (Value::I16(a), Value::I16(b)) => Ok(a == b),
         (Value::I32(a), Value::I32(b)) => Ok(a == b),
         (Value::I64(a), Value::I64(b)) => Ok(a == b),
+        (Value::I128(a), Value::I128(b)) => Ok(a == b),
+        (Value::Isize(a), Value::Isize(b)) => Ok(a == b),
         (Value::U8(a), Value::U8(b)) => Ok(a == b),
+        (Value::U16(a), Value::U16(b)) => Ok(a == b),
         (Value::U32(a), Value::U32(b)) => Ok(a == b),
         (Value::U64(a), Value::U64(b)) => Ok(a == b),
+        (Value::U128(a), Value::U128(b)) => Ok(a == b),
         (Value::Usize(a), Value::Usize(b)) => Ok(a == b),
+        (Value::F32(a), Value::F32(b)) => Ok(a == b),
         (Value::F64(a), Value::F64(b)) => Ok(a == b),
         (Value::Ordering(a), Value::Ordering(b)) => Ok(a == b),
         (Value::DiffTag(a), Value::DiffTag(b)) => Ok(a == b),
+        (Value::FmtAlignment(a), Value::FmtAlignment(b)) => Ok(a == b),
+        (Value::FmtError, Value::FmtError) => Ok(true),
         (Value::FnPtr(a), Value::FnPtr(b)) => Ok(a == b),
         (Value::Ref(a), Value::Ref(b))
             if matches!(a.root, PlaceRoot::StaticJsonNull)
@@ -1548,6 +1771,30 @@ pub fn val_eq(
                 (HeapObj::HashSet(a), HeapObj::HashSet(b)) => {
                     Ok(a.len() == b.len() && a.keys().all(|k| b.contains_key(k)))
                 }
+                (HeapObj::BorrowError, HeapObj::BorrowError)
+                | (HeapObj::BorrowMutError, HeapObj::BorrowMutError) => Ok(true),
+                (HeapObj::Cell(a), HeapObj::Cell(b)) => {
+                    val_eq(module, heap, locals, a, b, depth + 1)
+                }
+                (
+                    HeapObj::RefCell {
+                        val: a,
+                        borrow_state: ba,
+                    },
+                    HeapObj::RefCell {
+                        val: b,
+                        borrow_state: bb,
+                    },
+                ) => {
+                    if *ba < 0 || *bb < 0 {
+                        return Err(VmError::Panic(crate::error::VmPanic {
+                            message: "RefCell already mutably borrowed".to_owned(),
+                            fn_idx: None,
+                            pc: None,
+                        }));
+                    }
+                    val_eq(module, heap, locals, a, b, depth + 1)
+                }
                 (HeapObj::Json(a), HeapObj::Json(b)) => {
                     let ja = json_repr_to_std(heap, a, depth + 1)?;
                     let jb = json_repr_to_std(heap, b, depth + 1)?;
@@ -1677,15 +1924,23 @@ pub fn val_partial_cmp(
         (Value::Unit, Value::Unit) => Ok(Some(Ordering::Equal)),
         (Value::Bool(a), Value::Bool(b)) => Ok(a.partial_cmp(b)),
         (Value::Char(a), Value::Char(b)) => Ok(a.partial_cmp(b)),
+        (Value::I8(a), Value::I8(b)) => Ok(a.partial_cmp(b)),
+        (Value::I16(a), Value::I16(b)) => Ok(a.partial_cmp(b)),
         (Value::I32(a), Value::I32(b)) => Ok(a.partial_cmp(b)),
         (Value::I64(a), Value::I64(b)) => Ok(a.partial_cmp(b)),
+        (Value::I128(a), Value::I128(b)) => Ok(a.partial_cmp(b)),
+        (Value::Isize(a), Value::Isize(b)) => Ok(a.partial_cmp(b)),
         (Value::U8(a), Value::U8(b)) => Ok(a.partial_cmp(b)),
+        (Value::U16(a), Value::U16(b)) => Ok(a.partial_cmp(b)),
         (Value::U32(a), Value::U32(b)) => Ok(a.partial_cmp(b)),
         (Value::U64(a), Value::U64(b)) => Ok(a.partial_cmp(b)),
+        (Value::U128(a), Value::U128(b)) => Ok(a.partial_cmp(b)),
         (Value::Usize(a), Value::Usize(b)) => Ok(a.partial_cmp(b)),
+        (Value::F32(a), Value::F32(b)) => Ok(a.partial_cmp(b)),
         (Value::F64(a), Value::F64(b)) => Ok(a.partial_cmp(b)),
         (Value::Ordering(a), Value::Ordering(b)) => Ok(a.partial_cmp(b)),
         (Value::DiffTag(a), Value::DiffTag(b)) => Ok(a.partial_cmp(b)),
+        (Value::FmtError, Value::FmtError) => Ok(Some(Ordering::Equal)),
         (Value::Heap(la), Value::Heap(ra)) => match (heap.get(*la)?, heap.get(*ra)?) {
             (HeapObj::String(a), HeapObj::String(b)) => Ok(a.partial_cmp(b)),
             (HeapObj::Tuple(a), HeapObj::Tuple(b))
@@ -1746,6 +2001,27 @@ pub fn val_partial_cmp(
                 }
                 Ok(Some(a.len().cmp(&b.len())))
             }
+            (HeapObj::BorrowError, HeapObj::BorrowError)
+            | (HeapObj::BorrowMutError, HeapObj::BorrowMutError) => Ok(Some(Ordering::Equal)),
+            (
+                HeapObj::RefCell {
+                    val: a,
+                    borrow_state: ba,
+                },
+                HeapObj::RefCell {
+                    val: b,
+                    borrow_state: bb,
+                },
+            ) => {
+                if *ba < 0 || *bb < 0 {
+                    return Err(VmError::Panic(crate::error::VmPanic {
+                        message: "RefCell already mutably borrowed".to_owned(),
+                        fn_idx: None,
+                        pc: None,
+                    }));
+                }
+                val_partial_cmp(module, heap, locals, a, b, depth + 1)
+            }
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -1780,7 +2056,7 @@ pub fn val_cmp(
         .ok_or_else(|| VmError::InvalidBytecode("unordered comparison in Ord::cmp".into()))
 }
 
-fn peel_for_cmp(
+pub fn peel_for_cmp(
     module: &BcModule,
     heap: &MeteredHeap,
     locals: &dyn LocalReader,
@@ -1801,6 +2077,25 @@ fn peel_for_cmp(
                     return Ok(cur);
                 }
                 cur = next;
+            }
+            Value::Rc(hid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(*hid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Ok(cur);
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Ok(cur);
+                }
             }
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {
@@ -2010,13 +2305,22 @@ pub fn format_value_with_spec(
 
     // Numeric / integer / float / str spec formatting
     match &peeled {
-        Value::I32(_)
+        Value::I8(_)
+        | Value::I16(_)
+        | Value::I32(_)
         | Value::I64(_)
+        | Value::I128(_)
+        | Value::Isize(_)
         | Value::U8(_)
+        | Value::U16(_)
         | Value::U32(_)
         | Value::U64(_)
+        | Value::U128(_)
         | Value::Usize(_) => {
             return Ok(format_int_with_spec(&peeled, spec.mode, &parsed));
+        }
+        Value::F32(f) => {
+            return Ok(format_f32_with_spec(*f, spec.mode, &parsed));
         }
         Value::F64(f) => {
             return Ok(format_float_with_spec(*f, spec.mode, &parsed));
@@ -2053,15 +2357,19 @@ pub fn format_value_with_spec(
 fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> String {
     match mode {
         FormatMode::LowerHex | FormatMode::UpperHex | FormatMode::Binary | FormatMode::Octal => {
-            let (bits, is_u8, is_32) = match val {
-                Value::I32(v) => (*v as u32 as u64, false, true),
-                Value::I64(v) => (*v as u64, false, false),
-                Value::U8(v) => (*v as u64, true, false),
-                Value::U32(v) => (*v as u64, false, true),
-                Value::U64(v) | Value::Usize(v) => (*v, false, false),
-                _ => (0, false, false),
+            let bits: u128 = match val {
+                Value::I8(v) => *v as u8 as u128,
+                Value::I16(v) => *v as u16 as u128,
+                Value::I32(v) => *v as u32 as u128,
+                Value::I64(v) | Value::Isize(v) => *v as u64 as u128,
+                Value::I128(v) => *v as u128,
+                Value::U8(v) => *v as u128,
+                Value::U16(v) => *v as u128,
+                Value::U32(v) => *v as u128,
+                Value::U64(v) | Value::Usize(v) => *v as u128,
+                Value::U128(v) => *v,
+                _ => 0,
             };
-            let _ = (is_u8, is_32);
             let (prefix, digits) = match mode {
                 FormatMode::LowerHex => (if spec.alt { "0x" } else { "" }, format!("{bits:x}")),
                 FormatMode::UpperHex => (if spec.alt { "0X" } else { "" }, format!("{bits:X}")),
@@ -2072,10 +2380,18 @@ fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> Str
             apply_numeric_pad(prefix, &digits, spec)
         }
         _ => {
+            if let Value::U128(u) = val {
+                let prefix = if spec.sign_plus { "+" } else { "" };
+                return apply_numeric_pad(prefix, &u.to_string(), spec);
+            }
             let s = match val {
+                Value::I8(v) => *v as i128,
+                Value::I16(v) => *v as i128,
                 Value::I32(v) => *v as i128,
-                Value::I64(v) => *v as i128,
+                Value::I64(v) | Value::Isize(v) => *v as i128,
+                Value::I128(v) => *v,
                 Value::U8(v) => *v as i128,
+                Value::U16(v) => *v as i128,
                 Value::U32(v) => *v as i128,
                 Value::U64(v) | Value::Usize(v) => *v as i128,
                 _ => 0,
@@ -2092,32 +2408,39 @@ fn format_int_with_spec(val: &Value, mode: FormatMode, spec: &ParsedSpec) -> Str
     }
 }
 
-fn format_float_with_spec(f: f64, mode: FormatMode, spec: &ParsedSpec) -> String {
-    let mut rendered = match (mode, spec.precision) {
-        (FormatMode::LowerExp, Some(p)) => format!("{f:.p$e}"),
-        (FormatMode::LowerExp, None) => format!("{f:e}"),
-        (FormatMode::UpperExp, Some(p)) => format!("{f:.p$E}"),
-        (FormatMode::UpperExp, None) => format!("{f:E}"),
-        (FormatMode::Debug | FormatMode::DebugPretty, Some(p)) => format!("{f:.p$?}"),
-        (FormatMode::Debug | FormatMode::DebugPretty, None) => format!("{f:?}"),
-        (_, Some(p)) => format!("{f:.p$}"),
-        (_, None) => format!("{f}"),
+macro_rules! impl_format_float {
+    ($fn_name:ident, $fty:ty) => {
+        fn $fn_name(f: $fty, mode: FormatMode, spec: &ParsedSpec) -> String {
+            let mut rendered = match (mode, spec.precision) {
+                (FormatMode::LowerExp, Some(p)) => format!("{f:.p$e}"),
+                (FormatMode::LowerExp, None) => format!("{f:e}"),
+                (FormatMode::UpperExp, Some(p)) => format!("{f:.p$E}"),
+                (FormatMode::UpperExp, None) => format!("{f:E}"),
+                (FormatMode::Debug | FormatMode::DebugPretty, Some(p)) => format!("{f:.p$?}"),
+                (FormatMode::Debug | FormatMode::DebugPretty, None) => format!("{f:?}"),
+                (_, Some(p)) => format!("{f:.p$}"),
+                (_, None) => format!("{f}"),
+            };
+            if spec.sign_plus && !rendered.starts_with('-') && !f.is_nan() {
+                rendered.insert(0, '+');
+            }
+            if spec.zero_pad && spec.align.is_none() && !f.is_nan() && !f.is_infinite() {
+                let (prefix, rest) = if let Some(r) = rendered.strip_prefix('-') {
+                    ("-", r)
+                } else if let Some(r) = rendered.strip_prefix('+') {
+                    ("+", r)
+                } else {
+                    ("", rendered.as_str())
+                };
+                return apply_numeric_pad(prefix, rest, spec);
+            }
+            apply_alignment(&rendered, spec, '>')
+        }
     };
-    if spec.sign_plus && !rendered.starts_with('-') && !f.is_nan() {
-        rendered.insert(0, '+');
-    }
-    if spec.zero_pad && spec.align.is_none() && !f.is_nan() && !f.is_infinite() {
-        let (prefix, rest) = if let Some(r) = rendered.strip_prefix('-') {
-            ("-", r)
-        } else if let Some(r) = rendered.strip_prefix('+') {
-            ("+", r)
-        } else {
-            ("", rendered.as_str())
-        };
-        return apply_numeric_pad(prefix, rest, spec);
-    }
-    apply_alignment(&rendered, spec, '>')
 }
+
+impl_format_float!(format_f32_with_spec, f32);
+impl_format_float!(format_float_with_spec, f64);
 
 pub fn format_display(
     module: &BcModule,
@@ -2139,6 +2462,16 @@ pub fn format_debug(
     format_debug_inner(module, heap, locals, &peeled, false, 0, 0)
 }
 
+pub fn format_debug_pretty(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+) -> Result<String, VmError> {
+    let peeled = peel_for_cmp(module, heap, locals, val)?;
+    format_debug_inner(module, heap, locals, &peeled, true, 0, 0)
+}
+
 fn format_display_inner(
     module: &BcModule,
     heap: &MeteredHeap,
@@ -2155,13 +2488,26 @@ fn format_display_inner(
     match val {
         Value::Bool(b) => Ok(b.to_string()),
         Value::Char(c) => Ok(c.to_string()),
+        Value::I8(v) => Ok(v.to_string()),
+        Value::I16(v) => Ok(v.to_string()),
         Value::I32(v) => Ok(v.to_string()),
-        Value::I64(v) => Ok(v.to_string()),
+        Value::I64(v) | Value::Isize(v) => Ok(v.to_string()),
+        Value::I128(v) => Ok(v.to_string()),
         Value::U8(v) => Ok(v.to_string()),
+        Value::U16(v) => Ok(v.to_string()),
         Value::U32(v) => Ok(v.to_string()),
         Value::U64(v) | Value::Usize(v) => Ok(v.to_string()),
+        Value::U128(v) => Ok(v.to_string()),
+        Value::F32(f) => Ok(f.to_string()),
         Value::F64(f) => Ok(f.to_string()),
+        Value::FmtError => Ok("an error occurred when formatting an argument".to_string()),
         Value::Heap(hid) => match heap.get(*hid)? {
+            HeapObj::DynError(inner) => {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_display_inner(module, heap, locals, &p, depth + 1)
+            }
+            HeapObj::BorrowError => Ok("RefCell already mutably borrowed".to_string()),
+            HeapObj::BorrowMutError => Ok("RefCell already borrowed".to_string()),
             HeapObj::String(s) => Ok(s.clone()),
             HeapObj::TineError { variant, message } => {
                 let msg = match heap.get(*message)? {
@@ -2262,20 +2608,56 @@ fn format_debug_inner(
         Value::Unit => Ok("()".to_string()),
         Value::Bool(b) => Ok(format!("{b:?}")),
         Value::Char(c) => Ok(format!("{c:?}")),
+        Value::I8(v) => Ok(format!("{v:?}")),
+        Value::I16(v) => Ok(format!("{v:?}")),
         Value::I32(v) => Ok(format!("{v:?}")),
-        Value::I64(v) => Ok(format!("{v:?}")),
+        Value::I64(v) | Value::Isize(v) => Ok(format!("{v:?}")),
+        Value::I128(v) => Ok(format!("{v:?}")),
         Value::U8(v) => Ok(format!("{v:?}")),
+        Value::U16(v) => Ok(format!("{v:?}")),
         Value::U32(v) => Ok(format!("{v:?}")),
         Value::U64(v) | Value::Usize(v) => Ok(format!("{v:?}")),
+        Value::U128(v) => Ok(format!("{v:?}")),
+        Value::F32(f) => Ok(format!("{f:?}")),
         Value::F64(f) => Ok(format!("{f:?}")),
         Value::Ordering(o) => Ok(format!("{o:?}")),
         Value::DiffTag(t) => Ok(format!("{t:?}")),
+        Value::FmtAlignment(a) => Ok(match a {
+            0 => "Left",
+            1 => "Right",
+            2 => "Center",
+            _ => "Left",
+        }
+        .to_string()),
+        Value::FmtError => Ok("Error".to_string()),
         Value::FnPtr(idx) => Ok(format!("fn#{idx}")),
         Value::Cap(id) => Ok(format!("Cap({})", id.0)),
         Value::Ref(p) if matches!(p.root, PlaceRoot::StaticJsonNull) => Ok("Null".to_string()),
         Value::Ref(p) => {
             let inner = read_place_value(module, heap, locals, p)?;
             format_debug_inner(module, heap, locals, &inner, pretty, indent, depth + 1)
+        }
+        Value::Weak(_) => Ok("(Weak)".to_string()),
+        Value::Rc(hid) => {
+            if let HeapObj::RcBox {
+                val: Some(inner), ..
+            } = heap.get(*hid)?
+            {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            } else {
+                Ok("<dropped Rc>".to_string())
+            }
+        }
+        Value::RefGuard(ghid) => {
+            if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+            {
+                let p = peel_for_cmp(module, heap, locals, val)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            } else {
+                Ok("<released Ref>".to_string())
+            }
         }
         Value::Heap(hid) => match heap.get(*hid)? {
             HeapObj::String(s) => Ok(format!("{s:?}")),
@@ -2568,6 +2950,54 @@ fn format_debug_inner(
                 let k = format_debug_inner(module, heap, locals, key_val, false, 0, depth + 1)?;
                 Ok(format!("MapEntry({k})"))
             }
+            HeapObj::Formatter(_) => Ok("Formatter".to_string()),
+            HeapObj::DebugBuilder(b) => Ok(format!("DebugBuilder({})", b.name)),
+            HeapObj::DynError(inner) => {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            }
+            HeapObj::BorrowError => Ok("BorrowError".to_string()),
+            HeapObj::BorrowMutError => Ok("BorrowMutError".to_string()),
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            }
+            HeapObj::RcBox { val: None, .. } => Ok("<dropped Rc>".to_string()),
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => {
+                    let p = peel_for_cmp(module, heap, locals, val)?;
+                    format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+                }
+                _ => Ok("<released Ref>".to_string()),
+            },
+            HeapObj::RefCell { val, borrow_state } => {
+                let rendered = if *borrow_state < 0 {
+                    "<borrowed>".to_string()
+                } else {
+                    format_debug_inner(module, heap, locals, val, pretty, indent + 4, depth + 1)?
+                };
+                if pretty {
+                    let pad = " ".repeat(indent + 4);
+                    let close_pad = " ".repeat(indent);
+                    Ok(format!("RefCell {{\n{pad}value: {rendered},\n{close_pad}}}"))
+                } else {
+                    Ok(format!("RefCell {{ value: {rendered} }}"))
+                }
+            }
+            HeapObj::Cell(val) => {
+                let rendered =
+                    format_debug_inner(module, heap, locals, val, pretty, indent + 4, depth + 1)?;
+                if pretty {
+                    let pad = " ".repeat(indent + 4);
+                    let close_pad = " ".repeat(indent);
+                    Ok(format!("Cell {{\n{pad}value: {rendered},\n{close_pad}}}"))
+                } else {
+                    Ok(format!("Cell {{ value: {rendered} }}"))
+                }
+            }
+            HeapObj::Future(_) => Ok("<future>".to_string()),
         },
     }
 }
@@ -2780,6 +3210,14 @@ fn tine_json_encode_std(
         }
         CheckedTy::Unit => Ok(JsonValue::Null),
         CheckedTy::Bool => Ok(JsonValue::Bool(peeled.as_bool().unwrap_or(false))),
+        CheckedTy::I8 => match peeled {
+            Value::I8(i) => Ok(JsonValue::Int(i as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i8".into())),
+        },
+        CheckedTy::I16 => match peeled {
+            Value::I16(i) => Ok(JsonValue::Int(i as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i16".into())),
+        },
         CheckedTy::I32 => match peeled {
             Value::I32(i) => Ok(JsonValue::Int(i as i64)),
             _ => Err(VmError::InvalidBytecode("TineJson expected i32".into())),
@@ -2788,9 +3226,25 @@ fn tine_json_encode_std(
             Value::I64(i) => Ok(JsonValue::Int(i)),
             _ => Err(VmError::InvalidBytecode("TineJson expected i64".into())),
         },
+        CheckedTy::I128 => match peeled {
+            Value::I128(i) => Ok(if let Ok(v) = i64::try_from(i) {
+                JsonValue::Int(v)
+            } else {
+                JsonValue::String(i.to_string())
+            }),
+            _ => Err(VmError::InvalidBytecode("TineJson expected i128".into())),
+        },
+        CheckedTy::Isize => match peeled {
+            Value::Isize(i) => Ok(JsonValue::Int(i)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected isize".into())),
+        },
         CheckedTy::U8 => match peeled {
             Value::U8(u) => Ok(JsonValue::Int(u as i64)),
             _ => Err(VmError::InvalidBytecode("TineJson expected u8".into())),
+        },
+        CheckedTy::U16 => match peeled {
+            Value::U16(u) => Ok(JsonValue::Int(u as i64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected u16".into())),
         },
         CheckedTy::U32 => match peeled {
             Value::U32(u) => Ok(JsonValue::Int(u as i64)),
@@ -2804,6 +3258,14 @@ fn tine_json_encode_std(
             }),
             _ => Err(VmError::InvalidBytecode("TineJson expected u64".into())),
         },
+        CheckedTy::U128 => match peeled {
+            Value::U128(u) => Ok(if let Ok(i) = i64::try_from(u) {
+                JsonValue::Int(i)
+            } else {
+                JsonValue::String(u.to_string())
+            }),
+            _ => Err(VmError::InvalidBytecode("TineJson expected u128".into())),
+        },
         CheckedTy::Usize => match peeled {
             Value::Usize(u) => Ok(if let Ok(i) = i64::try_from(u) {
                 JsonValue::Int(i)
@@ -2811,6 +3273,10 @@ fn tine_json_encode_std(
                 JsonValue::Float(u as f64)
             }),
             _ => Err(VmError::InvalidBytecode("TineJson expected usize".into())),
+        },
+        CheckedTy::F32 => match peeled {
+            Value::F32(f) => Ok(JsonValue::Float(f as f64)),
+            _ => Err(VmError::InvalidBytecode("TineJson expected f32".into())),
         },
         CheckedTy::F64 => match peeled {
             Value::F64(f) => Ok(JsonValue::Float(f)),
@@ -2956,6 +3422,22 @@ pub fn tine_json_decode_std(
             .as_bool()
             .map(Value::Bool)
             .ok_or_else(|| TineError::Json("expected bool".into()))),
+        CheckedTy::I8 => {
+            let Some(i) = v.as_i64() else {
+                return Ok(Err(TineError::Json("expected integer".into())));
+            };
+            Ok(i8::try_from(i)
+                .map(Value::I8)
+                .map_err(|_| TineError::Json("i8 overflow".into())))
+        }
+        CheckedTy::I16 => {
+            let Some(i) = v.as_i64() else {
+                return Ok(Err(TineError::Json("expected integer".into())));
+            };
+            Ok(i16::try_from(i)
+                .map(Value::I16)
+                .map_err(|_| TineError::Json("i16 overflow".into())))
+        }
         CheckedTy::I32 => {
             let Some(i) = v.as_i64() else {
                 return Ok(Err(TineError::Json("expected integer".into())));
@@ -2968,6 +3450,21 @@ pub fn tine_json_decode_std(
             .as_i64()
             .map(Value::I64)
             .ok_or_else(|| TineError::Json("expected i64".into()))),
+        CheckedTy::I128 => {
+            if let Some(i) = v.as_i64() {
+                Ok(Ok(Value::I128(i as i128)))
+            } else if let Some(s) = v.as_str() {
+                Ok(s.parse::<i128>()
+                    .map(Value::I128)
+                    .map_err(|_| TineError::Json("expected i128".into())))
+            } else {
+                Ok(Err(TineError::Json("expected i128".into())))
+            }
+        }
+        CheckedTy::Isize => Ok(v
+            .as_i64()
+            .map(Value::Isize)
+            .ok_or_else(|| TineError::Json("expected isize".into()))),
         CheckedTy::U8 => {
             let Some(u) = v.as_u64() else {
                 return Ok(Err(TineError::Json("expected unsigned integer".into())));
@@ -2975,6 +3472,14 @@ pub fn tine_json_decode_std(
             Ok(u8::try_from(u)
                 .map(Value::U8)
                 .map_err(|_| TineError::Json("u8 overflow".into())))
+        }
+        CheckedTy::U16 => {
+            let Some(u) = v.as_u64() else {
+                return Ok(Err(TineError::Json("expected u16".into())));
+            };
+            Ok(u16::try_from(u)
+                .map(Value::U16)
+                .map_err(|_| TineError::Json("u16 overflow".into())))
         }
         CheckedTy::U32 => {
             let Some(u) = v.as_u64() else {
@@ -2988,6 +3493,17 @@ pub fn tine_json_decode_std(
             .as_u64()
             .map(Value::U64)
             .ok_or_else(|| TineError::Json("expected u64".into()))),
+        CheckedTy::U128 => {
+            if let Some(u) = v.as_u64() {
+                Ok(Ok(Value::U128(u as u128)))
+            } else if let Some(s) = v.as_str() {
+                Ok(s.parse::<u128>()
+                    .map(Value::U128)
+                    .map_err(|_| TineError::Json("expected u128".into())))
+            } else {
+                Ok(Err(TineError::Json("expected u128".into())))
+            }
+        }
         CheckedTy::Usize => {
             let Some(u) = v.as_u64() else {
                 return Ok(Err(TineError::Json("expected usize".into())));
@@ -2996,6 +3512,10 @@ pub fn tine_json_decode_std(
                 .map(|x| Value::Usize(x as u64))
                 .map_err(|_| TineError::Json("usize overflow".into())))
         }
+        CheckedTy::F32 => Ok(v
+            .as_f64()
+            .map(|f| Value::F32(f as f32))
+            .ok_or_else(|| TineError::Json("expected f32".into()))),
         CheckedTy::F64 => Ok(v
             .as_f64()
             .map(Value::F64)
@@ -3150,4 +3670,516 @@ pub fn alloc_result_err(heap: &mut MeteredHeap, err: &TineError) -> Result<Value
     let eval = alloc_tine_error(heap, err)?;
     let hid = heap.alloc(HeapObj::Result(Err(eval)))?;
     Ok(Value::Heap(hid))
+}
+
+// ── B2: Formatting, Formatter::pad, DebugBuilder, and Non-Recursive FormatEvalState ───────
+
+pub fn fmt_state_from_spec(spec: &FormatSpec) -> FmtState {
+    let parsed = parse_raw_spec(&spec.raw_spec);
+    FmtState {
+        buf: String::new(),
+        width: parsed.width,
+        precision: parsed.precision,
+        fill: parsed.fill,
+        align: parsed.align.map(|c| match c {
+            '<' => 0,
+            '>' => 1,
+            '^' => 2,
+            _ => 0,
+        }),
+        alternate: parsed.alt || matches!(spec.mode, FormatMode::DebugPretty),
+        sign_plus: parsed.sign_plus,
+        sign_zero: parsed.zero_pad,
+    }
+}
+
+pub fn format_pad_str(s: &str, state: &FmtState) -> String {
+    let truncated = if let Some(prec) = state.precision {
+        let end_byte = s
+            .char_indices()
+            .nth(prec)
+            .map(|(idx, _)| idx)
+            .unwrap_or(s.len());
+        &s[..end_byte]
+    } else {
+        s
+    };
+    let parsed = ParsedSpec {
+        fill: state.fill,
+        align: state.align.map(|a| match a {
+            0 => '<',
+            1 => '>',
+            2 => '^',
+            _ => '<',
+        }),
+        sign_plus: state.sign_plus,
+        alt: state.alternate,
+        zero_pad: state.sign_zero,
+        width: state.width,
+        precision: state.precision,
+    };
+    apply_alignment(truncated, &parsed, '<')
+}
+
+pub fn spec_has_explicit_alignment(spec: &FormatSpec) -> bool {
+    let parsed = parse_raw_spec(&spec.raw_spec);
+    parsed.width.is_some()
+        || parsed.precision.is_some()
+        || parsed.align.is_some()
+        || parsed.alt
+        || parsed.sign_plus
+        || parsed.zero_pad
+}
+
+pub fn apply_spec_alignment_if_needed(text: &str, spec: &FormatSpec) -> String {
+    if spec.raw_spec.is_empty() || spec.raw_spec == "?" || spec.raw_spec == "#?" {
+        return text.to_string();
+    }
+    let parsed = parse_raw_spec(&spec.raw_spec);
+    apply_alignment(text, &parsed, '<')
+}
+
+pub fn render_debug_builder(
+    kind: DebugBuilderKind,
+    name: &str,
+    entries: &[(Option<String>, String)],
+    non_exhaustive: bool,
+    alternate: bool,
+) -> String {
+    struct RawDebug<'a>(&'a str);
+    impl std::fmt::Debug for RawDebug<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    struct BuilderWrapper<'a> {
+        kind: DebugBuilderKind,
+        name: &'a str,
+        entries: &'a [(Option<String>, String)],
+        non_exhaustive: bool,
+    }
+    impl std::fmt::Debug for BuilderWrapper<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.kind {
+                DebugBuilderKind::Struct => {
+                    let mut d = f.debug_struct(self.name);
+                    for (k, v) in self.entries {
+                        d.field(k.as_deref().unwrap_or(""), &RawDebug(v));
+                    }
+                    if self.non_exhaustive {
+                        d.finish_non_exhaustive()
+                    } else {
+                        d.finish()
+                    }
+                }
+                DebugBuilderKind::Tuple => {
+                    let mut d = f.debug_tuple(self.name);
+                    for (_, v) in self.entries {
+                        d.field(&RawDebug(v));
+                    }
+                    d.finish()
+                }
+                DebugBuilderKind::List => {
+                    let mut d = f.debug_list();
+                    for (_, v) in self.entries {
+                        d.entry(&RawDebug(v));
+                    }
+                    d.finish()
+                }
+                DebugBuilderKind::Set => {
+                    let mut d = f.debug_set();
+                    for (_, v) in self.entries {
+                        d.entry(&RawDebug(v));
+                    }
+                    d.finish()
+                }
+                DebugBuilderKind::Map => {
+                    let mut d = f.debug_map();
+                    for (k, v) in self.entries {
+                        d.entry(&RawDebug(k.as_deref().unwrap_or("")), &RawDebug(v));
+                    }
+                    d.finish()
+                }
+            }
+        }
+    }
+    let w = BuilderWrapper {
+        kind,
+        name,
+        entries,
+        non_exhaustive,
+    };
+    if alternate {
+        format!("{w:#?}")
+    } else {
+        format!("{w:?}")
+    }
+}
+
+/// Checks if formatting `val` requires calling any guest `Display::fmt` or `Debug::fmt` function.
+pub fn value_needs_vm_format(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+    is_display: bool,
+    depth: usize,
+) -> Result<bool, VmError> {
+    if depth > 128 {
+        return Ok(false);
+    }
+    let peeled = match peel_for_cmp(module, heap, locals, val) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    if let Value::Ref(p) = &peeled {
+        if let Ok(rslice) = resolve_slice(module, heap, locals, &peeled)
+            && (p.proj.iter().any(|pr| matches!(pr, Projection::SliceRange { .. } | Projection::AsBytes))
+                || matches!(p.root, PlaceRoot::StaticBytes(_)))
+        {
+            if is_display {
+                return Ok(false);
+            }
+            let elems = read_slice_elems(module, heap, &rslice)?;
+            for e in elems {
+                if value_needs_vm_format(module, heap, locals, &e, false, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        return Ok(false);
+    }
+    let Value::Heap(hid) = peeled else {
+        return Ok(false);
+    };
+    match heap.get(hid)? {
+        HeapObj::Box(inner) => value_needs_vm_format(module, heap, locals, inner, is_display, depth + 1),
+        HeapObj::DynTrait { box_hid, .. } => {
+            value_needs_vm_format(module, heap, locals, &Value::Heap(*box_hid), is_display, depth + 1)
+        }
+        HeapObj::DynError(inner) => {
+            if value_needs_vm_format(module, heap, locals, inner, is_display, depth + 1)? {
+                return Ok(true);
+            }
+            let inner_peeled = peel_for_cmp(module, heap, locals, inner)?;
+            if let Value::Heap(ihid) = inner_peeled {
+                match heap.get(ihid)? {
+                    HeapObj::Struct { struct_id, .. } => Ok(module
+                        .structs
+                        .get(*struct_id as usize)
+                        .is_some_and(|d| if is_display { d.display_fn.is_some() } else { d.debug_fn.is_some() })),
+                    HeapObj::Enum { enum_id, .. } => Ok(module
+                        .enums
+                        .get(*enum_id as usize)
+                        .is_some_and(|d| if is_display { d.display_fn.is_some() } else { d.debug_fn.is_some() })),
+                    _ => Ok(false),
+                }
+            } else {
+                Ok(false)
+            }
+        }
+        HeapObj::Struct { struct_id, fields } => {
+            if let Some(desc) = module.structs.get(*struct_id as usize) {
+                if is_display {
+                    if desc.display_fn.is_some() {
+                        return Ok(true);
+                    }
+                } else if desc.debug_fn.is_some() {
+                    return Ok(true);
+                }
+            }
+            if !is_display {
+                for f in fields {
+                    if value_needs_vm_format(module, heap, locals, f, false, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::Enum { enum_id, fields, .. } => {
+            if let Some(desc) = module.enums.get(*enum_id as usize) {
+                if is_display {
+                    if desc.display_fn.is_some() {
+                        return Ok(true);
+                    }
+                } else if desc.debug_fn.is_some() {
+                    return Ok(true);
+                }
+            }
+            if !is_display {
+                for f in fields {
+                    if value_needs_vm_format(module, heap, locals, f, false, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::Option(Some(inner)) => {
+            if is_display {
+                Ok(false)
+            } else {
+                value_needs_vm_format(module, heap, locals, inner, false, depth + 1)
+            }
+        }
+        HeapObj::Result(Ok(inner) | Err(inner)) => {
+            if is_display {
+                Ok(false)
+            } else {
+                value_needs_vm_format(module, heap, locals, inner, false, depth + 1)
+            }
+        }
+        HeapObj::Tuple(elems) | HeapObj::Vec(elems) | HeapObj::Array(elems) => {
+            if is_display {
+                return Ok(false);
+            }
+            for e in elems {
+                if value_needs_vm_format(module, heap, locals, e, false, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::BTreeSet(s) => {
+            if is_display {
+                return Ok(false);
+            }
+            for v in s.values() {
+                if value_needs_vm_format(module, heap, locals, v, false, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::HashSet(s) => {
+            if is_display {
+                return Ok(false);
+            }
+            for v in s.values() {
+                if value_needs_vm_format(module, heap, locals, v, false, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::BTreeMap(m) => {
+            if is_display {
+                return Ok(false);
+            }
+            for (k, v) in m.values() {
+                if value_needs_vm_format(module, heap, locals, k, false, depth + 1)?
+                    || value_needs_vm_format(module, heap, locals, v, false, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::HashMap(m) => {
+            if is_display {
+                return Ok(false);
+            }
+            for (k, v) in m.values() {
+                if value_needs_vm_format(module, heap, locals, k, false, depth + 1)?
+                    || value_needs_vm_format(module, heap, locals, v, false, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HeapObj::RcBox {
+            val: Some(inner), ..
+        } => value_needs_vm_format(module, heap, locals, inner, is_display, depth + 1),
+        HeapObj::RefCell { val, borrow_state } => {
+            if !is_display && *borrow_state >= 0 {
+                value_needs_vm_format(module, heap, locals, val, false, depth + 1)
+            } else {
+                Ok(false)
+            }
+        }
+        HeapObj::Cell(val) => {
+            if !is_display {
+                value_needs_vm_format(module, heap, locals, val, false, depth + 1)
+            } else {
+                Ok(false)
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FormatFinishTarget {
+    WriteStringReg {
+        dst: Reg,
+    },
+    WriteBuilderRef {
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugStructField {
+        builder_hid: HeapId,
+        field_name: String,
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugTupleField {
+        builder_hid: HeapId,
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugListOrSetEntry {
+        builder_hid: HeapId,
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugMapKey {
+        builder_hid: HeapId,
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugMapValue {
+        builder_hid: HeapId,
+        ret_ref: Value,
+        dst: Reg,
+    },
+    DebugMapEntry {
+        builder_hid: HeapId,
+        key_str: Option<String>,
+        val_v: Value,
+        alternate: bool,
+        ret_ref: Value,
+        dst: Reg,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FmtContainerKind {
+    Tuple,
+    List,
+    Set,
+    Map,
+    Struct {
+        name: String,
+        field_names: Vec<String>,
+    },
+    TupleStruct {
+        name: String,
+    },
+    OptionSome,
+    ResultVariant(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FmtValuePhase {
+    Start,
+    WaitUserFmt { fmt_hid: HeapId },
+    WaitChild,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FmtFrame {
+    Template {
+        segments: Vec<tine_check::hir::FormatSegment>,
+        args: Vec<(Value, FormatSpec)>,
+        seg_idx: usize,
+        waiting_child: bool,
+        buf: String,
+    },
+    Value {
+        val: Value,
+        spec: FormatSpec,
+        apply_outer_pad: bool,
+        phase: FmtValuePhase,
+    },
+    Container {
+        kind: FmtContainerKind,
+        items: Vec<Value>,
+        next_idx: usize,
+        rendered: Vec<String>,
+        alternate: bool,
+    },
+    DebugEntries {
+        builder_hid: HeapId,
+        iter_hid: HeapId,
+        is_map: bool,
+        alternate: bool,
+        step: u8, // 0 = need_item, 1 = wait_list_or_key, 2 = wait_map_val
+        pending_key: Option<String>,
+        pending_val: Option<Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormatEvalState {
+    pub finish: FormatFinishTarget,
+    pub stack: Vec<FmtFrame>,
+    pub last_str: Option<String>,
+    pub pending_user_ret: Option<Value>,
+    pub pending_iter_item: Option<Option<Value>>,
+}
+
+impl FormatEvalState {
+    pub fn for_template(
+        dst: Reg,
+        segments: Vec<tine_check::hir::FormatSegment>,
+        args: Vec<(Value, FormatSpec)>,
+    ) -> Self {
+        Self {
+            finish: FormatFinishTarget::WriteStringReg { dst },
+            stack: vec![FmtFrame::Template {
+                segments,
+                args,
+                seg_idx: 0,
+                waiting_child: false,
+                buf: String::new(),
+            }],
+            last_str: None,
+            pending_user_ret: None,
+            pending_iter_item: None,
+        }
+    }
+
+    pub fn for_single(finish: FormatFinishTarget, val: Value, spec: FormatSpec) -> Self {
+        Self {
+            finish,
+            stack: vec![FmtFrame::Value {
+                val,
+                spec,
+                apply_outer_pad: true,
+                phase: FmtValuePhase::Start,
+            }],
+            last_str: None,
+            pending_user_ret: None,
+            pending_iter_item: None,
+        }
+    }
+
+    pub fn for_debug_entries(
+        builder_hid: HeapId,
+        iter_hid: HeapId,
+        is_map: bool,
+        alternate: bool,
+        ret_ref: Value,
+        dst: Reg,
+    ) -> Self {
+        Self {
+            finish: FormatFinishTarget::WriteBuilderRef { ret_ref, dst },
+            stack: vec![FmtFrame::DebugEntries {
+                builder_hid,
+                iter_hid,
+                is_map,
+                alternate,
+                step: 0,
+                pending_key: None,
+                pending_val: None,
+            }],
+            last_str: None,
+            pending_user_ret: None,
+            pending_iter_item: None,
+        }
+    }
 }

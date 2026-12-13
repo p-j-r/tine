@@ -31,7 +31,9 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
         | Op::LoadBool { dst, .. }
         | Op::LoadChar { dst, .. }
         | Op::LoadInt { dst, .. }
+        | Op::LoadU128 { dst, .. }
         | Op::LoadFloat { dst, .. }
+        | Op::LoadF32 { dst, .. }
         | Op::LoadStr { dst, .. }
         | Op::LoadBytes { dst, .. }
         | Op::LoadFn { dst, .. }
@@ -266,6 +268,49 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
                 check_r(*a, "arg");
             }
         }
+        Op::DropVal { src } => check_r(*src, "src"),
+        Op::ClearMoved { base, dyn_idx, .. } => {
+            check_r(*base, "base");
+            if let Some(d) = dyn_idx {
+                check_r(*d, "dyn_idx");
+            }
+        }
+        Op::MakeFuture {
+            dst,
+            captures,
+            args,
+            ..
+        } => {
+            check_r(*dst, "dst");
+            for (r, _) in captures {
+                check_r(*r, "capture");
+            }
+            for r in args {
+                check_r(*r, "arg");
+            }
+        }
+        Op::MakeCapFuture {
+            dst,
+            receiver,
+            args,
+            ..
+        } => {
+            check_r(*dst, "dst");
+            if let Some(rv) = receiver {
+                check_r(*rv, "receiver");
+            }
+            for r in args {
+                check_r(*r, "arg");
+            }
+        }
+        Op::AwaitFuture { dst, future } => {
+            check_r(*dst, "dst");
+            check_r(*future, "future");
+        }
+        Op::JoinFutures { dst, items, .. } => {
+            check_r(*dst, "dst");
+            check_r(*items, "items");
+        }
     }
 }
 
@@ -369,7 +414,7 @@ fn verify_codec_roundtrip_and_hash(module: &BcModule) {
 }
 
 #[test]
-fn compile_and_roundtrip_all_50_fixtures() {
+fn compile_and_roundtrip_all_55_fixtures() {
     let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
@@ -389,8 +434,8 @@ fn compile_and_roundtrip_all_50_fixtures() {
     solution_paths.sort();
     assert_eq!(
         solution_paths.len(),
-        50,
-        "expected exactly 50 fixture solution.rs files"
+        55,
+        "expected exactly 55 fixture solution.rs files"
     );
 
     for sol_path in solution_paths {

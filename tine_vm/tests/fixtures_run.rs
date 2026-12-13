@@ -51,10 +51,10 @@ fn collect_task_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn run_all_50_fixtures_end_to_end() {
+fn run_all_55_fixtures_end_to_end() {
     let root = fixtures_dir();
     let dirs = collect_task_dirs(&root);
-    assert_eq!(dirs.len(), 50, "expected 50 task fixtures in {root:?}");
+    assert_eq!(dirs.len(), 55, "expected 55 task fixtures in {root:?}");
 
     let mut pure_tasks_with_stats = 0usize;
 

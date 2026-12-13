@@ -18,6 +18,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = tine_snap::decode_latest(data);
 
     // Exercise inner snapshot payload decoder past the magic, version, and BLAKE3 trailer.
+    let v3 = build_checksummed_snap(tine_snap::VERSION_V3, data);
+    let _ = tine_snap::inspect(&v3);
+    let _ = tine_snap::decode_latest(&v3);
+    let _ = tine_snap::decode_and_migrate(&v3, 16);
+
     let v2 = build_checksummed_snap(tine_snap::VERSION_V2, data);
     let _ = tine_snap::inspect(&v2);
     let _ = tine_snap::decode_latest(&v2);

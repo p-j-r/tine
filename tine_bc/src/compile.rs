@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use tine_check::hir::{
-    BuiltinVariantKind, CheckedBlock, CheckedConst, CheckedEnum, CheckedExpr, CheckedExprKind,
-    CheckedFn, CheckedFormatArg, CheckedFormatTemplate, CheckedLetStmt, CheckedLit,
-    CheckedMatchArm, CheckedParam, CheckedPat, CheckedPatKind, CheckedProgram, CheckedStmt,
-    CheckedStruct, CheckedStructKind, CheckedTy, ClosureId, FormatMacroKind, FormatSegment,
-    IndexKind, IterKind, MethodReceiverKind, MethodTarget, PanicKind, StructId, TryKind,
-    UnsizeKind, VarId,
+    BuiltinVariantKind, CaptureMode, CheckedBlock, CheckedConst, CheckedEnum, CheckedExpr,
+    CheckedExprKind, CheckedFn, CheckedFormatArg, CheckedFormatTemplate, CheckedLetStmt,
+    CheckedLit, CheckedMatchArm, CheckedParam, CheckedPat, CheckedPatKind, CheckedProgram,
+    CheckedStmt, CheckedStruct, CheckedStructKind, CheckedTy, ClosureId, FormatMacroKind,
+    FormatSegment, IndexKind, IterKind, MethodReceiverKind, MethodTarget, PanicKind, StructId,
+    TryKind, UnsizeKind, VarId,
 };
 use tine_syntax::Span;
 use tine_syntax::ast::{BinOp, UnaryOp};
@@ -57,10 +57,95 @@ struct ProgramCompiler<'a> {
     functions: Vec<BcFunction>,
     consts: Vec<BcConst>,
     builtin_wrappers: BTreeMap<(String, Vec<CheckedTy>, Vec<CheckedTy>, CheckedTy), FnIdx>,
+    async_closure_wrappers: BTreeMap<ClosureId, FnIdx>,
+    join_thunks: [Option<FnIdx>; 2],
+    struct_needs_drop: Vec<bool>,
+    enum_needs_drop: Vec<bool>,
+    closure_needs_drop: Vec<bool>,
 }
 
 impl<'a> ProgramCompiler<'a> {
     fn new(checked: &'a CheckedProgram) -> Self {
+        let mut struct_needs_drop = vec![false; checked.structs.len()];
+        let mut enum_needs_drop = vec![false; checked.enums.len()];
+        let mut closure_needs_drop = vec![false; checked.closures.len()];
+        loop {
+            let mut changed = false;
+            for (idx, s) in checked.structs.iter().enumerate() {
+                if !struct_needs_drop[idx] {
+                    let has_drop = match &s.kind {
+                        CheckedStructKind::Named(fs) => fs.iter().any(|f| {
+                            ty_needs_drop_with_tables(
+                                &f.ty,
+                                &struct_needs_drop,
+                                &enum_needs_drop,
+                                &closure_needs_drop,
+                            )
+                        }),
+                        CheckedStructKind::Tuple(ts) => ts.iter().any(|t| {
+                            ty_needs_drop_with_tables(
+                                t,
+                                &struct_needs_drop,
+                                &enum_needs_drop,
+                                &closure_needs_drop,
+                            )
+                        }),
+                        CheckedStructKind::Unit => false,
+                    };
+                    if has_drop {
+                        struct_needs_drop[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (idx, e) in checked.enums.iter().enumerate() {
+                if !enum_needs_drop[idx] {
+                    let has_drop = e.variants.iter().any(|v| match &v.kind {
+                        CheckedStructKind::Named(fs) => fs.iter().any(|f| {
+                            ty_needs_drop_with_tables(
+                                &f.ty,
+                                &struct_needs_drop,
+                                &enum_needs_drop,
+                                &closure_needs_drop,
+                            )
+                        }),
+                        CheckedStructKind::Tuple(ts) => ts.iter().any(|t| {
+                            ty_needs_drop_with_tables(
+                                t,
+                                &struct_needs_drop,
+                                &enum_needs_drop,
+                                &closure_needs_drop,
+                            )
+                        }),
+                        CheckedStructKind::Unit => false,
+                    });
+                    if has_drop {
+                        enum_needs_drop[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (idx, c) in checked.closures.iter().enumerate() {
+                if !closure_needs_drop[idx] {
+                    let has_drop = c.captures.iter().any(|cap| {
+                        cap.mode == CaptureMode::ByValue
+                            && ty_needs_drop_with_tables(
+                                &cap.ty,
+                                &struct_needs_drop,
+                                &enum_needs_drop,
+                                &closure_needs_drop,
+                            )
+                    });
+                    if has_drop {
+                        closure_needs_drop[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Self {
             checked,
             strings: Vec::new(),
@@ -70,7 +155,21 @@ impl<'a> ProgramCompiler<'a> {
             functions: Vec::new(),
             consts: Vec::new(),
             builtin_wrappers: BTreeMap::new(),
+            async_closure_wrappers: BTreeMap::new(),
+            join_thunks: [None, None],
+            struct_needs_drop,
+            enum_needs_drop,
+            closure_needs_drop,
         }
+    }
+
+    fn ty_needs_drop(&self, ty: &CheckedTy) -> bool {
+        ty_needs_drop_with_tables(
+            ty,
+            &self.struct_needs_drop,
+            &self.enum_needs_drop,
+            &self.closure_needs_drop,
+        )
     }
 
     fn closure_fn_idx(&self, cid: ClosureId) -> FnIdx {
@@ -99,6 +198,124 @@ impl<'a> ProgramCompiler<'a> {
         self.bytes_pool.push(bs.to_vec());
         self.bytes_map.insert(bs.to_vec(), idx);
         idx
+    }
+
+    fn get_or_create_async_closure_wrapper(
+        &mut self,
+        cid: ClosureId,
+        span: Span,
+    ) -> Result<FnIdx, CompileError> {
+        if let Some(&idx) = self.async_closure_wrappers.get(&cid) {
+            return Ok(idx);
+        }
+        let cl = self.checked.closures[cid.0].clone();
+        let body_fn_idx = self.closure_fn_idx(cid);
+        let wrapper_idx = self.functions.len() as FnIdx;
+        let param_tys: Vec<CheckedTy> = cl.params.iter().map(|p| p.ty.clone()).collect();
+        let ret_ty = CheckedTy::Future(Box::new(cl.ret_ty.clone()));
+        let cap_count = u16::try_from(cl.captures.len())
+            .map_err(|_| CompileError::new("too many closure captures", span))?;
+        let param_count = u16::try_from(cl.params.len())
+            .map_err(|_| CompileError::new("too many closure parameters", span))?;
+
+        self.functions.push(BcFunction {
+            id: wrapper_idx,
+            name: format!("__async_closure_wrap_{}", cid.0),
+            is_closure: true,
+            is_async: false,
+            is_pure_fastpath_eligible: false,
+            param_count,
+            capture_count: cap_count,
+            reg_count: 0,
+            param_tys: param_tys.clone(),
+            ret_ty: ret_ty.clone(),
+            callees: Vec::new(),
+            source_span: span,
+            code: Vec::new(),
+            spans: Vec::new(),
+        });
+        self.async_closure_wrappers.insert(cid, wrapper_idx);
+
+        let mut fc = FnCompiler::new(self, span);
+        let mut cap_specs = Vec::with_capacity(cl.captures.len());
+        let mut clear_regs = Vec::new();
+        for cap in &cl.captures {
+            let r = fc.alloc_reg()?;
+            cap_specs.push((r, cap.mode));
+            if cap.mode == CaptureMode::ByValue && fc.ty_needs_drop(&cap.ty) {
+                clear_regs.push(r);
+            }
+        }
+        let mut arg_regs = Vec::with_capacity(cl.params.len());
+        for _ in &cl.params {
+            arg_regs.push(fc.alloc_reg()?);
+        }
+        let dst = fc.alloc_reg()?;
+        fc.emit(
+            Op::MakeFuture {
+                dst,
+                fn_idx: body_fn_idx,
+                captures: cap_specs,
+                args: arg_regs,
+            },
+            span,
+        );
+        for r in clear_regs {
+            fc.emit(Op::LoadUnit { dst: r }, span);
+        }
+        fc.emit(Op::Return(dst), span);
+        let built = fc.finish(
+            wrapper_idx,
+            format!("__async_closure_wrap_{}", cid.0),
+            true,
+            false,
+            false,
+            param_count,
+            cap_count,
+            param_tys,
+            ret_ty,
+        )?;
+        self.functions[wrapper_idx as usize] = built;
+        Ok(wrapper_idx)
+    }
+
+    fn get_or_create_join_thunk(&mut self, is_any: bool, span: Span) -> Result<FnIdx, CompileError> {
+        let slot = usize::from(is_any);
+        if let Some(idx) = self.join_thunks[slot] {
+            return Ok(idx);
+        }
+        let fn_idx = self.functions.len() as FnIdx;
+        let name = if is_any {
+            "__join_any_thunk".to_owned()
+        } else {
+            "__join_all_thunk".to_owned()
+        };
+        let param_tys = vec![CheckedTy::Vec(Box::new(CheckedTy::Future(Box::new(CheckedTy::Unit))))];
+        self.functions.push(BcFunction {
+            id: fn_idx,
+            name: name.clone(),
+            is_closure: false,
+            is_async: true,
+            is_pure_fastpath_eligible: false,
+            param_count: 1,
+            capture_count: 0,
+            reg_count: 2,
+            param_tys: param_tys.clone(),
+            ret_ty: CheckedTy::Unit,
+            callees: Vec::new(),
+            source_span: span,
+            code: vec![
+                Op::JoinFutures {
+                    dst: 1,
+                    items: 0,
+                    is_any,
+                },
+                Op::Return(1),
+            ],
+            spans: vec![span, span],
+        });
+        self.join_thunks[slot] = Some(fn_idx);
+        Ok(fn_idx)
     }
 
     fn get_or_create_builtin_wrapper(
@@ -237,15 +454,18 @@ impl<'a> ProgramCompiler<'a> {
         let param_count = u16::try_from(f.params.len())
             .map_err(|_| CompileError::new("too many function parameters", f.span))?;
 
+        fc.push_drop_scope();
         let mut param_tys = Vec::with_capacity(f.params.len());
         let mut param_regs = Vec::with_capacity(f.params.len());
         for p in &f.params {
             let r = fc.alloc_reg()?;
             fc.var_regs.insert(p.var_id, r);
+            fc.local_tys.insert(p.var_id, p.ty.clone());
             param_tys.push(p.ty.clone());
             param_regs.push(r);
         }
         for l in &f.locals {
+            fc.local_tys.entry(l.id).or_insert_with(|| l.ty.clone());
             fc.ensure_var_reg(l.id)?;
         }
         for (p, &preg) in f.params.iter().zip(param_regs.iter()) {
@@ -253,6 +473,7 @@ impl<'a> ProgramCompiler<'a> {
         }
 
         let res_reg = fc.compile_block(&f.body)?;
+        fc.pop_drop_scope(f.body.span);
         fc.emit(Op::Return(res_reg), f.body.span);
 
         fc.finish(
@@ -279,33 +500,44 @@ impl<'a> ProgramCompiler<'a> {
         let param_count = u16::try_from(cl.params.len())
             .map_err(|_| CompileError::new("too many closure parameters", cl.span))?;
 
+        fc.push_drop_scope();
         for cap in &cl.captures {
             let r = fc.alloc_reg()?;
             fc.var_regs.insert(cap.inner_var, r);
+            fc.local_tys.insert(cap.inner_var, cap.ty.clone());
+            if cl.is_async && cap.mode == CaptureMode::ByValue {
+                fc.register_drop_local(r, &cap.ty);
+            }
         }
         let mut param_tys = Vec::with_capacity(cl.params.len());
         let mut param_regs = Vec::with_capacity(cl.params.len());
         for p in &cl.params {
             let r = fc.alloc_reg()?;
             fc.var_regs.insert(p.var_id, r);
+            fc.local_tys.insert(p.var_id, p.ty.clone());
             param_tys.push(p.ty.clone());
             param_regs.push(r);
         }
         for l in &cl.locals {
+            fc.local_tys.entry(l.id).or_insert_with(|| l.ty.clone());
             fc.ensure_var_reg(l.id)?;
         }
         for (p, &preg) in cl.params.iter().zip(param_regs.iter()) {
             fc.bind_param_pat(p, preg)?;
         }
 
+        fc.push_temp_frame();
         let res_reg = fc.compile_expr(&cl.body)?;
+        fc.unmark_temp_drop(res_reg);
+        fc.emit_temp_drops_for_top_frame();
+        fc.pop_drop_scope(cl.body.span);
         fc.emit(Op::Return(res_reg), cl.body.span);
 
         fc.finish(
             fn_idx,
             format!("__closure_{}", cl.id.0),
             true,
-            false,
+            cl.is_async,
             false,
             param_count,
             capture_count,
@@ -349,6 +581,27 @@ struct ControlTarget {
     break_patches: Vec<u32>,
     continue_target: Option<u32>,
     continue_patches: Vec<u32>,
+    drop_scope_depth: usize,
+    temp_frame_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+enum MoveOrigin {
+    RootVar(Reg),
+    RootTemp(Reg),
+    ContainerSlot {
+        base: Reg,
+        field_idx: u32,
+        dyn_idx: Option<Reg>,
+    },
+}
+
+struct PatBinding {
+    var_id: VarId,
+    bound_reg: Reg,
+    origin: Option<MoveOrigin>,
+    binding_ty: CheckedTy,
+    guard_flag: Option<Reg>,
 }
 
 enum Scrutinee<'t> {
@@ -356,6 +609,7 @@ enum Scrutinee<'t> {
     Direct {
         reg: Reg,
         ty: &'t CheckedTy,
+        origin: Option<MoveOrigin>,
     },
     /// `reg` holds a `Value::Ref` pointing to `inner_ty` after peeling one `&`/`&mut` layer
     /// (via `Pat::Ref`, match ergonomics, or taking `RefLocal` for `ref` bindings).
@@ -371,10 +625,13 @@ struct FnCompiler<'a, 'b> {
     fn_span: Span,
     next_reg: usize,
     var_regs: BTreeMap<VarId, Reg>,
+    local_tys: BTreeMap<VarId, CheckedTy>,
     code: Vec<Op>,
     spans: Vec<Span>,
     callees: BTreeSet<FnIdx>,
     control_stack: Vec<ControlTarget>,
+    drop_scopes: Vec<Vec<Reg>>,
+    stmt_temp_drops: Vec<Vec<(Reg, Span)>>,
 }
 
 impl<'a, 'b> FnCompiler<'a, 'b> {
@@ -384,10 +641,130 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             fn_span,
             next_reg: 0,
             var_regs: BTreeMap::new(),
+            local_tys: BTreeMap::new(),
             code: Vec::new(),
             spans: Vec::new(),
             callees: BTreeSet::new(),
             control_stack: Vec::new(),
+            drop_scopes: Vec::new(),
+            stmt_temp_drops: Vec::new(),
+        }
+    }
+
+    fn ty_needs_drop(&self, ty: &CheckedTy) -> bool {
+        self.prog.ty_needs_drop(ty)
+    }
+
+    fn push_drop_scope(&mut self) {
+        self.drop_scopes.push(Vec::new());
+    }
+
+    fn pop_drop_scope(&mut self, span: Span) {
+        if let Some(scope) = self.drop_scopes.pop() {
+            for &reg in scope.iter().rev() {
+                self.emit(Op::DropVal { src: reg }, span);
+            }
+        }
+    }
+
+    fn register_drop_local(&mut self, reg: Reg, ty: &CheckedTy) {
+        if self.ty_needs_drop(ty)
+            && let Some(scope) = self.drop_scopes.last_mut()
+            && !scope.contains(&reg)
+        {
+            scope.push(reg);
+        }
+    }
+
+    fn push_temp_frame(&mut self) {
+        self.stmt_temp_drops.push(Vec::new());
+    }
+
+    fn record_temp_drop(&mut self, reg: Reg, ty: &CheckedTy, span: Span) {
+        if self.ty_needs_drop(ty)
+            && let Some(frame) = self.stmt_temp_drops.last_mut()
+            && !frame.iter().any(|(r, _)| *r == reg)
+        {
+            frame.push((reg, span));
+        }
+    }
+
+    fn unmark_temp_drop(&mut self, reg: Reg) {
+        for frame in self.stmt_temp_drops.iter_mut().rev() {
+            if let Some(pos) = frame.iter().rposition(|(r, _)| *r == reg) {
+                frame.remove(pos);
+                return;
+            }
+        }
+    }
+
+    fn emit_temp_drops_for_top_frame(&mut self) {
+        if let Some(frame) = self.stmt_temp_drops.pop() {
+            for &(reg, span) in frame.iter().rev() {
+                self.emit(Op::DropVal { src: reg }, span);
+            }
+        }
+    }
+
+    fn emit_drops_from_depth(
+        &mut self,
+        drop_scope_depth: usize,
+        temp_frame_depth: usize,
+        except_reg: Option<Reg>,
+        span: Span,
+    ) {
+        let frames: Vec<(Reg, Span)> = self
+            .stmt_temp_drops
+            .iter()
+            .skip(temp_frame_depth)
+            .rev()
+            .flat_map(|f| f.iter().rev().copied())
+            .collect();
+        for (reg, tspan) in frames {
+            if Some(reg) != except_reg {
+                self.emit(Op::DropVal { src: reg }, tspan);
+            }
+        }
+        let scopes: Vec<Vec<Reg>> = self
+            .drop_scopes
+            .iter()
+            .skip(drop_scope_depth)
+            .rev()
+            .cloned()
+            .collect();
+        for scope in scopes {
+            for &reg in scope.iter().rev() {
+                if Some(reg) != except_reg {
+                    self.emit(Op::DropVal { src: reg }, span);
+                }
+            }
+        }
+    }
+
+    fn emit_clear_move_origins(&mut self, origins: &[MoveOrigin], span: Span) {
+        for origin in origins {
+            match origin {
+                MoveOrigin::RootVar(r) => {
+                    self.emit(Op::LoadUnit { dst: *r }, span);
+                }
+                MoveOrigin::RootTemp(r) => {
+                    self.emit(Op::LoadUnit { dst: *r }, span);
+                }
+                MoveOrigin::ContainerSlot {
+                    base,
+                    field_idx,
+                    dyn_idx,
+                } => {
+                    self.emit(
+                        Op::ClearMoved {
+                            base: *base,
+                            field_idx: *field_idx,
+                            dyn_idx: *dyn_idx,
+                        },
+                        span,
+                    );
+                }
+            }
         }
     }
 
@@ -416,7 +793,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match &op {
             Op::Call { fn_idx, .. }
             | Op::LoadFn { fn_idx, .. }
-            | Op::MakeClosure { fn_idx, .. } => {
+            | Op::MakeClosure { fn_idx, .. }
+            | Op::MakeFuture { fn_idx, .. } => {
                 self.callees.insert(*fn_idx);
             }
             _ => {}
@@ -510,6 +888,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             self.emit(Op::Copy { dst, src }, span);
         } else {
             self.emit(Op::Move { dst, src }, span);
+            if self.ty_needs_drop(ty) {
+                self.emit(Op::LoadUnit { dst: src }, span);
+            }
         }
     }
 
@@ -522,13 +903,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         } = &p.pat.kind
             && *var_id == p.var_id
         {
+            self.register_drop_local(param_reg, &p.ty);
             return Ok(());
         }
         let tmp = self.alloc_reg()?;
         self.emit(Op::Move { dst: tmp, src: param_reg }, p.span);
+        self.register_drop_local(tmp, &p.ty);
         let scrut = Scrutinee::Direct {
             reg: tmp,
             ty: &p.ty,
+            origin: Some(MoveOrigin::RootVar(tmp)),
         };
         let mut fail_patches = Vec::new();
         self.compile_irrefutable_pat(&p.pat, &scrut, &mut fail_patches)?;
@@ -560,20 +944,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 break_patches: Vec::new(),
                 continue_target: None,
                 continue_patches: Vec::new(),
+                drop_scope_depth: self.drop_scopes.len(),
+                temp_frame_depth: self.stmt_temp_drops.len(),
             });
         }
+        self.push_drop_scope();
 
         for stmt in &block.stmts {
+            self.push_temp_frame();
             match stmt {
                 CheckedStmt::Let(ls) => self.compile_let_stmt(ls)?,
                 CheckedStmt::Expr { expr, .. } => {
                     let _ = self.compile_expr(expr)?;
                 }
             }
+            self.emit_temp_drops_for_top_frame();
         }
 
         if let Some(tail) = &block.tail_expr {
+            self.push_temp_frame();
             let tail_reg = self.compile_expr(tail)?;
+            self.unmark_temp_drop(tail_reg);
             self.emit(
                 Op::Move {
                     dst,
@@ -581,10 +972,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 tail.span,
             );
+            self.emit_temp_drops_for_top_frame();
         } else {
             self.emit(Op::LoadUnit { dst }, block.span);
         }
 
+        self.pop_drop_scope(block.span);
         if has_label {
             let target = self
                 .control_stack
@@ -602,13 +995,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             return Ok(());
         };
         if let Some(else_block) = &ls.else_branch {
-            let (scrut_reg, is_peeled) = self.compile_scrutinee_expr(init, &ls.pat)?;
-            let scrut = make_scrutinee(&scrut_reg, &init.ty, is_peeled);
+            let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(init, &ls.pat)?;
+            let scrut = make_scrutinee(&scrut_reg, &init.ty, is_peeled, origin);
             let mut fail_patches = Vec::new();
             let mut bindings = Vec::new();
             let canonical = BTreeMap::new();
-            self.compile_pat_inner(&ls.pat, &scrut, &canonical, &mut fail_patches, &mut bindings)?;
-            self.commit_bindings(&bindings, ls.span)?;
+            self.compile_pat_inner(
+                &ls.pat,
+                &scrut,
+                &canonical,
+                &mut fail_patches,
+                &mut bindings,
+                false,
+            )?;
+            self.commit_bindings(&bindings, ls.span, true)?;
             let ok_jump = self.emit_jump_placeholder(ls.span);
 
             let else_pc = self.current_pc();
@@ -637,6 +1037,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         {
             let var_reg = self.ensure_var_reg(*var_id)?;
             let val_reg = self.compile_expr(init)?;
+            self.unmark_temp_drop(val_reg);
             self.emit(
                 Op::Assign {
                     dst: var_reg,
@@ -644,11 +1045,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 ls.span,
             );
+            let bind_ty = self.local_tys.get(var_id).cloned().unwrap_or_else(|| ls.pat.ty.clone());
+            self.register_drop_local(var_reg, &bind_ty);
             return Ok(());
         }
 
-        let (scrut_reg, is_peeled) = self.compile_scrutinee_expr(init, &ls.pat)?;
-        let scrut = make_scrutinee(&scrut_reg, &init.ty, is_peeled);
+        let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(init, &ls.pat)?;
+        let scrut = make_scrutinee(&scrut_reg, &init.ty, is_peeled, origin);
         let mut fail_patches = Vec::new();
         self.compile_irrefutable_pat(&ls.pat, &scrut, &mut fail_patches)?;
         if !fail_patches.is_empty() {
@@ -672,7 +1075,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         &mut self,
         expr: &CheckedExpr,
         pat: &CheckedPat,
-    ) -> Result<(Reg, Option<bool>), CompileError> {
+    ) -> Result<(Reg, Option<bool>, Option<MoveOrigin>), CompileError> {
         if matches!(expr.ty, CheckedTy::Ref { .. }) {
             if let CheckedPatKind::Binding {
                 by_ref: Some(req_mut),
@@ -680,14 +1083,25 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             } = &pat.kind
             {
                 let r = self.compile_place_ref(expr, *req_mut, expr.span)?;
-                return Ok((r, Some(*req_mut)));
+                return Ok((r, Some(*req_mut), None));
             }
-            return Ok((self.compile_borrow_expr(expr)?, None));
+            return Ok((self.compile_borrow_expr(expr)?, None, None));
         }
         if let Some(req_mut) = pat_needs_outer_ref(pat) {
-            return Ok((self.compile_place_ref(expr, req_mut, expr.span)?, Some(req_mut)));
+            return Ok((
+                self.compile_place_ref(expr, req_mut, expr.span)?,
+                Some(req_mut),
+                None,
+            ));
         }
-        Ok((self.compile_borrow_expr(expr)?, None))
+        if let CheckedExprKind::Var(vid) = &expr.kind {
+            let var_reg = self.ensure_var_reg(*vid)?;
+            let borrow_reg = self.compile_borrow_expr(expr)?;
+            Ok((borrow_reg, None, Some(MoveOrigin::RootVar(var_reg))))
+        } else {
+            let reg = self.compile_expr(expr)?;
+            Ok((reg, None, Some(MoveOrigin::RootTemp(reg))))
+        }
     }
 
     /// Evaluates `expr` for a borrowing / non-consuming read (does not invalidate a local `Var`).
@@ -703,6 +1117,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     /// Compiles `expr` into a fresh register holding its value.
     fn compile_expr(&mut self, expr: &CheckedExpr) -> Result<Reg, CompileError> {
+        let dst = self.compile_expr_inner(expr)?;
+        self.record_temp_drop(dst, &expr.ty, expr.span);
+        Ok(dst)
+    }
+
+    fn compile_expr_inner(&mut self, expr: &CheckedExpr) -> Result<Reg, CompileError> {
         let span = expr.span;
         match &expr.kind {
             CheckedExprKind::Lit(lit) => self.compile_lit(lit, span),
@@ -764,7 +1184,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
-                    regs.push(self.compile_expr(e)?);
+                    let r = self.compile_expr(e)?;
+                    self.unmark_temp_drop(r);
+                    regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeTuple { dst, elems: regs }, span);
@@ -773,7 +1195,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::Array(elems) => {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
-                    regs.push(self.compile_expr(e)?);
+                    let r = self.compile_expr(e)?;
+                    self.unmark_temp_drop(r);
+                    regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeArray { dst, elems: regs }, span);
@@ -781,6 +1205,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedExprKind::ArrayRepeat { value, count } => {
                 let val = self.compile_expr(value)?;
+                if *count > 0 {
+                    self.unmark_temp_drop(val);
+                }
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::MakeArrayRepeat {
@@ -795,7 +1222,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::VecLit(elems) => {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
-                    regs.push(self.compile_expr(e)?);
+                    let r = self.compile_expr(e)?;
+                    self.unmark_temp_drop(r);
+                    regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeVec { dst, elems: regs }, span);
@@ -829,6 +1258,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut fregs = Vec::with_capacity(fields.len());
                 for (name, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
+                    self.unmark_temp_drop(r);
                     fregs.push((name.clone(), r));
                 }
                 let dst = self.alloc_reg()?;
@@ -855,6 +1285,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut ordered: Vec<Option<Reg>> = vec![None; total_fields];
                 for (idx, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
+                    self.unmark_temp_drop(r);
                     if *idx < ordered.len() {
                         ordered[*idx] = Some(r);
                     }
@@ -882,6 +1313,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut fregs = Vec::with_capacity(fields.len());
                 for (name, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
+                    self.unmark_temp_drop(r);
                     fregs.push((name.clone(), r));
                 }
                 let dst = self.alloc_reg()?;
@@ -911,6 +1343,38 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                if self.ty_needs_drop(&expr.ty)
+                    && matches!(
+                        &base.ty,
+                        CheckedTy::Struct(_) | CheckedTy::Tuple(_) | CheckedTy::Box(_)
+                    )
+                    && let Some(fidx) = *field_idx
+                {
+                    let clear_base = if matches!(
+                        &base.kind,
+                        CheckedExprKind::AutoDeref(inner) if matches!(inner.ty, CheckedTy::Box(_))
+                    ) {
+                        let tmp = self.alloc_reg()?;
+                        self.emit(
+                            Op::DerefRead {
+                                dst: tmp,
+                                ptr_reg: base_reg,
+                            },
+                            span,
+                        );
+                        tmp
+                    } else {
+                        base_reg
+                    };
+                    self.emit(
+                        Op::ClearMoved {
+                            base: clear_base,
+                            field_idx: fidx as u32,
+                            dyn_idx: None,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             CheckedExprKind::Index { base, index, kind } => {
@@ -933,6 +1397,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     let ptr_reg = self.compile_expr(inner)?;
                     let dst = self.alloc_reg()?;
                     self.emit(Op::DerefRead { dst, ptr_reg }, span);
+                    if self.ty_needs_drop(&expr.ty) && matches!(&inner.ty, CheckedTy::Box(_)) {
+                        self.emit(
+                            Op::ClearMoved {
+                                base: ptr_reg,
+                                field_idx: 0,
+                                dyn_idx: None,
+                            },
+                            span,
+                        );
+                    }
                     Ok(dst)
                 }
                 UnaryOp::Neg | UnaryOp::Not => {
@@ -969,6 +1443,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::Unsize { expr: inner, kind } => match kind {
                 UnsizeKind::BoxToDyn { vtable_id } => {
                     let boxed_val = self.compile_expr(inner)?;
+                    self.unmark_temp_drop(boxed_val);
                     let dst = self.alloc_reg()?;
                     self.emit(
                         Op::BoxToDyn {
@@ -1032,6 +1507,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     );
                     Ok(dst)
                 }
+                UnsizeKind::ToDynError => {
+                    let src = self.compile_expr(inner)?;
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            path: "Error::to_dyn".to_owned(),
+                            type_args: vec![expr.ty.clone()],
+                            args: vec![src],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                }
             },
             CheckedExprKind::Binary { op, lhs, rhs } => self.compile_binary(*op, lhs, rhs, &expr.ty, span),
             CheckedExprKind::Assign { target, op, value } => {
@@ -1042,21 +1531,35 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 target_ty,
             } => self.compile_cast(inner, target_ty, span),
             CheckedExprKind::Try { expr: inner, kind } => self.compile_try(inner, *kind, span),
-            CheckedExprKind::Await(inner) => self.compile_expr(inner),
+            CheckedExprKind::Await(inner) => self.compile_await_expr(inner, span),
             CheckedExprKind::CallFn { fn_id, args } => {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_regs.push(self.compile_expr(a)?);
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::Call {
-                        dst,
-                        fn_idx: fn_id.0 as FnIdx,
-                        args: arg_regs,
-                    },
-                    span,
-                );
+                if self.prog.checked.functions[fn_id.0].is_async {
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            captures: Vec::new(),
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::Call {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             CheckedExprKind::CallBuiltin {
@@ -1074,7 +1577,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let closure = self.compile_expr(callee)?;
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_regs.push(self.compile_expr(a)?);
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -1088,13 +1593,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(dst)
             }
             CheckedExprKind::Closure(cid) => {
-                let cl = &self.prog.checked.closures[cid.0];
+                let cl = self.prog.checked.closures[cid.0].clone();
                 let mut captures = Vec::with_capacity(cl.captures.len());
+                let mut clear_regs = Vec::new();
                 for cap in &cl.captures {
                     let r = self.ensure_var_reg(cap.outer_var)?;
                     captures.push((r, cap.mode));
+                    if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
+                        clear_regs.push(r);
+                    }
                 }
-                let fn_idx = self.prog.closure_fn_idx(*cid);
+                let fn_idx = if cl.is_async {
+                    self.prog.get_or_create_async_closure_wrapper(*cid, span)?
+                } else {
+                    self.prog.closure_fn_idx(*cid)
+                };
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::MakeClosure {
@@ -1104,6 +1617,36 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                for r in clear_regs {
+                    self.emit(Op::LoadUnit { dst: r }, span);
+                }
+                Ok(dst)
+            }
+            CheckedExprKind::AsyncBlock(cid) => {
+                let cl = self.prog.checked.closures[cid.0].clone();
+                let mut captures = Vec::with_capacity(cl.captures.len());
+                let mut clear_regs = Vec::new();
+                for cap in &cl.captures {
+                    let r = self.ensure_var_reg(cap.outer_var)?;
+                    captures.push((r, cap.mode));
+                    if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
+                        clear_regs.push(r);
+                    }
+                }
+                let fn_idx = self.prog.closure_fn_idx(*cid);
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::MakeFuture {
+                        dst,
+                        fn_idx,
+                        captures,
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+                for r in clear_regs {
+                    self.emit(Op::LoadUnit { dst: r }, span);
+                }
                 Ok(dst)
             }
             CheckedExprKind::Range {
@@ -1168,13 +1711,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::Continue { label } => self.compile_continue(label.as_deref(), span),
             CheckedExprKind::Return { value } => {
                 let r = match value {
-                    Some(v) => self.compile_expr(v)?,
+                    Some(v) => {
+                        let rv = self.compile_expr(v)?;
+                        self.unmark_temp_drop(rv);
+                        rv
+                    }
                     None => {
                         let u = self.alloc_reg()?;
                         self.emit(Op::LoadUnit { dst: u }, span);
                         u
                     }
                 };
+                self.emit_drops_from_depth(0, 0, Some(r), span);
                 self.emit(Op::Return(r), span);
                 let unreachable_dst = self.alloc_reg()?;
                 Ok(unreachable_dst)
@@ -1189,7 +1737,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 args,
             } => self.compile_format_call(*kind, writer.as_deref(), template, args, span),
             CheckedExprKind::Assert { cond, message } => {
+                self.push_temp_frame();
                 let c = self.compile_expr(cond)?;
+                self.emit_temp_drops_for_top_frame();
                 let ok_jmp = self.emit_jump_if_true_placeholder(c, span);
                 let msg = match message {
                     Some((tpl, args)) => Some(self.compile_format_to_reg(tpl, args, span)?),
@@ -1285,9 +1835,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
             }
+            CheckedLit::UInt(val) => {
+                self.emit(Op::LoadU128 { dst, val: *val }, span);
+            }
             CheckedLit::Float(val) => {
                 self.emit(
                     Op::LoadFloat {
+                        dst,
+                        bits: val.to_bits(),
+                    },
+                    span,
+                );
+            }
+            CheckedLit::Float32(val) => {
+                self.emit(
+                    Op::LoadF32 {
                         dst,
                         bits: val.to_bits(),
                     },
@@ -1337,12 +1899,28 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let mut ordered: Vec<Option<Reg>> = vec![None; total_fields];
         for (idx, val_expr) in fields {
             let r = self.compile_expr(val_expr)?;
+            self.unmark_temp_drop(r);
             if *idx < ordered.len() {
                 ordered[*idx] = Some(r);
             }
         }
         if let Some(rest_expr) = rest {
             let rest_reg = self.compile_expr(rest_expr)?;
+            let field_drops: Vec<bool> = self
+                .prog
+                .checked
+                .structs
+                .get(struct_id.0)
+                .map(|s| match &s.kind {
+                    CheckedStructKind::Named(fs) => {
+                        fs.iter().map(|f| self.ty_needs_drop(&f.ty)).collect()
+                    }
+                    CheckedStructKind::Tuple(ts) => {
+                        ts.iter().map(|t| self.ty_needs_drop(t)).collect()
+                    }
+                    CheckedStructKind::Unit => Vec::new(),
+                })
+                .unwrap_or_default();
             for (idx, slot) in ordered.iter_mut().enumerate() {
                 if slot.is_none() {
                     let fr = self.alloc_reg()?;
@@ -1354,6 +1932,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         },
                         span,
                     );
+                    if field_drops.get(idx).copied().unwrap_or(false) {
+                        self.emit(
+                            Op::ClearMoved {
+                                base: rest_reg,
+                                field_idx: idx as u32,
+                                dyn_idx: None,
+                            },
+                            span,
+                        );
+                    }
                     *slot = Some(fr);
                 }
             }
@@ -1378,22 +1966,69 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     }
 
     /// Compiles the base expression of a `Field` or `Index` read without copying/moving
+    /// Reads a borrow-place or deref target without moving out of locals/fields
+    /// or registering spurious temporary drops on borrowed lvalues.
+    fn compile_borrow_read(&mut self, expr: &CheckedExpr) -> Result<Reg, CompileError> {
+        match &expr.kind {
+            CheckedExprKind::Var(vid) => self.ensure_var_reg(*vid),
+            CheckedExprKind::Field {
+                base,
+                field_name,
+                field_idx,
+            } => {
+                let sub_reg = self.compile_read_base(base)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::ReadField {
+                        dst,
+                        base: sub_reg,
+                        field_idx: *field_idx,
+                        field_name: field_name.clone(),
+                    },
+                    expr.span,
+                );
+                Ok(dst)
+            }
+            CheckedExprKind::Index { base, index, kind } => {
+                let sub_reg = self.compile_read_base(base)?;
+                let idx_reg = self.compile_expr(index)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::ReadIndex {
+                        dst,
+                        base: sub_reg,
+                        idx: idx_reg,
+                        kind: *kind,
+                    },
+                    expr.span,
+                );
+                Ok(dst)
+            }
+            CheckedExprKind::AutoDeref(inner)
+            | CheckedExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: inner,
+            } => {
+                let ptr_reg = self.compile_borrow_read(inner)?;
+                let dst = self.alloc_reg()?;
+                self.emit(Op::DerefRead { dst, ptr_reg }, expr.span);
+                Ok(dst)
+            }
+            _ => self.compile_expr(expr),
+        }
+    }
+
+    /// Reads the base container of a `Field` or `Index` expression without moving out of
     /// an outer `Var` or needlessly dereferencing the innermost `&T` / `Box<T>`.
     fn compile_read_base(&mut self, base: &CheckedExpr) -> Result<Reg, CompileError> {
         match &base.kind {
-            CheckedExprKind::Var(vid) => self.ensure_var_reg(*vid),
+            CheckedExprKind::Var(_)
+            | CheckedExprKind::Field { .. }
+            | CheckedExprKind::Index { .. } => self.compile_borrow_read(base),
             CheckedExprKind::AutoDeref(inner) => {
-                // `ReadField` / `ReadIndex` in the VM reads through one level of Ref/Box;
-                // unwrap outer layers if stacked (`&&T`).
-                if matches!(inner.ty, CheckedTy::Ref { .. } | CheckedTy::Box(_)) {
-                    match &inner.kind {
-                        CheckedExprKind::Var(vid) => self.ensure_var_reg(*vid),
-                        CheckedExprKind::AutoDeref(_) => self.compile_expr(inner),
-                        _ => self.compile_expr(inner),
-                    }
-                } else {
-                    self.compile_expr(inner)
-                }
+                // `ReadField` / `ReadIndex` in the VM reads through one level of Ref/Box/Rc/RefGuard;
+                // unwrap any outer layers cleanly without moving or marking local variables for drop.
+                self.compile_borrow_read(inner)
             }
             _ => self.compile_expr(base),
         }
@@ -1454,7 +2089,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 op: UnaryOp::Deref,
                 expr: inner,
             } => {
-                let ptr_reg = self.compile_expr(inner)?;
+                let ptr_reg = self.compile_borrow_read(inner)?;
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::RefDeref {
@@ -1519,7 +2154,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             | CheckedExprKind::Unary {
                 op: UnaryOp::Deref,
                 expr: inner,
-            } => self.compile_expr(inner),
+            } => self.compile_borrow_read(inner),
             CheckedExprKind::Field { .. } | CheckedExprKind::Index { .. } => {
                 self.compile_place_ref(base, is_mut, span)
             }
@@ -1664,6 +2299,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::Var(vid) => {
                 let var_reg = self.ensure_var_reg(*vid)?;
                 let rhs_reg = self.compile_expr(value)?;
+                self.unmark_temp_drop(rhs_reg);
                 if let Some(cop) = op {
                     let ty = ScalarTy::from_checked_ty(&target.ty).ok_or_else(|| {
                         CompileError::new(
@@ -1690,6 +2326,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         span,
                     );
                 } else {
+                    if self.ty_needs_drop(&target.ty) {
+                        self.emit(Op::DropVal { src: var_reg }, span);
+                    }
                     self.emit(
                         Op::Assign {
                             dst: var_reg,
@@ -1706,6 +2345,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             } => {
                 let base_reg = self.compile_lvalue_base(base, true, span)?;
                 let rhs_reg = self.compile_expr(value)?;
+                self.unmark_temp_drop(rhs_reg);
                 let val_reg = if let Some(cop) = op {
                     let ty = ScalarTy::from_checked_ty(&target.ty).ok_or_else(|| {
                         CompileError::new(
@@ -1752,6 +2392,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let base_reg = self.compile_lvalue_base(base, true, span)?;
                 let idx_reg = self.compile_expr(index)?;
                 let rhs_reg = self.compile_expr(value)?;
+                self.unmark_temp_drop(rhs_reg);
                 let val_reg = if let Some(cop) = op {
                     let ty = ScalarTy::from_checked_ty(&target.ty).ok_or_else(|| {
                         CompileError::new(
@@ -1801,6 +2442,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             | CheckedExprKind::AutoDeref(inner) => {
                 let ptr_reg = self.compile_expr(inner)?;
                 let rhs_reg = self.compile_expr(value)?;
+                self.unmark_temp_drop(rhs_reg);
                 let val_reg = if let Some(cop) = op {
                     let ty = ScalarTy::from_checked_ty(&target.ty).ok_or_else(|| {
                         CompileError::new(
@@ -1898,6 +2540,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let val_reg = self.compile_expr(inner)?;
+        self.unmark_temp_drop(val_reg);
         let ok_flag = self.alloc_reg()?;
         match kind {
             TryKind::Option => {
@@ -1919,6 +2562,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                self.emit_drops_from_depth(0, 0, Some(none_reg), span);
                 self.emit(Op::Return(none_reg), span);
                 let ok_pc = self.current_pc();
                 self.patch_jump(ok_jmp, ok_pc);
@@ -1934,7 +2578,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 );
                 Ok(dst)
             }
-            TryKind::Result { convert_err_from } => {
+            TryKind::Result {
+                convert_err_from,
+                from_fn,
+            } => {
                 self.emit(
                     Op::TestBuiltinVariant {
                         dst_bool: ok_flag,
@@ -1954,7 +2601,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
-                let final_err = if convert_err_from {
+                let final_err = if let Some(fid) = from_fn {
+                    let conv = self.alloc_reg()?;
+                    self.emit(
+                        Op::Call {
+                            dst: conv,
+                            fn_idx: fid.0 as FnIdx,
+                            args: vec![err_reg],
+                        },
+                        span,
+                    );
+                    conv
+                } else if convert_err_from {
                     let from_ty = match &inner.ty {
                         CheckedTy::Result { err, .. } => (**err).clone(),
                         _ => CheckedTy::TineError,
@@ -1982,6 +2640,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                self.emit_drops_from_depth(0, 0, Some(res_err), span);
                 self.emit(Op::Return(res_err), span);
                 let ok_pc = self.current_pc();
                 self.patch_jump(ok_jmp, ok_pc);
@@ -2000,6 +2659,141 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
     }
 
+    fn compile_await_expr(&mut self, inner: &CheckedExpr, span: Span) -> Result<Reg, CompileError> {
+        match &inner.kind {
+            CheckedExprKind::CallFn { fn_id, args }
+                if self.prog.checked.functions[fn_id.0].is_async =>
+            {
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::Call {
+                        dst,
+                        fn_idx: fn_id.0 as FnIdx,
+                        args: arg_regs,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallMethod {
+                receiver,
+                receiver_kind,
+                target: MethodTarget::Fn(fn_id),
+                args,
+            } if self.prog.checked.functions[fn_id.0].is_async => {
+                let recv = self.compile_expr(receiver)?;
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                if *receiver_kind != MethodReceiverKind::None {
+                    call_args.push(recv);
+                }
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    call_args.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::Call {
+                        dst,
+                        fn_idx: fn_id.0 as FnIdx,
+                        args: call_args,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallMethod {
+                receiver,
+                receiver_kind,
+                target:
+                    MethodTarget::CapMethod {
+                        cap_type,
+                        method,
+                        is_async: true,
+                        host_method,
+                    },
+                args,
+            } => {
+                let recv = self.compile_expr(receiver)?;
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::CapCall {
+                        dst,
+                        receiver: Some(recv),
+                        cap_type: cap_type.clone(),
+                        method: method.clone(),
+                        host_method: host_method.clone(),
+                        is_async: true,
+                        args: arg_regs,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallBuiltin { path, args, .. }
+                if path == "tine_std::cx::join_all" || path == "tine_std::cx::join_any" =>
+            {
+                let is_any = path == "tine_std::cx::join_any";
+                let method = if is_any { "join_any" } else { "join_all" };
+                let r0 = self.compile_expr(&args[0])?;
+                self.unmark_temp_drop(r0);
+                let dst = self.alloc_reg()?;
+                let is_future_join = matches!(
+                    &args[0].ty,
+                    CheckedTy::Vec(elem) if matches!(elem.as_ref(), CheckedTy::Future(_))
+                );
+                if is_future_join {
+                    self.emit(
+                        Op::JoinFutures {
+                            dst,
+                            items: r0,
+                            is_any,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::CapCall {
+                            dst,
+                            receiver: None,
+                            cap_type: "Agents".to_owned(),
+                            method: method.to_owned(),
+                            host_method: Some(method.to_owned()),
+                            is_async: true,
+                            args: vec![r0],
+                        },
+                        span,
+                    );
+                }
+                return Ok(dst);
+            }
+            _ => {}
+        }
+        let fut = self.compile_expr(inner)?;
+        self.unmark_temp_drop(fut);
+        let dst = self.alloc_reg()?;
+        self.emit(Op::AwaitFuture { dst, future: fut }, span);
+        Ok(dst)
+    }
+
     fn compile_call_builtin(
         &mut self,
         path: &str,
@@ -2012,7 +2806,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let mut arg_tys = Vec::with_capacity(args.len());
         for a in args {
             arg_tys.push(a.ty.clone());
-            arg_regs.push(self.compile_expr(a)?);
+            let r = self.compile_expr(a)?;
+            self.unmark_temp_drop(r);
+            arg_regs.push(r);
         }
         let dst = self.alloc_reg()?;
         self.compile_builtin_call_regs(dst, path, type_args, &arg_regs, &arg_tys, ret_ty, span)?;
@@ -2096,7 +2892,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     .ok_or_else(|| CompileError::new("Clone::clone expects 1 arg", span))?;
                 let arg_ty = arg_tys.first();
                 if arg_ty == Some(ret_ty) {
-                    self.emit(Op::Copy { dst, src }, span);
+                    if self.is_copy(ret_ty) {
+                        self.emit(Op::Copy { dst, src }, span);
+                    } else {
+                        self.emit(Op::CloneVal { dst, src }, span);
+                    }
                 } else {
                     let tmp = self.alloc_reg()?;
                     self.emit(
@@ -2127,35 +2927,45 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 );
             }
             "std::mem::drop" => {
+                let src = *arg_regs
+                    .first()
+                    .ok_or_else(|| CompileError::new("std::mem::drop expects 1 arg", span))?;
+                self.emit(Op::DropVal { src }, span);
                 self.emit(Op::LoadUnit { dst }, span);
             }
-            "tine_std::cx::join_all" => {
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: None,
-                        cap_type: "Agents".to_owned(),
-                        method: "join_all".to_owned(),
-                        host_method: Some("join_all".to_owned()),
-                        is_async: true,
-                        args: arg_regs.to_vec(),
-                    },
-                    span,
-                );
-            }
-            "tine_std::cx::join_any" => {
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: None,
-                        cap_type: "Agents".to_owned(),
-                        method: "join_any".to_owned(),
-                        host_method: Some("join_any".to_owned()),
-                        is_async: true,
-                        args: arg_regs.to_vec(),
-                    },
-                    span,
-                );
+            "tine_std::cx::join_all" | "tine_std::cx::join_any" => {
+                let is_any = path == "tine_std::cx::join_any";
+                let method = if is_any { "join_any" } else { "join_all" };
+                let is_future_join = arg_tys
+                    .first()
+                    .is_some_and(|t| matches!(t, CheckedTy::Vec(elem) if matches!(elem.as_ref(), CheckedTy::Future(_))));
+                if is_future_join {
+                    let items = *arg_regs
+                        .first()
+                        .ok_or_else(|| CompileError::new("join expects 1 arg", span))?;
+                    let thunk = self.prog.get_or_create_join_thunk(is_any, span)?;
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: thunk,
+                            captures: Vec::new(),
+                            args: vec![items],
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::MakeCapFuture {
+                            dst,
+                            receiver: None,
+                            cap_type: "Agents".to_owned(),
+                            method: method.to_owned(),
+                            host_method: Some(method.to_owned()),
+                            args: arg_regs.to_vec(),
+                        },
+                        span,
+                    );
+                }
             }
             _ if path == "Default::default" || path.ends_with("::default") => {
                 self.compile_default_value(ret_ty, dst, span)?;
@@ -2188,9 +2998,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedTy::Char => {
                 self.emit(Op::LoadChar { dst, val: '\0' }, span);
             }
-            CheckedTy::I32
+            CheckedTy::I8
+            | CheckedTy::I16
+            | CheckedTy::I32
             | CheckedTy::I64
+            | CheckedTy::I128
+            | CheckedTy::Isize
             | CheckedTy::U8
+            | CheckedTy::U16
             | CheckedTy::U32
             | CheckedTy::U64
             | CheckedTy::Usize => {
@@ -2200,6 +3015,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         dst,
                         val: 0,
                         ty: sty,
+                    },
+                    span,
+                );
+            }
+            CheckedTy::U128 => {
+                self.emit(Op::LoadU128 { dst, val: 0 }, span);
+            }
+            CheckedTy::F32 => {
+                self.emit(
+                    Op::LoadF32 {
+                        dst,
+                        bits: 0.0f32.to_bits(),
                     },
                     span,
                 );
@@ -2215,6 +3042,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedTy::Unit => {
                 self.emit(Op::LoadUnit { dst }, span);
+            }
+            CheckedTy::FmtError => {
+                self.emit(
+                    Op::MakeBuiltinVariant {
+                        dst,
+                        kind: BuiltinVariantKind::FmtError,
+                        fields: Vec::new(),
+                    },
+                    span,
+                );
             }
             CheckedTy::String => {
                 self.emit(
@@ -2295,6 +3132,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.compile_default_value(inner, inner_reg, span)?;
                 self.emit(Op::BoxNew { dst, val: inner_reg }, span);
             }
+            CheckedTy::Rc(inner) => {
+                let inner_reg = self.alloc_reg()?;
+                self.compile_default_value(inner, inner_reg, span)?;
+                self.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        path: "Rc::new".to_owned(),
+                        type_args: vec![(**inner).clone()],
+                        args: vec![inner_reg],
+                    },
+                    span,
+                );
+            }
+            CheckedTy::Weak(inner) => {
+                self.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        path: "Weak::new".to_owned(),
+                        type_args: vec![(**inner).clone()],
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+            }
+            CheckedTy::RefCell(inner) => {
+                let inner_reg = self.alloc_reg()?;
+                self.compile_default_value(inner, inner_reg, span)?;
+                self.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        path: "RefCell::new".to_owned(),
+                        type_args: vec![(**inner).clone()],
+                        args: vec![inner_reg],
+                    },
+                    span,
+                );
+            }
+            CheckedTy::Cell(inner) => {
+                let inner_reg = self.alloc_reg()?;
+                self.compile_default_value(inner, inner_reg, span)?;
+                self.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        path: "Cell::new".to_owned(),
+                        type_args: vec![(**inner).clone()],
+                        args: vec![inner_reg],
+                    },
+                    span,
+                );
+            }
             CheckedTy::Tuple(elems) => {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -2371,29 +3258,51 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match target {
             MethodTarget::Fn(fn_id) => {
                 let recv = self.compile_expr(receiver)?;
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 if receiver_kind != MethodReceiverKind::None {
                     call_args.push(recv);
                 }
                 for a in args {
-                    call_args.push(self.compile_expr(a)?);
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    call_args.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::Call {
-                        dst,
-                        fn_idx: fn_id.0 as FnIdx,
-                        args: call_args,
-                    },
-                    span,
-                );
+                if self.prog.checked.functions[fn_id.0].is_async {
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            captures: Vec::new(),
+                            args: call_args,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::Call {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            args: call_args,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             MethodTarget::TraitDyn { method_idx, .. } => {
                 let dyn_obj = self.compile_expr(receiver)?;
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(dyn_obj);
+                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_regs.push(self.compile_expr(a)?);
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -2414,23 +3323,42 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 host_method,
             } => {
                 let recv = self.compile_expr(receiver)?;
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_regs.push(self.compile_expr(a)?);
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: Some(recv),
-                        cap_type: cap_type.clone(),
-                        method: method.clone(),
-                        host_method: host_method.clone(),
-                        is_async: *is_async,
-                        args: arg_regs,
-                    },
-                    span,
-                );
+                if *is_async {
+                    self.emit(
+                        Op::MakeCapFuture {
+                            dst,
+                            receiver: Some(recv),
+                            cap_type: cap_type.clone(),
+                            method: method.clone(),
+                            host_method: host_method.clone(),
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::CapCall {
+                            dst,
+                            receiver: Some(recv),
+                            cap_type: cap_type.clone(),
+                            method: method.clone(),
+                            host_method: host_method.clone(),
+                            is_async: false,
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             MethodTarget::Builtin {
@@ -2474,7 +3402,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             let recv = self.compile_expr(receiver)?;
             let dst = self.alloc_reg()?;
             if &receiver.ty == ret_ty {
-                self.emit(Op::Copy { dst, src: recv }, span);
+                if self.is_copy(ret_ty) {
+                    self.emit(Op::Copy { dst, src: recv }, span);
+                } else {
+                    self.emit(Op::CloneVal { dst, src: recv }, span);
+                }
             } else {
                 let tmp = self.alloc_reg()?;
                 self.emit(
@@ -2622,6 +3554,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             ("MapEntry", "or_default") => {
                 let recv = self.compile_expr(receiver)?;
+                self.unmark_temp_drop(recv);
                 let val_ty = match ret_ty {
                     CheckedTy::Ref { inner, .. } => (**inner).clone(),
                     other => other.clone(),
@@ -2643,13 +3576,38 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 );
                 return Ok(dst);
             }
+            ("RefCell" | "Cell", "take") => {
+                let recv = self.compile_expr(receiver)?;
+                let inner_ty = type_args.first().cloned().unwrap_or_else(|| ret_ty.clone());
+                let def_reg = self.alloc_reg()?;
+                self.compile_default_value(&inner_ty, def_reg, span)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::CallMethod {
+                        dst,
+                        receiver: recv,
+                        receiver_kind: MethodReceiverKind::Ref,
+                        owner: owner.to_owned(),
+                        method: "replace".to_owned(),
+                        type_args: type_args.to_vec(),
+                        args: vec![def_reg],
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
             _ => {}
         }
 
         let recv = self.compile_expr(receiver)?;
+        if receiver_kind == MethodReceiverKind::Value {
+            self.unmark_temp_drop(recv);
+        }
         let mut arg_regs = Vec::with_capacity(args.len());
         for a in args {
-            arg_regs.push(self.compile_expr(a)?);
+            let r = self.compile_expr(a)?;
+            self.unmark_temp_drop(r);
+            arg_regs.push(r);
         }
         let dst = self.alloc_reg()?;
         self.emit(
@@ -2675,6 +3633,22 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let src = self.compile_expr(receiver)?;
+        if matches!(
+            kind,
+            IterKind::VecIntoIter
+                | IterKind::ArrayIntoIter
+                | IterKind::MapIntoIter
+                | IterKind::MapIntoKeys
+                | IterKind::MapIntoValues
+                | IterKind::SetIntoIter
+                | IterKind::OptionIntoIter
+                | IterKind::UserIter
+        ) {
+            self.unmark_temp_drop(src);
+        }
+        if let Some(ex) = extra {
+            self.unmark_temp_drop(ex);
+        }
         let dst = self.alloc_reg()?;
         self.emit(
             Op::IterMake {
@@ -2693,6 +3667,19 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = expr.span;
         let reg = self.compile_expr(expr)?;
         if let Some((kind, item_ty)) = infer_into_iter_kind(&expr.ty) {
+            if matches!(
+                kind,
+                IterKind::VecIntoIter
+                    | IterKind::ArrayIntoIter
+                    | IterKind::MapIntoIter
+                    | IterKind::MapIntoKeys
+                    | IterKind::MapIntoValues
+                    | IterKind::SetIntoIter
+                    | IterKind::OptionIntoIter
+                    | IterKind::UserIter
+            ) {
+                self.unmark_temp_drop(reg);
+            }
             let iter_reg = self.alloc_reg()?;
             self.emit(
                 Op::IterMake {
@@ -2703,6 +3690,35 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 span,
             );
+            self.record_temp_drop(iter_reg, &expr.ty, span);
+            Ok((iter_reg, item_ty))
+        } else if let Some(next_fid) = match peel_refs_ty(&expr.ty) {
+            CheckedTy::Struct(sid) => self.prog.checked.structs.get(sid.0).and_then(|s| s.iter_next_fn),
+            CheckedTy::Enum(eid) => self.prog.checked.enums.get(eid.0).and_then(|e| e.iter_next_fn),
+            _ => None,
+        } {
+            self.unmark_temp_drop(reg);
+            let item_ty = match self
+                .prog
+                .checked
+                .functions
+                .get(next_fid.0)
+                .map(|f| &f.ret_ty)
+            {
+                Some(CheckedTy::Option(inner)) => (**inner).clone(),
+                _ => CheckedTy::Unit,
+            };
+            let iter_reg = self.alloc_reg()?;
+            self.emit(
+                Op::IterMake {
+                    dst: iter_reg,
+                    src: reg,
+                    kind: IterKind::UserIter,
+                    extra: None,
+                },
+                span,
+            );
+            self.record_temp_drop(iter_reg, &expr.ty, span);
             Ok((iter_reg, item_ty))
         } else {
             let item_ty = match peel_refs_ty(&expr.ty) {
@@ -2774,12 +3790,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         if let Some(kind) = adapt_kind {
             let (iter_reg, _) = self.ensure_iter_expr(receiver)?;
+            self.unmark_temp_drop(iter_reg);
             let arg_reg = match args.first() {
                 Some(a0) if matches!(kind, IterKind::Zip | IterKind::Chain) => {
                     let (other_iter, _) = self.ensure_iter_expr(a0)?;
+                    self.unmark_temp_drop(other_iter);
                     Some(other_iter)
                 }
-                Some(a0) => Some(self.compile_expr(a0)?),
+                Some(a0) => {
+                    let r = self.compile_expr(a0)?;
+                    self.unmark_temp_drop(r);
+                    Some(r)
+                }
                 None => None,
             };
             let dst = self.alloc_reg()?;
@@ -2800,6 +3822,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match method {
             "fold" if args.len() == 2 => {
                 let acc = self.compile_expr(&args[0])?;
+                self.unmark_temp_drop(acc);
                 let func = self.compile_expr(&args[1])?;
                 let loop_head = self.current_pc();
                 let opt = self.alloc_reg()?;
@@ -4166,6 +5189,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let f_reg = self.compile_expr(f_expr)?;
         let is_some = self.alloc_reg()?;
         self.emit(
@@ -4210,6 +5234,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let is_some = self.alloc_reg()?;
         self.emit(
             Op::TestBuiltinVariant {
@@ -4246,6 +5271,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let f_reg = self.compile_expr(f_expr)?;
         let is_some = self.alloc_reg()?;
         self.emit(
@@ -4308,6 +5334,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let f_reg = self.compile_expr(f_expr)?;
         let is_some = self.alloc_reg()?;
         self.emit(
@@ -4361,6 +5388,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let f_reg = self.compile_expr(f_expr)?;
         let is_some = self.alloc_reg()?;
         self.emit(
@@ -4397,6 +5425,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let opt = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(opt);
         let f_reg = self.compile_expr(f_expr)?;
         let is_some = self.alloc_reg()?;
         self.emit(
@@ -4509,6 +5538,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         );
         let fail_jmp = self.emit_jump_if_false_placeholder(keep, span);
         self.emit(
+            Op::ClearMoved {
+                base: opt,
+                field_idx: 0,
+                dyn_idx: None,
+            },
+            span,
+        );
+        self.emit(
             Op::MakeBuiltinVariant {
                 dst,
                 kind: BuiltinVariantKind::OptionSome,
@@ -4529,6 +5566,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let res = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(res);
         let f_reg = self.compile_expr(f_expr)?;
         let is_ok = self.alloc_reg()?;
         self.emit(
@@ -4603,6 +5641,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
+        self.emit(
+            Op::ClearMoved {
+                base: res,
+                field_idx: 0,
+                dyn_idx: None,
+            },
+            span,
+        );
         let end_jmp = self.emit_jump_placeholder(span);
         let err_pc = self.current_pc();
         self.patch_jump(err_jmp, err_pc);
@@ -4619,6 +5665,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let res = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(res);
         let f_reg = self.compile_expr(f_expr)?;
         let is_ok = self.alloc_reg()?;
         self.emit(
@@ -4674,6 +5721,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let res = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(res);
         let f_reg = self.compile_expr(f_expr)?;
         let is_ok = self.alloc_reg()?;
         self.emit(
@@ -4729,6 +5777,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let res = self.compile_expr(receiver)?;
+        self.unmark_temp_drop(res);
         let f_reg = self.compile_expr(f_expr)?;
         let is_ok = self.alloc_reg()?;
         self.emit(
@@ -5152,7 +6201,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg()?;
+        self.push_temp_frame();
         let cond_reg = self.compile_expr(cond)?;
+        self.emit_temp_drops_for_top_frame();
         let else_jmp = self.emit_jump_if_false_placeholder(cond_reg, span);
         let then_reg = self.compile_block(then_branch)?;
         self.emit(
@@ -5166,7 +6217,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let else_pc = self.current_pc();
         self.patch_jump(else_jmp, else_pc);
         if let Some(eb) = else_branch {
+            self.push_temp_frame();
             let else_reg = self.compile_expr(eb)?;
+            self.unmark_temp_drop(else_reg);
             self.emit(
                 Op::Move {
                     dst,
@@ -5174,6 +6227,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 eb.span,
             );
+            self.emit_temp_drops_for_top_frame();
         } else {
             self.emit(Op::LoadUnit { dst }, span);
         }
@@ -5191,14 +6245,28 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg()?;
-        let (scrut_reg, is_peeled) = self.compile_scrutinee_expr(scrutinee, pat)?;
-        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled);
+        self.push_temp_frame();
+        let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(scrutinee, pat)?;
+        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
         let mut fail_patches = Vec::new();
         let mut bindings = Vec::new();
         let canonical = BTreeMap::new();
-        self.compile_pat_inner(pat, &scrut, &canonical, &mut fail_patches, &mut bindings)?;
-        self.commit_bindings(&bindings, span)?;
+        self.compile_pat_inner(
+            pat,
+            &scrut,
+            &canonical,
+            &mut fail_patches,
+            &mut bindings,
+            false,
+        )?;
+        self.push_drop_scope();
+        self.commit_bindings(&bindings, span, true)?;
         let then_reg = self.compile_block(then_branch)?;
+        self.pop_drop_scope(then_branch.span);
+        let scrut_frame = self.stmt_temp_drops.pop().unwrap_or_default();
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
         self.emit(
             Op::Move {
                 dst,
@@ -5210,8 +6278,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         let else_pc = self.current_pc();
         self.patch_all(fail_patches, else_pc);
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
         if let Some(eb) = else_branch {
+            self.push_temp_frame();
             let else_reg = self.compile_expr(eb)?;
+            self.unmark_temp_drop(else_reg);
             self.emit(
                 Op::Move {
                     dst,
@@ -5219,6 +6292,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 eb.span,
             );
+            self.emit_temp_drops_for_top_frame();
         } else {
             self.emit(Op::LoadUnit { dst }, span);
         }
@@ -5234,6 +6308,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg()?;
+        self.push_temp_frame();
         // Inspect all arms to see if any arm requires taking a reference to an lvalue scrutinee.
         let need_outer_ref = arms.iter().find_map(|a| pat_needs_outer_ref(&a.pat));
         let explicit_ref_binding_on_ref = matches!(scrutinee.ty, CheckedTy::Ref { .. })
@@ -5246,25 +6321,35 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     }
                 )
             });
-        let (scrut_reg, is_peeled) = if matches!(scrutinee.ty, CheckedTy::Ref { .. }) {
+        let (scrut_reg, is_peeled, origin) = if matches!(scrutinee.ty, CheckedTy::Ref { .. }) {
             if explicit_ref_binding_on_ref {
                 let req_mut = need_outer_ref.unwrap_or(false);
                 (
                     self.compile_place_ref(scrutinee, req_mut, scrutinee.span)?,
                     Some(req_mut),
+                    None,
                 )
             } else {
-                (self.compile_borrow_expr(scrutinee)?, None)
+                (self.compile_borrow_expr(scrutinee)?, None, None)
             }
         } else if let Some(req_mut) = need_outer_ref {
             (
                 self.compile_place_ref(scrutinee, req_mut, scrutinee.span)?,
                 Some(req_mut),
+                None,
+            )
+        } else if let CheckedExprKind::Var(vid) = &scrutinee.kind {
+            let var_reg = self.ensure_var_reg(*vid)?;
+            (
+                self.compile_borrow_expr(scrutinee)?,
+                None,
+                Some(MoveOrigin::RootVar(var_reg)),
             )
         } else {
-            (self.compile_borrow_expr(scrutinee)?, None)
+            let r = self.compile_expr(scrutinee)?;
+            (r, None, Some(MoveOrigin::RootTemp(r)))
         };
-        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled);
+        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
 
         let mut end_jumps = Vec::with_capacity(arms.len());
         let mut prev_fail_patches: Vec<u32> = Vec::new();
@@ -5276,16 +6361,30 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             let mut fail_patches = Vec::new();
             let mut bindings = Vec::new();
             let canonical = BTreeMap::new();
-            self.compile_pat_inner(&arm.pat, &scrut, &canonical, &mut fail_patches, &mut bindings)?;
-            self.commit_bindings(&bindings, arm.span)?;
+            let has_guard = arm.guard.is_some();
+            self.push_drop_scope();
+            self.compile_pat_inner(
+                &arm.pat,
+                &scrut,
+                &canonical,
+                &mut fail_patches,
+                &mut bindings,
+                has_guard,
+            )?;
+            self.commit_bindings(&bindings, arm.span, !has_guard)?;
 
             if let Some(guard) = &arm.guard {
+                self.push_temp_frame();
                 let g_reg = self.compile_expr(guard)?;
+                self.emit_temp_drops_for_top_frame();
                 let g_fail = self.emit_jump_if_false_placeholder(g_reg, guard.span);
                 fail_patches.push(g_fail);
+                self.commit_deferred_clears(&bindings, arm.span)?;
             }
 
+            self.push_temp_frame();
             let body_reg = self.compile_expr(&arm.body)?;
+            self.unmark_temp_drop(body_reg);
             self.emit(
                 Op::Move {
                     dst,
@@ -5293,6 +6392,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 },
                 arm.body.span,
             );
+            self.emit_temp_drops_for_top_frame();
+            self.pop_drop_scope(arm.span);
             end_jumps.push(self.emit_jump_placeholder(arm.span));
             prev_fail_patches = fail_patches;
         }
@@ -5309,6 +6410,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         let end_pc = self.current_pc();
         self.patch_all(end_jumps, end_pc);
+        self.emit_temp_drops_for_top_frame();
         Ok(dst)
     }
 
@@ -5327,6 +6429,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             break_patches: Vec::new(),
             continue_target: Some(loop_head),
             continue_patches: Vec::new(),
+            drop_scope_depth: self.drop_scopes.len(),
+            temp_frame_depth: self.stmt_temp_drops.len(),
         });
         let _ = self.compile_block(body)?;
         self.emit(Op::Jump(loop_head), span);
@@ -5357,8 +6461,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             break_patches: Vec::new(),
             continue_target: Some(loop_head),
             continue_patches: Vec::new(),
+            drop_scope_depth: self.drop_scopes.len(),
+            temp_frame_depth: self.stmt_temp_drops.len(),
         });
+        self.push_temp_frame();
         let cond_reg = self.compile_expr(cond)?;
+        self.emit_temp_drops_for_top_frame();
         let exit_jmp = self.emit_jump_if_false_placeholder(cond_reg, span);
         let _ = self.compile_block(body)?;
         self.emit(Op::Jump(loop_head), span);
@@ -5391,23 +6499,43 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             break_patches: Vec::new(),
             continue_target: Some(loop_head),
             continue_patches: Vec::new(),
+            drop_scope_depth: self.drop_scopes.len(),
+            temp_frame_depth: self.stmt_temp_drops.len(),
         });
-        let (scrut_reg, is_peeled) = self.compile_scrutinee_expr(scrutinee, pat)?;
-        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled);
+        self.push_temp_frame();
+        let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(scrutinee, pat)?;
+        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
         let mut fail_patches = Vec::new();
         let mut bindings = Vec::new();
         let canonical = BTreeMap::new();
-        self.compile_pat_inner(pat, &scrut, &canonical, &mut fail_patches, &mut bindings)?;
-        self.commit_bindings(&bindings, span)?;
+        self.compile_pat_inner(
+            pat,
+            &scrut,
+            &canonical,
+            &mut fail_patches,
+            &mut bindings,
+            false,
+        )?;
+        self.push_drop_scope();
+        self.commit_bindings(&bindings, span, true)?;
         let _ = self.compile_block(body)?;
+        self.pop_drop_scope(body.span);
+        let scrut_frame = self.stmt_temp_drops.pop().unwrap_or_default();
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
         self.emit(Op::Jump(loop_head), span);
         let target = self
             .control_stack
             .pop()
             .expect("control stack balanced");
         self.patch_all(target.continue_patches, loop_head);
+        let fail_pc = self.current_pc();
+        self.patch_all(fail_patches, fail_pc);
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
         let end_pc = self.current_pc();
-        self.patch_all(fail_patches, end_pc);
         self.patch_all(target.break_patches, end_pc);
         Ok(dst)
     }
@@ -5422,7 +6550,17 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     ) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg()?;
         self.emit(Op::LoadUnit { dst }, span);
+        self.push_drop_scope();
+        self.push_temp_frame();
         let (iter_reg, item_ty) = self.ensure_iter_expr(iter_expr)?;
+        self.unmark_temp_drop(iter_reg);
+        self.emit_temp_drops_for_top_frame();
+        if self.ty_needs_drop(&iter_expr.ty)
+            && let Some(scope) = self.drop_scopes.last_mut()
+            && !scope.contains(&iter_reg)
+        {
+            scope.push(iter_reg);
+        }
 
         let loop_head = self.current_pc();
         self.control_stack.push(ControlTarget {
@@ -5432,6 +6570,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             break_patches: Vec::new(),
             continue_target: Some(loop_head),
             continue_patches: Vec::new(),
+            drop_scope_depth: self.drop_scopes.len(),
+            temp_frame_depth: self.stmt_temp_drops.len(),
         });
 
         let opt = self.alloc_reg()?;
@@ -5463,10 +6603,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let scrut = make_scrutinee(&item, &item_ty, None);
+        self.push_drop_scope();
+        self.push_temp_frame();
+        self.record_temp_drop(item, &item_ty, span);
+        let scrut = make_scrutinee(&item, &item_ty, None, Some(MoveOrigin::RootTemp(item)));
         let mut pat_fails = Vec::new();
         self.compile_irrefutable_pat(pat, &scrut, &mut pat_fails)?;
+        self.emit_temp_drops_for_top_frame();
         let _ = self.compile_block(body)?;
+        self.pop_drop_scope(body.span);
         self.emit(Op::Jump(loop_head), span);
 
         let target = self
@@ -5478,6 +6623,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         self.patch_jump(exit_jmp, end_pc);
         self.patch_all(pat_fails, end_pc);
         self.patch_all(target.break_patches, end_pc);
+        self.pop_drop_scope(span);
         Ok(dst)
     }
 
@@ -5512,12 +6658,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let val_reg = match value {
-            Some(v) => Some(self.compile_expr(v)?),
+            Some(v) => {
+                let r = self.compile_expr(v)?;
+                self.unmark_temp_drop(r);
+                Some(r)
+            }
             None => None,
         };
         let target_idx = self.find_break_target_idx(label).ok_or_else(|| {
             CompileError::new("`break` target not found during compilation", span)
         })?;
+        let drop_scope_depth = self.control_stack[target_idx].drop_scope_depth;
+        let temp_frame_depth = self.control_stack[target_idx].temp_frame_depth;
         if let Some(break_dst) = self.control_stack[target_idx].break_dst {
             if let Some(vr) = val_reg {
                 self.emit(
@@ -5531,6 +6683,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Op::LoadUnit { dst: break_dst }, span);
             }
         }
+        self.emit_drops_from_depth(drop_scope_depth, temp_frame_depth, None, span);
         let j = self.emit_jump_placeholder(span);
         self.control_stack[target_idx].break_patches.push(j);
         self.alloc_reg()
@@ -5540,6 +6693,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let target_idx = self.find_continue_target_idx(label).ok_or_else(|| {
             CompileError::new("`continue` target not found during compilation", span)
         })?;
+        let drop_scope_depth = self.control_stack[target_idx].drop_scope_depth;
+        let temp_frame_depth = self.control_stack[target_idx].temp_frame_depth;
+        self.emit_drops_from_depth(drop_scope_depth, temp_frame_depth, None, span);
         if let Some(pc) = self.control_stack[target_idx].continue_target {
             self.emit(Op::Jump(pc), span);
         } else {
@@ -5632,31 +6788,52 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
-                let unused = self.alloc_reg()?;
-                self.emit(
-                    Op::CallMethod {
-                        dst: unused,
-                        receiver: writer_reg,
-                        receiver_kind: MethodReceiverKind::RefMut,
-                        owner: "String".to_owned(),
-                        method: "push_str".to_owned(),
-                        type_args: Vec::new(),
-                        args: vec![str_ref],
-                    },
-                    span,
+                let is_fmt_writer = matches!(
+                    &writer_expr.ty,
+                    CheckedTy::Ref { inner, .. } if matches!(inner.as_ref(), CheckedTy::FmtFormatter)
                 );
-                let unit = self.alloc_reg()?;
-                self.emit(Op::LoadUnit { dst: unit }, span);
-                let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::MakeBuiltinVariant {
-                        dst,
-                        kind: BuiltinVariantKind::ResultOk,
-                        fields: vec![(None, unit)],
-                    },
-                    span,
-                );
-                Ok(dst)
+                if is_fmt_writer {
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallMethod {
+                            dst,
+                            receiver: writer_reg,
+                            receiver_kind: MethodReceiverKind::RefMut,
+                            owner: "Formatter".to_owned(),
+                            method: "write_str".to_owned(),
+                            type_args: Vec::new(),
+                            args: vec![str_ref],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                } else {
+                    let unused = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallMethod {
+                            dst: unused,
+                            receiver: writer_reg,
+                            receiver_kind: MethodReceiverKind::RefMut,
+                            owner: "String".to_owned(),
+                            method: "push_str".to_owned(),
+                            type_args: Vec::new(),
+                            args: vec![str_ref],
+                        },
+                        span,
+                    );
+                    let unit = self.alloc_reg()?;
+                    self.emit(Op::LoadUnit { dst: unit }, span);
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::MakeBuiltinVariant {
+                            dst,
+                            kind: BuiltinVariantKind::ResultOk,
+                            fields: vec![(None, unit)],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                }
             }
         }
     }
@@ -5669,17 +6846,31 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg()?;
-        let (scrut_reg, is_peeled) = self.compile_scrutinee_expr(scrutinee, pat)?;
-        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled);
+        self.push_temp_frame();
+        let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(scrutinee, pat)?;
+        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
         let mut fail_patches = Vec::new();
         let mut bindings = Vec::new();
         let canonical = BTreeMap::new();
-        self.compile_pat_inner(pat, &scrut, &canonical, &mut fail_patches, &mut bindings)?;
-        self.commit_bindings(&bindings, span)?;
+        let has_guard = guard.is_some();
+        self.compile_pat_inner(
+            pat,
+            &scrut,
+            &canonical,
+            &mut fail_patches,
+            &mut bindings,
+            has_guard,
+        )?;
+        self.push_drop_scope();
+        self.commit_bindings(&bindings, span, !has_guard)?;
         if let Some(g) = guard {
+            self.push_temp_frame();
             let g_reg = self.compile_expr(g)?;
+            self.emit_temp_drops_for_top_frame();
             fail_patches.push(self.emit_jump_if_false_placeholder(g_reg, g.span));
+            self.commit_deferred_clears(&bindings, span)?;
         }
+        self.pop_drop_scope(span);
         self.emit(Op::LoadBool { dst, val: true }, span);
         let done_jmp = self.emit_jump_placeholder(span);
         let fail_pc = self.current_pc();
@@ -5687,6 +6878,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         self.emit(Op::LoadBool { dst, val: false }, span);
         let end_pc = self.current_pc();
         self.patch_jump(done_jmp, end_pc);
+        self.emit_temp_drops_for_top_frame();
         Ok(dst)
     }
 
@@ -5700,18 +6892,69 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     ) -> Result<(), CompileError> {
         let mut bindings = Vec::new();
         let canonical = BTreeMap::new();
-        self.compile_pat_inner(pat, scrut, &canonical, fail_patches, &mut bindings)?;
-        self.commit_bindings(&bindings, pat.span)
+        self.compile_pat_inner(pat, scrut, &canonical, fail_patches, &mut bindings, false)?;
+        self.commit_bindings(&bindings, pat.span, true)
     }
 
     fn commit_bindings(
         &mut self,
-        bindings: &[(VarId, Reg)],
+        bindings: &[PatBinding],
+        span: Span,
+        emit_clears: bool,
+    ) -> Result<(), CompileError> {
+        for b in bindings {
+            let dst = self.ensure_var_reg(b.var_id)?;
+            if b.guard_flag.is_none() {
+                self.emit(
+                    Op::Assign {
+                        dst,
+                        src: b.bound_reg,
+                    },
+                    span,
+                );
+            }
+            if emit_clears {
+                let bind_ty = self
+                    .local_tys
+                    .get(&b.var_id)
+                    .cloned()
+                    .unwrap_or_else(|| b.binding_ty.clone());
+                self.register_drop_local(dst, &bind_ty);
+                if !self.is_copy(&bind_ty)
+                    && let Some(origin) = b.origin
+                {
+                    self.emit_clear_move_origins(&[origin], span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_deferred_clears(
+        &mut self,
+        bindings: &[PatBinding],
         span: Span,
     ) -> Result<(), CompileError> {
-        for &(vid, val_reg) in bindings {
-            let dst = self.ensure_var_reg(vid)?;
-            self.emit(Op::Assign { dst, src: val_reg }, span);
+        for b in bindings {
+            let dst = self.ensure_var_reg(b.var_id)?;
+            let bind_ty = self
+                .local_tys
+                .get(&b.var_id)
+                .cloned()
+                .unwrap_or_else(|| b.binding_ty.clone());
+            self.register_drop_local(dst, &bind_ty);
+            if !self.is_copy(&bind_ty)
+                && let Some(origin) = b.origin
+            {
+                if let Some(flag_reg) = b.guard_flag {
+                    let skip_jmp = self.emit_jump_if_false_placeholder(flag_reg, span);
+                    self.emit_clear_move_origins(&[origin], span);
+                    let next_pc = self.current_pc();
+                    self.patch_jump(skip_jmp, next_pc);
+                } else {
+                    self.emit_clear_move_origins(&[origin], span);
+                }
+            }
         }
         Ok(())
     }
@@ -5722,7 +6965,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         scrut: &Scrutinee<'_>,
         canonical: &BTreeMap<String, VarId>,
         fail_patches: &mut Vec<u32>,
-        bindings: &mut Vec<(VarId, Reg)>,
+        bindings: &mut Vec<PatBinding>,
+        defer_clears: bool,
     ) -> Result<(), CompileError> {
         let span = pat.span;
         match &pat.kind {
@@ -5736,9 +6980,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             } => {
                 let target_vid = canonical.get(name).copied().unwrap_or(*var_id);
                 if let Some(sp) = subpat {
-                    self.compile_pat_inner(sp, scrut, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(sp, scrut, canonical, fail_patches, bindings, defer_clears)?;
                 }
                 let bound_reg = self.alloc_reg()?;
+                let mut move_origin = None;
                 match (by_ref, scrut) {
                     (Some(req_mut), Scrutinee::PeeledPlace { reg, is_mut, .. }) => {
                         if *is_mut == *req_mut {
@@ -5760,7 +7005,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             );
                         }
                     }
-                    (Some(req_mut), Scrutinee::Direct { reg, ty }) => {
+                    (Some(req_mut), Scrutinee::Direct { reg, ty, .. }) => {
                         if let CheckedTy::Ref { is_mut, .. } = ty {
                             // Under match ergonomics (e.g. `x @ Some(y)` on `&Option<T>`),
                             // `reg` is already `&Option<T>`, so bind it as a reference.
@@ -5802,7 +7047,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             span,
                         );
                     }
-                    (None, Scrutinee::Direct { reg, ty }) => {
+                    (None, Scrutinee::Direct { reg, ty, origin }) => {
                         if subpat.is_some() || self.is_copy(ty) {
                             self.emit(
                                 Op::Copy {
@@ -5820,9 +7065,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 span,
                             );
                         }
+                        move_origin = *origin;
                     }
                 }
-                bindings.push((target_vid, bound_reg));
+                bindings.push(PatBinding {
+                    var_id: target_vid,
+                    bound_reg,
+                    origin: move_origin,
+                    binding_ty: pat.ty.clone(),
+                    guard_flag: None,
+                });
                 Ok(())
             }
             CheckedPatKind::Lit { lit } => {
@@ -5873,7 +7125,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             } => {
                 let _ = pat_mut;
                 match scrut {
-                    Scrutinee::Direct { reg, ty } => {
+                    Scrutinee::Direct { reg, ty, .. } => {
                         if let CheckedTy::Ref {
                             is_mut,
                             inner: inner_ty,
@@ -5891,6 +7143,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     canonical,
                                     fail_patches,
                                     bindings,
+                                    defer_clears,
                                 )
                             } else {
                                 let deref_reg = self.alloc_reg()?;
@@ -5904,6 +7157,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 let next_scrut = Scrutinee::Direct {
                                     reg: deref_reg,
                                     ty: inner_ty,
+                                    origin: None,
                                 };
                                 self.compile_pat_inner(
                                     inner,
@@ -5911,16 +7165,22 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     canonical,
                                     fail_patches,
                                     bindings,
+                                    defer_clears,
                                 )
                             }
                         } else {
-                            let next_scrut = Scrutinee::Direct { reg: *reg, ty };
+                            let next_scrut = Scrutinee::Direct {
+                                reg: *reg,
+                                ty,
+                                origin: scrutinee_origin(scrut),
+                            };
                             self.compile_pat_inner(
                                 inner,
                                 &next_scrut,
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )
                         }
                     }
@@ -5955,6 +7215,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                         canonical,
                                         fail_patches,
                                         bindings,
+                                        defer_clears,
                                     );
                                 }
                                 let deref2 = self.alloc_reg()?;
@@ -5968,6 +7229,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 let next_scrut = Scrutinee::Direct {
                                     reg: deref2,
                                     ty: next_inner,
+                                    origin: None,
                                 };
                                 return self.compile_pat_inner(
                                     inner,
@@ -5975,6 +7237,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     canonical,
                                     fail_patches,
                                     bindings,
+                                    defer_clears,
                                 );
                             }
                         }
@@ -5990,6 +7253,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )
                         } else {
                             let deref_reg = self.alloc_reg()?;
@@ -6003,6 +7267,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             let next_scrut = Scrutinee::Direct {
                                 reg: deref_reg,
                                 ty: inner_ty,
+                                origin: None,
                             };
                             self.compile_pat_inner(
                                 inner,
@@ -6010,6 +7275,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )
                         }
                     }
@@ -6024,7 +7290,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 for (idx, subpat) in elems.iter().enumerate() {
                     let ety = elem_tys.get(idx).unwrap_or(&subpat.ty);
                     let child = self.extract_tuple_elem(&peeled, idx, ety, subpat)?;
-                    self.compile_pat_inner(subpat, &child, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(
+                        subpat,
+                        &child,
+                        canonical,
+                        fail_patches,
+                        bindings,
+                        defer_clears,
+                    )?;
                 }
                 Ok(())
             }
@@ -6046,7 +7319,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     };
                     let child =
                         self.extract_struct_field(&peeled, *field_idx, &fname, fty, subpat)?;
-                    self.compile_pat_inner(subpat, &child, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(
+                        subpat,
+                        &child,
+                        canonical,
+                        fail_patches,
+                        bindings,
+                        defer_clears,
+                    )?;
                 }
                 Ok(())
             }
@@ -6054,7 +7334,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let peeled = self.peel_scrutinee_refs(scrut, span)?;
                 for (fname, subpat) in fields {
                     let child = self.extract_cap_field(&peeled, fname, subpat)?;
-                    self.compile_pat_inner(subpat, &child, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(
+                        subpat,
+                        &child,
+                        canonical,
+                        fail_patches,
+                        bindings,
+                        defer_clears,
+                    )?;
                 }
                 Ok(())
             }
@@ -6095,7 +7382,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         _ => &subpat.ty,
                     };
                     let child = self.extract_variant_field(&peeled, *field_idx, fty, subpat)?;
-                    self.compile_pat_inner(subpat, &child, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(
+                        subpat,
+                        &child,
+                        canonical,
+                        fail_patches,
+                        bindings,
+                        defer_clears,
+                    )?;
                 }
                 Ok(())
             }
@@ -6122,7 +7416,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         fty,
                         subpat,
                     )?;
-                    self.compile_pat_inner(subpat, &child, canonical, fail_patches, bindings)?;
+                    self.compile_pat_inner(
+                        subpat,
+                        &child,
+                        canonical,
+                        fail_patches,
+                        bindings,
+                        defer_clears,
+                    )?;
                 }
                 Ok(())
             }
@@ -6177,6 +7478,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )?;
                         }
                     }
@@ -6215,6 +7517,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )?;
                         }
 
@@ -6306,7 +7609,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     }
                                 }
                             }
-                            bindings.push((target_vid, sub_r));
+                            bindings.push(PatBinding {
+                                var_id: target_vid,
+                                bound_reg: sub_r,
+                                origin: None,
+                                binding_ty: elems[rpos].ty.clone(),
+                                guard_flag: None,
+                            });
                         }
 
                         for (j, subpat) in after.iter().enumerate() {
@@ -6339,6 +7648,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 canonical,
                                 fail_patches,
                                 bindings,
+                                defer_clears,
                             )?;
                         }
                     }
@@ -6355,6 +7665,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut merged_canonical = canonical.clone();
                 collect_pat_bindings_canonical(&alts[0], &mut merged_canonical);
 
+                let mut alt_flags = Vec::new();
+                if defer_clears {
+                    for alt in alts {
+                        let flag_r = self.alloc_reg()?;
+                        self.emit(
+                            Op::LoadBool {
+                                dst: flag_r,
+                                val: false,
+                            },
+                            alt.span,
+                        );
+                        alt_flags.push(flag_r);
+                    }
+                }
+
                 let mut matched_jumps = Vec::new();
                 for (i, alt) in alts.iter().enumerate() {
                     let is_last = i + 1 == alts.len();
@@ -6370,9 +7695,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             &mut alt_fails
                         },
                         &mut alt_bindings,
+                        defer_clears,
                     )?;
-                    // Commit bindings only when this alternative fully succeeds!
-                    self.commit_bindings(&alt_bindings, alt.span)?;
+                    if defer_clears {
+                        let flag_r = alt_flags[i];
+                        self.emit(
+                            Op::LoadBool {
+                                dst: flag_r,
+                                val: true,
+                            },
+                            alt.span,
+                        );
+                        self.commit_bindings(&alt_bindings, alt.span, false)?;
+                        for mut b in alt_bindings {
+                            b.guard_flag = Some(flag_r);
+                            bindings.push(b);
+                        }
+                    } else {
+                        // Commit bindings only when this alternative fully succeeds!
+                        self.commit_bindings(&alt_bindings, alt.span, true)?;
+                    }
                     if !is_last {
                         matched_jumps.push(self.emit_jump_placeholder(alt.span));
                         let next_alt_pc = self.current_pc();
@@ -6399,7 +7741,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     fn scrutinee_val_reg(&mut self, scrut: &Scrutinee<'_>, span: Span) -> Result<Reg, CompileError> {
         match scrut {
-            Scrutinee::Direct { reg, ty } => {
+            Scrutinee::Direct { reg, ty, .. } => {
                 let mut cur_reg = *reg;
                 let mut cur_ty = *ty;
                 while let CheckedTy::Ref { inner, .. } = cur_ty {
@@ -6448,7 +7790,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         span: Span,
     ) -> Result<Scrutinee<'t>, CompileError> {
         match scrut {
-            Scrutinee::Direct { reg, ty } => {
+            Scrutinee::Direct { reg, ty, origin } => {
                 if let CheckedTy::Ref { is_mut, inner } = ty {
                     let mut cur_reg = *reg;
                     let mut cur_mut = *is_mut;
@@ -6472,7 +7814,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         inner_ty: cur_inner,
                     })
                 } else {
-                    Ok(Scrutinee::Direct { reg: *reg, ty })
+                    Ok(Scrutinee::Direct {
+                        reg: *reg,
+                        ty,
+                        origin: *origin,
+                    })
                 }
             }
             Scrutinee::PeeledPlace {
@@ -6532,7 +7878,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: elem_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 self.emit(
                     Op::GetTupleField {
                         dst,
@@ -6544,6 +7890,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                self.emit(
+                    Op::GetTupleField {
+                        dst,
+                        src: *reg,
+                        idx,
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: elem_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: idx as u32,
+                        dyn_idx: None,
+                    }),
                 })
             }
         }
@@ -6577,7 +7943,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: field_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 self.emit(
                     Op::GetStructField {
                         dst,
@@ -6589,6 +7955,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                self.emit(
+                    Op::GetStructField {
+                        dst,
+                        src: *reg,
+                        field_idx,
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: field_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    }),
                 })
             }
         }
@@ -6636,6 +8022,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: &subpat.ty,
+                    origin: None,
                 })
             }
         }
@@ -6667,7 +8054,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: field_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 self.emit(
                     Op::GetVariantField {
                         dst,
@@ -6679,6 +8066,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                self.emit(
+                    Op::GetVariantField {
+                        dst,
+                        src: *reg,
+                        field_idx,
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: field_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    }),
                 })
             }
         }
@@ -6712,7 +8119,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: field_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 self.emit(
                     Op::GetBuiltinField {
                         dst,
@@ -6725,6 +8132,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                self.emit(
+                    Op::GetBuiltinField {
+                        dst,
+                        src: *reg,
+                        field_idx,
+                        field_name: field_name.map(str::to_owned),
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: field_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    }),
                 })
             }
         }
@@ -6766,7 +8194,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: elem_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::SliceGet {
@@ -6779,6 +8207,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::SliceGet {
+                        dst,
+                        src: *reg,
+                        idx,
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: elem_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: idx as u32,
+                        dyn_idx: None,
+                    }),
                 })
             }
         }
@@ -6811,7 +8260,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     inner_ty: elem_ty,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, .. } => {
                 self.emit(
                     Op::ReadIndex {
                         dst,
@@ -6824,6 +8273,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
+                    origin: None,
+                })
+            }
+            Scrutinee::Direct { reg, .. } => {
+                self.emit(
+                    Op::ReadIndex {
+                        dst,
+                        base: *reg,
+                        idx: idx_reg,
+                        kind: IndexKind::Slice,
+                    },
+                    span,
+                );
+                Ok(Scrutinee::Direct {
+                    reg: dst,
+                    ty: elem_ty,
+                    origin: Some(MoveOrigin::ContainerSlot {
+                        base: *reg,
+                        field_idx: 0,
+                        dyn_idx: Some(idx_reg),
+                    }),
                 })
             }
         }
@@ -6833,6 +8303,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 // ── Pure helpers ─────────────────────────────────────────────────────────
 
 fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
+    let display_fn = s.display_fn.map(|f| f.0 as FnIdx);
+    let debug_fn = s.debug_fn.map(|f| f.0 as FnIdx);
+    let error_source_fn = s.error_source_fn.map(|f| f.0 as FnIdx);
+    let iter_next_fn = s.iter_next_fn.map(|f| f.0 as FnIdx);
+    let iter_next_back_fn = s.iter_next_back_fn.map(|f| f.0 as FnIdx);
+    let iter_len_fn = s.iter_len_fn.map(|f| f.0 as FnIdx);
     match &s.kind {
         CheckedStructKind::Named(fields) => BcStructDesc {
             name: s.name.clone(),
@@ -6842,6 +8318,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: fields.iter().map(|f| f.ty.clone()).collect(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
         CheckedStructKind::Tuple(elems) => BcStructDesc {
             name: s.name.clone(),
@@ -6851,6 +8333,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: elems.clone(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
         CheckedStructKind::Unit => BcStructDesc {
             name: s.name.clone(),
@@ -6860,6 +8348,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: Vec::new(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
     }
 }
@@ -6900,6 +8394,12 @@ fn lower_enum_desc(e: &CheckedEnum) -> BcEnumDesc {
         variants,
         derives: e.derives.clone(),
         is_copy: e.is_copy,
+        display_fn: e.display_fn.map(|f| f.0 as FnIdx),
+        debug_fn: e.debug_fn.map(|f| f.0 as FnIdx),
+        error_source_fn: e.error_source_fn.map(|f| f.0 as FnIdx),
+        iter_next_fn: e.iter_next_fn.map(|f| f.0 as FnIdx),
+        iter_next_back_fn: e.iter_next_back_fn.map(|f| f.0 as FnIdx),
+        iter_len_fn: e.iter_len_fn.map(|f| f.0 as FnIdx),
     }
 }
 
@@ -6929,16 +8429,63 @@ fn lower_vtable(v: &tine_check::hir::CheckedVtable) -> BcVtable {
     }
 }
 
+fn ty_needs_drop_with_tables(
+    ty: &CheckedTy,
+    structs: &[bool],
+    enums: &[bool],
+    closures: &[bool],
+) -> bool {
+    match ty {
+        CheckedTy::Rc(_)
+        | CheckedTy::Weak(_)
+        | CheckedTy::RefGuard { .. }
+        | CheckedTy::Future(_) => true,
+        CheckedTy::Box(inner)
+        | CheckedTy::RefCell(inner)
+        | CheckedTy::Cell(inner)
+        | CheckedTy::Vec(inner)
+        | CheckedTy::Option(inner)
+        | CheckedTy::Array { elem: inner, .. }
+        | CheckedTy::BTreeSet(inner)
+        | CheckedTy::HashSet(inner) => ty_needs_drop_with_tables(inner, structs, enums, closures),
+        CheckedTy::Iterator { item, .. } => {
+            ty_needs_drop_with_tables(item, structs, enums, closures)
+        }
+        CheckedTy::Result { ok, err } => {
+            ty_needs_drop_with_tables(ok, structs, enums, closures)
+                || ty_needs_drop_with_tables(err, structs, enums, closures)
+        }
+        CheckedTy::Tuple(elems) => elems
+            .iter()
+            .any(|e| ty_needs_drop_with_tables(e, structs, enums, closures)),
+        CheckedTy::BTreeMap { key, val } | CheckedTy::HashMap { key, val } => {
+            ty_needs_drop_with_tables(key, structs, enums, closures)
+                || ty_needs_drop_with_tables(val, structs, enums, closures)
+        }
+        CheckedTy::Struct(sid) => structs.get(sid.0).copied().unwrap_or(false),
+        CheckedTy::Enum(eid) => enums.get(eid.0).copied().unwrap_or(false),
+        CheckedTy::Closure { id, .. } => closures.get(id.0).copied().unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn is_checked_ty_copy(ty: &CheckedTy, structs: &[CheckedStruct], enums: &[CheckedEnum]) -> bool {
     match ty {
         CheckedTy::Bool
         | CheckedTy::Char
+        | CheckedTy::I8
+        | CheckedTy::I16
         | CheckedTy::I32
         | CheckedTy::I64
+        | CheckedTy::I128
+        | CheckedTy::Isize
         | CheckedTy::U8
+        | CheckedTy::U16
         | CheckedTy::U32
         | CheckedTy::U64
+        | CheckedTy::U128
         | CheckedTy::Usize
+        | CheckedTy::F32
         | CheckedTy::F64
         | CheckedTy::Unit
         | CheckedTy::Never
@@ -7113,6 +8660,7 @@ fn make_scrutinee<'t>(
     reg: &Reg,
     expr_ty: &'t CheckedTy,
     peeled_ref_mut: Option<bool>,
+    origin: Option<MoveOrigin>,
 ) -> Scrutinee<'t> {
     match peeled_ref_mut {
         Some(is_mut) => Scrutinee::PeeledPlace {
@@ -7123,7 +8671,15 @@ fn make_scrutinee<'t>(
         None => Scrutinee::Direct {
             reg: *reg,
             ty: expr_ty,
+            origin,
         },
+    }
+}
+
+fn scrutinee_origin(scrut: &Scrutinee<'_>) -> Option<MoveOrigin> {
+    match scrut {
+        Scrutinee::Direct { origin, .. } => *origin,
+        Scrutinee::PeeledPlace { .. } => None,
     }
 }
 

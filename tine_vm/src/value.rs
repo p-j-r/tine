@@ -116,6 +116,8 @@ pub enum Projection {
     Deref,
     IterPendingItem,
     IterPeekedItem,
+    UserIterState,
+    SuccessorsCurItem,
 }
 
 /// Concrete memory/register location backing `&T`, `&mut T`, `&[T]`, `&str`, and Q2 field getters.
@@ -182,20 +184,46 @@ pub enum Value {
     Unit,
     Bool(bool),
     Char(char),
+    I8(i8),
+    I16(i16),
     I32(i32),
     I64(i64),
+    I128(i128),
+    Isize(i64),
     U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
+    U128(u128),
     Usize(u64),
+    #[serde(with = "f32_bits")]
+    F32(f32),
     #[serde(with = "f64_bits")]
     F64(f64),
     Ordering(OrderingVal),
     DiffTag(DiffTagVal),
+    FmtAlignment(u8),
+    FmtError,
     FnPtr(FnIdx),
     Cap(CapId),
     Heap(HeapId),
     Ref(Place),
+    Rc(HeapId),
+    Weak(Option<HeapId>),
+    RefGuard(HeapId),
+}
+
+mod f32_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &f32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u32(val.to_bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        let bits = u32::deserialize(d)?;
+        Ok(f32::from_bits(bits))
+    }
 }
 
 mod f64_bits {
@@ -237,20 +265,30 @@ impl Value {
         match self {
             Self::U64(u) | Self::Usize(u) => Some(*u),
             Self::U8(u) => Some(*u as u64),
+            Self::U16(u) => Some(*u as u64),
             Self::U32(u) => Some(*u as u64),
+            Self::U128(u) => u64::try_from(*u).ok(),
+            Self::I8(i) if *i >= 0 => Some(*i as u64),
+            Self::I16(i) if *i >= 0 => Some(*i as u64),
             Self::I32(i) if *i >= 0 => Some(*i as u64),
-            Self::I64(i) if *i >= 0 => Some(*i as u64),
+            Self::I64(i) | Self::Isize(i) if *i >= 0 => Some(*i as u64),
+            Self::I128(i) => u64::try_from(*i).ok(),
             _ => None,
         }
     }
 
     pub fn as_i128(&self) -> Option<i128> {
         match self {
+            Self::I8(v) => Some(*v as i128),
+            Self::I16(v) => Some(*v as i128),
             Self::I32(v) => Some(*v as i128),
-            Self::I64(v) => Some(*v as i128),
+            Self::I64(v) | Self::Isize(v) => Some(*v as i128),
+            Self::I128(v) => Some(*v),
             Self::U8(v) => Some(*v as i128),
+            Self::U16(v) => Some(*v as i128),
             Self::U32(v) => Some(*v as i128),
             Self::U64(v) | Self::Usize(v) => Some(*v as i128),
+            Self::U128(v) => i128::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -261,12 +299,19 @@ impl Value {
             Self::Unit
                 | Self::Bool(_)
                 | Self::Char(_)
+                | Self::I8(_)
+                | Self::I16(_)
                 | Self::I32(_)
                 | Self::I64(_)
+                | Self::I128(_)
+                | Self::Isize(_)
                 | Self::U8(_)
+                | Self::U16(_)
                 | Self::U32(_)
                 | Self::U64(_)
+                | Self::U128(_)
                 | Self::Usize(_)
+                | Self::F32(_)
                 | Self::F64(_)
                 | Self::Ordering(_)
                 | Self::DiffTag(_)
@@ -281,15 +326,23 @@ pub enum ValueKey {
     Unit,
     Bool(bool),
     Char(char),
+    I8(i8),
+    I16(i16),
     I32(i32),
     I64(i64),
+    I128(i128),
+    Isize(i64),
     U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
+    U128(u128),
     Usize(u64),
     String(String),
     Ordering(OrderingVal),
     DiffTag(DiffTagVal),
+    FmtAlignment(u8),
+    FmtError,
     Tuple(Vec<ValueKey>),
     Array(Vec<ValueKey>),
     Vec(Vec<ValueKey>),
@@ -325,15 +378,23 @@ impl Hash for ValueKey {
             Self::Unit => 0_u8.hash(state),
             Self::Bool(v) => v.hash(state),
             Self::Char(v) => v.hash(state),
+            Self::I8(v) => v.hash(state),
+            Self::I16(v) => v.hash(state),
             Self::I32(v) => v.hash(state),
             Self::I64(v) => v.hash(state),
+            Self::I128(v) => v.hash(state),
+            Self::Isize(v) => (*v as isize).hash(state),
             Self::U8(v) => v.hash(state),
+            Self::U16(v) => v.hash(state),
             Self::U32(v) => v.hash(state),
             Self::U64(v) => v.hash(state),
+            Self::U128(v) => v.hash(state),
             Self::Usize(v) => (*v as usize).hash(state),
             Self::String(v) => v.hash(state),
             Self::Ordering(v) => Ordering::from(*v).hash(state),
             Self::DiffTag(v) => v.discriminant().hash(state),
+            Self::FmtAlignment(v) => v.hash(state),
+            Self::FmtError => 1_u8.hash(state),
             Self::Tuple(elems) | Self::Array(elems) => {
                 for e in elems {
                     e.hash(state);

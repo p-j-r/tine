@@ -1,0 +1,28 @@
+{
+  "id": "task_55_async_join_ten_reads",
+  "category": "fanout_audit",
+  "prompt": "Glob `items/*.txt` (10 files), launch 10 `async move` futures calling `cx.repo.read_to_string` and `cx.repo.metadata`, await all 10 with `join_all`, also evaluate an `async ||` closure with `join_any` + `join_all(remaining)`, write `join_summary.json` in `cx.work`, and print `reads=<n> total_bytes=<b> first=<f> last=<l>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 155,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "reads=10 total_bytes=133 first=item_00:alpha last=item_09:juliet"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "join_summary.json"
+    ],
+    "work_file_contains": {
+      "join_summary.json": "\"reads\":10"
+    }
+  }
+}
