@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use crate::error::BenchError;
 use crate::fixture::{LoadedFixture, collect_work_files, validate_checker};
 
-const JS_HARNESS_TEMPLATE: &str = include_str!("js_harness.js");
+const JS_RUNNER_TEMPLATE: &str = include_str!("js_runner.js");
 const INJECTION_MARKER: &str = "// __TINE_BENCH_BASELINE_JS__";
 
 /// Execution output from running a baseline (`baseline.js` or `baseline.sh`).
@@ -87,12 +87,12 @@ pub fn run_js_baseline(fixture: &LoadedFixture) -> Result<BaselineRunnerOutput, 
     })
 }
 
-/// Builds a standalone `.cjs` script from the embedded JS runtime harness and `baseline_js`.
+/// Builds a standalone `.cjs` script from the embedded JS runtime runner and `baseline_js`.
 pub fn assemble_js_script(baseline_js: &str) -> Result<String, BenchError> {
-    if !JS_HARNESS_TEMPLATE.contains(INJECTION_MARKER) {
+    if !JS_RUNNER_TEMPLATE.contains(INJECTION_MARKER) {
         return Err(BenchError::Runner(
-            "js_harness.js missing injection marker".to_string(),
+            "js_runner.js missing injection marker".to_string(),
         ));
     }
-    Ok(JS_HARNESS_TEMPLATE.replace(INJECTION_MARKER, baseline_js))
+    Ok(JS_RUNNER_TEMPLATE.replace(INJECTION_MARKER, baseline_js))
 }

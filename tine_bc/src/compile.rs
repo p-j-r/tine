@@ -832,11 +832,28 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         )
     }
 
+    fn emit_iter_next_jump_placeholder(
+        &mut self,
+        dst_item: Reg,
+        iter: Reg,
+        span: Span,
+    ) -> u32 {
+        self.emit(
+            Op::IterNextJump {
+                dst_item,
+                iter,
+                empty_target: u32::MAX,
+            },
+            span,
+        )
+    }
+
     fn patch_jump(&mut self, op_idx: u32, target: u32) {
         match &mut self.code[op_idx as usize] {
             Op::Jump(t) => *t = target,
             Op::JumpIfFalse { target: t, .. } => *t = target,
             Op::JumpIfTrue { target: t, .. } => *t = target,
+            Op::IterNextJump { empty_target: t, .. } => *t = target,
             _ => unreachable!("attempted to patch non-jump opcode"),
         }
     }
@@ -891,9 +908,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             self.emit(Op::Copy { dst, src }, span);
         } else {
             self.emit(Op::Move { dst, src }, span);
-            if self.ty_needs_drop(ty) {
-                self.emit(Op::LoadUnit { dst: src }, span);
-            }
         }
     }
 
@@ -937,8 +951,25 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     }
 
     fn compile_block(&mut self, block: &CheckedBlock) -> Result<Reg, CompileError> {
-        let dst = self.alloc_reg()?;
+        self.compile_block_inner(block, false)
+    }
+
+    fn compile_block_discard(&mut self, block: &CheckedBlock) -> Result<(), CompileError> {
+        let _ = self.compile_block_inner(block, true)?;
+        Ok(())
+    }
+
+    fn compile_block_inner(
+        &mut self,
+        block: &CheckedBlock,
+        discard: bool,
+    ) -> Result<Reg, CompileError> {
         let has_label = block.label.is_some();
+        let dst = if discard && !has_label && block.tail_expr.is_none() {
+            0
+        } else {
+            self.alloc_reg()?
+        };
         if has_label {
             self.control_stack.push(ControlTarget {
                 label: block.label.clone(),
@@ -976,7 +1007,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 tail.span,
             );
             self.emit_temp_drops_for_top_frame();
-        } else {
+        } else if !discard || has_label {
             self.emit(Op::LoadUnit { dst }, block.span);
         }
 
@@ -1577,7 +1608,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 args,
             } => self.compile_call_method(receiver, *receiver_kind, target, args, &expr.ty, span),
             CheckedExprKind::CallClosure { callee, args } => {
-                let closure = self.compile_expr(callee)?;
+                let closure = self.compile_borrow_expr(callee)?;
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
@@ -2344,8 +2375,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match &target.kind {
             CheckedExprKind::Var(vid) => {
                 let var_reg = self.ensure_var_reg(*vid)?;
-                let rhs_reg = self.compile_expr(value)?;
-                self.unmark_temp_drop(rhs_reg);
                 if let Some(cop) = op {
                     let ty = ScalarTy::from_checked_ty(&target.ty).ok_or_else(|| {
                         CompileError::new(
@@ -2353,10 +2382,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             span,
                         )
                     })?;
-                    let res = self.alloc_reg()?;
+                    let rhs_reg = if let CheckedExprKind::Var(rv) = &value.kind
+                        && self.is_copy(&value.ty)
+                    {
+                        self.ensure_var_reg(*rv)?
+                    } else {
+                        let r = self.compile_expr(value)?;
+                        self.unmark_temp_drop(r);
+                        r
+                    };
                     self.emit(
                         Op::Binary {
-                            dst: res,
+                            dst: var_reg,
                             op: cop,
                             lhs: var_reg,
                             rhs: rhs_reg,
@@ -2364,14 +2401,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         },
                         span,
                     );
-                    self.emit(
-                        Op::Assign {
-                            dst: var_reg,
-                            src: res,
-                        },
-                        span,
-                    );
                 } else {
+                    let rhs_reg = self.compile_expr(value)?;
+                    self.unmark_temp_drop(rhs_reg);
                     if self.ty_needs_drop(&target.ty) {
                         self.emit(Op::DropVal { src: var_reg }, span);
                     }
@@ -3871,7 +3903,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             return Ok(dst);
         }
 
-        // Compiled consumers over `IterNext`
+        // Compiled consumers over `IterNextJump`
         let (iter_reg, item_ty) = self.ensure_iter_expr(receiver)?;
         match method {
             "fold" if args.len() == 2 => {
@@ -3879,34 +3911,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.unmark_temp_drop(acc);
                 let func = self.compile_expr(&args[1])?;
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let new_acc = self.alloc_reg()?;
                 self.emit(
                     Op::CallClosure {
@@ -3935,34 +3941,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let acc = self.alloc_reg()?;
                 self.compile_default_value(ret_ty, acc, span)?;
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let raw_item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: raw_item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(raw_item, iter_reg, span);
                 let val_reg = if matches!(item_ty, CheckedTy::Ref { .. }) {
                     let d = self.alloc_reg()?;
                     self.emit(
@@ -4011,24 +3991,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
+                let unused_item = self.alloc_reg()?;
+                let exit_jmp =
+                    self.emit_iter_next_jump_placeholder(unused_item, iter_reg, span);
+                if self.ty_needs_drop(&item_ty) {
+                    self.emit(Op::DropVal { src: unused_item }, span);
+                }
                 self.emit(
                     Op::Binary {
                         dst: cnt,
@@ -4049,34 +4017,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let res = self.alloc_reg()?;
                 self.emit(Op::LoadBool { dst: res, val: false }, span);
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let b = self.alloc_reg()?;
                 self.emit(
                     Op::CallClosure {
@@ -4102,34 +4044,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let res = self.alloc_reg()?;
                 self.emit(Op::LoadBool { dst: res, val: true }, span);
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let b = self.alloc_reg()?;
                 self.emit(
                     Op::CallClosure {
@@ -4162,34 +4078,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let item_ref = self.alloc_reg()?;
                 self.emit(
                     Op::RefLocal {
@@ -4220,6 +4110,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let found_jmp = self.emit_jump_placeholder(span);
                 let cont_pc = self.current_pc();
                 self.patch_jump(cont_jmp, cont_pc);
+                if self.ty_needs_drop(&item_ty) {
+                    self.emit(Op::DropVal { src: item }, span);
+                }
                 self.emit(Op::Jump(loop_head), span);
                 let exit_pc = self.current_pc();
                 self.patch_jump(exit_jmp, exit_pc);
@@ -4256,34 +4149,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let b = self.alloc_reg()?;
                 self.emit(
                     Op::CallClosure {
@@ -4324,34 +4191,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             "for_each" if args.len() == 1 => {
                 let func = self.compile_expr(&args[0])?;
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
                 let item = self.alloc_reg()?;
-                self.emit(
-                    Op::GetBuiltinField {
-                        dst: item,
-                        src: opt,
-                        field_idx: 0,
-                        field_name: None,
-                    },
-                    span,
-                );
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let unused = self.alloc_reg()?;
                 self.emit(
                     Op::CallClosure {
@@ -4378,35 +4219,38 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let has_last = self.alloc_reg()?;
+                self.emit(Op::LoadBool { dst: has_last, val: false }, span);
+                let last_item = self.alloc_reg()?;
+                self.emit(Op::LoadUnit { dst: last_item }, span);
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
+                let item = self.alloc_reg()?;
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
+                if self.ty_needs_drop(&item_ty) {
+                    self.emit(Op::DropVal { src: last_item }, span);
+                }
                 self.emit(
                     Op::Move {
-                        dst: res,
-                        src: opt,
+                        dst: last_item,
+                        src: item,
                     },
                     span,
                 );
+                self.emit(Op::LoadBool { dst: has_last, val: true }, span);
                 self.emit(Op::Jump(loop_head), span);
                 let exit_pc = self.current_pc();
                 self.patch_jump(exit_jmp, exit_pc);
+                let empty_jmp = self.emit_jump_if_false_placeholder(has_last, span);
+                self.emit(
+                    Op::MakeBuiltinVariant {
+                        dst: res,
+                        kind: BuiltinVariantKind::OptionSome,
+                        fields: vec![(None, last_item)],
+                    },
+                    span,
+                );
+                let done_pc = self.current_pc();
+                self.patch_jump(empty_jmp, done_pc);
                 Ok(res)
             }
             "nth" if args.len() == 1 => {
@@ -4439,24 +4283,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     span,
                 );
                 let loop_head = self.current_pc();
-                let opt = self.alloc_reg()?;
-                self.emit(
-                    Op::IterNext {
-                        dst_opt: opt,
-                        iter: iter_reg,
-                    },
-                    span,
-                );
-                let is_some = self.alloc_reg()?;
-                self.emit(
-                    Op::TestBuiltinVariant {
-                        dst_bool: is_some,
-                        src: opt,
-                        kind: BuiltinVariantKind::OptionSome,
-                    },
-                    span,
-                );
-                let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
+                let item = self.alloc_reg()?;
+                let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
                 let is_zero = self.alloc_reg()?;
                 self.emit(
                     Op::Binary {
@@ -4470,15 +4298,19 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 );
                 let dec_jmp = self.emit_jump_if_false_placeholder(is_zero, span);
                 self.emit(
-                    Op::Move {
+                    Op::MakeBuiltinVariant {
                         dst: res,
-                        src: opt,
+                        kind: BuiltinVariantKind::OptionSome,
+                        fields: vec![(None, item)],
                     },
                     span,
                 );
                 let found_jmp = self.emit_jump_placeholder(span);
                 let dec_pc = self.current_pc();
                 self.patch_jump(dec_jmp, dec_pc);
+                if self.ty_needs_drop(&item_ty) {
+                    self.emit(Op::DropVal { src: item }, span);
+                }
                 self.emit(
                     Op::Binary {
                         dst: n,
@@ -4495,10 +4327,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.patch_jump(found_jmp, exit_pc);
                 Ok(res)
             }
-            "min" | "max" => self.compile_iter_min_max(iter_reg, method == "min", span),
-            "min_by_key" | "max_by_key" if args.len() == 1 => {
-                self.compile_iter_min_max_by_key(iter_reg, &args[0], method == "min_by_key", span)
-            }
+            "min" | "max" => self.compile_iter_min_max(iter_reg, &item_ty, method == "min", span),
+            "min_by_key" | "max_by_key" if args.len() == 1 => self.compile_iter_min_max_by_key(
+                iter_reg,
+                &item_ty,
+                &args[0],
+                method == "min_by_key",
+                span,
+            ),
             "collect" => self.compile_iter_collect(iter_reg, &item_ty, ret_ty, span),
             other => Err(CompileError::new(
                 format!("unsupported Iterator method `{other}`"),
@@ -4510,9 +4346,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     fn compile_iter_min_max(
         &mut self,
         iter_reg: Reg,
+        item_ty: &CheckedTy,
         is_min: bool,
         span: Span,
     ) -> Result<Reg, CompileError> {
+        let item_needs_drop = self.ty_needs_drop(item_ty);
         let res = self.alloc_reg()?;
         self.emit(
             Op::MakeBuiltinVariant {
@@ -4522,66 +4360,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let first_opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: first_opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let has_first = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: has_first,
-                src: first_opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let empty_jmp = self.emit_jump_if_false_placeholder(has_first, span);
-
         let best = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: best,
-                src: first_opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let empty_jmp = self.emit_iter_next_jump_placeholder(best, iter_reg, span);
 
         let loop_head = self.current_pc();
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let finish_jmp = self.emit_jump_if_false_placeholder(is_some, span);
-
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let finish_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
+
         let item_ref = self.alloc_reg()?;
         self.emit(
             Op::RefLocal {
@@ -4624,11 +4409,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         );
         // min: replace best when item < best (is_less == true)
         // max: replace best when item >= best (is_less == false, matching Iterator::max last-wins tiebreak)
-        let skip_jmp = if is_min {
-            self.emit_jump_if_false_placeholder(is_less, span)
-        } else {
+        let replace_jmp = if is_min {
             self.emit_jump_if_true_placeholder(is_less, span)
+        } else {
+            self.emit_jump_if_false_placeholder(is_less, span)
         };
+        if item_needs_drop {
+            self.emit(Op::DropVal { src: item }, span);
+        }
+        self.emit(Op::Jump(loop_head), span);
+
+        let replace_pc = self.current_pc();
+        self.patch_jump(replace_jmp, replace_pc);
+        if item_needs_drop {
+            self.emit(Op::DropVal { src: best }, span);
+        }
         self.emit(
             Op::Move {
                 dst: best,
@@ -4636,8 +4431,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let skip_pc = self.current_pc();
-        self.patch_jump(skip_jmp, skip_pc);
         self.emit(Op::Jump(loop_head), span);
 
         let finish_pc = self.current_pc();
@@ -4659,10 +4452,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     fn compile_iter_min_max_by_key(
         &mut self,
         iter_reg: Reg,
+        item_ty: &CheckedTy,
         key_fn_expr: &CheckedExpr,
         is_min: bool,
         span: Span,
     ) -> Result<Reg, CompileError> {
+        let item_needs_drop = self.ty_needs_drop(item_ty);
+        let key_needs_drop = match &key_fn_expr.ty {
+            CheckedTy::FnPtr { ret, .. } | CheckedTy::Closure { ret, .. } => self.ty_needs_drop(ret),
+            _ => true,
+        };
         let key_fn = self.compile_expr(key_fn_expr)?;
         let res = self.alloc_reg()?;
         self.emit(
@@ -4673,35 +4472,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let first_opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: first_opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let has_first = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: has_first,
-                src: first_opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let empty_jmp = self.emit_jump_if_false_placeholder(has_first, span);
-
         let best_item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: best_item,
-                src: first_opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let empty_jmp = self.emit_iter_next_jump_placeholder(best_item, iter_reg, span);
+
         let best_ref = self.alloc_reg()?;
         self.emit(
             Op::RefLocal {
@@ -4722,35 +4495,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         );
 
         let loop_head = self.current_pc();
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let finish_jmp = self.emit_jump_if_false_placeholder(is_some, span);
-
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let finish_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
+
         let item_ref = self.alloc_reg()?;
         self.emit(
             Op::RefLocal {
@@ -4810,11 +4557,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let skip_jmp = if is_min {
-            self.emit_jump_if_false_placeholder(is_less, span)
-        } else {
+        let replace_jmp = if is_min {
             self.emit_jump_if_true_placeholder(is_less, span)
+        } else {
+            self.emit_jump_if_false_placeholder(is_less, span)
         };
+        if item_needs_drop {
+            self.emit(Op::DropVal { src: item }, span);
+        }
+        if key_needs_drop {
+            self.emit(Op::DropVal { src: key }, span);
+        }
+        self.emit(Op::Jump(loop_head), span);
+
+        let replace_pc = self.current_pc();
+        self.patch_jump(replace_jmp, replace_pc);
+        if item_needs_drop {
+            self.emit(Op::DropVal { src: best_item }, span);
+        }
+        if key_needs_drop {
+            self.emit(Op::DropVal { src: best_key }, span);
+        }
         self.emit(
             Op::Move {
                 dst: best_item,
@@ -4829,12 +4592,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             },
             span,
         );
-        let skip_pc = self.current_pc();
-        self.patch_jump(skip_jmp, skip_pc);
         self.emit(Op::Jump(loop_head), span);
 
         let finish_pc = self.current_pc();
         self.patch_jump(finish_jmp, finish_pc);
+        if key_needs_drop {
+            self.emit(Op::DropVal { src: best_key }, span);
+        }
         self.emit(
             Op::MakeBuiltinVariant {
                 dst: res,
@@ -4864,35 +4628,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             };
             let (col_reg, col_ref) = self.init_collect_container(ok_ty, span)?;
             let loop_head = self.current_pc();
-            let opt = self.alloc_reg()?;
-            self.emit(
-                Op::IterNext {
-                    dst_opt: opt,
-                    iter: iter_reg,
-                },
-                span,
-            );
-            let is_some = self.alloc_reg()?;
-            self.emit(
-                Op::TestBuiltinVariant {
-                    dst_bool: is_some,
-                    src: opt,
-                    kind: BuiltinVariantKind::OptionSome,
-                },
-                span,
-            );
-            let ok_done_jmp = self.emit_jump_if_false_placeholder(is_some, span);
-
             let res_item = self.alloc_reg()?;
-            self.emit(
-                Op::GetBuiltinField {
-                    dst: res_item,
-                    src: opt,
-                    field_idx: 0,
-                    field_name: None,
-                },
-                span,
-            );
+            let ok_done_jmp = self.emit_iter_next_jump_placeholder(res_item, iter_reg, span);
+
             let is_ok = self.alloc_reg()?;
             self.emit(
                 Op::TestBuiltinVariant {
@@ -4956,34 +4694,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         let (col_reg, col_ref) = self.init_collect_container(target_ty, span)?;
         let loop_head = self.current_pc();
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
         self.push_collect_item(col_ref, target_ty, item_ty, item, span)?;
         self.emit(Op::Jump(loop_head), span);
 
@@ -6119,34 +5831,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let vec_ref = self.compile_expr(receiver)?;
         let (iter_reg, _) = self.ensure_iter_expr(iter_expr)?;
         let loop_head = self.current_pc();
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
         let push_unused = self.alloc_reg()?;
         self.emit(
             Op::CallMethod {
@@ -6178,34 +5864,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let map_ref = self.compile_expr(receiver)?;
         let (iter_reg, _) = self.ensure_iter_expr(iter_expr)?;
         let loop_head = self.current_pc();
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
         let k = self.alloc_reg()?;
         self.emit(
             Op::GetTupleField {
@@ -6759,6 +6419,162 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         Ok(dst)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn compile_for_int_range(
+        &mut self,
+        label: Option<String>,
+        pat: &CheckedPat,
+        start_expr: &CheckedExpr,
+        end_expr: &CheckedExpr,
+        inclusive: bool,
+        elem_ty: ScalarTy,
+        item_ty: &CheckedTy,
+        body: &CheckedBlock,
+        span: Span,
+    ) -> Result<Reg, CompileError> {
+        let dst = self.alloc_reg()?;
+        self.emit(Op::LoadUnit { dst }, span);
+        self.push_drop_scope();
+        self.push_temp_frame();
+        let start_val = self.compile_expr(start_expr)?;
+        let cur = self.alloc_reg()?;
+        self.emit(Op::Copy { dst: cur, src: start_val }, span);
+        let end_val = self.compile_expr(end_expr)?;
+        let end_reg = self.alloc_reg()?;
+        self.emit(Op::Copy { dst: end_reg, src: end_val }, span);
+        self.emit_temp_drops_for_top_frame();
+
+        let one = self.alloc_reg()?;
+        self.emit(
+            Op::LoadInt {
+                dst: one,
+                val: 1,
+                ty: elem_ty,
+            },
+            span,
+        );
+
+        let empty_init_jmp = if inclusive {
+            let init_cond = self.alloc_reg()?;
+            self.emit(
+                Op::Binary {
+                    dst: init_cond,
+                    op: BinOp::Le,
+                    lhs: cur,
+                    rhs: end_reg,
+                    ty: elem_ty,
+                },
+                span,
+            );
+            Some(self.emit_jump_if_false_placeholder(init_cond, span))
+        } else {
+            None
+        };
+
+        let loop_head = self.current_pc();
+        self.control_stack.push(ControlTarget {
+            label,
+            kind: TargetKind::Loop,
+            break_dst: Some(dst),
+            break_patches: Vec::new(),
+            continue_target: None,
+            continue_patches: Vec::new(),
+            drop_scope_depth: self.drop_scopes.len(),
+            temp_frame_depth: self.stmt_temp_drops.len(),
+        });
+
+        let exit_jmp = if !inclusive {
+            let cond = self.alloc_reg()?;
+            self.emit(
+                Op::Binary {
+                    dst: cond,
+                    op: BinOp::Lt,
+                    lhs: cur,
+                    rhs: end_reg,
+                    ty: elem_ty,
+                },
+                span,
+            );
+            Some(self.emit_jump_if_false_placeholder(cond, span))
+        } else {
+            None
+        };
+
+        self.push_drop_scope();
+        self.push_temp_frame();
+        let mut pat_fails = Vec::new();
+        match &pat.kind {
+            CheckedPatKind::Wildcard => {}
+            CheckedPatKind::Binding {
+                var_id,
+                by_ref: None,
+                subpat: None,
+                ..
+            } => {
+                let vreg = self.ensure_var_reg(*var_id)?;
+                self.emit(Op::Copy { dst: vreg, src: cur }, pat.span);
+            }
+            _ => {
+                let item = self.alloc_reg()?;
+                self.emit(Op::Copy { dst: item, src: cur }, span);
+                let scrut =
+                    make_scrutinee(&item, item_ty, None, Some(MoveOrigin::RootTemp(item)));
+                self.compile_irrefutable_pat(pat, &scrut, &mut pat_fails)?;
+            }
+        }
+        self.emit_temp_drops_for_top_frame();
+        self.compile_block_discard(body)?;
+        self.pop_drop_scope(body.span);
+
+        let step_pc = self.current_pc();
+        let target = self.control_stack.pop().expect("control stack balanced");
+        self.patch_all(target.continue_patches, step_pc);
+
+        let inclusive_done_jmp = if inclusive {
+            let has_next = self.alloc_reg()?;
+            self.emit(
+                Op::Binary {
+                    dst: has_next,
+                    op: BinOp::Lt,
+                    lhs: cur,
+                    rhs: end_reg,
+                    ty: elem_ty,
+                },
+                span,
+            );
+            Some(self.emit_jump_if_false_placeholder(has_next, span))
+        } else {
+            None
+        };
+
+        self.emit(
+            Op::Binary {
+                dst: cur,
+                op: BinOp::Add,
+                lhs: cur,
+                rhs: one,
+                ty: elem_ty,
+            },
+            span,
+        );
+        self.emit(Op::Jump(loop_head), span);
+
+        let end_pc = self.current_pc();
+        if let Some(j) = empty_init_jmp {
+            self.patch_jump(j, end_pc);
+        }
+        if let Some(j) = exit_jmp {
+            self.patch_jump(j, end_pc);
+        }
+        if let Some(j) = inclusive_done_jmp {
+            self.patch_jump(j, end_pc);
+        }
+        self.patch_all(pat_fails, end_pc);
+        self.patch_all(target.break_patches, end_pc);
+        self.pop_drop_scope(span);
+        Ok(dst)
+    }
+
     fn compile_for(
         &mut self,
         label: Option<String>,
@@ -6767,6 +6583,33 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         body: &CheckedBlock,
         span: Span,
     ) -> Result<Reg, CompileError> {
+        if let CheckedExprKind::Range {
+            start: Some(start_expr),
+            end: Some(end_expr),
+            inclusive,
+        } = &iter_expr.kind
+            && let Some((elem_ty, item_ty)) = match &iter_expr.ty {
+                CheckedTy::Range(inner) | CheckedTy::RangeInclusive(inner) => {
+                    ScalarTy::from_checked_ty(inner)
+                        .filter(|t| t.is_integer())
+                        .map(|t| (t, inner.as_ref()))
+                }
+                _ => None,
+            }
+        {
+            return self.compile_for_int_range(
+                label,
+                pat,
+                start_expr,
+                end_expr,
+                *inclusive,
+                elem_ty,
+                item_ty,
+                body,
+                span,
+            );
+        }
+
         let dst = self.alloc_reg()?;
         self.emit(Op::LoadUnit { dst }, span);
         self.push_drop_scope();
@@ -6793,35 +6636,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             temp_frame_depth: self.stmt_temp_drops.len(),
         });
 
-        let opt = self.alloc_reg()?;
-        self.emit(
-            Op::IterNext {
-                dst_opt: opt,
-                iter: iter_reg,
-            },
-            span,
-        );
-        let is_some = self.alloc_reg()?;
-        self.emit(
-            Op::TestBuiltinVariant {
-                dst_bool: is_some,
-                src: opt,
-                kind: BuiltinVariantKind::OptionSome,
-            },
-            span,
-        );
-        let exit_jmp = self.emit_jump_if_false_placeholder(is_some, span);
-
         let item = self.alloc_reg()?;
-        self.emit(
-            Op::GetBuiltinField {
-                dst: item,
-                src: opt,
-                field_idx: 0,
-                field_name: None,
-            },
-            span,
-        );
+        let exit_jmp = self.emit_iter_next_jump_placeholder(item, iter_reg, span);
+
         self.push_drop_scope();
         self.push_temp_frame();
         self.record_temp_drop(item, &item_ty, span);
@@ -6829,7 +6646,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let mut pat_fails = Vec::new();
         self.compile_irrefutable_pat(pat, &scrut, &mut pat_fails)?;
         self.emit_temp_drops_for_top_frame();
-        let _ = self.compile_block(body)?;
+        self.compile_block_discard(body)?;
         self.pop_drop_scope(body.span);
         self.emit(Op::Jump(loop_head), span);
 
@@ -7390,7 +7207,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         );
                     }
                     (None, Scrutinee::Direct { reg, ty, origin }) => {
-                        if subpat.is_some() || self.is_copy(ty) {
+                        if defer_clears || subpat.is_some() || self.is_copy(ty) {
                             self.emit(
                                 Op::Copy {
                                     dst: bound_reg,

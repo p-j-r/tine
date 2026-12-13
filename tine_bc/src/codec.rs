@@ -2174,6 +2174,16 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             e.u16(*dst_opt);
             e.u16(*iter);
         }
+        Op::IterNextJump {
+            dst_item,
+            iter,
+            empty_target,
+        } => {
+            e.u8(80);
+            e.u16(*dst_item);
+            e.u16(*iter);
+            e.u32(*empty_target);
+        }
         Op::LoadU128 { dst, val } => {
             e.u8(72);
             e.u16(*dst);
@@ -2641,6 +2651,11 @@ fn decode_op(d: &mut Decoder<'_>) -> Result<Op, CodecError> {
             items: d.u16()?,
             is_any: d.bool()?,
         }),
+        80 => Ok(Op::IterNextJump {
+            dst_item: d.u16()?,
+            iter: d.u16()?,
+            empty_target: d.u32()?,
+        }),
         tag => Err(CodecError::InvalidTag { kind: "Op", tag }),
     }
 }
@@ -2995,6 +3010,11 @@ mod tests {
             Op::IterNext {
                 dst_opt: 0,
                 iter: 1,
+            },
+            Op::IterNextJump {
+                dst_item: 0,
+                iter: 1,
+                empty_target: 42,
             },
             Op::DropVal { src: 0 },
             Op::ClearMoved {

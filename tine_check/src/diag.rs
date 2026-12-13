@@ -53,6 +53,31 @@ pub fn sort_diagnostics(diags: &mut Vec<Diagnostic>) {
     diags.dedup();
 }
 
+/// Suppresses follow-on `T0101` (`cannot find ...`) diagnostics whose span overlaps
+/// an earlier `T0005` (forbidden `std`/`tine_std` path) diagnostic.
+pub fn suppress_t0101_on_t0005_spans(diags: &mut Vec<Diagnostic>) {
+    let t0005_spans: Vec<Span> = diags
+        .iter()
+        .filter(|d| d.code == "T0005")
+        .map(|d| d.span)
+        .collect();
+    if t0005_spans.is_empty() {
+        return;
+    }
+    diags.retain(|d| {
+        if d.code != "T0101" {
+            return true;
+        }
+        !t0005_spans.iter().any(|&s| {
+            d.span == s
+                || (!d.span.is_empty()
+                    && !s.is_empty()
+                    && d.span.start < s.end
+                    && s.start < d.span.end)
+        })
+    });
+}
+
 /// Renders a single diagnostic in compact `rustc`-style format.
 pub fn render_diagnostic(diag: &Diagnostic, file_name: &str, source_map: &SourceMap) -> String {
     let (start_lc, end_lc) = source_map.span_lines(diag.span);

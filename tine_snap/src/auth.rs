@@ -7,7 +7,7 @@ pub const HMAC_PREFIX: &str = "hmac-sha256:";
 type HmacSha256 = Hmac<Sha256>;
 
 /// Computes an authentication tag `"hmac-sha256:<64-lowercase-hex>"` over `snapshot_bytes`
-/// using the harness brain's `secret_key`.
+/// using the host brain's `secret_key`.
 pub fn sign_snapshot(secret_key: &[u8], snapshot_bytes: &[u8]) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret_key).expect("HMAC-SHA256 accepts keys of any length");

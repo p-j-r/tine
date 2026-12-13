@@ -2745,6 +2745,14 @@ impl ResolvedProgram {
                 if let TypeBound::Trait { path, .. } = first {
                     match self.resolve_trait_path(mod_id, path, diags) {
                         Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error)) => InferTy::DynError,
+                        Some(ResolvedTraitTarget::FnTrait(_)) => {
+                            diags.push(Diagnostic::new(
+                                "T0109",
+                                "trait objects for Fn/FnMut/FnOnce are not supported; use generic F: Fn(...) or fn(...) -> ...",
+                                *span,
+                            ));
+                            InferTy::Error
+                        }
                         Some(ResolvedTraitTarget::User(tid)) => {
                             if !self.traits[tid.0].is_object_safe {
                                 diags.push(
@@ -2938,6 +2946,15 @@ impl ResolvedProgram {
                     }
                     ("std::iter", "Iterator" | "IntoIterator" | "FromIterator" | "DoubleEndedIterator" | "ExactSizeIterator") => {
                         BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
+                    }
+                    ("std::ops", "Fn") => {
+                        Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::Fn))
+                    }
+                    ("std::ops", "FnMut") => {
+                        Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::FnMut))
+                    }
+                    ("std::ops", "FnOnce") => {
+                        Some(ResolvedTraitTarget::FnTrait(crate::hir::ClosureKind::FnOnce))
                     }
                     ("std::ops", _)
                         if matches!(

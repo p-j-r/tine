@@ -15,8 +15,8 @@ pub mod wot;
 pub use etf::{decode_etf, encode_etf};
 pub use frame::{
     DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_JSON_DEPTH, FrameCodec,
-    FrameError, FrameLimits, PROTOCOL_NAME, PROTOCOL_VERSION, RawFrame, WireEncoding,
-    check_json_depth,
+    FrameError, FrameLimits, PROTOCOL_NAME, PROTOCOL_VERSION, RawFrame, ReadFrameOutcome,
+    RecoverableFrameError, WireEncoding, check_json_depth,
 };
 pub use profile::CapProfile;
 pub use protocol::{

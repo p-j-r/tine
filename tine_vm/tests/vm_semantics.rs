@@ -1920,3 +1920,582 @@ fn preemption_deadline_stops_infinite_loop_near_deadline() {
         "expected elapsed near 40ms deadline, got {elapsed:?}"
     );
 }
+
+#[test]
+fn v1_non_allocating_loops_10m_range_fib_and_1m_format() {
+    // 1. `for i in 0..10_000_000u64` finishes under default limits with zero per-iter heap growth.
+    let src_10m = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut sum = 0u64;
+            for i in 0..10_000_000u64 {
+                sum += i;
+            }
+            println!("{sum}");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src_10m, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout.trim(), "49999995000000");
+    assert!(
+        vm.heap.peak_bytes <= 128,
+        "expected flat memory on 10M integer range loop, got peak_bytes={}",
+        vm.heap.peak_bytes
+    );
+    assert_eq!(vm.gc_stats().0, 0);
+
+    // 2. Boundary cases for integer Range and RangeInclusive (`0u8..=u8::MAX`, signed, start > end, break/continue).
+    let src_bounds = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut u8_sum = 0u64;
+            for x in 0u8..=u8::MAX {
+                u8_sum += x as u64;
+            }
+            let mut i8_cnt = 0i32;
+            for _ in i8::MIN..=i8::MAX {
+                i8_cnt += 1;
+            }
+            let mut empty_cnt = 0i32;
+            for _ in 10u8..=5u8 {
+                empty_cnt += 1;
+            }
+            for _ in 10i32..5i32 {
+                empty_cnt += 1;
+            }
+            let mut single_max = 0u64;
+            for x in u8::MAX..=u8::MAX {
+                single_max += x as u64;
+            }
+            let mut bc_sum = 0u8;
+            for x in 250u8..=255u8 {
+                if x == 252 {
+                    continue;
+                }
+                if x == 255 {
+                    break;
+                }
+                bc_sum += 1;
+            }
+            println!("{u8_sum},{i8_cnt},{empty_cnt},{single_max},{bc_sum}");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src_bounds, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout.trim(), "32640,256,0,255,4");
+    assert!(vm.heap.peak_bytes <= 256);
+
+    // 3. 200,000 x fib calls finish well under default limits with flat memory.
+    let src_fib = r#"
+        use tine_std::prelude::*;
+        fn fib(n: u64) -> u64 {
+            let mut a = 0u64;
+            let mut b = 1u64;
+            for _ in 0..n {
+                let next = a + b;
+                a = b;
+                b = next;
+            }
+            a
+        }
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut acc = 0u64;
+            for i in 0..200_000u64 {
+                acc += fib(i % 12);
+            }
+            println!("{acc}");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src_fib, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert!(
+        vm.heap.peak_bytes <= 256,
+        "expected flat memory on 200k fib, got peak_bytes={}",
+        vm.heap.peak_bytes
+    );
+
+    // 4. 1,000,000 x format!("{k}") completes comfortably under default 64 MiB limit via GC.
+    let src_fmt = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut total_bytes = 0usize;
+            for k in 0..1_000_000u64 {
+                let s = format!("{k}");
+                total_bytes += s.len();
+            }
+            println!("{total_bytes}");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src_fmt, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout.trim(), "5888890");
+    assert!(
+        vm.heap.peak_bytes < 512 * 1024,
+        "expected < 512 KiB peak on 1M format!, got {} bytes",
+        vm.heap.peak_bytes
+    );
+    assert!(vm.gc_stats().0 > 0, "expected watermark GC to have run");
+}
+
+#[test]
+fn v1_ownership_hygiene_move_drop_return_and_container_shrink() {
+    let src = r#"
+        use tine_std::prelude::*;
+        use std::rc::{Rc, Weak};
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn consume_and_return(r: Rc<RefCell<i32>>) -> i32 {
+            let _inner = r;
+            99
+        }
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+
+            // 1. Move, overwrite, and Return local clearing drop Rc accurately.
+            let master = Rc::new(RefCell::new(10));
+            let w: Weak<RefCell<i32>> = Rc::downgrade(&master);
+            assert_eq!(Rc::strong_count(&master), 1);
+            let moved = Rc::clone(&master);
+            assert_eq!(Rc::strong_count(&master), 2);
+            assert_eq!(consume_and_return(moved), 99);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 2. Match guard defer_clears keeps scrutinee valid across failed guard.
+            let opt = Some(Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 2);
+            let picked = match opt {
+                Some(x) if *x.borrow() == 999 => Rc::strong_count(&x),
+                Some(x) => Rc::strong_count(&x),
+                None => 0,
+            };
+            assert_eq!(picked, 2);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 3. Container shrink drops: Vec pop/clear/truncate/dedup/resize
+            let mut v = vec![Rc::clone(&master), Rc::clone(&master), Rc::clone(&master)];
+            assert_eq!(Rc::strong_count(&master), 4);
+            v.dedup();
+            assert_eq!(v.len(), 1);
+            assert_eq!(Rc::strong_count(&master), 2);
+            v.resize(3, Rc::clone(&master));
+            // resize creates 2 clones + args[1] temp dropped at stmt end => 1 + 1 + 2 = 4
+            assert_eq!(Rc::strong_count(&master), 4);
+            v.resize(1, Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 2);
+            v.push(Rc::clone(&master));
+            v.truncate(1);
+            assert_eq!(Rc::strong_count(&master), 2);
+            let popped = v.pop();
+            assert_eq!(Rc::strong_count(&master), 2);
+            drop(popped);
+            assert_eq!(Rc::strong_count(&master), 1);
+            v.push(Rc::clone(&master));
+            v.clear();
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 4. BTreeMap / HashMap remove, clear, and overwriting insert (dropping old key)
+            let mut bm: BTreeMap<String, Rc<RefCell<i32>>> = BTreeMap::new();
+            bm.insert("k".to_string(), Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 2);
+            let old = bm.insert("k".to_string(), Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 3);
+            drop(old);
+            assert_eq!(Rc::strong_count(&master), 2);
+            let removed = bm.remove("k");
+            drop(removed);
+            assert_eq!(Rc::strong_count(&master), 1);
+            bm.insert("a".to_string(), Rc::clone(&master));
+            bm.clear();
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            let mut hm: HashMap<String, Rc<RefCell<i32>>> = HashMap::new();
+            hm.insert("k".to_string(), Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 2);
+            let _ = hm.remove("k");
+            assert_eq!(Rc::strong_count(&master), 1);
+            hm.insert("k2".to_string(), Rc::clone(&master));
+            hm.clear();
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 5. BTreeSet / HashSet remove, clear, and duplicate insert
+            let mut bs: BTreeSet<String> = BTreeSet::new();
+            assert!(bs.insert("alpha".to_string()));
+            assert!(!bs.insert("alpha".to_string()));
+            assert!(bs.remove("alpha"));
+            assert!(bs.insert("beta".to_string()));
+            bs.clear();
+
+            let mut hs: HashSet<String> = HashSet::new();
+            assert!(hs.insert("alpha".to_string()));
+            assert!(!hs.insert("alpha".to_string()));
+            assert!(hs.remove("alpha"));
+            hs.clear();
+
+            drop(master);
+            assert!(w.upgrade().is_none());
+            println!("hygiene ok");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout.trim(), "hygiene ok");
+}
+
+#[test]
+fn v1_snapshot_compaction_pre_and_post_gc_roundtrip() {
+    // Program allocates garbage > 64 KiB to trigger GC (creating non-empty `free_list`),
+    // retains rich live heap state (Rc/Weak dead shell, RefGuard, iterators, maps/sets,
+    // JsonValue, TineError, Closure), suspends on host calls both before and after GC,
+    // and verifies VmSnapshotData compaction & identical execution after restore.
+    let src = r#"
+        use tine_std::prelude::*;
+        use std::rc::{Rc, Weak};
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            // Phase 1: Suspend pre-GC
+            let t0 = cx.clock.now().await?;
+
+            // Create live state spanning all root/edge types + dead Weak shell + active RefGuard
+            let dead_rc = Rc::new(RefCell::new(777i32));
+            let dead_weak: Weak<RefCell<i32>> = Rc::downgrade(&dead_rc);
+            drop(dead_rc);
+
+            let live_cell = Rc::new(RefCell::new(10i32));
+            let guard = live_cell.borrow();
+            assert_eq!(*guard, 10);
+
+            let mut hm: HashMap<String, i32> = HashMap::new();
+            hm.insert("x".to_string(), 1);
+            let mut bm: BTreeMap<String, i32> = BTreeMap::new();
+            bm.insert("y".to_string(), 2);
+            let mut hs: HashSet<String> = HashSet::new();
+            hs.insert("s1".to_string());
+            let mut bs: BTreeSet<String> = BTreeSet::new();
+            bs.insert("s2".to_string());
+            let jv = JsonValue::Int(hm.len() as i64);
+            let err_val = TineError::InvalidInput("keep me".to_string());
+            let bonus = 5i32;
+            let cl = |v: i32| v + bonus;
+
+            let mut it = vec![10i32, 20, 30, 40]
+                .into_iter()
+                .filter(|n| *n >= 20)
+                .map(|n| cl(n));
+            let first_item = it.next().unwrap();
+
+            // Churn > 128 KiB of garbage so GC runs and leaves a non-empty free_list.
+            for k in 0..3500u64 {
+                let _s = format!("garbage-payload-entry-number-{k}-padded-text");
+            }
+
+            // Phase 2: Suspend post-GC with live objects across free_list holes!
+            let t1 = cx.clock.now().await?;
+
+            assert!(dead_weak.upgrade().is_none());
+            drop(guard);
+            *live_cell.borrow_mut() += 5;
+            let rest: Vec<i32> = it.collect();
+            println!(
+                "{t0},{t1},{},{first_item},{rest:?},{},{},{},{},{:?},{}",
+                *live_cell.borrow(),
+                hm["x"],
+                bm["y"],
+                hs.contains("s1"),
+                bs.contains("s2"),
+                jv,
+                err_val
+            );
+            Ok(())
+        }
+    "#;
+    let module = Arc::new(compile(src));
+
+    // Reference un-snapshotted run.
+    let mut vm_ref = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let VmOutcome::HostCall(req0) = vm_ref.run() else {
+        panic!("expected clock.now #1");
+    };
+    assert_eq!(req0.method, "now");
+
+    // Pre-GC snapshot round-trip: free_list should still be empty here.
+    assert_eq!(vm_ref.gc_stats().1, 0);
+    let pre_snap = VmSnapshotData::from_vm(&vm_ref);
+    assert_eq!(pre_snap.heap.slots.len(), vm_ref.heap.slots.len());
+    let mut vm_from_pre = pre_snap.into_vm(Arc::clone(&module)).unwrap();
+
+    assert!(matches!(
+        vm_ref.resume(Ok(JsonValue::Int(100))),
+        VmOutcome::HostCall(_)
+    ));
+    assert!(matches!(
+        vm_from_pre.resume(Ok(JsonValue::Int(100))),
+        VmOutcome::HostCall(_)
+    ));
+
+    // Post-GC: GC must have run AND left free_list slots in vm_ref!
+    let (cycles_before, free_len_before) = vm_ref.gc_stats();
+    assert!(cycles_before >= 1, "expected GC to have run post-churn");
+    assert!(
+        free_len_before > 0,
+        "expected non-empty free_list post-GC before snapshot"
+    );
+
+    // VmSnapshotData::from_vm MUST compact without running a new GC cycle!
+    let post_snap = VmSnapshotData::from_vm(&vm_ref);
+    assert_eq!(
+        vm_ref.gc_stats(),
+        (cycles_before, free_len_before),
+        "from_vm must not trigger a new GC cycle or mutate source VM"
+    );
+    assert!(
+        post_snap.heap.slots.len() < vm_ref.heap.slots.len(),
+        "expected compacted snapshot ({}) < uncompacted heap ({})",
+        post_snap.heap.slots.len(),
+        vm_ref.heap.slots.len()
+    );
+    let recomputed_used: u64 = post_snap.heap.slots.iter().map(|s| s.byte_cost).sum();
+    assert_eq!(post_snap.heap.used_bytes, recomputed_used);
+    for (idx, slot) in post_snap.heap.slots.iter().enumerate() {
+        assert_eq!(
+            slot.byte_cost,
+            slot.obj.estimated_bytes(),
+            "slot {idx} byte_cost mismatch after compaction"
+        );
+    }
+
+    // Restore from post-GC compacted snapshot and complete execution, comparing parity!
+    let mut vm_from_post = post_snap.into_vm(Arc::clone(&module)).unwrap();
+    let ref_out = vm_ref.resume(Ok(JsonValue::Int(200)));
+    let post_out = vm_from_post.resume(Ok(JsonValue::Int(200)));
+    assert_ok_unit(&vm_ref, ref_out);
+    assert_ok_unit(&vm_from_post, post_out);
+    assert_eq!(vm_from_post.stdout, vm_ref.stdout);
+    assert!(vm_ref.stdout.contains("100,200,15,25,[35, 45],1,2,true,true,Int(1),"));
+}
+
+#[test]
+fn v1_near_full_heap_churn_dos_terminates_quickly() {
+    // Hold ~98% of a 1 MiB heap live in `Vec<String>` and spin allocating temporary garbage
+    // to verify GC backoff + GC fuel quickly stops O(N^2) thrashing.
+    let src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut keep: Vec<String> = Vec::new();
+            let chunk = "X".repeat(1000);
+            for _ in 0..970 {
+                keep.push(chunk.clone());
+            }
+            let mut i = 0u64;
+            loop {
+                let s = format!("churn_{i}");
+                if s.is_empty() { break; }
+                i += 1;
+            }
+            println!("{}", keep.len());
+            Ok(())
+        }
+    "#;
+    let limits = VmLimits {
+        max_memory_bytes: 1024 * 1024,
+        max_fuel: 20_000_000,
+        ..VmLimits::default()
+    };
+    let start = Instant::now();
+    let (out, vm) = run_entry(src, limits, false);
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(
+            out,
+            VmOutcome::LimitExceeded(LimitKind::Fuel | LimitKind::Memory)
+        ),
+        "expected Fuel or Memory limit on 98%-full heap churn, got {out:?} (peak={} used={})",
+        vm.heap.peak_bytes,
+        vm.heap.used_bytes
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected near-full heap churn DoS test to stop rapidly, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn p13_strict_reply_decoding_bad_reply_vs_guest_error() {
+    let check_bad = |src: &str, bad_reply: JsonValue, payload: Option<Vec<u8>>| {
+        let module = compile(src);
+        let mut vm = Vm::new(module, false, VmLimits::default()).unwrap();
+        assert!(matches!(vm.run(), VmOutcome::HostCall(_)));
+        let out = vm.resume_with_payload(Ok(bad_reply), payload);
+        assert!(
+            matches!(out, VmOutcome::Error(VmError::BadReply(_))),
+            "expected VmError::BadReply, got {out:?}"
+        );
+    };
+
+    // Malformed `clock.now` (string instead of u64) -> VmError::BadReply (not catchable Result::Err)
+    check_bad(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.clock.now().await; Ok(()) }",
+        JsonValue::String("not-a-u64".into()),
+        None,
+    );
+
+    // Malformed `dir.glob` (non-string array item) -> VmError::BadReply
+    check_bad(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.repo.glob(\"*.rs\").await; Ok(()) }",
+        JsonValue::Array(vec![JsonValue::Int(123)]),
+        None,
+    );
+
+    // Non-`vc.read` with unexpected non-empty raw payload -> VmError::BadReply
+    check_bad(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.clock.now().await; Ok(()) }",
+        JsonValue::Int(123),
+        Some(vec![1, 2, 3]),
+    );
+
+    // `rand.range` out of bounds [10, 20) -> VmError::BadReply
+    check_bad(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.rand.range(10, 20).await; Ok(()) }",
+        JsonValue::Int(25),
+        None,
+    );
+
+    // `agents.join_all` mismatched length -> VmError::BadReply
+    let join_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let h = cx.agents.spawn(Task::new("work")).await?;
+            let _ = join_all(vec![h]).await;
+            Ok(())
+        }
+    "#;
+    let mut join_vm = Vm::new(compile(join_src), false, VmLimits::default()).unwrap();
+    assert!(matches!(join_vm.run(), VmOutcome::HostCall(_)));
+    let mut spawn_obj = BTreeMap::new();
+    spawn_obj.insert("id".into(), JsonValue::String("a1".into()));
+    assert!(matches!(
+        join_vm.resume(Ok(JsonValue::Object(spawn_obj))),
+        VmOutcome::HostCall(_)
+    ));
+    let out_join = join_vm.resume(Ok(JsonValue::Array(vec![])));
+    assert!(
+        matches!(out_join, VmOutcome::Error(VmError::BadReply(_))),
+        "expected BadReply for wrong join_all array length, got {out_join:?}"
+    );
+
+    // `vc.read` with inline bytes when payload ref was expected, OR `bytes_in_payload: true` without payload -> BadReply
+    let vc_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let repo = cx.vc.repo("demo").await?;
+            let tree = repo.at("main@tip").await?;
+            let _ = tree.read("a.txt").await;
+            Ok(())
+        }
+    "#;
+    let vc_mod = Arc::new(compile(vc_src));
+    let mut vc_vm = Vm::new(Arc::clone(&vc_mod), false, VmLimits::default()).unwrap();
+    assert!(matches!(vc_vm.run(), VmOutcome::HostCall(_)));
+    let mut repo_obj = BTreeMap::new();
+    repo_obj.insert("repo".into(), JsonValue::String("demo".into()));
+    repo_obj.insert("writable".into(), JsonValue::Bool(true));
+    assert!(matches!(
+        vc_vm.resume(Ok(JsonValue::Object(repo_obj))),
+        VmOutcome::HostCall(_)
+    ));
+    let mut at_obj = BTreeMap::new();
+    at_obj.insert("rev".into(), JsonValue::String("main@tip".into()));
+    at_obj.insert("writable".into(), JsonValue::Bool(true));
+    assert!(matches!(
+        vc_vm.resume(Ok(JsonValue::Object(at_obj.clone()))),
+        VmOutcome::HostCall(_)
+    ));
+    let mut bip_only = BTreeMap::new();
+    bip_only.insert("bytes_in_payload".into(), JsonValue::Bool(true));
+    let out_no_payload = vc_vm.resume_with_payload(Ok(JsonValue::Object(bip_only)), None);
+    assert!(matches!(
+        out_no_payload,
+        VmOutcome::Error(VmError::BadReply(_))
+    ));
+
+    // Legitimate guest `HostBackend` error continues yielding catchable `Result::Err(TineError)`.
+    let catch_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let err = cx.repo.read_to_string("missing.txt").await.err().unwrap();
+            println!("{err}");
+            Ok(())
+        }
+    "#;
+    let mut vm_err = Vm::new(compile(catch_src), false, VmLimits::default()).unwrap();
+    assert!(matches!(vm_err.run(), VmOutcome::HostCall(_)));
+    let out_err = vm_err.resume(Err(TineError::NotFound("no such file".into())));
+    assert_ok_unit(&vm_err, out_err);
+    assert!(vm_err.stdout.contains("no such file"));
+}
+
+#[test]
+fn v5_limit_kind_informative_error_messages() {
+    let mut per_cap = BTreeMap::new();
+    per_cap.insert("repo".to_string(), 7u64);
+    let limits = VmLimits {
+        max_fuel: 10_000_000,
+        max_memory_bytes: 67_108_864,
+        max_recursion_depth: 1024,
+        max_output_bytes: 1_048_576,
+        default_max_host_calls: 10_000,
+        max_host_calls_per_cap: per_cap,
+    };
+
+    assert_eq!(
+        limits.format_limit_exceeded(LimitKind::Fuel),
+        "fuel limit exceeded (max 10000000)"
+    );
+    assert_eq!(
+        limits.format_limit_exceeded(LimitKind::Memory),
+        "memory limit exceeded (max 67108864 bytes)"
+    );
+    assert_eq!(
+        limits.format_limit_exceeded(LimitKind::RecursionDepth),
+        "recursion depth limit exceeded (max 1024)"
+    );
+    assert_eq!(
+        limits.format_limit_exceeded(LimitKind::Output),
+        "output limit exceeded (max 1048576 bytes)"
+    );
+    assert_eq!(
+        limits.format_limit_exceeded(LimitKind::HostCalls),
+        "host call limit exceeded (max 10000)"
+    );
+    assert_eq!(
+        limits.format_limit_exceeded_with_wall_ms(LimitKind::Time, Some(1500)),
+        "wall time limit exceeded (max 1500 ms)"
+    );
+
+    let module = compile(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.repo.exists(\"a\").await; Ok(()) }",
+    );
+    let mut vm = Vm::new(module, false, limits).unwrap();
+    vm.set_wall_time_limit_ms(Some(250));
+    assert_eq!(
+        vm.format_limit_error(LimitKind::Time),
+        "wall time limit exceeded (max 250 ms)"
+    );
+    assert_eq!(
+        LimitKind::HostCalls.format_with_details(&vm.limits, Some("repo"), None),
+        "host call limit exceeded for `repo` (max 7)"
+    );
+}

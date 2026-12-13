@@ -866,3 +866,214 @@ pub async fn run(cx: Cx) -> Result<()> {
             .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.repo"))
     );
 }
+
+#[test]
+fn p15_reject_ref_keys_and_elements_in_maps_and_sets() {
+    let expected = "references cannot be stored as map/set keys or elements in Tine; use owned String keys (.to_string())";
+
+    for src in [
+        "use tine_std::prelude::*; fn f() { let _m: HashMap<&str, i64> = HashMap::new(); }",
+        "use tine_std::prelude::*; fn f() { let _m: BTreeMap<&str, i64> = BTreeMap::new(); }",
+        "use tine_std::prelude::*; fn f() { let _s: HashSet<&str> = HashSet::new(); }",
+        "use tine_std::prelude::*; fn f() { let _s: BTreeSet<&i32> = BTreeSet::new(); }",
+        "use tine_std::prelude::*; fn f(_m: HashMap<&str, i64>) {}",
+        "use tine_std::prelude::*; fn f() { let mut m = HashMap::new(); m.insert(\"a\", 1i64); let _ = m.get(\"a\"); }",
+        "use tine_std::prelude::*; fn f() { let mut s = BTreeSet::new(); s.insert(\"a\"); let _ = s.contains(\"a\"); }",
+    ] {
+        let out = check_source(src, lib_opts());
+        assert!(
+            out.diagnostics.iter().any(|d| d.message.contains(expected)),
+            "expected P15 error in:\n{src}\ngot:\n{}",
+            out.render("p15.rs")
+        );
+        assert!(
+            !out.diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `&str`, found `&str`")
+                    || d.message.contains("expected &str, found &str")),
+            "unexpected confusing self-contradictory lookup error in:\n{src}\ngot:\n{}",
+            out.render("p15.rs")
+        );
+    }
+}
+
+#[test]
+fn p16_reject_unresolved_type_vars_with_t0105_and_json_hint() {
+    let vec_out = check_source("fn f() { let v = Vec::new(); }", lib_opts());
+    assert!(
+        vec_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0105" && d.message.contains("type annotations needed for `v`")),
+        "expected T0105 for unresolved Vec::new, got:\n{}",
+        vec_out.render("p16_vec.rs")
+    );
+
+    let json_src = r#"
+use tine_std::prelude::*;
+use tine_std::json::from_json_str;
+
+fn parse_bad(s: &str) -> Result<()> {
+    let data = from_json_str(s)?;
+    let _ = data;
+    Ok(())
+}
+"#;
+    let json_out = check_source(json_src, lib_opts());
+    assert!(
+        json_out.diagnostics.iter().any(|d| {
+            d.code == "T0105"
+                && d.message.contains("type annotations needed for `data`")
+                && d.help
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("consider giving `data` the explicit type `JsonValue`")
+        }),
+        "expected T0105 with JsonValue hint, got:\n{}",
+        json_out.render("p16_json.rs")
+    );
+}
+
+#[test]
+fn p18_f13_reject_ambiguous_into_narrowing_into_and_sort_unstable_by() {
+    assert_has_code(r#"fn f() { let _x = "a".into(); }"#, "T0105");
+    assert_has_code(r#"fn f() { let _x: u32 = 1u64.into(); }"#, "T0105");
+
+    for method in ["sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|x| *x)"] {
+        let src = format!("fn f() {{ let mut v = vec![3i64, 1, 2]; v.{method}; }}");
+        let out = check_source(&src, lib_opts());
+        assert!(
+            out.diagnostics.iter().any(|d| {
+                d.code == "T0105"
+                    && d.message.contains(
+                        "unstable custom comparator order differs from rustc; use deterministic .sort_by() or .sort_by_key()",
+                    )
+            }),
+            "expected targeted diagnostic for {method}, got:\n{}",
+            out.render("sort.rs")
+        );
+    }
+}
+
+#[test]
+fn p4_suppresses_follow_on_t0101_on_t0005_std_path() {
+    let out = check_source(
+        r#"fn f() { let _ = std::fs::read_to_string("a.txt"); }"#,
+        lib_opts(),
+    );
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "T0005"),
+        "expected T0005, got:\n{}",
+        out.render("p4.rs")
+    );
+    assert!(
+        !out.diagnostics.iter().any(|d| d.code == "T0101"),
+        "expected no follow-on T0101, got:\n{}",
+        out.render("p4.rs")
+    );
+}
+
+#[test]
+fn p3_f7_dedup_repeated_t0110_with_profile_hints() {
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _a = cx.repo.read_to_string("a.txt").await?;
+    let _b = cx.repo.read_to_string("b.txt").await?;
+    let _c = cx.repo.list("").await?;
+    Ok(())
+}
+"#;
+    let out = check_source(src, entry_opts());
+    assert_eq!(
+        out.diagnostics.len(),
+        1,
+        "expected deduplicated single T0110, got:\n{}",
+        out.render("p3.rs")
+    );
+    let d = &out.diagnostics[0];
+    assert_eq!(d.code, "T0110");
+    let help = d.help.as_deref().unwrap_or("");
+    assert!(
+        help.contains("--profile local") && help.contains("--repo <dir>"),
+        "expected actionable cx.repo hint, got: {help}"
+    );
+}
+
+#[test]
+fn p18_f12_dyn_fn_wrong_arg_sig_method_suggestions_and_p21_lifetimes() {
+    // P18: dyn Fn / FnMut / FnOnce specialized T0109
+    for tr in ["Fn(i32) -> i32", "FnMut(i32)", "FnOnce()"] {
+        let src = format!("fn f(_g: Box<dyn {tr}>) {{}}");
+        let out = check_source(&src, lib_opts());
+        assert!(
+            out.diagnostics.iter().any(|d| {
+                d.code == "T0109"
+                    && d.message
+                        .contains("trait objects for Fn/FnMut/FnOnce are not supported; use generic F: Fn(...) or fn(...) -> ...")
+            }),
+            "expected specialized T0109 for dyn {tr}, got:\n{}",
+            out.render("dyn_fn.rs")
+        );
+    }
+
+    // F12: wrong arg count includes full signature
+    let arg_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.exec.run("echo").await?;
+    Ok(())
+}
+"#;
+    let arg_out = check_source(arg_src, CheckOptions::all());
+    assert!(
+        arg_out.diagnostics.iter().any(|d| {
+            d.code == "T0105"
+                && d.message
+                    .contains("expected 2 arguments, found 1: cx.exec.run(cmd: &str, timeout_s: u64) -> Result<ExecResult>")
+        }),
+        "expected full signature in wrong arg count error, got:\n{}",
+        arg_out.render("arg_sig.rs")
+    );
+
+    // F12: no method named X lists available methods sorted closest-first
+    let meth_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.rand.next_u64().await?;
+    Ok(())
+}
+"#;
+    let meth_out = check_source(meth_src, CheckOptions::all());
+    assert!(
+        meth_out.diagnostics.iter().any(|d| {
+            d.code == "T0101"
+                && d.message.contains("no method named `next_u64`")
+                && d.help.as_deref() == Some("available methods: u64, range, shuffle")
+        }),
+        "expected Levenshtein-sorted available methods on cx.rand, got:\n{}",
+        meth_out.render("method_suggest.rs")
+    );
+
+    // P21: single apostrophe in T0002 lifetime lint
+    let lt_out = check_source(
+        "fn f<'a>(_x: &'a str) {}\nconst S: &'static str = \"x\";\n",
+        lib_opts(),
+    );
+    assert!(
+        lt_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0002" && d.message.contains("'a") && !d.message.contains("''a")),
+        "expected single-apostrophe 'a in T0002, got:\n{}",
+        lt_out.render("lt.rs")
+    );
+    assert!(
+        lt_out.diagnostics.iter().any(|d| {
+            d.code == "T0002" && d.message.contains("'static") && !d.message.contains("''static")
+        }),
+        "expected single-apostrophe 'static in T0002, got:\n{}",
+        lt_out.render("lt.rs")
+    );
+}
+

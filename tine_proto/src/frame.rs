@@ -75,7 +75,49 @@ pub enum FrameError {
     FrameTooLarge { len: usize, max: usize },
     JsonNestingExceeded { depth: usize, max: usize },
     InvalidJson(String),
+    InvalidEtf(String),
+    InvalidHeader(String),
+    ChunkTooLarge { len: usize, max: usize },
     HandshakeFailed(String),
+}
+
+impl FrameError {
+    /// Returns `true` for transport or framing-boundary errors (before or during
+    /// `reader.read_exact(&mut body)`) where stream alignment is lost or EOF occurred.
+    ///
+    /// Returns `false` for post-`read_exact` body/header decode failures where the
+    /// `{packet, 4}` frame boundary remains intact and the server can emit an `error`
+    /// frame and continue serving.
+    pub const fn is_fatal(&self) -> bool {
+        match self {
+            Self::Io(_)
+            | Self::UnexpectedEof
+            | Self::InvalidFrame(_)
+            | Self::FrameTooLarge { .. }
+            | Self::HandshakeFailed(_) => true,
+            Self::JsonNestingExceeded { .. }
+            | Self::InvalidJson(_)
+            | Self::InvalidEtf(_)
+            | Self::InvalidHeader(_)
+            | Self::ChunkTooLarge { .. } => false,
+        }
+    }
+
+    /// Canonical `op: "error"` wire `kind` string corresponding to this error.
+    pub const fn wire_kind(&self) -> &'static str {
+        match self {
+            Self::InvalidJson(_) => "invalid_json",
+            Self::InvalidEtf(_) => "invalid_etf",
+            Self::FrameTooLarge { .. } => "frame_too_large",
+            Self::JsonNestingExceeded { .. }
+            | Self::InvalidHeader(_)
+            | Self::ChunkTooLarge { .. } => "invalid_request",
+            Self::Io(_)
+            | Self::UnexpectedEof
+            | Self::InvalidFrame(_)
+            | Self::HandshakeFailed(_) => "framing_error",
+        }
+    }
 }
 
 impl fmt::Display for FrameError {
@@ -91,9 +133,58 @@ impl fmt::Display for FrameError {
                 write!(f, "JSON nesting depth {depth} exceeds maximum {max}")
             }
             Self::InvalidJson(msg) => write!(f, "invalid JSON header: {msg}"),
+            Self::InvalidEtf(msg) => write!(f, "invalid ETF header: {msg}"),
+            Self::InvalidHeader(msg) => write!(f, "invalid frame header: {msg}"),
+            Self::ChunkTooLarge { len, max } => {
+                write!(f, "chunk frame length {len} exceeds maximum {max} bytes")
+            }
             Self::HandshakeFailed(msg) => write!(f, "protocol handshake failed: {msg}"),
         }
     }
+}
+
+/// Recoverable post-`read_exact` header/body decode failure along with any best-effort
+/// correlation metadata (`id` / `session_id`) extracted from the header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoverableFrameError {
+    pub error: FrameError,
+    pub id: Option<JsonValue>,
+    pub session_id: Option<String>,
+}
+
+impl RecoverableFrameError {
+    /// Builds an `op: "error"` wire frame header carrying `error.wire_kind()`,
+    /// `error.to_string()`, and any best-effort `session_id` / `id`.
+    pub fn to_error_header(&self) -> JsonValue {
+        let mut obj = serde_json::Map::new();
+        obj.insert("op".to_string(), JsonValue::String("error".to_string()));
+        obj.insert(
+            "kind".to_string(),
+            JsonValue::String(self.error.wire_kind().to_string()),
+        );
+        obj.insert(
+            "message".to_string(),
+            JsonValue::String(self.error.to_string()),
+        );
+        if let Some(ref sid) = self.session_id {
+            obj.insert("session_id".to_string(), JsonValue::String(sid.clone()));
+        }
+        if let Some(ref id) = self.id {
+            obj.insert("id".to_string(), id.clone());
+        }
+        JsonValue::Object(obj)
+    }
+}
+
+/// Partitioned result of reading one `{packet, 4}` wire frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadFrameOutcome {
+    /// Clean EOF at a frame boundary before any length-prefix bytes were read.
+    Eof,
+    /// Successfully decoded frame.
+    Frame(RawFrame),
+    /// Recoverable post-`read_exact` body/header decode failure (stream stays aligned).
+    RecoverableError(RecoverableFrameError),
 }
 
 impl std::error::Error for FrameError {}
@@ -227,34 +318,35 @@ impl FrameCodec {
         self.read_frame_opt_with_encoding(reader, max_frame_bytes, self.encoding)
     }
 
+    /// Reads one control frame, explicitly partitioning fatal framing/transport errors
+    /// (`Err(err)` with `err.is_fatal() == true`) from recoverable post-`read_exact`
+    /// body/header decode failures (`Ok(ReadFrameOutcome::RecoverableError(...))`).
+    pub fn read_frame_partitioned<R: Read>(
+        &self,
+        reader: &mut R,
+    ) -> Result<ReadFrameOutcome, FrameError> {
+        let Some(body) = read_raw_frame_body(reader, self.limits.max_frame_bytes)? else {
+            return Ok(ReadFrameOutcome::Eof);
+        };
+        match self.decode_frame_body_partitioned(&body, self.limits.max_frame_bytes, self.encoding) {
+            Ok(frame) => Ok(ReadFrameOutcome::Frame(frame)),
+            Err(rec) => Ok(ReadFrameOutcome::RecoverableError(rec)),
+        }
+    }
+
     fn read_frame_opt_with_encoding<R: Read>(
         &self,
         reader: &mut R,
         max_frame_bytes: usize,
         encoding: WireEncoding,
     ) -> Result<Option<RawFrame>, FrameError> {
-        let mut len_buf = [0u8; 4];
-        let first = reader.read(&mut len_buf[0..1])?;
-        if first == 0 {
+        // Phase 1 (fatal if Err): read 4-byte length prefix, validate frame bounds, and
+        // read the exact body bytes into memory so stream alignment is preserved afterward.
+        let Some(body) = read_raw_frame_body(reader, max_frame_bytes)? else {
             return Ok(None);
-        }
-        reader.read_exact(&mut len_buf[1..4])?;
-        let frame_len = u32::from_be_bytes(len_buf) as usize;
-
-        if frame_len < 4 {
-            return Err(FrameError::InvalidFrame(format!(
-                "frame_len {frame_len} is smaller than 4-byte JsonLen header"
-            )));
-        }
-        if frame_len > max_frame_bytes {
-            return Err(FrameError::FrameTooLarge {
-                len: frame_len,
-                max: max_frame_bytes,
-            });
-        }
-
-        let mut body = vec![0u8; frame_len];
-        reader.read_exact(&mut body)?;
+        };
+        // Phase 2 (recoverable if Err): decode header and check header/chunk limits on the
+        // complete frame body without losing `{packet, 4}` framing alignment.
         self.decode_frame_body_with_encoding(&body, max_frame_bytes, encoding)
             .map(Some)
     }
@@ -305,42 +397,103 @@ impl FrameCodec {
         max_frame_bytes: usize,
         encoding: WireEncoding,
     ) -> Result<RawFrame, FrameError> {
-        if body.len() < 4 {
-            return Err(FrameError::InvalidFrame(
-                "frame body shorter than 4-byte JsonLen".into(),
-            ));
-        }
         if body.len() > max_frame_bytes {
             return Err(FrameError::FrameTooLarge {
                 len: body.len(),
                 max: max_frame_bytes,
             });
         }
+        self.decode_frame_body_partitioned(body, max_frame_bytes, encoding)
+            .map_err(|rec| rec.error)
+    }
+
+    fn decode_frame_body_partitioned(
+        &self,
+        body: &[u8],
+        max_frame_bytes: usize,
+        encoding: WireEncoding,
+    ) -> Result<RawFrame, RecoverableFrameError> {
+        if body.len() < 4 {
+            return Err(RecoverableFrameError {
+                error: FrameError::InvalidHeader(
+                    "frame body shorter than 4-byte HeaderLen".into(),
+                ),
+                id: None,
+                session_id: None,
+            });
+        }
+        if body.len() > max_frame_bytes {
+            return Err(RecoverableFrameError {
+                error: FrameError::FrameTooLarge {
+                    len: body.len(),
+                    max: max_frame_bytes,
+                },
+                id: None,
+                session_id: None,
+            });
+        }
 
         let header_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
-        let header_end = 4usize
-            .checked_add(header_len)
-            .ok_or_else(|| FrameError::InvalidFrame("JsonLen overflow".into()))?;
+        let Some(header_end) = 4usize.checked_add(header_len) else {
+            return Err(RecoverableFrameError {
+                error: FrameError::InvalidHeader("HeaderLen overflow".into()),
+                id: None,
+                session_id: None,
+            });
+        };
         if header_end > body.len() {
-            return Err(FrameError::InvalidFrame(format!(
-                "JsonLen {header_len} exceeds frame body length {}",
-                body.len()
-            )));
+            return Err(RecoverableFrameError {
+                error: FrameError::InvalidHeader(format!(
+                    "HeaderLen {header_len} exceeds frame body length {}",
+                    body.len()
+                )),
+                id: None,
+                session_id: None,
+            });
         }
 
         let header_bytes = &body[4..header_end];
         let header = match encoding {
             WireEncoding::Json => {
-                check_json_depth(header_bytes, self.limits.max_json_depth)?;
-                serde_json::from_slice(header_bytes)
-                    .map_err(|e| FrameError::InvalidJson(e.to_string()))?
+                if let Err(err) = check_json_depth(header_bytes, self.limits.max_json_depth) {
+                    let (id, session_id) = extract_best_effort_json_ids(header_bytes);
+                    return Err(RecoverableFrameError {
+                        error: err,
+                        id,
+                        session_id,
+                    });
+                }
+                match serde_json::from_slice::<JsonValue>(header_bytes) {
+                    Ok(val) => val,
+                    Err(e) => {
+                        let (id, session_id) = extract_best_effort_json_ids(header_bytes);
+                        return Err(RecoverableFrameError {
+                            error: FrameError::InvalidJson(e.to_string()),
+                            id,
+                            session_id,
+                        });
+                    }
+                }
             }
-            WireEncoding::Etf => decode_etf(header_bytes, self.limits.max_json_depth)?,
+            WireEncoding::Etf => match decode_etf(header_bytes, self.limits.max_json_depth) {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(RecoverableFrameError {
+                        error: err,
+                        id: None,
+                        session_id: None,
+                    });
+                }
+            },
         };
         if !header.is_object() {
-            return Err(FrameError::InvalidFrame(
-                "frame JsonHeader must be a JSON object".into(),
-            ));
+            return Err(RecoverableFrameError {
+                error: FrameError::InvalidHeader(
+                    "frame header must be a JSON object or ETF map".into(),
+                ),
+                id: None,
+                session_id: None,
+            });
         }
         if header
             .get("stream")
@@ -348,9 +501,18 @@ impl FrameCodec {
             .unwrap_or(false)
             && body.len() > self.limits.max_chunk_bytes
         {
-            return Err(FrameError::FrameTooLarge {
-                len: body.len(),
-                max: self.limits.max_chunk_bytes,
+            let id = header.get("id").cloned();
+            let session_id = header
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            return Err(RecoverableFrameError {
+                error: FrameError::ChunkTooLarge {
+                    len: body.len(),
+                    max: self.limits.max_chunk_bytes,
+                },
+                id,
+                session_id,
             });
         }
 
@@ -682,4 +844,187 @@ fn assemble_wire_frame(
     out.extend_from_slice(header_bytes);
     out.extend_from_slice(payload);
     Ok(out)
+}
+
+/// Phase 1 frame reader: validates `FrameLen` and reads the exact body bytes.
+/// Any error returned here means stream framing alignment is lost or EOF occurred.
+fn read_raw_frame_body<R: Read>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut len_buf = [0u8; 4];
+    let first = reader.read(&mut len_buf[0..1])?;
+    if first == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut len_buf[1..4])?;
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+
+    if frame_len < 4 {
+        return Err(FrameError::InvalidFrame(format!(
+            "frame_len {frame_len} is smaller than 4-byte HeaderLen prefix"
+        )));
+    }
+    if frame_len > max_frame_bytes {
+        return Err(FrameError::FrameTooLarge {
+            len: frame_len,
+            max: max_frame_bytes,
+        });
+    }
+
+    let mut body = vec![0u8; frame_len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+/// Best-effort iterative depth-1 scanner extracting top-level scalar `"id"` and
+/// string `"session_id"` from malformed or depth-exceeded JSON header bytes without recursion.
+fn extract_best_effort_json_ids(bytes: &[u8]) -> (Option<JsonValue>, Option<String>) {
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i).copied() != Some(b'{') {
+        return (None, None);
+    }
+    i += 1;
+
+    let mut id: Option<JsonValue> = None;
+    let mut session_id: Option<String> = None;
+
+    loop {
+        i = skip_json_ws(bytes, i);
+        match bytes.get(i).copied() {
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            _ => break,
+        }
+
+        let Some(key_end) = scan_json_string_end(bytes, i) else {
+            break;
+        };
+        let Ok(key) = serde_json::from_slice::<String>(&bytes[i..=key_end]) else {
+            break;
+        };
+        i = skip_json_ws(bytes, key_end + 1);
+        if bytes.get(i).copied() != Some(b':') {
+            break;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        if i >= bytes.len() {
+            break;
+        }
+
+        let next = match bytes[i] {
+            b'"' => {
+                let Some(val_end) = scan_json_string_end(bytes, i) else {
+                    break;
+                };
+                let slice = &bytes[i..=val_end];
+                if key == "session_id"
+                    && session_id.is_none()
+                    && let Ok(s) = serde_json::from_slice::<String>(slice)
+                {
+                    session_id = Some(s);
+                } else if key == "id"
+                    && id.is_none()
+                    && let Ok(v) = serde_json::from_slice::<JsonValue>(slice)
+                {
+                    id = Some(v);
+                }
+                val_end + 1
+            }
+            b'{' | b'[' => {
+                let Some(val_end) = scan_json_container_end(bytes, i) else {
+                    break;
+                };
+                val_end + 1
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    break;
+                }
+                if key == "id"
+                    && id.is_none()
+                    && let Ok(v) = serde_json::from_slice::<JsonValue>(&bytes[start..i])
+                {
+                    id = Some(v);
+                }
+                i
+            }
+        };
+
+        i = next;
+        if id.is_some() && session_id.is_some() {
+            break;
+        }
+    }
+
+    (id, session_id)
+}
+
+#[inline]
+fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
+        idx += 1;
+    }
+    idx
+}
+
+fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_json_container_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut i = start;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth = depth.saturating_add(1),
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }

@@ -34,7 +34,7 @@ fn check_all_55_fixture_solutions() {
     let mut entries: Vec<_> = fs::read_dir(&fixtures_dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
+        .filter(|e| e.path().is_dir() && e.path().join("solution.rs").exists())
         .collect();
     entries.sort_by_key(|e| e.file_name());
     assert_eq!(entries.len(), 55, "expected 55 fixture directories");
@@ -683,3 +683,158 @@ pub async fn run(cx: Cx) -> Result<()> {
 "#;
     assert_ok(pure_src, CheckOptions::with_profile(CapProfile::PURE));
 }
+
+#[test]
+fn p15_owned_map_set_keys_and_borrowed_lookups_pass() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn main_like() {
+    let mut hm: HashMap<String, i64> = HashMap::new();
+    hm.insert("alpha".to_string(), 10);
+    assert_eq!(hm.get("alpha"), Some(&10));
+    assert_eq!(hm["alpha"], 10);
+    assert!(hm.contains_key("alpha"));
+    assert_eq!(hm.remove("alpha"), Some(10));
+
+    let mut bm = BTreeMap::new();
+    bm.insert("beta".to_string(), 20);
+    assert_eq!(bm.get("beta"), Some(&20));
+
+    let mut hs: HashSet<String> = HashSet::new();
+    hs.insert("gamma".to_string());
+    assert!(hs.contains("gamma"));
+    assert!(hs.remove("gamma"));
+
+    let mut bs = BTreeSet::new();
+    bs.insert("delta".to_string());
+    assert!(bs.contains("delta"));
+}
+"#;
+    assert_ok(src, lib_opts());
+}
+
+#[test]
+fn p16_explicit_json_value_and_diverging_let_pass() {
+    let src = r#"
+use tine_std::prelude::*;
+use tine_std::json::{from_json, from_json_str};
+
+fn parse_typed(s: &str) -> Result<JsonValue> {
+    let v: JsonValue = from_json_str(s)?;
+    let _again = from_json::<JsonValue>(&v)?;
+    Ok(v)
+}
+
+fn diverging_let(flag: bool) -> i64 {
+    if flag {
+        let _x = return 7;
+    }
+    42
+}
+"#;
+    assert_ok(src, lib_opts());
+}
+
+#[test]
+fn p17_ref_auto_deref_arithmetic_and_comparisons() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn check_refs(limit: i64, mut n: i64, s: String) -> (bool, i64) {
+    let s_ref: &String = &s;
+    let lit: &str = "hello";
+    let eq1 = s_ref == lit;
+    let eq2 = lit == s_ref;
+    let eq3 = s == lit;
+
+    let x: i64 = 4;
+    let rx: &i64 = &x;
+    let rrx: &&i64 = &rx;
+    let mut sum = 0i64;
+    sum += rx;
+    let doubled = rrx * 2 + 1;
+    let cmp_ok = rx == 4 && rrx > 1;
+
+    let rmut: &mut i64 = &mut n;
+    let rmut_cmp = rmut > 0;
+    let rmut_add = rmut + 5;
+
+    let v = vec![1i64, 2, 3, 4];
+    let evens: Vec<i64> = (0..limit).filter(|x| x % 2 == 0).collect();
+    let found = v.iter().find(|x| *x % 2 == 0);
+    let found2 = v.iter().find(|x| x == 2);
+
+    (eq1 && eq2 && eq3 && cmp_ok && rmut_cmp && found.is_some() && found2.is_some() && !evens.is_empty(), sum + doubled + rmut_add)
+}
+"#;
+    let out = assert_ok(src, lib_opts());
+    let f = out
+        .program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("check_refs"))
+        .expect("check_refs function lowered");
+    let body_debug = format!("{:?}", f.body);
+    assert!(
+        body_debug.contains("AutoDeref"),
+        "expected AutoDeref in CheckedProgram for arithmetic on refs"
+    );
+}
+
+#[test]
+fn p18_f13_string_from_into_and_sort_unstable_pass() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn take_fn(items: Vec<&str>, f: fn(&str) -> String) -> Vec<String> {
+    items.into_iter().map(f).collect()
+}
+
+fn check_idioms() -> (Vec<String>, String, u64, i128, f64, Vec<i64>) {
+    let words = vec!["b", "a", "c"];
+    let mapped: Vec<String> = words.iter().copied().map(String::from).collect();
+    let mapped2 = take_fn(vec!["x", "y"], String::from);
+
+    let s: String = "hello".into();
+    let s_id: String = s.clone().into();
+    let a: u16 = 7u8.into();
+    let b: u64 = a.into();
+    let c: u128 = 9u32.into();
+    let d: i16 = (-3i8).into();
+    let e: i64 = d.into();
+    let g: i128 = e.into();
+    let f: f64 = 1.5f32.into();
+    let same_i: i64 = 12i64.into();
+
+    let mut nums = vec![3i64, 1, 2];
+    nums.sort_unstable();
+    let mut strs = mapped;
+    strs.sort_unstable();
+
+    let _ = (c, s_id, mapped2);
+    (strs, s, b + (same_i as u64), g, f, nums)
+}
+"#;
+    let out = assert_ok(src, lib_opts());
+    let f = out
+        .program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("check_idioms"))
+        .expect("check_idioms function lowered");
+    let body_debug = format!("{:?}", f.body);
+    assert!(
+        body_debug.contains("\"From::from\""),
+        "expected .into() to lower to CallBuiltin \"From::from\", got:\n{body_debug}"
+    );
+    assert!(
+        !body_debug.contains("sort_unstable") && body_debug.contains("method: \"sort\""),
+        "expected .sort_unstable() to normalize to MethodTarget::Builtin {{ owner: \"Slice\", method: \"sort\" }}"
+    );
+    assert!(
+        body_debug.contains("\"String::from\""),
+        "expected String::from function value to lower cleanly"
+    );
+}
+

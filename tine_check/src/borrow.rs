@@ -1026,8 +1026,28 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 }
             }
 
-            CheckedExprKind::AutoDeref(inner)
-            | CheckedExprKind::Unsize { expr: inner, .. }
+            CheckedExprKind::AutoDeref(inner) => {
+                if matches!(inner.ty, CheckedTy::Ref { .. }) {
+                    let is_copy =
+                        is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
+                    if consume_by_value
+                        && !is_copy
+                        && let Some(place) = extract_place(expr)
+                    {
+                        self.move_place(&place, &expr.ty, expr.span);
+                        return Vec::new();
+                    }
+                    let origins = self.visit_expr(inner, false);
+                    if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                        Vec::new()
+                    } else {
+                        origins
+                    }
+                } else {
+                    self.visit_expr(inner, consume_by_value)
+                }
+            }
+            CheckedExprKind::Unsize { expr: inner, .. }
             | CheckedExprKind::Await(inner) => self.visit_expr(inner, consume_by_value),
 
             CheckedExprKind::Try { expr: inner, .. } => {

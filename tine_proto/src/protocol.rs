@@ -255,7 +255,7 @@ impl VcGrantConfig {
         })
     }
 
-    /// Authorizes a single `cx.vc` method invocation against this harness grant before
+    /// Authorizes a single `cx.vc` method invocation against this host grant before
     /// forwarding it to the brain.
     pub fn authorize(&self, method: &str, args: &JsonValue) -> Result<(), String> {
         if !self.repos.is_empty()

@@ -453,6 +453,12 @@ impl TypeCtx {
         InferTy::FloatVar(id)
     }
 
+    pub fn bind_error_var(&mut self, id: usize) {
+        if let Some(slot) = self.vars.get_mut(id) {
+            *slot = VarState::Link(InferTy::Error);
+        }
+    }
+
     /// Resolves outer union-find links without recursing into child type arguments.
     pub fn resolve_shallow(&mut self, ty: &InferTy) -> InferTy {
         match ty {
@@ -660,7 +666,6 @@ impl TypeCtx {
         }
         match (&a, &b) {
             (InferTy::Error, _) | (_, InferTy::Error) => Ok(()),
-            (InferTy::Never, _) | (_, InferTy::Never) => Ok(()),
 
             (InferTy::TyVar(id), _) => {
                 if self.occurs_in(*id, &b) {
@@ -676,6 +681,8 @@ impl TypeCtx {
                 self.vars[*id] = VarState::Link(a);
                 Ok(())
             }
+
+            (InferTy::Never, _) | (_, InferTy::Never) => Ok(()),
 
             (InferTy::IntVar(id), other) if other.is_integer() => {
                 if let InferTy::IntVar(other_id) = other
@@ -1221,6 +1228,7 @@ pub struct CapMethodSig {
     pub is_async: bool,
     pub receiver: ReceiverKind,
     pub generics: Vec<String>,
+    pub param_names: Vec<String>,
     pub params: Vec<InferTy>,
     pub ret_ty: InferTy,
     pub host_method: Option<String>,
@@ -1231,6 +1239,7 @@ pub struct BuiltinFnSig {
     pub path: String,
     pub is_async: bool,
     pub generics: Vec<String>,
+    pub param_names: Vec<String>,
     pub params: Vec<InferTy>,
     pub ret_ty: InferTy,
 }
@@ -1276,6 +1285,7 @@ impl BuiltinRegistry {
                         path: path.to_string(),
                         is_async,
                         generics: generics.iter().map(|s| (*s).to_string()).collect(),
+                        param_names: Vec::new(),
                         params: parsed_params,
                         ret_ty: parsed_ret,
                     },
@@ -1516,6 +1526,7 @@ fn build_cap_method_sig(m: &MethodSpec, self_ty: &InferTy) -> CapMethodSig {
         is_async: m.is_async,
         receiver: m.receiver,
         generics: m.generics.iter().map(|s| (*s).to_string()).collect(),
+        param_names: m.params.iter().map(|p| p.name.to_string()).collect(),
         params,
         ret_ty,
         host_method: m.host_method.map(str::to_string),
@@ -1538,6 +1549,7 @@ fn build_free_cap_fn(f: &FreeFnSpec) -> BuiltinFnSig {
         path: format!("tine_std::cx::{}", f.name),
         is_async: f.is_async,
         generics: f.generics.iter().map(|s| (*s).to_string()).collect(),
+        param_names: f.params.iter().map(|p| p.name.to_string()).collect(),
         params,
         ret_ty,
     }

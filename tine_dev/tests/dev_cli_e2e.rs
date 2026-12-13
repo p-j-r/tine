@@ -9,8 +9,9 @@ use serde_json::Value as JsonValue;
 use tine_bc::compile_program;
 use tine_check::{CheckOptions, check_source};
 use tine_proto::CapProfile;
+use tine_dev::FixtureJsonEnvelope;
 use tine_snap::write_replay_jsonl;
-use tine_std::host::{SimFixture, SimHost};
+use tine_std::host::SimHost;
 use tine_vm::{Vm, VmLimits, VmOutcome};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +88,7 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 
 fn record_fixture_log(fixture_dir: &Path, solution_path: &Path) -> (String, String) {
     let raw_fx = fs::read_to_string(fixture_dir.join("fixture.json")).unwrap();
-    let sim_fixture: SimFixture = serde_json::from_str(&raw_fx).unwrap();
+    let sim_fixture = FixtureJsonEnvelope::from_json_str(&raw_fx).unwrap().sim;
     let allow_exec = sim_fixture.allow_exec;
     let sim_host = SimHost::new(fixture_dir.join("repo"), sim_fixture).unwrap();
 
@@ -366,4 +367,49 @@ pub async fn run(cx: Cx) -> Result<()> {
         "--strict",
     ]);
     assert_eq!(strict.status.code(), Some(1));
+}
+
+#[test]
+fn dev_cli_fixture_envelope_and_vc_demo_oracle_and_version() {
+    let ws = workspace_root();
+
+    // 1. Version bump matches 0.2.0
+    let ver_out = run_tine_dev(&["--version"]);
+    assert!(ver_out.status.success());
+    assert!(
+        stdout_str(&ver_out).contains("0.2.0"),
+        "expected 0.2.0 in version output, got: {}",
+        stdout_str(&ver_out)
+    );
+
+    // 2. FixtureJsonEnvelope accepts benchmark `checker` and `task_vc_demo` while denying typos
+    let sql_raw = fs::read_to_string(ws.join("fixtures/task_01_sql_audit/fixture.json")).unwrap();
+    let sql_env = FixtureJsonEnvelope::from_json_str(&sql_raw).unwrap();
+    assert!(sql_env.checker.is_some());
+    assert_eq!(sql_env.sim.id, "task_01_sql_audit");
+
+    let vc_raw = fs::read_to_string(ws.join("fixtures/task_vc_demo/fixture.json")).unwrap();
+    let vc_env = FixtureJsonEnvelope::from_json_str(&vc_raw).unwrap();
+    assert!(vc_env.checker.is_none());
+    assert_eq!(vc_env.sim.id, "task_vc_demo");
+
+    let bad_err = FixtureJsonEnvelope::from_json_str(r#"{"id":"x","unknown_typo":true}"#).unwrap_err();
+    assert!(
+        bad_err.to_string().contains("unknown field"),
+        "unexpected error: {bad_err}"
+    );
+
+    // 3. `tine-dev oracle` succeeds on `fixtures/task_vc_demo`
+    let vc_oracle = run_tine_dev(&[
+        "oracle",
+        ws.join("fixtures/task_vc_demo/task.rs").to_str().unwrap(),
+        "--fixture",
+        ws.join("fixtures/task_vc_demo").to_str().unwrap(),
+    ]);
+    assert!(
+        vc_oracle.status.success(),
+        "oracle on task_vc_demo failed:\n{}",
+        stderr_str(&vc_oracle)
+    );
+    assert!(stdout_str(&vc_oracle).contains("parity: OK"));
 }

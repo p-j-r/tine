@@ -44,6 +44,7 @@ fn collect_task_dirs(root: &Path) -> Vec<PathBuf> {
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("task_"))
+                && p.join("solution.rs").exists()
         })
         .collect();
     dirs.sort();

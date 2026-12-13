@@ -1,6 +1,6 @@
-# Tine Benchmark Task Fixtures (`fixtures/`)
+# Tine Benchmark & Demo Fixtures (`fixtures/`)
 
-This directory contains **50 swarm-style benchmark task fixtures** (`task_01_sql_audit` through `task_50_log_clustering`) spanning five categories for evaluating Tine against JavaScript (`baseline.js`) and Bash + `eh` CLI (`baseline.sh`).
+This directory contains **55 benchmark task fixtures** (`task_01_sql_audit` through `task_55_async_join_ten_reads`) spanning five categories for evaluating Tine against JavaScript (`baseline.js`) and Bash + `eh` CLI (`baseline.sh`), plus a runnable **`task_vc_demo`** fixture demonstrating `cx.vc`.
 
 ## Categories
 
@@ -152,3 +152,151 @@ Each `baseline.sh` is POSIX/Bash 3.2 compatible (`set -euo pipefail`) and receiv
 - `eh clock now` -> prints current epoch millisecond integer and increments clock
 - `eh rand u64` -> prints deterministic SplitMix64 unsigned 64-bit integer
 - `eh rand range --low <u64> --high <u64>` -> prints deterministic integer in `[low, high)`
+
+---
+
+## Runnable `cx.vc` Demo (`fixtures/task_vc_demo/`)
+
+`fixtures/task_vc_demo/` demonstrates simulated Wot (`cx.vc`) capabilities without local filesystem setup:
+
+- `fixtures/task_vc_demo/fixture.json` — Strictly validated `SimFixture` defining repository `"demo-app"` (`main@1` and `main@tip`, reverse-chronological `log`, `deny_paths`).
+- `fixtures/task_vc_demo/task.rs` — Runnable Tine program exercising `cx.vc.repo`, `at`, `list`, `read`, `search`, `diff` (including `/dev/null` headers for added/deleted files), path-filtered `log`, and in-memory `commit`.
+
+Run with:
+```sh
+tine check fixtures/task_vc_demo/task.rs
+tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo
+```
+
+---
+
+## `fixture.json` Schema Reference (`#[serde(deny_unknown_fields)]`)
+
+All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `AgentReplyRule`, `JudgeReplyRule`, `ExecReplyRule`) reject unknown fields via `#[serde(deny_unknown_fields)]` to catch schema typos early. Benchmark suite fixtures (`task_01`–`task_55`) additionally embed a top-level `"checker"` object parsed by the benchmark runner envelope (`FixtureJsonFile`).
+
+### Top-Level `SimFixture` Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `id` | `string` | `""` | Fixture identifier |
+| `category` | `string` | `""` | Benchmark/demo category (`fanout_audit`, `triage`, `collect_summarize`, `coordination`, `pure_compute`, `vc_demo`) |
+| `prompt` | `string` | `""` | Human task description |
+| `clock_seed` | `u64` | `1700000000000` | Initial virtual clock timestamp (epoch ms) |
+| `rand_seed` | `u64` | `8388356651071860324` (`0x74696e6572616e64`) | Initial SplitMix64 PRNG seed |
+| `agents` | `AgentReplyRule[]` | `[]` | Ordered match rules for `cx.agents.spawn`/`wait`/`join_*` |
+| `judge` | `JudgeReplyRule[]` | `[]` | Ordered match rules for `cx.judge.ask` |
+| `exec` | `ExecReplyRule[]` | `[]` | Ordered match rules for `cx.exec.run` |
+| `transcript_initial` | `string` | `""` | Initial `cx.transcript` JSON payload |
+| `transcript_accept_propose` | `bool` | `true` | Whether `cx.transcript.propose` accepts updates |
+| `allow_exec` | `bool` | `true` | Whether `cx.exec` is permitted for the run |
+| `vc` | `SimVcFixture` | `{"repos": {}}` | Simulated `cx.vc` repositories |
+
+### Reply Rule Structs
+
+#### `AgentReplyRule`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `prompt_contains` | `string` | `""` | Substring matched against child `Task` prompt (empty matches any prompt) |
+| `found` | `bool` | `false` | `Report.found` flag |
+| `summary` | `string` | `""` | `Report.summary` text |
+| `text` | `string` | `""` | `Report.text` body |
+| `status` | `string` | `"ok"` | `Report.status` string |
+| `ok` | `bool` | `true` | `Report.ok` flag |
+| `data` | `JsonValue` | `null` | `Report.data` arbitrary JSON payload |
+
+#### `JudgeReplyRule`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `state_contains` | `string` | `""` | Substring matched against `cx.judge.ask` `state` (empty matches any state) |
+| `question_contains` | `string` | `""` | Substring matched against each question (empty matches any question) |
+| `answer` | `bool` | `false` | Verdict boolean answer |
+| `reason` | `string` | `""` | Verdict explanation |
+
+#### `ExecReplyRule`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `cmd_contains` | `string` | `""` | Substring matched against command string (empty matches any command) |
+| `exit_code` | `i32` | `0` | Process exit code |
+| `stdout` | `string` | `""` | Captured standard output |
+| `stderr` | `string` | `""` | Captured standard error |
+
+### `SimVcFixture` & `SimVcRepo` (`vc`)
+
+#### `SimVcFixture`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `repos` | `map<string, SimVcRepo>` | `{}` | Map of repository name -> simulated repo state |
+
+#### `SimVcRepo`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `revisions` | `map<string, map<string, string>>` | `{}` | Map of revision selector (`"main@tip"`, `"main@1"`, `"rev:..."`) -> `{ rel_path -> utf8_contents }` |
+| `log` | `LogEntry[]` | `[]` | Reverse-chronological commit log; when omitted/empty, synthesized automatically from `revisions` |
+| `blame` | `map<string, BlameLine[]>` | `{}` | Map of normalized `rel_path` -> per-line blame entries |
+| `findings` | `map<string, Diagnostic[]>` | `{}` | Map of `change_id` -> static diagnostics |
+| `statuses` | `map<string, ChangeStatus>` | `{}` | Map of `change_id` -> change review/conflict status |
+| `checks` | `map<string, CheckRun>` | `{}` | Map of `change_id` -> CI check result |
+| `submits` | `map<string, SubmitStatus>` | `{}` | Map of `change_id` -> scripted submit outcome |
+| `deny_paths` | `string[]` | `[]` | Path prefixes or globs returning `acl_denied` (`PermissionDenied`) on read/write |
+
+#### Nested `cx.vc` Record Types
+
+- **`LogEntry`**: `{ "seq": u64, "rev": string, "by": string, "desc": string, "ts": u64 }`
+- **`BlameLine`**: `{ "line_no": u32, "main_seq": u64, "rev": string, "by": string }`
+- **`Diagnostic`**: `{ "path": string, "start_line": u32, "end_line": u32, "severity": string, "rule_id": string, "message": string }`
+- **`ChangeStatus`**: `{ "status": string, "rev_id": string, "conflicts": string[] }`
+- **`CheckRun`**: `{ "passed": bool, "action_result_ids": string[] }`
+- **`SubmitStatus`**: `{ "state": string, "main_seq": u64 | null }`
+
+### Benchmark `checker` Envelope (Optional Outside `SimFixture`)
+
+Used by `tine_bench`, `tine_vm`, and `tine_oracle` via `#[serde(flatten)] sim: SimFixture`:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `stdout_contains` | `string[]` | `[]` | Substrings required in program `stdout` |
+| `stdout_not_contains` | `string[]` | `[]` | Substrings forbidden in program `stdout` |
+| `work_files_exist` | `string[]` | `[]` | Relative paths required inside `cx.work` |
+| `work_file_contains` | `map<string, string>` | `{}` | Map of `cx.work` relative path -> required substring |
+
+### Minimal `fixture.json` Example (`cx.vc` + `agents`)
+
+```json
+{
+  "id": "vc_audit_example",
+  "category": "vc_demo",
+  "clock_seed": 1700000000000,
+  "rand_seed": 42,
+  "allow_exec": false,
+  "agents": [
+    {
+      "prompt_contains": "src/db.rs",
+      "found": true,
+      "summary": "dynamic SQL string formatting",
+      "text": "Replace format! with parameterized binding",
+      "status": "ok",
+      "ok": true,
+      "data": { "severity": "high" }
+    }
+  ],
+  "vc": {
+    "repos": {
+      "app": {
+        "revisions": {
+          "main@1": { "src/db.rs": "const Q: &str = \"SELECT 1\";\n" },
+          "main@tip": {
+            "src/db.rs": "fn q(id: i64) -> String { format!(\"SELECT {id}\") }\n",
+            "src/new.rs": "pub fn added() {}\n"
+          }
+        },
+        "deny_paths": ["secrets"]
+      }
+    }
+  }
+}
+```

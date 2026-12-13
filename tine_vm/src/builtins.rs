@@ -9,18 +9,20 @@ use tine_std::json::Value as JsonValue;
 
 use crate::caps::{CapEntry, CapTable};
 use crate::error::{LimitKind, VmError, VmPanic};
-use crate::fastpath::{json_repr_to_std, std_json_to_heap, value_to_key};
+use crate::fastpath::{json_repr_to_std, std_json_to_heap_gc as std_json_to_heap, value_to_key};
 use crate::format_and_traits::{
     FormatFinishTarget, LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, ResolvedStr,
-    alloc_result_err, alloc_result_ok, alloc_tine_error, borrow_resolved_str, format_debug,
+    alloc_result_err_gc as alloc_result_err, alloc_result_ok_gc as alloc_result_ok,
+    alloc_tine_error_gc as alloc_tine_error, borrow_resolved_str, format_debug,
     format_debug_pretty, format_display, format_pad_str, read_place_value, read_slice_elems,
     read_str, render_debug_builder, resolve_mut_heap_id, resolve_mut_slice, resolve_slice,
-    resolve_str, tine_json_decode, tine_json_decode_std, tine_json_encode, val_cmp, val_eq,
-    val_partial_cmp, value_needs_vm_format, write_place_value,
+    resolve_str, tine_json_decode_gc as tine_json_decode,
+    tine_json_decode_std_gc as tine_json_decode_std, tine_json_encode_gc as tine_json_encode,
+    val_cmp, val_eq, val_partial_cmp, value_needs_vm_format, write_place_value,
 };
 use crate::heap::{
-    BASE_OBJ_BYTES, CompiledRegex, DebugBuilderKind, DebugBuilderState, GrantVal, HeapObj,
-    JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
+    BASE_OBJ_BYTES, CompiledRegex, DebugBuilderKind, DebugBuilderState, GcHeapMut, GrantVal,
+    HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
 };
 use crate::iter::{
     IterNode, MapIntoKind, MapIterKind, SliceRootKind, StrPat, StrSliceRef,
@@ -194,6 +196,21 @@ fn make_str_slice_from_resolved(rs: &ResolvedStr) -> StrSliceRef {
 pub fn eval_builtin<L: LocalWriter>(
     module: &BcModule,
     heap: &mut MeteredHeap,
+    locals: &mut L,
+    caps: &CapTable,
+    path: &str,
+    type_args: &[CheckedTy],
+    args: &[Value],
+) -> Result<(Value, u64), VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    eval_builtin_gc(module, &mut wrapped, locals, caps, path, type_args, args)
+}
+
+/// GC-aware variant of [`eval_builtin`].
+#[allow(clippy::too_many_arguments)]
+pub fn eval_builtin_gc<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     caps: &CapTable,
     path: &str,
@@ -1098,7 +1115,7 @@ fn read_byte_array_arg<const N: usize>(
 
 fn eval_numeric_assoc_fn(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     caps: &CapTable,
     path: &str,
@@ -1224,7 +1241,7 @@ fn eval_numeric_assoc_fn(
 
 fn eval_from_builtin(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     caps: &CapTable,
     type_args: &[CheckedTy],
@@ -1493,6 +1510,14 @@ pub fn alloc_report_value(
     heap: &mut MeteredHeap,
     rep: &tine_std::cx::Report,
 ) -> Result<Value, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    alloc_report_value_gc(&mut wrapped, rep)
+}
+
+pub fn alloc_report_value_gc(
+    heap: &mut GcHeapMut<'_>,
+    rep: &tine_std::cx::Report,
+) -> Result<Value, VmError> {
     let sum_hid = heap.alloc_string(rep.summary.clone())?;
     let txt_hid = heap.alloc_string(rep.text.clone())?;
     let st_hid = heap.alloc_string(rep.status.clone())?;
@@ -1515,6 +1540,17 @@ pub fn alloc_report_value(
 pub fn construct_default_value(
     module: &BcModule,
     heap: &mut MeteredHeap,
+    ty: &CheckedTy,
+    depth: usize,
+) -> Result<Value, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    construct_default_value_gc(module, &mut wrapped, ty, depth)
+}
+
+/// GC-aware variant of [`construct_default_value`].
+pub fn construct_default_value_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
     ty: &CheckedTy,
     depth: usize,
 ) -> Result<Value, VmError> {
@@ -1609,6 +1645,19 @@ pub fn construct_default_value(
 pub fn make_source_iter(
     module: &BcModule,
     heap: &mut MeteredHeap,
+    locals: &dyn LocalReader,
+    kind: &IterKind,
+    src: &Value,
+    extra: Option<&Value>,
+) -> Result<(Value, u64), VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    make_source_iter_gc(module, &mut wrapped, locals, kind, src, extra)
+}
+
+/// GC-aware variant of [`make_source_iter`].
+pub fn make_source_iter_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     kind: &IterKind,
     src: &Value,
@@ -2004,6 +2053,19 @@ pub fn make_adapt_iter(
     inner_val: &Value,
     arg_val: Option<&Value>,
 ) -> Result<(Value, u64), VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    make_adapt_iter_gc(module, &mut wrapped, locals, kind, inner_val, arg_val)
+}
+
+/// GC-aware variant of [`make_adapt_iter`].
+pub fn make_adapt_iter_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    locals: &dyn LocalReader,
+    kind: &IterKind,
+    inner_val: &Value,
+    arg_val: Option<&Value>,
+) -> Result<(Value, u64), VmError> {
     let inner_hid = extract_iter_hid(module, heap, locals, inner_val)?;
     let node = match kind {
         IterKind::Map => IterNode::Map {
@@ -2133,6 +2195,33 @@ pub fn eval_method<L: LocalWriter>(
     receiver: &Value,
     args: &[Value],
 ) -> Result<MethodAction, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    eval_method_gc(
+        module,
+        &mut wrapped,
+        locals,
+        caps,
+        owner,
+        method,
+        type_args,
+        receiver,
+        args,
+    )
+}
+
+/// GC-aware variant of [`eval_method`].
+#[allow(clippy::too_many_arguments)]
+pub fn eval_method_gc<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    locals: &mut L,
+    caps: &CapTable,
+    owner: &str,
+    method: &str,
+    type_args: &[CheckedTy],
+    receiver: &Value,
+    args: &[Value],
+) -> Result<MethodAction, VmError> {
     match owner {
         "ToString" if method == "to_string" => {
             if value_needs_vm_format(module, heap, locals, receiver, true, 0)? {
@@ -2233,7 +2322,7 @@ fn debug_spec(alternate: bool) -> FormatSpec {
     }
 }
 
-fn append_to_fmt_buf(heap: &mut MeteredHeap, fmt_hid: HeapId, add: &str) -> Result<(), VmError> {
+fn append_to_fmt_buf(heap: &mut GcHeapMut<'_>, fmt_hid: HeapId, add: &str) -> Result<(), VmError> {
     if !add.is_empty() {
         heap.ensure_growth(fmt_hid, add.len() as u64)?;
     }
@@ -2251,7 +2340,7 @@ fn append_to_fmt_buf(heap: &mut MeteredHeap, fmt_hid: HeapId, add: &str) -> Resu
 
 fn eval_formatter_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -2390,7 +2479,7 @@ fn eval_formatter_method<L: LocalWriter>(
 
 fn format_debug_sync(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     val: &Value,
     alternate: bool,
@@ -2404,7 +2493,7 @@ fn format_debug_sync(
 
 fn ensure_iter_hid_from_val(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     val: &Value,
 ) -> Result<HeapId, VmError> {
@@ -2444,7 +2533,7 @@ fn ensure_iter_hid_from_val(
 
 fn eval_debug_builder_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     owner: &str,
     method: &str,
@@ -2686,7 +2775,7 @@ fn eval_debug_builder_method<L: LocalWriter>(
 
 fn eval_error_source_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     receiver: &Value,
 ) -> Result<MethodAction, VmError> {
@@ -2739,7 +2828,7 @@ fn eval_error_source_method(
 
 fn eval_string_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     type_args: &[CheckedTy],
@@ -2867,7 +2956,7 @@ fn eval_string_method<L: LocalWriter>(
 
 fn eval_str_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     type_args: &[CheckedTy],
@@ -3153,7 +3242,7 @@ fn eval_str_method(
 }
 
 fn parse_str_to_ty(
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     s: &str,
     ty: &CheckedTy,
 ) -> Result<Value, VmError> {
@@ -3208,7 +3297,7 @@ fn parse_str_to_ty(
 
 fn eval_vec_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -3348,6 +3437,7 @@ fn eval_vec_method<L: LocalWriter>(
                 if let Some(prev) = kept.last()
                     && val_eq(module, heap, locals, &item, prev, 0)?
                 {
+                    heap.drop_value(item)?;
                     continue;
                 }
                 kept.push(item);
@@ -3400,17 +3490,23 @@ fn eval_vec_method<L: LocalWriter>(
                 other => return Err(VmError::InvalidBytecode(format!("Vec::resize on {other:?}"))),
             };
             let fuel = if new_len <= old_len {
-                if let HeapObj::Vec(v) = heap.get_mut(hid)? {
-                    v.truncate(new_len);
+                let drained: Vec<Value> = match heap.get_mut(hid)? {
+                    HeapObj::Vec(v) => v.drain(new_len..).collect(),
+                    _ => Vec::new(),
+                };
+                for item in drained.into_iter().rev() {
+                    heap.drop_value(item)?;
                 }
+                heap.drop_value(fill_val)?;
                 2
             } else {
                 let extra_count = new_len - old_len;
                 heap.precheck_array_bytes(extra_count, SLOT_BYTES)?;
                 let mut cloned = Vec::with_capacity(extra_count);
-                for _ in 0..extra_count {
+                for _ in 0..(extra_count - 1) {
                     cloned.push(heap.deep_clone_value(&fill_val)?);
                 }
+                cloned.push(fill_val);
                 if let HeapObj::Vec(v) = heap.get_mut(hid)? {
                     v.extend(cloned);
                 }
@@ -3444,7 +3540,7 @@ fn eval_vec_method<L: LocalWriter>(
 
 fn eval_slice_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -3832,7 +3928,7 @@ fn fallible_sort_values(
 
 fn eval_option_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -3872,19 +3968,25 @@ fn eval_option_method<L: LocalWriter>(
                 }
             }
         }
-        "unwrap_or" => match heap.get(opt_hid)? {
-            HeapObj::Option(Some(v)) => v.clone(),
-            HeapObj::Option(None) => args[0].clone(),
-            other => return Err(VmError::InvalidBytecode(format!("expected Option, got {other:?}"))),
-        },
-        "or" => match heap.get(opt_hid)? {
-            HeapObj::Option(Some(_)) => Value::Heap(opt_hid),
-            HeapObj::Option(None) => args[0].clone(),
-            other => return Err(VmError::InvalidBytecode(format!("expected Option, got {other:?}"))),
-        },
-        "ok_or" => match heap.get(opt_hid)? {
+        "unwrap_or" => match heap.get(opt_hid)?.clone() {
             HeapObj::Option(Some(v)) => {
-                let v = v.clone();
+                heap.drop_value(args[0].clone())?;
+                v
+            }
+            HeapObj::Option(None) => args[0].clone(),
+            other => return Err(VmError::InvalidBytecode(format!("expected Option, got {other:?}"))),
+        },
+        "or" => match heap.get(opt_hid)?.clone() {
+            HeapObj::Option(Some(_)) => {
+                heap.drop_value(args[0].clone())?;
+                Value::Heap(opt_hid)
+            }
+            HeapObj::Option(None) => args[0].clone(),
+            other => return Err(VmError::InvalidBytecode(format!("expected Option, got {other:?}"))),
+        },
+        "ok_or" => match heap.get(opt_hid)?.clone() {
+            HeapObj::Option(Some(v)) => {
+                heap.drop_value(args[0].clone())?;
                 let rhid = heap.alloc(HeapObj::Result(Ok(v)))?;
                 Value::Heap(rhid)
             }
@@ -4005,7 +4107,7 @@ fn eval_option_method<L: LocalWriter>(
 
 fn eval_result_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -4069,9 +4171,15 @@ fn eval_result_method<L: LocalWriter>(
                 }
             }
         }
-        "unwrap_or" => match heap.get(res_hid)? {
-            HeapObj::Result(Ok(v)) => v.clone(),
-            HeapObj::Result(Err(_)) => args[0].clone(),
+        "unwrap_or" => match heap.get(res_hid)?.clone() {
+            HeapObj::Result(Ok(v)) => {
+                heap.drop_value(args[0].clone())?;
+                v
+            }
+            HeapObj::Result(Err(e)) => {
+                heap.drop_value(e)?;
+                args[0].clone()
+            }
             other => return Err(VmError::InvalidBytecode(format!("expected Result, got {other:?}"))),
         },
         "as_ref" | "as_mut" => {
@@ -4100,7 +4208,7 @@ fn eval_result_method<L: LocalWriter>(
 
 fn eval_map_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     is_btree: bool,
     method: &str,
@@ -4206,10 +4314,17 @@ fn eval_map_method<L: LocalWriter>(
             let v_val = args[1].clone();
             let vk = value_to_key(heap, &k_val)?;
             heap.ensure_growth(mhid, MAP_ENTRY_BYTES)?;
-            let old = match heap.get_mut(mhid)? {
-                HeapObj::BTreeMap(m) => m.insert(vk, (k_val, v_val)).map(|(_, old_v)| old_v),
-                HeapObj::HashMap(m) => m.insert(vk, (k_val, v_val)).map(|(_, old_v)| old_v),
+            let removed_pair = match heap.get_mut(mhid)? {
+                HeapObj::BTreeMap(m) => m.insert(vk, (k_val, v_val)),
+                HeapObj::HashMap(m) => m.insert(vk, (k_val, v_val)),
                 other => return Err(VmError::InvalidBytecode(format!("Map::insert on {other:?}"))),
+            };
+            let old = match removed_pair {
+                Some((old_k, old_v)) => {
+                    heap.drop_value(old_k)?;
+                    Some(old_v)
+                }
+                None => None,
             };
             heap.sync_slot_cost(mhid)?;
             let ohid = heap.alloc(HeapObj::Option(old))?;
@@ -4221,10 +4336,17 @@ fn eval_map_method<L: LocalWriter>(
         "remove" => {
             let mhid = resolve_mut_heap_id(module, heap, locals, receiver)?;
             let vk = lookup_value_to_key(module, heap, locals, &args[0])?;
-            let old = match heap.get_mut(mhid)? {
-                HeapObj::BTreeMap(m) => m.remove(&vk).map(|(_, v)| v),
-                HeapObj::HashMap(m) => m.remove(&vk).map(|(_, v)| v),
+            let removed_pair = match heap.get_mut(mhid)? {
+                HeapObj::BTreeMap(m) => m.remove(&vk),
+                HeapObj::HashMap(m) => m.remove(&vk),
                 other => return Err(VmError::InvalidBytecode(format!("Map::remove on {other:?}"))),
+            };
+            let old = match removed_pair {
+                Some((old_k, old_v)) => {
+                    heap.drop_value(old_k)?;
+                    Some(old_v)
+                }
+                None => None,
             };
             heap.sync_slot_cost(mhid)?;
             let ohid = heap.alloc(HeapObj::Option(old))?;
@@ -4256,7 +4378,7 @@ fn eval_map_method<L: LocalWriter>(
 
 fn eval_map_entry_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -4370,7 +4492,7 @@ fn eval_map_entry_method<L: LocalWriter>(
 
 fn eval_set_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     is_btree: bool,
     method: &str,
@@ -4432,10 +4554,16 @@ fn eval_set_method<L: LocalWriter>(
             let elem = args[0].clone();
             let vk = value_to_key(heap, &elem)?;
             heap.ensure_growth(shid, 40)?;
-            let inserted = match heap.get_mut(shid)? {
-                HeapObj::BTreeSet(s) => s.insert(vk, elem).is_none(),
-                HeapObj::HashSet(s) => s.insert(vk, elem).is_none(),
+            let old = match heap.get_mut(shid)? {
+                HeapObj::BTreeSet(s) => s.insert(vk, elem),
+                HeapObj::HashSet(s) => s.insert(vk, elem),
                 other => return Err(VmError::InvalidBytecode(format!("Set::insert on {other:?}"))),
+            };
+            let inserted = if let Some(prev) = old {
+                heap.drop_value(prev)?;
+                false
+            } else {
+                true
             };
             heap.sync_slot_cost(shid)?;
             Ok(MethodAction::Done {
@@ -4458,10 +4586,16 @@ fn eval_set_method<L: LocalWriter>(
         "remove" => {
             let shid = resolve_mut_heap_id(module, heap, locals, receiver)?;
             let vk = lookup_value_to_key(module, heap, locals, &args[0])?;
-            let removed = match heap.get_mut(shid)? {
-                HeapObj::BTreeSet(s) => s.remove(&vk).is_some(),
-                HeapObj::HashSet(s) => s.remove(&vk).is_some(),
+            let removed_val = match heap.get_mut(shid)? {
+                HeapObj::BTreeSet(s) => s.remove(&vk),
+                HeapObj::HashSet(s) => s.remove(&vk),
                 other => return Err(VmError::InvalidBytecode(format!("Set::remove on {other:?}"))),
+            };
+            let removed = if let Some(v) = removed_val {
+                heap.drop_value(v)?;
+                true
+            } else {
+                false
             };
             heap.sync_slot_cost(shid)?;
             Ok(MethodAction::Done {
@@ -4477,7 +4611,7 @@ fn eval_set_method<L: LocalWriter>(
 
 fn eval_json_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
     receiver: &Value,
@@ -4601,7 +4735,7 @@ fn eval_json_method<L: LocalWriter>(
 
 fn eval_regex_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     receiver: &Value,
@@ -4769,7 +4903,7 @@ fn eval_regex_method(
 }
 
 fn alloc_captures(
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     groups_raw: Vec<Option<(usize, usize, String)>>,
 ) -> Result<HeapId, VmError> {
     let mut groups = Vec::with_capacity(groups_raw.len());
@@ -4792,7 +4926,7 @@ fn alloc_captures(
 
 fn eval_captures_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     receiver: &Value,
@@ -4952,7 +5086,7 @@ fn eval_ordering_method(
 
 fn eval_bool_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     receiver: &Value,
@@ -4978,7 +5112,7 @@ fn eval_bool_method(
 
 fn eval_char_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     receiver: &Value,
@@ -5035,7 +5169,7 @@ macro_rules! impl_float_method {
     ($fn_name:ident, $fty:ty, $variant:path, $bits_variant:path, $label:literal) => {
         fn $fn_name(
             module: &BcModule,
-            heap: &mut MeteredHeap,
+            heap: &mut GcHeapMut<'_>,
             locals: &dyn LocalReader,
             method: &str,
             receiver: &Value,
@@ -5150,7 +5284,7 @@ impl_float_method!(eval_f64_method, f64, Value::F64, Value::U64, "f64");
 
 fn eval_int_method(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &dyn LocalReader,
     method: &str,
     receiver: &Value,
@@ -5382,7 +5516,7 @@ fn eval_int_method(
 
 fn eval_rc_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &L,
     method: &str,
     receiver: &Value,
@@ -5410,7 +5544,7 @@ fn eval_rc_method<L: LocalWriter>(
 
 fn eval_weak_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &L,
     method: &str,
     receiver: &Value,
@@ -5486,7 +5620,7 @@ fn eval_weak_method<L: LocalWriter>(
 
 fn eval_refcell_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &L,
     method: &str,
     receiver: &Value,
@@ -5653,7 +5787,7 @@ fn eval_refcell_method<L: LocalWriter>(
 
 fn eval_cell_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &L,
     method: &str,
     receiver: &Value,
@@ -5737,7 +5871,7 @@ fn eval_cell_method<L: LocalWriter>(
 
 fn eval_borrow_error_method<L: LocalWriter>(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     locals: &L,
     method: &str,
     receiver: &Value,

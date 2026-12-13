@@ -49,6 +49,7 @@ fn collect_task_dirs(root: &Path) -> Vec<PathBuf> {
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("task_"))
+                && p.join("solution.rs").exists()
         })
         .collect();
     dirs.sort();
@@ -2733,4 +2734,263 @@ pub async fn run(cx: Cx) -> Result<()> {
         &utf8_start_panic,
         "start byte index 2 is not a char boundary",
     );
+}
+
+#[test]
+fn wave2_v1_range_inclusive_and_iterator_loops_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // 1. Scalar integer Range / RangeInclusive boundary parity (including MAX & empty ranges).
+    let mut sum_u8: u32 = 0;
+    let mut count_u8: u32 = 0;
+    for i in 0u8..=255u8 {
+        if i == 3 {
+            continue;
+        }
+        sum_u8 += i as u32;
+        count_u8 += 1;
+    }
+    let mut max_only: u32 = 0;
+    for i in 255u8..=255u8 {
+        max_only += i as u32;
+    }
+    let mut empty_inc: u32 = 0;
+    for i in 10u8..=5u8 {
+        empty_inc += i as u32;
+    }
+    let mut empty_exc: i32 = 0;
+    for i in 10i32..10i32 {
+        empty_exc += i;
+    }
+    let mut signed_sum: i32 = 0;
+    for i in -128i8..=127i8 {
+        if i > 10 {
+            break;
+        }
+        signed_sum += i as i32;
+    }
+    let mut u16_sum: u32 = 0;
+    for i in 65530u16..=65535u16 {
+        u16_sum += i as u32;
+    }
+
+    // 2. Non-allocating IterNextJump consumers + collect/extend.
+    let items = vec![10i64, 20, 30, 40, 50];
+    let folded: i64 = items.iter().copied().fold(5, |acc, x| acc + x);
+    let summed: i64 = items.iter().copied().sum();
+    let counted: usize = items.iter().filter(|x| **x >= 20).count();
+    let any_big: bool = items.iter().any(|x| *x == 40);
+    let all_pos: bool = items.iter().all(|x| *x > 0);
+    let found = items.iter().find(|x| **x > 25).copied();
+    let pos = items.iter().position(|x| *x == 30);
+    let mut each_sum: i64 = 0;
+    items.iter().for_each(|x| {
+        each_sum += *x;
+    });
+    let last_v = items.iter().copied().last();
+    let nth_v = items.iter().copied().nth(2);
+    let min_v = items.iter().copied().min();
+    let max_v = items.iter().copied().max();
+    let min_k = items.iter().copied().min_by_key(|x| 100 - *x);
+    let max_k = items.iter().copied().max_by_key(|x| 100 - *x);
+
+    let mut ext_vec: Vec<i64> = vec![1];
+    ext_vec.extend(items.iter().copied().map(|x| x + 1));
+
+    let collected: Vec<i64> = (1..=4).map(|x| x * 10).collect();
+
+    let mut pairs: BTreeMap<String, i32> = BTreeMap::new();
+    pairs.insert("a".to_string(), 1);
+    let mut extra_pairs: BTreeMap<String, i32> = BTreeMap::new();
+    extra_pairs.insert("b".to_string(), 2);
+    extra_pairs.insert("c".to_string(), 3);
+    pairs.extend(extra_pairs);
+    let mut map_acc = 0;
+    for (k, v) in &pairs {
+        map_acc += (k.len() as i32) * *v;
+    }
+
+    // 3. Ownership hygiene: container shrinks + match guard with non-Copy Option<String>.
+    let marker = Rc::new(RefCell::new(0i32));
+    let mut owned_vec = vec![
+        Rc::clone(&marker),
+        Rc::clone(&marker),
+        Rc::clone(&marker),
+        Rc::clone(&marker),
+    ];
+    let c_before = Rc::strong_count(&marker);
+    let _popped = owned_vec.pop();
+    let c_after_pop = Rc::strong_count(&marker);
+    owned_vec.truncate(1);
+    let c_after_trunc = Rc::strong_count(&marker);
+    owned_vec.clear();
+    let c_after_clear = Rc::strong_count(&marker);
+
+    let guarded_opt: Option<String> = Some("hello".to_string());
+    let guarded_res = match guarded_opt {
+        Some(ref s) if s.len() > 10 => "too-long".to_string(),
+        Some(s) => s,
+        None => "none".to_string(),
+    };
+
+    println!(
+        "u8=({sum_u8},{count_u8},{max_only},{empty_inc},{empty_exc}) s8={signed_sum} u16={u16_sum} \
+         iters=({folded},{summed},{counted},{any_big},{all_pos},{found:?},{pos:?},{each_sum},{last_v:?},{nth_v:?},{min_v:?},{max_v:?},{min_k:?},{max_k:?}) \
+         ext={ext_vec:?} col={collected:?} map={map_acc} rc=({c_before},{c_after_pop},{c_after_trunc},{c_after_clear}) \
+         guard={guarded_res}"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("wave2_v1_range_inclusive_and_iterator_loops_parity", src);
+}
+
+#[test]
+fn wave1_p15_p16_p17_p18_differential_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // P15: Map/Set owned insertions + borrowed (&str / String) lookups & removals.
+    let mut bm: BTreeMap<String, i32> = BTreeMap::new();
+    bm.insert("alpha".to_string(), 10);
+    bm.insert("beta".to_string(), 20);
+    let bm_has = bm.contains_key("alpha");
+    let bm_get = bm.get("beta").copied();
+    let bm_rem = bm.remove("alpha");
+
+    let mut hm: HashMap<String, i32> = HashMap::new();
+    hm.insert("k1".to_string(), 7);
+    hm.insert("k2".to_string(), 9);
+    let hm_get = hm.get("k1").copied();
+    let hm_has = hm.contains_key("k2");
+    let hm_rem = hm.remove("k1");
+
+    let mut bs: BTreeSet<String> = BTreeSet::new();
+    bs.insert("x".to_string());
+    bs.insert("y".to_string());
+    let bs_has = bs.contains("x");
+    let bs_rem = bs.remove("x");
+
+    let mut hs: HashSet<String> = HashSet::new();
+    hs.insert("p".to_string());
+    hs.insert("q".to_string());
+    let hs_has = hs.contains("p");
+    let hs_rem = hs.remove("q");
+
+    // P16: JsonValue annotation + diverging branches inside loops/if.
+    let mut jv: JsonValue = JsonValue::Object(BTreeMap::new());
+    if let JsonValue::Object(m) = &mut jv {
+        m.insert("ok".to_string(), JsonValue::Bool(true));
+    }
+    let mut div_acc = 0i32;
+    for i in 0i32..5 {
+        let step: i32 = if i == 3 { break } else { i * 2 };
+        div_acc += step;
+    }
+
+    // P17: &T / &&T / &mut T arithmetic, bitwise, unary, and comparisons, plus &String == &str.
+    let a: i32 = 12;
+    let b: i32 = 5;
+    let ra: &i32 = &a;
+    let rra: &&i32 = &ra;
+    let rb: &i32 = &b;
+    let mut a_mut: i32 = 12;
+    let mut_a: &mut i32 = &mut a_mut;
+    let arith = (*mut_a + **rra) + (ra - rb) + (*rra * rb) + (ra / rb) + (ra % rb);
+    let bits = (ra & rb) ^ (ra | rb) ^ (ra << 1) ^ (ra >> 1);
+    let un = (-ra) + (!rb);
+    let cmp_refs = (ra == &12) && (rra == &&12) && (ra < &20) && (rb <= ra) && (ra > rb) && (ra >= rb);
+    let mut m1 = 10i32;
+    let mut m2 = 20i32;
+    let rm1: &mut i32 = &mut m1;
+    let rm2: &mut i32 = &mut m2;
+    let mut_cmp = (rm1 < rm2) && (rm1 != rm2);
+
+    let owned_s = String::from("hello-p17");
+    let r_str: &String = &owned_s;
+    let slice_str: &str = "hello-p17";
+    let str_eq = r_str == slice_str;
+
+    // P18: String::from as function value, .into(), .sort_unstable().
+    let make_string = String::from;
+    let s_from_fn: String = make_string("fn-val");
+    let s_into: String = "into-val".into();
+    let i64_into: i64 = 42i32.into();
+    let mut sortable = vec![9i32, 1, 5, 3, 7, 2];
+    sortable.sort_unstable();
+
+    println!(
+        "bm=({bm_has},{bm_get:?},{bm_rem:?}) hm=({hm_get:?},{hm_has},{hm_rem:?}) \
+         bs=({bs_has},{bs_rem}) hs=({hs_has},{hs_rem}) jv={jv:?} div={div_acc} \
+         p17=({arith},{bits},{un},{cmp_refs},{mut_cmp},{str_eq}) \
+         p18=({s_from_fn},{s_into},{i64_into},{sortable:?})"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("wave1_p15_p16_p17_p18_differential_parity", src);
+}
+
+#[test]
+fn wave2_p13_bad_reply_vs_guest_error_oracle() {
+    // 1. Valid GuestError (ok: false) translates to Result::Err(TineError) on both tine_vm & rustc.
+    let err_src = wrap_run(
+        r#"
+    let _txt = cx.repo.read_to_string("does_not_exist.txt").await?;
+"#
+    );
+    let mut read_args = BTreeMap::new();
+    read_args.insert(
+        "path".to_string(),
+        JsonValue::String("does_not_exist.txt".to_string()),
+    );
+    read_args.insert("root".to_string(), JsonValue::String(".".to_string()));
+    let guest_err_log = HostCallLog {
+        records: vec![HostCallRecord {
+            capability: "repo".into(),
+            method: "read_to_string".into(),
+            args: JsonValue::Object(read_args),
+            result: Err(TineError::NotFound("file missing".into())),
+        }],
+    };
+    let err_report = run_differential(&err_src, guest_err_log)
+        .expect("valid GuestError should produce Ok differential report");
+    assert_eq!(
+        err_report.vm.outcome,
+        ExecutionOutcome::Err(TineError::NotFound("file missing".into()))
+    );
+    assert_eq!(err_report.vm.outcome, err_report.rustc.outcome);
+
+    // 2. Malformed host reply (ok: true with wrong schema type) triggers BadReply VM error,
+    // NEVER silently coerced or turned into a catchable guest Result::Err.
+    let clock_src = wrap_run(
+        r#"
+    let now = cx.clock.now().await?;
+    println!("now={now}");
+"#
+    );
+    let bad_reply_log = HostCallLog {
+        records: vec![HostCallRecord {
+            capability: "clock".into(),
+            method: "now".into(),
+            args: JsonValue::Object(BTreeMap::new()),
+            result: Ok(JsonValue::String("not-a-timestamp".into())),
+        }],
+    };
+    match run_differential(&clock_src, bad_reply_log) {
+        Err(tine_oracle::OracleError::VmInternalError(msg)) => {
+            assert!(
+                msg.contains("bad host reply"),
+                "expected bad host reply error, got: {msg}"
+            );
+        }
+        other => panic!("expected OracleError::VmInternalError(BadReply), got {other:?}"),
+    }
 }

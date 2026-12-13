@@ -4,8 +4,10 @@ use std::process::Command;
 use tempfile::TempDir;
 use tine_ifgen::{
     CX_SOURCE_REL_PATH, CapRouting, GENERATED_CAPS_REL_PATH, GENERATED_ERLANG_REL_PATH,
-    GENERATED_TOOL_DOC_REL_PATH, ReceiverKind, check_up_to_date, generate_all, parse_cx_file,
+    GENERATED_TOOL_DOC_REL_PATH, ReceiverKind, WIRE_METHODS_BEGIN_MARKER, WIRE_METHODS_END_MARKER,
+    WIRE_PROTOCOL_REL_PATH, check_up_to_date, generate_all, parse_cx_file,
     render_doc::{render_rust_tool_doc, render_rust_tool_doc_for_profile},
+    render_wire::{render_wire_methods_block, splice_wire_methods_doc},
 };
 use tine_proto::CapProfile;
 
@@ -196,12 +198,12 @@ fn generate_temp_workspace_and_detect_stale_files() {
     let temp = setup_temp_workspace();
     let root = temp.path();
 
-    // Initially all 3 outputs are missing -> all 3 reported out-of-date.
+    // Initially all 4 outputs are missing -> all 4 reported out-of-date.
     let missing = check_up_to_date(root).expect("check missing files");
-    assert_eq!(missing.len(), 3);
+    assert_eq!(missing.len(), 4);
 
     let generated_paths = generate_all(root).expect("generate all in temp workspace");
-    assert_eq!(generated_paths.len(), 3);
+    assert_eq!(generated_paths.len(), 4);
     for path in &generated_paths {
         assert!(path.is_file(), "expected generated file {}", path.display());
     }
@@ -707,4 +709,60 @@ pub struct Cx {
     fs::write(&syntax_err_file, "pub struct Cx { ::: }").unwrap();
     let parse_err = parse_cx_file(&syntax_err_file).unwrap_err();
     assert!(parse_err.to_string().contains("failed to parse"));
+}
+
+#[test]
+fn wire_methods_block_splices_cleanly_without_clobbering_surrounding_docs() {
+    let temp = setup_temp_workspace();
+    let root = temp.path();
+
+    let wire_path = root.join(WIRE_PROTOCOL_REL_PATH);
+    fs::create_dir_all(wire_path.parent().unwrap()).unwrap();
+    let prefix = "# Custom Header\n\nPreserved top prose.\n\n## 7. Host Call Methods\n\n";
+    let suffix = "\n\n## 8. Appendix\n\nPreserved footer prose.\n";
+    let initial_wire = format!(
+        "{prefix}{WIRE_METHODS_BEGIN_MARKER}\nstale table\n{WIRE_METHODS_END_MARKER}{suffix}"
+    );
+    fs::write(&wire_path, &initial_wire).unwrap();
+
+    // First generate_all heals the delimited block while leaving prefix & suffix untouched.
+    generate_all(root).expect("generate with existing wire-protocol.md");
+    assert!(check_up_to_date(root).unwrap().is_empty());
+
+    let updated_wire = fs::read_to_string(&wire_path).unwrap();
+    assert!(updated_wire.starts_with(prefix), "prefix was altered");
+    assert!(updated_wire.ends_with(suffix), "suffix was altered");
+
+    // Verify all 53 dispatch methods from cx.rs appear in the rendered table.
+    let iface = parse_cx_file(&root.join(CX_SOURCE_REL_PATH)).unwrap();
+    let specs = iface.dispatch_specs().unwrap();
+    let block = render_wire_methods_block(&iface).unwrap();
+    for spec in &specs {
+        for method in &spec.methods {
+            let needle = format!("| `{}.{}` | `{}` |", spec.capability, method, spec.routing.as_str());
+            assert!(
+                block.contains(&needle),
+                "wire table missing row prefix `{needle}`"
+            );
+        }
+    }
+    assert!(block.contains("`vc.read`"));
+    assert!(block.contains("`agents.join_all`"));
+    assert!(block.contains("bytes_in_payload: true"));
+
+    // Mutating inside the delimited block makes check_up_to_date flag ONLY wire-protocol.md.
+    let stale_wire = updated_wire.replace("`vc.read`", "`vc.tampered`");
+    fs::write(&wire_path, stale_wire).unwrap();
+    let stale = check_up_to_date(root).unwrap();
+    assert_eq!(stale, vec![wire_path.clone()]);
+
+    // Unmatched marker is rejected as a schema error instead of clobbering the file.
+    let err = splice_wire_methods_doc(Some(WIRE_METHODS_BEGIN_MARKER), &block).unwrap_err();
+    assert!(err.to_string().contains("unmatched"));
+    let inv_err = splice_wire_methods_doc(
+        Some(&format!("{WIRE_METHODS_END_MARKER}\n{WIRE_METHODS_BEGIN_MARKER}")),
+        &block,
+    )
+    .unwrap_err();
+    assert!(inv_err.to_string().contains("precedes"));
 }

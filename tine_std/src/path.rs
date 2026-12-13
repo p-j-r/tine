@@ -36,7 +36,7 @@ pub fn parent_dir(path: &str) -> String {
         .to_string()
 }
 
-/// Returns `true` for Wot/harness protected paths (`.wot/`, `.eh/`, `OWNERS`, `protected_paths`).
+/// Returns `true` for Wot/host protected paths (`.wot/`, `.eh/`, `OWNERS`, `protected_paths`).
 pub fn is_protected_vc_path(norm_path: &str) -> bool {
     tine_proto::is_protected_vc_path(norm_path)
 }

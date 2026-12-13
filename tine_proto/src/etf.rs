@@ -169,7 +169,7 @@ impl<'a> Cursor<'a> {
 
     fn read_u8(&mut self) -> Result<u8, FrameError> {
         if self.pos >= self.bytes.len() {
-            return Err(FrameError::InvalidJson("truncated ETF input".into()));
+            return Err(FrameError::InvalidEtf("truncated ETF input".into()));
         }
         let b = self.bytes[self.pos];
         self.pos += 1;
@@ -202,9 +202,9 @@ impl<'a> Cursor<'a> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or_else(|| FrameError::InvalidJson("ETF length overflow".into()))?;
+            .ok_or_else(|| FrameError::InvalidEtf("ETF length overflow".into()))?;
         if end > self.bytes.len() {
-            return Err(FrameError::InvalidJson(format!(
+            return Err(FrameError::InvalidEtf(format!(
                 "truncated ETF input: need {len} bytes, {} remaining",
                 self.remaining()
             )));
@@ -236,12 +236,12 @@ enum ActiveContainer {
 /// enforcing `max_depth` container nesting and rejecting malformed/truncated packets.
 pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameError> {
     if bytes.is_empty() {
-        return Err(FrameError::InvalidJson("empty ETF buffer".into()));
+        return Err(FrameError::InvalidEtf("empty ETF buffer".into()));
     }
     let mut cursor = Cursor::new(bytes);
     let version = cursor.read_u8()?;
     if version != ETF_VERSION {
-        return Err(FrameError::InvalidJson(format!(
+        return Err(FrameError::InvalidEtf(format!(
             "unsupported ETF version {version}, expected {ETF_VERSION}"
         )));
     }
@@ -266,7 +266,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                     if *expect_nil_tail {
                         let tail = cursor.read_u8()?;
                         if tail != NIL_EXT {
-                            return Err(FrameError::InvalidJson(format!(
+                            return Err(FrameError::InvalidEtf(format!(
                                 "improper ETF list tail tag {tail}, expected NIL_EXT ({NIL_EXT})"
                             )));
                         }
@@ -341,7 +341,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
             NEW_FLOAT_EXT => {
                 let f = cursor.read_f64_be()?;
                 let num = JsonNumber::from_f64(f).ok_or_else(|| {
-                    FrameError::InvalidJson(format!("non-finite float in ETF: {f}"))
+                    FrameError::InvalidEtf(format!("non-finite float in ETF: {f}"))
                 })?;
                 deliver_value(JsonValue::Number(num), &mut stack, &mut root);
             }
@@ -359,7 +359,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 let len = cursor.read_u32_be()? as usize;
                 let raw = cursor.read_slice(len)?;
                 let s = std::str::from_utf8(raw).map_err(|e| {
-                    FrameError::InvalidJson(format!("ETF binary is not valid UTF-8: {e}"))
+                    FrameError::InvalidEtf(format!("ETF binary is not valid UTF-8: {e}"))
                 })?;
                 deliver_value(JsonValue::String(s.to_owned()), &mut stack, &mut root);
             }
@@ -382,7 +382,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 let len = cursor.read_u32_be()? as usize;
                 // Each element takes >= 1 byte plus 1 byte for the NIL_EXT tail.
                 if len.checked_add(1).is_none_or(|min| min > cursor.remaining()) {
-                    return Err(FrameError::InvalidJson(format!(
+                    return Err(FrameError::InvalidEtf(format!(
                         "ETF list length {len} exceeds remaining {} bytes",
                         cursor.remaining()
                     )));
@@ -397,7 +397,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 bump_depth(&stack, max_depth)?;
                 let arity = cursor.read_u8()? as usize;
                 if arity > cursor.remaining() {
-                    return Err(FrameError::InvalidJson(format!(
+                    return Err(FrameError::InvalidEtf(format!(
                         "ETF tuple arity {arity} exceeds remaining {} bytes",
                         cursor.remaining()
                     )));
@@ -411,7 +411,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 bump_depth(&stack, max_depth)?;
                 let arity = cursor.read_u32_be()? as usize;
                 if arity > cursor.remaining() {
-                    return Err(FrameError::InvalidJson(format!(
+                    return Err(FrameError::InvalidEtf(format!(
                         "ETF large tuple arity {arity} exceeds remaining {} bytes",
                         cursor.remaining()
                     )));
@@ -426,7 +426,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 let arity = cursor.read_u32_be()? as usize;
                 // Each map pair has >= 2 bytes (key tag/len + value tag).
                 if arity.checked_mul(2).is_none_or(|min| min > cursor.remaining()) {
-                    return Err(FrameError::InvalidJson(format!(
+                    return Err(FrameError::InvalidEtf(format!(
                         "ETF map arity {arity} exceeds remaining {} bytes",
                         cursor.remaining()
                     )));
@@ -438,7 +438,7 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
                 });
             }
             other => {
-                return Err(FrameError::InvalidJson(format!(
+                return Err(FrameError::InvalidEtf(format!(
                     "unsupported ETF tag {other}"
                 )));
             }
@@ -446,13 +446,13 @@ pub fn decode_etf(bytes: &[u8], max_depth: usize) -> Result<JsonValue, FrameErro
     }
 
     if cursor.remaining() != 0 {
-        return Err(FrameError::InvalidJson(format!(
+        return Err(FrameError::InvalidEtf(format!(
             "trailing {} bytes after ETF term",
             cursor.remaining()
         )));
     }
 
-    root.ok_or_else(|| FrameError::InvalidJson("missing root ETF term".into()))
+    root.ok_or_else(|| FrameError::InvalidEtf("missing root ETF term".into()))
 }
 
 #[inline]
@@ -495,12 +495,12 @@ fn read_map_key(cursor: &mut Cursor<'_>) -> Result<String, FrameError> {
             let raw = cursor.read_slice(len)?;
             std::str::from_utf8(raw)
                 .map(str::to_owned)
-                .map_err(|e| FrameError::InvalidJson(format!("ETF map key is not valid UTF-8: {e}")))
+                .map_err(|e| FrameError::InvalidEtf(format!("ETF map key is not valid UTF-8: {e}")))
         }
         ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT | ATOM_EXT | SMALL_ATOM_EXT => {
             decode_atom_string(tag, cursor)
         }
-        other => Err(FrameError::InvalidJson(format!(
+        other => Err(FrameError::InvalidEtf(format!(
             "ETF map key must be binary or atom, got tag {other}"
         ))),
     }
@@ -513,14 +513,14 @@ fn decode_atom_string(tag: u8, cursor: &mut Cursor<'_>) -> Result<String, FrameE
             let raw = cursor.read_slice(len)?;
             std::str::from_utf8(raw)
                 .map(str::to_owned)
-                .map_err(|e| FrameError::InvalidJson(format!("invalid UTF-8 in ETF atom: {e}")))
+                .map_err(|e| FrameError::InvalidEtf(format!("invalid UTF-8 in ETF atom: {e}")))
         }
         SMALL_ATOM_UTF8_EXT => {
             let len = cursor.read_u8()? as usize;
             let raw = cursor.read_slice(len)?;
             std::str::from_utf8(raw)
                 .map(str::to_owned)
-                .map_err(|e| FrameError::InvalidJson(format!("invalid UTF-8 in ETF atom: {e}")))
+                .map_err(|e| FrameError::InvalidEtf(format!("invalid UTF-8 in ETF atom: {e}")))
         }
         ATOM_EXT => {
             let len = cursor.read_u16_be()? as usize;
@@ -532,7 +532,7 @@ fn decode_atom_string(tag: u8, cursor: &mut Cursor<'_>) -> Result<String, FrameE
             let raw = cursor.read_slice(len)?;
             Ok(raw.iter().map(|&b| b as char).collect())
         }
-        _ => Err(FrameError::InvalidJson(format!(
+        _ => Err(FrameError::InvalidEtf(format!(
             "unexpected ETF atom tag {tag}"
         ))),
     }
@@ -541,9 +541,9 @@ fn decode_atom_string(tag: u8, cursor: &mut Cursor<'_>) -> Result<String, FrameE
 fn decode_bignum(cursor: &mut Cursor<'_>, n: usize) -> Result<JsonNumber, FrameError> {
     let need = 1usize
         .checked_add(n)
-        .ok_or_else(|| FrameError::InvalidJson("ETF bignum length overflow".into()))?;
+        .ok_or_else(|| FrameError::InvalidEtf("ETF bignum length overflow".into()))?;
     if need > cursor.remaining() {
-        return Err(FrameError::InvalidJson(format!(
+        return Err(FrameError::InvalidEtf(format!(
             "ETF bignum length {n} exceeds remaining {} bytes",
             cursor.remaining()
         )));
@@ -552,13 +552,13 @@ fn decode_bignum(cursor: &mut Cursor<'_>, n: usize) -> Result<JsonNumber, FrameE
     let mag_bytes = cursor.read_slice(n)?;
 
     if sign > 1 {
-        return Err(FrameError::InvalidJson(format!(
+        return Err(FrameError::InvalidEtf(format!(
             "invalid ETF bignum sign byte {sign}"
         )));
     }
 
     if mag_bytes.iter().skip(8).any(|&b| b != 0) {
-        return Err(FrameError::InvalidJson(
+        return Err(FrameError::InvalidEtf(
             "ETF bignum exceeds 64-bit integer range".into(),
         ));
     }
@@ -575,7 +575,7 @@ fn decode_bignum(cursor: &mut Cursor<'_>, n: usize) -> Result<JsonNumber, FrameE
     } else {
         let min_mag = (i64::MAX as u64) + 1;
         if mag > min_mag {
-            return Err(FrameError::InvalidJson(
+            return Err(FrameError::InvalidEtf(
                 "negative ETF bignum below i64::MIN".into(),
             ));
         }

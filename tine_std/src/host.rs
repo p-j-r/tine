@@ -100,6 +100,7 @@ impl HostBackend for ReplayHost {
 
 /// Fixture definition for `sim` backend and `tine_bench`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimFixture {
     #[serde(default)]
     pub id: String,
@@ -127,6 +128,13 @@ pub struct SimFixture {
     pub vc: SimVcFixture,
 }
 
+impl SimFixture {
+    /// Parse a JSON fixture string strictly (`deny_unknown_fields`).
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        serde_json::from_str(raw).map_err(|e| TineError::Json(e.to_string()))
+    }
+}
+
 impl Default for SimFixture {
     fn default() -> Self {
         Self {
@@ -148,6 +156,7 @@ impl Default for SimFixture {
 
 /// Fixture repository state for simulated `cx.vc` server calls.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimVcFixture {
     #[serde(default)]
     pub repos: BTreeMap<String, SimVcRepo>,
@@ -155,6 +164,7 @@ pub struct SimVcFixture {
 
 /// Single repository definition inside [`SimVcFixture`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimVcRepo {
     /// Map of revision selector (`"main@tip"`, `"main@1"`, `"rev:..."`, etc.) -> `{ rel_path -> contents }`.
     #[serde(default)]
@@ -188,6 +198,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentReplyRule {
     #[serde(default)]
     pub prompt_contains: String,
@@ -214,6 +225,7 @@ fn default_null() -> Value {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgeReplyRule {
     #[serde(default)]
     pub state_contains: String,
@@ -226,6 +238,7 @@ pub struct JudgeReplyRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecReplyRule {
     #[serde(default)]
     pub cmd_contains: String,
@@ -238,7 +251,13 @@ pub struct ExecReplyRule {
 }
 
 #[cfg(feature = "sim")]
-pub use sim_impl::SimHost;
+#[path = "vc_local.rs"]
+mod vc_local;
+
+#[cfg(feature = "sim")]
+pub use sim_impl::{ClockMode, SimHost, SimHostConfig};
+#[cfg(feature = "sim")]
+pub use vc_local::{VcMountConfig, VcMountSource, default_local_vc_protected_paths};
 
 #[cfg(feature = "sim")]
 mod sim_impl {
@@ -248,48 +267,255 @@ mod sim_impl {
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+    use vc_local::{MountedVcRepo, vc_confine_path, vc_path_denied, vc_under_root};
+
+    /// Clock advancement policy for [`SimHost`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum ClockMode {
+        /// Deterministic virtual millisecond counter starting at `clock_seed` and incrementing by 1 per call.
+        #[default]
+        Virtual,
+        /// Wall-clock milliseconds from `SystemTime::now()` since `UNIX_EPOCH`, clamped monotonically
+        /// against the last returned timestamp (`max(last_clock_ms, epoch_ms)`).
+        Real,
+    }
+
+    /// Runtime configuration for [`SimHost`] (VC mounts, clock mode, and explicit seeds).
+    #[derive(Debug, Clone, Default)]
+    pub struct SimHostConfig {
+        pub clock_mode: ClockMode,
+        pub clock_seed_ms: Option<u64>,
+        pub rand_seed: Option<u64>,
+        pub vc_mounts: Vec<VcMountConfig>,
+    }
+
+    struct SimVcRepoRuntime {
+        data: SimVcRepo,
+        changed_paths_by_rev: BTreeMap<String, Vec<String>>,
+    }
+
+    impl SimVcRepoRuntime {
+        fn new(mut data: SimVcRepo, default_clock_ms: u64) -> Self {
+            let ordered_revs = sort_fixture_revisions(&data.revisions);
+            let mut changed_paths_by_rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut prev_tree: Option<&BTreeMap<String, String>> = None;
+            let mut synth_entries: Vec<crate::cx::LogEntry> = Vec::new();
+
+            for (idx, rev_name) in ordered_revs.iter().enumerate() {
+                let Some(tree) = data.revisions.get(rev_name) else {
+                    continue;
+                };
+                let changed: Vec<String> = match prev_tree {
+                    None => tree.keys().cloned().collect(),
+                    Some(prev) => {
+                        let mut paths: std::collections::BTreeSet<&str> =
+                            std::collections::BTreeSet::new();
+                        for k in prev.keys().chain(tree.keys()) {
+                            if prev.get(k) != tree.get(k) {
+                                paths.insert(k.as_str());
+                            }
+                        }
+                        paths.into_iter().map(ToString::to_string).collect()
+                    }
+                };
+                changed_paths_by_rev.insert(rev_name.clone(), changed);
+
+                let is_tip_alias = rev_name == "main@tip"
+                    && prev_tree.is_some_and(|prev| prev == tree);
+                if !is_tip_alias {
+                    let seq = (synth_entries.len() + 1) as u64;
+                    synth_entries.push(crate::cx::LogEntry {
+                        seq,
+                        rev: rev_name.clone(),
+                        by: "operator".to_string(),
+                        desc: format!("revision {rev_name}"),
+                        ts: default_clock_ms.saturating_add(seq),
+                    });
+                } else if idx > 0
+                    && let Some(last) = synth_entries.last_mut()
+                {
+                    last.rev = "main@tip".to_string();
+                }
+
+                prev_tree = Some(tree);
+            }
+
+            if data.log.is_empty() && !synth_entries.is_empty() {
+                synth_entries.reverse();
+                data.log = synth_entries;
+            }
+
+            Self {
+                data,
+                changed_paths_by_rev,
+            }
+        }
+    }
+
+    fn sort_fixture_revisions(
+        revisions: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Vec<String> {
+        let mut keys: Vec<String> = revisions.keys().cloned().collect();
+        keys.sort_by_key(|k| {
+            if k == "main@tip" {
+                (2u8, 0u64, k.clone())
+            } else if let Some(rest) = k.strip_prefix("main@")
+                && let Ok(n) = rest.parse::<u64>()
+            {
+                (0u8, n, k.clone())
+            } else if let Some(rest) = k.strip_prefix("rev:")
+                && let Ok(n) = rest.parse::<u64>()
+            {
+                (1u8, n, k.clone())
+            } else {
+                (1u8, u64::MAX, k.clone())
+            }
+        });
+        keys
+    }
 
     /// Simulation host serving `cx.repo` from a fixture directory, `cx.work` from a fresh
-    /// temporary copy, scripted replies for `agents`/`judge`/`exec`/`transcript`, and
-    /// deterministic seeded `clock`/`rand`.
+    /// temporary copy, scripted replies for `agents`/`judge`/`exec`/`transcript`, deterministic or
+    /// monotonic real `clock`/`rand`, and fixture-backed or locally mounted `cx.vc` repositories.
     pub struct SimHost {
+        _repo_temp_dir: Option<TempDir>,
         repo_root: PathBuf,
         work_dir: TempDir,
         work_root: PathBuf,
         fixture: SimFixture,
+        clock_mode: ClockMode,
         clock_ms: Mutex<u64>,
         rng_state: Mutex<u64>,
         next_agent_id: Mutex<u64>,
         spawned: Mutex<BTreeMap<String, String>>,
         agent_messages: Mutex<BTreeMap<String, Vec<String>>>,
         transcript: Mutex<String>,
-        vc_state: Mutex<SimVcFixture>,
+        vc_state: Mutex<BTreeMap<String, SimVcRepoRuntime>>,
+        mounted_vcs: Mutex<BTreeMap<String, MountedVcRepo>>,
         log: Mutex<Vec<HostCallRecord>>,
     }
 
     impl SimHost {
         pub fn new(repo_dir: impl AsRef<Path>, fixture: SimFixture) -> Result<Self> {
+            Self::with_config(repo_dir, fixture, SimHostConfig::default())
+        }
+
+        /// Construct a [`SimHost`] with explicit [`SimHostConfig`] (mounted `--vc` repos,
+        /// `ClockMode`, and optional seed overrides).
+        pub fn with_config(
+            repo_dir: impl AsRef<Path>,
+            fixture: SimFixture,
+            config: SimHostConfig,
+        ) -> Result<Self> {
             let repo_root = fs::canonicalize(repo_dir.as_ref())?;
+            Self::init_internal(None, repo_root, fixture, config)
+        }
+
+        /// Construct a [`SimHost`] with an empty read-only `cx.repo` directory (suitable when
+        /// running without `--fixture` or `--repo`, e.g. with `--vc` mounts only).
+        pub fn new_unmounted(fixture: SimFixture, config: SimHostConfig) -> Result<Self> {
+            let repo_temp = TempDir::new()?;
+            let repo_root = fs::canonicalize(repo_temp.path())?;
+            Self::init_internal(Some(repo_temp), repo_root, fixture, config)
+        }
+
+        fn init_internal(
+            repo_temp: Option<TempDir>,
+            repo_root: PathBuf,
+            fixture: SimFixture,
+            config: SimHostConfig,
+        ) -> Result<Self> {
             let work_dir = TempDir::new()?;
             let work_root = fs::canonicalize(work_dir.path())?;
-            let clock_ms = fixture.clock_seed;
-            let rng_state = fixture.rand_seed;
+            let clock_ms = match config.clock_seed_ms {
+                Some(ms) => ms,
+                None if config.clock_mode == ClockMode::Real => 0,
+                None => fixture.clock_seed,
+            };
+            let rng_state = config.rand_seed.unwrap_or(fixture.rand_seed);
             let transcript = fixture.transcript_initial.clone();
-            let vc_state = fixture.vc.clone();
+
+            let mut vc_runtime = BTreeMap::new();
+            for (name, repo) in &fixture.vc.repos {
+                vc_runtime.insert(
+                    name.clone(),
+                    SimVcRepoRuntime::new(repo.clone(), fixture.clock_seed),
+                );
+            }
+
+            let mut mounted_vcs = BTreeMap::new();
+            for mount in config.vc_mounts {
+                if mounted_vcs.contains_key(&mount.name) {
+                    return Err(TineError::InvalidInput(format!(
+                        "duplicate vc mount repository name `{}`",
+                        mount.name
+                    )));
+                }
+                let name = mount.name.clone();
+                let mounted = MountedVcRepo::open(mount, fixture.clock_seed)?;
+                mounted_vcs.insert(name, mounted);
+            }
+
             Ok(Self {
+                _repo_temp_dir: repo_temp,
                 repo_root,
                 work_dir,
                 work_root,
                 fixture,
+                clock_mode: config.clock_mode,
                 clock_ms: Mutex::new(clock_ms),
                 rng_state: Mutex::new(rng_state),
                 next_agent_id: Mutex::new(1),
                 spawned: Mutex::new(BTreeMap::new()),
                 agent_messages: Mutex::new(BTreeMap::new()),
                 transcript: Mutex::new(transcript),
-                vc_state: Mutex::new(vc_state),
+                vc_state: Mutex::new(vc_runtime),
+                mounted_vcs: Mutex::new(mounted_vcs),
                 log: Mutex::new(Vec::new()),
             })
+        }
+
+        /// Mount a local or Git-backed repository into `cx.vc` on this [`SimHost`].
+        pub fn mount_vc(&mut self, mount: VcMountConfig) -> Result<()> {
+            let mut guard = self.mounted_vcs.lock().expect("mounted vc lock");
+            if guard.contains_key(&mount.name) {
+                return Err(TineError::InvalidInput(format!(
+                    "duplicate vc mount repository name `{}`",
+                    mount.name
+                )));
+            }
+            let name = mount.name.clone();
+            let mounted = MountedVcRepo::open(mount, self.fixture.clock_seed)?;
+            guard.insert(name, mounted);
+            Ok(())
+        }
+
+        /// Builder variant of [`SimHost::mount_vc`].
+        pub fn with_vc_mount(mut self, mount: VcMountConfig) -> Result<Self> {
+            self.mount_vc(mount)?;
+            Ok(self)
+        }
+
+        /// Configure the [`ClockMode`] (`Virtual` or `Real`).
+        pub fn with_clock_mode(mut self, mode: ClockMode) -> Self {
+            self.clock_mode = mode;
+            self
+        }
+
+        /// Explicitly set the starting clock millisecond counter (or monotonic floor in `Real` mode).
+        pub fn with_clock_seed(self, seed_ms: u64) -> Self {
+            *self.clock_ms.lock().expect("clock lock") = seed_ms;
+            self
+        }
+
+        /// Explicitly set the deterministic SplitMix64 PRNG seed.
+        pub fn with_rand_seed(self, seed: u64) -> Self {
+            *self.rng_state.lock().expect("rng lock") = seed;
+            self
+        }
+
+        pub fn clock_mode(&self) -> ClockMode {
+            self.clock_mode
         }
 
         pub fn work_path(&self) -> &Path {
@@ -747,9 +973,24 @@ mod sim_impl {
                 "clock" => match req.method.as_str() {
                     "now" => {
                         let mut c = self.clock_ms.lock().expect("clock lock");
-                        let val = *c;
-                        *c = c.wrapping_add(1);
-                        Ok(Value::Int(val as i64))
+                        let val = match self.clock_mode {
+                            ClockMode::Virtual => {
+                                let v = *c;
+                                *c = c.wrapping_add(1);
+                                v
+                            }
+                            ClockMode::Real => {
+                                let epoch_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                                    .unwrap_or(0);
+                                let v = (*c).max(epoch_ms);
+                                *c = v;
+                                v
+                            }
+                        };
+                        let ts_i64 = i64::try_from(val).unwrap_or(i64::MAX);
+                        Ok(Value::Int(ts_i64))
                     }
                     _ => Err(TineError::Host(format!(
                         "unknown clock method: {}",
@@ -790,13 +1031,22 @@ mod sim_impl {
             let repo_name = args["repo"]
                 .as_str()
                 .ok_or_else(|| TineError::InvalidInput("missing vc repo".into()))?;
+            if let Some(mounted) = self
+                .mounted_vcs
+                .lock()
+                .expect("mounted vc lock")
+                .get_mut(repo_name)
+            {
+                return mounted.dispatch(method, args);
+            }
             let mut vc = self.vc_state.lock().expect("vc lock");
-            let Some(repo_data) = vc.repos.get_mut(repo_name) else {
+            let Some(repo_runtime) = vc.get_mut(repo_name) else {
                 return Err(TineError::from_wot_code(
                     "not_found",
                     format!("repository not found: {repo_name}"),
                 ));
             };
+            let deny_paths = repo_runtime.data.deny_paths.clone();
 
             match method {
                 "repo" => {
@@ -809,7 +1059,7 @@ mod sim_impl {
                     let rev = args["rev"]
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing vc rev".into()))?;
-                    if !repo_data.revisions.contains_key(rev) {
+                    if !repo_runtime.data.revisions.contains_key(rev) {
                         return Err(TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found in `{repo_name}`"),
@@ -823,7 +1073,7 @@ mod sim_impl {
                 }
                 "subdir" => {
                     let rev = args["rev"].as_str().unwrap_or("main@tip");
-                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                    let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found in `{repo_name}`"),
@@ -831,7 +1081,7 @@ mod sim_impl {
                     })?;
                     let p = args["path"].as_str().unwrap_or(".");
                     let norm = path::normalize(p)?;
-                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                    if vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to directory `{norm}`"),
@@ -859,13 +1109,13 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                    if vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
-                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                    let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
@@ -883,13 +1133,13 @@ mod sim_impl {
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                     let p = args["path"].as_str().unwrap_or(".");
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                    if vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
-                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                    let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
@@ -902,7 +1152,7 @@ mod sim_impl {
                     };
                     let mut children: BTreeMap<String, (&str, u64)> = BTreeMap::new();
                     for (fpath, content) in files {
-                        if vc_path_denied(&repo_data.deny_paths, fpath) {
+                        if vc_path_denied(&deny_paths, fpath) {
                             continue;
                         }
                         if let Some(rest) = fpath.strip_prefix(&prefix) {
@@ -938,13 +1188,13 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                    if vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
-                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                    let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
@@ -978,30 +1228,25 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing rev b".into()))?;
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
-                    let tree_a = repo_data.revisions.get(a).ok_or_else(|| {
+                    let tree_a = repo_runtime.data.revisions.get(a).ok_or_else(|| {
                         TineError::from_wot_code("not_found", format!("revision `{a}` not found"))
                     })?;
-                    let tree_b = repo_data.revisions.get(b).ok_or_else(|| {
+                    let tree_b = repo_runtime.data.revisions.get(b).ok_or_else(|| {
                         TineError::from_wot_code("not_found", format!("revision `{b}` not found"))
                     })?;
                     let mut all_paths: std::collections::BTreeSet<&str> =
                         std::collections::BTreeSet::new();
                     for k in tree_a.keys().chain(tree_b.keys()) {
-                        if vc_under_root(&root, k) && !vc_path_denied(&repo_data.deny_paths, k) {
+                        if vc_under_root(&root, k) && !vc_path_denied(&deny_paths, k) {
                             all_paths.insert(k.as_str());
                         }
                     }
                     let mut out = String::new();
                     for p in all_paths {
-                        let ca = tree_a.get(p).map(String::as_str).unwrap_or("");
-                        let cb = tree_b.get(p).map(String::as_str).unwrap_or("");
+                        let ca = tree_a.get(p).map(String::as_str);
+                        let cb = tree_b.get(p).map(String::as_str);
                         if ca != cb {
-                            let body = crate::diff::unified_diff(
-                                ca,
-                                cb,
-                                &format!("a/{p}"),
-                                &format!("b/{p}"),
-                            );
+                            let body = crate::diff::unified_diff_file(ca, cb, p);
                             out.push_str(&body);
                         }
                     }
@@ -1023,7 +1268,7 @@ mod sim_impl {
                                     TineError::InvalidInput("expected string path".into())
                                 })?;
                                 let norm = vc_confine_path(&root, raw)?;
-                                if vc_path_denied(&repo_data.deny_paths, &norm) {
+                                if vc_path_denied(&deny_paths, &norm) {
                                     return Err(TineError::from_wot_code(
                                         "acl_denied",
                                         format!("access denied to `{norm}`"),
@@ -1037,7 +1282,7 @@ mod sim_impl {
                             return Err(TineError::InvalidInput("paths must be array or null".into()));
                         }
                     };
-                    let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                    let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
@@ -1045,9 +1290,7 @@ mod sim_impl {
                     })?;
                     let mut hits = Vec::new();
                     for (fpath, content) in files {
-                        if !vc_under_root(&root, fpath)
-                            || vc_path_denied(&repo_data.deny_paths, fpath)
-                        {
+                        if !vc_under_root(&root, fpath) || vc_path_denied(&deny_paths, fpath) {
                             continue;
                         }
                         if let Some(ref fps) = filter_paths
@@ -1072,19 +1315,53 @@ mod sim_impl {
                 }
                 "log" => {
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
-                    if let Some(raw_p) = args["path"].as_str() {
+                    let filter_path = if let Some(raw_p) = args["path"].as_str() {
                         let norm = vc_confine_path(&root, raw_p)?;
-                        if vc_path_denied(&repo_data.deny_paths, &norm) {
+                        if vc_path_denied(&deny_paths, &norm) {
                             return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("access denied to `{norm}`"),
                             ));
                         }
-                    }
+                        Some(norm)
+                    } else {
+                        if root != "." && vc_path_denied(&deny_paths, &root) {
+                            return Err(TineError::from_wot_code(
+                                "acl_denied",
+                                format!("access denied to `{root}`"),
+                            ));
+                        }
+                        None
+                    };
+                    let target_prefix = filter_path.as_deref().unwrap_or(&root);
                     let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-                    let entries = repo_data
+                    let entries = repo_runtime
+                        .data
                         .log
                         .iter()
+                        .filter(|e| {
+                            if target_prefix == "." {
+                                if let Some(paths) = repo_runtime.changed_paths_by_rev.get(&e.rev) {
+                                    paths.is_empty()
+                                        || paths.iter().any(|p| !vc_path_denied(&deny_paths, p))
+                                } else {
+                                    true
+                                }
+                            } else if let Some(paths) = repo_runtime.changed_paths_by_rev.get(&e.rev) {
+                                paths.iter().any(|p| {
+                                    vc_under_root(target_prefix, p)
+                                        && !vc_path_denied(&deny_paths, p)
+                                })
+                            } else {
+                                repo_runtime.data.revisions.is_empty()
+                                    || repo_runtime.data.revisions.values().any(|files| {
+                                        files.keys().any(|k| {
+                                            vc_under_root(target_prefix, k)
+                                                && !vc_path_denied(&deny_paths, k)
+                                        })
+                                    })
+                            }
+                        })
                         .take(limit)
                         .map(|e| {
                             let mut obj = BTreeMap::new();
@@ -1105,13 +1382,13 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&repo_data.deny_paths, &norm) {
+                    if vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
-                    let out = if let Some(lines) = repo_data.blame.get(&norm) {
+                    let out = if let Some(lines) = repo_runtime.data.blame.get(&norm) {
                         lines
                             .iter()
                             .map(|b| {
@@ -1124,7 +1401,7 @@ mod sim_impl {
                             })
                             .collect()
                     } else {
-                        let files = repo_data.revisions.get(rev).ok_or_else(|| {
+                        let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                             TineError::from_wot_code(
                                 "not_found",
                                 format!("revision `{rev}` not found"),
@@ -1155,12 +1432,13 @@ mod sim_impl {
                     let change_id = args["change_id"]
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
-                    let diags = repo_data
+                    let diags = repo_runtime
+                        .data
                         .findings
                         .get(change_id)
                         .map(|list| {
                             list.iter()
-                                .filter(|d| !vc_path_denied(&repo_data.deny_paths, &d.path))
+                                .filter(|d| !vc_path_denied(&deny_paths, &d.path))
                                 .map(|d| {
                                     let mut obj = BTreeMap::new();
                                     obj.insert("path".to_string(), Value::String(d.path.clone()));
@@ -1195,7 +1473,7 @@ mod sim_impl {
                     let change_id = args["change_id"]
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
-                    let st = repo_data.statuses.get(change_id).ok_or_else(|| {
+                    let st = repo_runtime.data.statuses.get(change_id).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("change `{change_id}` not found"),
@@ -1223,7 +1501,7 @@ mod sim_impl {
                     let expected_change_rev = args["expected_change_rev"].as_str().unwrap_or("");
                     let desc = args["description"].as_str().unwrap_or("").to_string();
                     if !expected_change_rev.is_empty() && !change_id_in.is_empty() {
-                        let existing = repo_data.statuses.get(change_id_in).ok_or_else(|| {
+                        let existing = repo_runtime.data.statuses.get(change_id_in).ok_or_else(|| {
                             TineError::from_wot_code(
                                 "not_found",
                                 format!("change `{change_id_in}` not found"),
@@ -1239,7 +1517,8 @@ mod sim_impl {
                             ));
                         }
                     }
-                    let mut tree = repo_data
+                    let mut tree = repo_runtime
+                        .data
                         .revisions
                         .get(base_rev)
                         .cloned()
@@ -1252,14 +1531,13 @@ mod sim_impl {
                     let edits = args["edits"]
                         .as_array()
                         .ok_or_else(|| TineError::InvalidInput("missing edits".into()))?;
+                    let mut changed_paths = std::collections::BTreeSet::new();
                     for edit in edits {
                         let p = edit["path"]
                             .as_str()
                             .ok_or_else(|| TineError::InvalidInput("missing edit path".into()))?;
                         let norm = vc_confine_path(&root, p)?;
-                        if path::is_protected_vc_path(&norm)
-                            || vc_path_denied(&repo_data.deny_paths, &norm)
-                        {
+                        if path::is_protected_vc_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                             return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("cannot modify protected or denied path `{norm}`"),
@@ -1283,18 +1561,36 @@ mod sim_impl {
                             }
                             let text = String::from_utf8(bytes)
                                 .map_err(|e| TineError::InvalidInput(e.to_string()))?;
-                            tree.insert(norm, text);
+                            tree.insert(norm.clone(), text);
                         }
+                        changed_paths.insert(norm);
                     }
-                    let next_num = repo_data.log.len() as u64 + 1;
+                    let mut next_num = repo_runtime
+                        .data
+                        .log
+                        .iter()
+                        .map(|e| e.seq)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    while repo_runtime
+                        .data
+                        .revisions
+                        .contains_key(&format!("rev:sim-{next_num}"))
+                    {
+                        next_num += 1;
+                    }
                     let out_change_id = if change_id_in.is_empty() {
                         format!("change:sim-{next_num}")
                     } else {
                         change_id_in.to_string()
                     };
                     let new_rev_id = format!("rev:sim-{next_num}");
-                    repo_data.revisions.insert(new_rev_id.clone(), tree);
-                    repo_data.statuses.insert(
+                    repo_runtime.data.revisions.insert(new_rev_id.clone(), tree);
+                    repo_runtime
+                        .changed_paths_by_rev
+                        .insert(new_rev_id.clone(), changed_paths.into_iter().collect());
+                    repo_runtime.data.statuses.insert(
                         out_change_id.clone(),
                         crate::cx::ChangeStatus {
                             status: "open".to_string(),
@@ -1302,13 +1598,16 @@ mod sim_impl {
                             conflicts: Vec::new(),
                         },
                     );
-                    repo_data.log.push(crate::cx::LogEntry {
-                        seq: next_num,
-                        rev: new_rev_id.clone(),
-                        by: "operator".to_string(),
-                        desc,
-                        ts: 1_700_000_000_000 + next_num,
-                    });
+                    repo_runtime.data.log.insert(
+                        0,
+                        crate::cx::LogEntry {
+                            seq: next_num,
+                            rev: new_rev_id.clone(),
+                            by: "operator".to_string(),
+                            desc,
+                            ts: self.fixture.clock_seed.saturating_add(next_num),
+                        },
+                    );
                     let mut obj = BTreeMap::new();
                     obj.insert("change_id".to_string(), Value::String(out_change_id));
                     obj.insert("rev_id".to_string(), Value::String(new_rev_id));
@@ -1318,9 +1617,9 @@ mod sim_impl {
                     let change_id = args["change_id"]
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
-                    let run = if let Some(c) = repo_data.checks.get(change_id) {
+                    let run = if let Some(c) = repo_runtime.data.checks.get(change_id) {
                         c.clone()
-                    } else if repo_data.statuses.contains_key(change_id) {
+                    } else if repo_runtime.data.statuses.contains_key(change_id) {
                         crate::cx::CheckRun {
                             passed: true,
                             action_result_ids: vec!["chk-sim-1".to_string()],
@@ -1355,7 +1654,7 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
                     let expected_rev = args["expected_rev"].as_str().unwrap_or("");
-                    let status = repo_data.statuses.get(change_id).ok_or_else(|| {
+                    let status = repo_runtime.data.statuses.get(change_id).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
                             format!("change `{change_id}` not found"),
@@ -1370,20 +1669,24 @@ mod sim_impl {
                             ),
                         ));
                     }
-                    let sub = if let Some(s) = repo_data.submits.get(change_id) {
+                    let sub = if let Some(s) = repo_runtime.data.submits.get(change_id) {
                         s.clone()
                     } else {
-                        let main_seq = repo_data.log.len() as u64;
+                        let main_seq = repo_runtime.data.log.iter().map(|e| e.seq).max().unwrap_or(0);
                         crate::cx::SubmitStatus {
                             state: "landed".to_string(),
                             main_seq: Some(main_seq),
                         }
                     };
                     if sub.state == "landed"
-                        && let Some(rev_tree) = repo_data.revisions.get(&status.rev_id).cloned()
+                        && let Some(rev_tree) =
+                            repo_runtime.data.revisions.get(&status.rev_id).cloned()
                     {
-                        repo_data.revisions.insert("main@tip".to_string(), rev_tree);
-                        if let Some(st) = repo_data.statuses.get_mut(change_id) {
+                        repo_runtime
+                            .data
+                            .revisions
+                            .insert("main@tip".to_string(), rev_tree);
+                        if let Some(st) = repo_runtime.data.statuses.get_mut(change_id) {
                             st.status = "landed".to_string();
                         }
                     }
@@ -1399,34 +1702,6 @@ mod sim_impl {
                 other => Err(TineError::Host(format!("unknown vc method: {other}"))),
             }
         }
-    }
-
-    fn vc_under_root(root: &str, rel_path: &str) -> bool {
-        root == "." || rel_path == root || rel_path.starts_with(&format!("{root}/"))
-    }
-
-    fn vc_confine_path(root: &str, rel_path: &str) -> Result<String> {
-        let norm_root = path::normalize(root)?;
-        let norm_path = path::normalize(rel_path)?;
-        if !vc_under_root(&norm_root, &norm_path) {
-            return Err(TineError::PermissionDenied(format!(
-                "path '{norm_path}' escapes narrowed directory '{norm_root}'"
-            )));
-        }
-        Ok(norm_path)
-    }
-
-    fn vc_path_denied(deny_paths: &[String], norm_path: &str) -> bool {
-        for pat in deny_paths {
-            let clean = pat.trim_end_matches('/');
-            if norm_path == clean
-                || norm_path.starts_with(&format!("{clean}/"))
-                || path::glob_match(pat, norm_path).unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
     }
 
     impl HostBackend for SimHost {

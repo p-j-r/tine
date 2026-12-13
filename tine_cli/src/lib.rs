@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 
 //! `tine_cli` — Command-line interface for checking, running, replaying, inspecting snapshots,
-//! and serving `eh-tine` protocol streams.
+//! and serving the Tine host protocol.
 
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(any(not(feature = "sim"), test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use clap::{Args, Parser, Subcommand};
-use serde_json::{Value as JsonValue, json};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tine_bc::BcModule;
 use tine_check::{
     CheckOptions, Diagnostic, MemoryModuleProvider, NoopModuleProvider, check_source_with_provider,
@@ -23,29 +24,124 @@ use tine_host::{
 };
 use tine_host::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES,
-    FastPathManager, FsBlobStore, HostFastPathHandler, HostServer, HostServerConfig,
-    MemoryBlobStore, ModuleRegistry, OverlayBlobStore, OverlayDiffEntry, OverlayFs,
-    OverlayManifest, serve_nouse_stdio, serve_stdio,
+    FastPathManager, FastPathStats, FsBlobStore, HostFastPathHandler, HostServer,
+    HostServerConfig, MemoryBlobStore, ModuleRegistry, OverlayBlobStore, OverlayDiffEntry,
+    OverlayFs, OverlayManifest, serve_nouse_stdio, serve_stdio,
 };
 use tine_proto::CapProfile;
 use tine_snap::{
-    ReplaySession, decode_and_migrate, inspect, migrate_to_latest, read_replay_jsonl,
-    sign_snapshot, verify_snapshot, write_replay_jsonl,
+    ReplayLogHeader, ReplaySession, decode_and_migrate, inspect, migrate_to_latest,
+    read_replay_jsonl_with_header, sign_snapshot, verify_snapshot, write_replay_jsonl_with_header,
 };
+use tine_std::TineError;
 use tine_std::host::{HostBackend, HostCallLog, HostRequest};
 #[cfg(feature = "sim")]
-use tine_std::host::{HostCallRecord, SimFixture, SimHost};
+use tine_std::host::{
+    ClockMode, HostCallRecord, SimFixture, SimHost, SimHostConfig, VcMountConfig,
+};
 use tine_syntax::SourceMap;
-use tine_vm::{HeapObj, MeteredHeap, PathTable, Value, Vm, VmLimits, VmOutcome};
+use tine_vm::{HeapObj, LimitKind, MeteredHeap, PathTable, Value, Vm, VmLimits, VmOutcome};
 
+#[cfg(any(not(feature = "sim"), test))]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const PROFILE_AFTER_HELP: &str = "\
+Capability profiles (--profile):
+  Presets:
+    wot      (default) cx.vc (read-write), work, agents, judge, exec, transcript, clock, rand
+    wot-ro   Read-only cx.vc (no commit/submit), work, agents, judge, exec, transcript, clock, rand
+    local    Local read-only cx.repo, work, agents, judge, exec, transcript, clock, rand (no cx.vc)
+    all      All capabilities enabled (alias: full)
+    pure     Deterministic compute only (clock, rand)
+    none     No host capabilities enabled
+
+  Tokens (comma-separated, combinable with presets e.g. `pure,vc`):
+    vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand";
+
+#[cfg(all(feature = "sim", feature = "wasm-fastpath"))]
+const RUN_AFTER_HELP: &str = "\
+Compiled features in this binary: sim=enabled, wasm-fastpath=enabled
+
+Capability profiles (--profile):
+  Presets:
+    wot      (default) cx.vc (read-write), work, agents, judge, exec, transcript, clock, rand
+    wot-ro   Read-only cx.vc (no commit/submit), work, agents, judge, exec, transcript, clock, rand
+    local    Local read-only cx.repo, work, agents, judge, exec, transcript, clock, rand (no cx.vc)
+    all      All capabilities enabled (alias: full)
+    pure     Deterministic compute only (clock, rand)
+    none     No host capabilities enabled
+
+  Tokens (comma-separated, combinable with presets e.g. `pure,vc`):
+    vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand";
+
+#[cfg(all(feature = "sim", not(feature = "wasm-fastpath")))]
+const RUN_AFTER_HELP: &str = "\
+Compiled features in this binary: sim=enabled, wasm-fastpath=disabled (--fast-path requires `--features wasm-fastpath` or `--fast-path-native`)
+
+Capability profiles (--profile):
+  Presets:
+    wot      (default) cx.vc (read-write), work, agents, judge, exec, transcript, clock, rand
+    wot-ro   Read-only cx.vc (no commit/submit), work, agents, judge, exec, transcript, clock, rand
+    local    Local read-only cx.repo, work, agents, judge, exec, transcript, clock, rand (no cx.vc)
+    all      All capabilities enabled (alias: full)
+    pure     Deterministic compute only (clock, rand)
+    none     No host capabilities enabled
+
+  Tokens (comma-separated, combinable with presets e.g. `pure,vc`):
+    vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand";
+
+#[cfg(all(not(feature = "sim"), feature = "wasm-fastpath"))]
+const RUN_AFTER_HELP: &str = "\
+Compiled features in this binary: sim=disabled (rebuild with `--features sim` for `--vc`, `--fixture`, and `--clock real`), wasm-fastpath=enabled
+
+Capability profiles (--profile):
+  Presets:
+    wot      (default) cx.vc (read-write), work, agents, judge, exec, transcript, clock, rand
+    wot-ro   Read-only cx.vc (no commit/submit), work, agents, judge, exec, transcript, clock, rand
+    local    Local read-only cx.repo, work, agents, judge, exec, transcript, clock, rand (no cx.vc)
+    all      All capabilities enabled (alias: full)
+    pure     Deterministic compute only (clock, rand)
+    none     No host capabilities enabled
+
+  Tokens (comma-separated, combinable with presets e.g. `pure,vc`):
+    vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand";
+
+#[cfg(all(not(feature = "sim"), not(feature = "wasm-fastpath")))]
+const RUN_AFTER_HELP: &str = "\
+Compiled features in this binary: sim=disabled (rebuild with `--features sim` for `--vc`, `--fixture`, and `--clock real`), wasm-fastpath=disabled (--fast-path requires `--features wasm-fastpath` or `--fast-path-native`)
+
+Capability profiles (--profile):
+  Presets:
+    wot      (default) cx.vc (read-write), work, agents, judge, exec, transcript, clock, rand
+    wot-ro   Read-only cx.vc (no commit/submit), work, agents, judge, exec, transcript, clock, rand
+    local    Local read-only cx.repo, work, agents, judge, exec, transcript, clock, rand (no cx.vc)
+    all      All capabilities enabled (alias: full)
+    pure     Deterministic compute only (clock, rand)
+    none     No host capabilities enabled
+
+  Tokens (comma-separated, combinable with presets e.g. `pure,vc`):
+    vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand";
+
+#[cfg(feature = "wasm-fastpath")]
+const SERVE_AFTER_HELP: &str =
+    "Compiled features in this binary: wasm-fastpath=enabled (Wasmtime fast-path sandbox available).";
+
+#[cfg(not(feature = "wasm-fastpath"))]
+const SERVE_AFTER_HELP: &str =
+    "Compiled features in this binary: wasm-fastpath=disabled (--fast-path requires `--features wasm-fastpath` or `--fast-path-native`).";
+
+const SNAP_KEY_AFTER_HELP: &str = "\
+Key lookup order:
+  1. --key-file <PATH> (reads whitespace-trimmed hex key from file)
+  2. --key-hex <HEX>   (mutually exclusive with --key-file)
+  3. TINE_SNAP_KEY_HEX environment variable";
 
 /// Top-level `tine` CLI parser.
 #[derive(Debug, Parser)]
 #[command(
     name = "tine",
     version,
-    about = "Tine deterministic sandboxed orchestration runtime CLI"
+    about = "Tine sandboxed deterministic runtime and toolchain"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -54,139 +150,237 @@ pub struct Cli {
 
 /// Supported `tine` subcommands.
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
-    /// Parse, lint, typecheck, and borrow-check a Tine program.
+    /// Parse, lint, type-check, and borrow-check a Tine program.
     Check(CheckArgs),
-    /// Execute a Tine program in `tine_vm`.
+    /// Execute a Tine program in the sandboxed VM.
     Run(RunArgs),
-    /// Deterministically replay a recorded `HostCallLog` in `tine_vm`.
+    /// Deterministically replay a recorded execution log.
     Replay(ReplayArgs),
-    /// Inspect, migrate, sign, or verify binary VM snapshots.
+    /// Inspect, migrate, sign, or verify VM snapshot files.
     Snap {
         #[command(subcommand)]
         cmd: SnapCommand,
     },
-    /// Serve the §2.2 / Appendix A.4 `eh-tine` protocol over stdio or `--nouse-stdio` fds 3 & 4.
+    /// Run the framed host protocol over stdin/stdout or fds 3 & 4.
     Serve(ServeArgs),
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = PROFILE_AFTER_HELP)]
 pub struct CheckArgs {
     /// Path to the Tine source file.
     pub file: PathBuf,
-    /// Run `tine_check::lint_program_with_profile` only (T1 subset checks).
+    /// Run syntax and safety lints only, skipping type and borrow checks.
     #[arg(long)]
     pub lint_only: bool,
     /// Allow library modules without `pub async fn run(cx: Cx) -> Result<()>`.
     #[arg(long)]
     pub no_entrypoint: bool,
-    /// Directory containing `lib::<name>` modules (`<DIR>/<name>.rs`).
+    /// Directory of shared helper modules imported as `lib::<name>` (`<DIR>/<name>.rs`).
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
     /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<String>,
-    /// Local `cx.repo` directory (auto-enables `CapProfile::REPO`).
+    /// Local read-only repository directory for `cx.repo` (enables the `repo` capability).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Output JSON `{ ok, diagnostics, bytecode_hash }` to stdout.
+    /// Emit structured JSON (`{ ok, diagnostics, bytecode_hash }`) to stdout.
     #[arg(long)]
     pub json: bool,
 }
 
+/// Clock source policy for `cx.clock.now()` during `tine run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliClockMode {
+    /// Deterministic virtual millisecond counter starting at `--clock-ms` (default).
+    Virtual,
+    /// Monotonically clamped wall-clock milliseconds (requires `--record` and conflicts with `--clock-ms`).
+    Real,
+}
+
 #[derive(Debug, Args)]
+#[command(after_help = RUN_AFTER_HELP)]
 pub struct RunArgs {
     /// Path to the Tine source file.
     pub file: PathBuf,
-    /// Fixture directory containing `fixture.json` and optional `repo/` (requires `sim` feature).
-    #[arg(long, value_name = "DIR")]
+    /// Mount a local folder (`<name>=<dir>`) or Git repo (`<name>=git:<dir>`) into `cx.vc` (repeatable).
+    #[cfg_attr(
+        feature = "sim",
+        arg(
+            long = "vc",
+            value_name = "NAME=SPEC",
+            help = "Mount a local folder (`<name>=<dir>`) or Git repo (`<name>=git:<dir>`) into `cx.vc` (repeatable)."
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "sim"),
+        arg(long = "vc", value_name = "NAME=SPEC", hide = true)
+    )]
+    pub vc: Vec<String>,
+    /// Simulation fixture directory containing `fixture.json` and optional `repo/`.
+    #[cfg_attr(
+        feature = "sim",
+        arg(
+            long,
+            value_name = "DIR",
+            help = "Simulation fixture directory containing `fixture.json` and optional `repo/`."
+        )
+    )]
+    #[cfg_attr(not(feature = "sim"), arg(long, value_name = "DIR", hide = true))]
     pub fixture: Option<PathBuf>,
-    /// Explicit read-only `cx.repo` root (auto-enables `CapProfile::REPO`).
+    /// Local read-only directory for `cx.repo` (enables the `repo` capability).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Copy `cx.work` output directory here after execution.
+    /// Copy files written to `cx.work` into this directory after execution.
     #[arg(long, value_name = "DIR")]
     pub work: Option<PathBuf>,
     /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<String>,
-    /// Maximum VM fuel budget.
+    /// Maximum instruction fuel budget (default: 100000000).
     #[arg(long)]
     pub fuel: Option<u64>,
-    /// Maximum VM heap memory in bytes.
+    /// Maximum VM heap memory in bytes (default: 67108864).
     #[arg(long)]
     pub mem: Option<usize>,
-    /// Grant `cx.exec.run(...)` capability.
+    /// Maximum call recursion depth (default: 512).
+    #[arg(long, value_name = "N")]
+    pub max_depth: Option<usize>,
+    /// Maximum combined stdout/stderr output in bytes (default: 4194304).
+    #[arg(long, value_name = "BYTES")]
+    pub max_output: Option<usize>,
+    /// Maximum host calls per capability (default: 10000).
+    #[arg(long, value_name = "N")]
+    pub max_host_calls: Option<u64>,
+    /// Allow `cx.exec.run(...)` command execution.
     #[arg(long)]
     pub allow_exec: bool,
-    /// Directory containing `lib::<name>` modules (`<DIR>/<name>.rs`).
+    /// Directory of shared helper modules imported as `lib::<name>` (`<DIR>/<name>.rs`).
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
-    /// Write recorded `HostCallLog` to a deterministic JSONL file.
+    /// Seed for deterministic `cx.rand` random numbers.
+    #[arg(long, value_name = "SEED")]
+    pub rand_seed: Option<u64>,
+    /// Starting timestamp in milliseconds for virtual `cx.clock.now()`.
+    #[arg(long, value_name = "MS")]
+    pub clock_ms: Option<u64>,
+    /// Clock mode for `cx.clock.now()`.
+    #[cfg_attr(
+        feature = "sim",
+        arg(
+            long,
+            value_enum,
+            requires_if("real", "record"),
+            help = "Clock mode for `cx.clock.now()` (default: `virtual`; `real` uses wall-clock time, requires `--record`, and conflicts with `--clock-ms`)."
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "sim"),
+        arg(
+            long,
+            value_enum,
+            requires_if("real", "record"),
+            help = "Clock mode for `cx.clock.now()` (default: `virtual`; `real` requires the `sim` feature)."
+        )
+    )]
+    pub clock: Option<CliClockMode>,
+    /// Record host calls and provenance metadata to a deterministic JSONL replay log.
     #[arg(long, value_name = "LOG.JSONL")]
     pub record: Option<PathBuf>,
-    /// Back `cx.work` with a content-addressed CoW overlay over `repo_dir` without mutating it.
+    /// Back `cx.work` with a copy-on-write overlay over the repository without modifying it on disk.
     #[arg(long)]
     pub overlay: bool,
-    /// Directory (`FsBlobStore`) for spilled CoW overlay blobs (defaults to in-memory store).
+    /// Directory for storing copy-on-write overlay blobs on disk (defaults to in-memory).
     #[arg(long, value_name = "DIR")]
     pub overlay_store: Option<PathBuf>,
-    /// Write resulting CoW `OverlayManifest` and diff summary to a JSON file.
+    /// Write the copy-on-write overlay manifest and diff summary to a JSON file.
     #[arg(long, value_name = "FILE.JSON")]
     pub overlay_manifest: Option<PathBuf>,
-    /// Maximum dirty overlay bytes limit when running with an overlay.
+    /// Maximum dirty bytes allowed in the copy-on-write overlay.
     #[arg(long, value_name = "BYTES")]
     pub overlay_max_bytes: Option<u64>,
-    /// Enable the opt-in compiled pure-helper fast path (Wasmtime by default).
-    #[arg(long)]
+    /// Enable the compiled pure-helper fast path.
+    #[cfg_attr(
+        feature = "wasm-fastpath",
+        arg(
+            long,
+            help = "Enable the compiled pure-helper fast path (Wasmtime sandbox)."
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "wasm-fastpath"),
+        arg(
+            long,
+            help = "Enable the compiled pure-helper fast path (requires `wasm-fastpath` feature or `--fast-path-native`)."
+        )
+    )]
     pub fast_path: bool,
-    /// Opt in to native `rustc` helper binaries instead of Wasmtime (development only).
+    /// Compile pure helpers to native binaries via `rustc` instead of Wasmtime (development only; unsandboxed).
     #[arg(long)]
     pub fast_path_native: bool,
-    /// Custom private cache directory for compiled fast-path artifacts.
+    /// Private cache directory for compiled fast-path artifacts.
     #[arg(long, value_name = "DIR")]
     pub fast_path_cache: Option<PathBuf>,
-    /// Always print VM metrics (`fuel`, `peak_memory_bytes`, exit status) to stderr.
+    /// Emit structured JSON (`{ ok, stdout, stderr, error?, fuel, peak_memory_bytes }`) to stdout.
+    #[arg(long)]
+    pub json: bool,
+    /// Print resource usage (`used / max` limits) and fast-path diagnostics to stderr.
     #[arg(short, long)]
     pub verbose: bool,
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = PROFILE_AFTER_HELP)]
 pub struct ReplayArgs {
     /// Path to the Tine source file.
     pub file: PathBuf,
-    /// Path to the recorded JSONL `HostCallLog`.
+    /// Path to the recorded JSONL replay log.
     #[arg(long, value_name = "LOG.JSONL")]
     pub log: PathBuf,
-    /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
+    /// Capability profile override (defaults to the recorded log header when present).
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<String>,
-    /// Directory containing `lib::<name>` modules (`<DIR>/<name>.rs`).
+    /// Directory of shared helper modules imported as `lib::<name>` (`<DIR>/<name>.rs`).
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
-    /// Maximum VM fuel budget.
+    /// Maximum instruction fuel budget (default: 100000000).
     #[arg(long)]
     pub fuel: Option<u64>,
-    /// Maximum VM heap memory in bytes.
+    /// Maximum VM heap memory in bytes (default: 67108864).
     #[arg(long)]
     pub mem: Option<usize>,
-    /// Grant `cx.exec.run(...)` capability.
+    /// Maximum call recursion depth (default: 512).
+    #[arg(long, value_name = "N")]
+    pub max_depth: Option<usize>,
+    /// Maximum combined stdout/stderr output in bytes (default: 4194304).
+    #[arg(long, value_name = "BYTES")]
+    pub max_output: Option<usize>,
+    /// Maximum host calls per capability (default: 10000).
+    #[arg(long, value_name = "N")]
+    pub max_host_calls: Option<u64>,
+    /// Allow `cx.exec.run(...)` command execution (defaults to the recorded log header when present).
     #[arg(long)]
     pub allow_exec: bool,
-    /// Always print VM metrics (`fuel`, `peak_memory_bytes`, exit status) to stderr.
+    /// Fail if the replay log has no provenance header or if source, bytecode, profile, or exec permissions mismatch.
+    #[arg(long)]
+    pub strict: bool,
+    /// Print resource usage (`used / max` limits) to stderr.
     #[arg(short, long)]
     pub verbose: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SnapCommand {
-    /// Inspect snapshot metadata and counters without restoring a VM.
+    /// Inspect snapshot metadata and counters without restoring execution.
     Inspect(SnapInspectArgs),
-    /// Migrate a snapshot (V1 -> V2 -> V3) to the latest format.
+    /// Upgrade a V1 or V2 snapshot file to the latest V3 format.
     Migrate(SnapMigrateArgs),
-    /// Sign a snapshot file with HMAC-SHA256 (`hmac-sha256:...`).
+    /// Sign a snapshot file with an HMAC-SHA256 authentication tag.
     Sign(SnapSignArgs),
-    /// Verify an HMAC-SHA256 tag against a snapshot file.
+    /// Verify an HMAC-SHA256 authentication tag against a snapshot file.
     Verify(SnapVerifyArgs),
 }
 
@@ -201,60 +395,82 @@ pub struct SnapInspectArgs {
 
 #[derive(Debug, Args)]
 pub struct SnapMigrateArgs {
-    /// Input snapshot binary file path (V1, V2, or V3).
+    /// Input snapshot file path (V1, V2, or V3).
     pub input: PathBuf,
-    /// Output migrated V3 snapshot binary file path.
+    /// Output migrated V3 snapshot file path.
     pub output: PathBuf,
-    /// Function count in the target `BcModule` (synthesizes `PathTable::all_vm(fn_count)` when upgrading from V1).
+    /// Total function count in the target bytecode module (used when upgrading V1 snapshots).
     #[arg(long)]
     pub fn_count: usize,
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = SNAP_KEY_AFTER_HELP)]
 pub struct SnapSignArgs {
     /// Snapshot binary file path.
     pub file: PathBuf,
-    /// Hex-encoded HMAC-SHA256 secret key.
-    #[arg(long, value_name = "HEX")]
-    pub key_hex: String,
+    /// Hex-encoded HMAC-SHA256 key (prefer `--key-file` or `TINE_SNAP_KEY_HEX` to avoid shell history exposure).
+    #[arg(long, value_name = "HEX", conflicts_with = "key_file")]
+    pub key_hex: Option<String>,
+    /// Read the hex-encoded HMAC-SHA256 key from a file (whitespace trimmed).
+    #[arg(long, value_name = "PATH", conflicts_with = "key_hex")]
+    pub key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = SNAP_KEY_AFTER_HELP)]
 pub struct SnapVerifyArgs {
     /// Snapshot binary file path.
     pub file: PathBuf,
-    /// Hex-encoded HMAC-SHA256 secret key.
-    #[arg(long, value_name = "HEX")]
-    pub key_hex: String,
+    /// Hex-encoded HMAC-SHA256 key (prefer `--key-file` or `TINE_SNAP_KEY_HEX` to avoid shell history exposure).
+    #[arg(long, value_name = "HEX", conflicts_with = "key_file")]
+    pub key_hex: Option<String>,
+    /// Read the hex-encoded HMAC-SHA256 key from a file (whitespace trimmed).
+    #[arg(long, value_name = "PATH", conflicts_with = "key_hex")]
+    pub key_file: Option<PathBuf>,
     /// Expected authentication tag (`hmac-sha256:...`).
     #[arg(long)]
     pub tag: String,
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = SERVE_AFTER_HELP)]
 pub struct ServeArgs {
     /// Maximum control frame body size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
     pub max_frame_bytes: usize,
-    /// Pre-load `lib::<name>` modules from `<DIR>/<name>.rs` into `ModuleRegistry`.
+    /// Pre-load shared helper modules from `<DIR>/<name>.rs` for `lib::<name>` imports.
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
-    /// Directory (`FsBlobStore`) for spilled CoW overlay blobs (defaults to in-memory store).
+    /// Directory for storing copy-on-write overlay blobs on disk (defaults to in-memory).
     #[arg(long, value_name = "DIR")]
     pub blob_store: Option<PathBuf>,
-    /// Optional JSON file configuring [`HostServerConfig`] (including `fast_path` / `fastpath`).
+    /// Optional JSON server configuration file.
     #[arg(long, value_name = "FILE.JSON")]
     pub config: Option<PathBuf>,
-    /// Enable the opt-in compiled pure-helper fast path (`WasmFastPathRunner` by default).
-    #[arg(long)]
+    /// Enable the compiled pure-helper fast path.
+    #[cfg_attr(
+        feature = "wasm-fastpath",
+        arg(
+            long,
+            help = "Enable the compiled pure-helper fast path (Wasmtime sandbox)."
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "wasm-fastpath"),
+        arg(
+            long,
+            help = "Enable the compiled pure-helper fast path (requires `wasm-fastpath` feature or `--fast-path-native`)."
+        )
+    )]
     pub fast_path: bool,
-    /// Opt in to native `rustc` helper binaries instead of Wasmtime (development only).
+    /// Compile pure helpers to native binaries via `rustc` instead of Wasmtime (development only; unsandboxed).
     #[arg(long)]
     pub fast_path_native: bool,
-    /// Custom private cache directory for compiled fast-path artifacts.
+    /// Private cache directory for compiled fast-path artifacts.
     #[arg(long, value_name = "DIR")]
     pub fast_path_cache: Option<PathBuf>,
-    /// Serve framed protocol over Erlang Port `--nouse-stdio` file descriptors (fds 3 & 4).
+    /// Communicate over file descriptors 3 and 4 instead of stdin/stdout (for Erlang `--nouse-stdio` Ports).
     #[arg(long)]
     pub nouse_stdio: bool,
 }
@@ -308,8 +524,24 @@ pub fn execute_cli(cli: Cli) -> Result<u8, String> {
 
 fn parse_profile_arg(arg: Option<&str>) -> Result<CapProfile, String> {
     match arg {
-        Some(name) => CapProfile::from_name(name),
+        Some(name) => CapProfile::from_name(name).map_err(|e| {
+            format!(
+                "{e}. Valid presets: wot (default), wot-ro, local, all, pure, none. \
+                 Valid comma-separated capability tokens: vc, vc-write, repo, work, agents, judge, exec, transcript, clock, rand"
+            )
+        }),
         None => Ok(CapProfile::default()),
+    }
+}
+
+fn blake3_prefixed_str(text: &str) -> String {
+    format!("blake3:{}", tine_std::hash::blake3_str(text))
+}
+
+fn format_tine_error_concise(err: &TineError) -> String {
+    match err {
+        TineError::InvalidInput(msg) => msg.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -507,7 +739,7 @@ impl HostBackend for LocalCapsBackend {
         if is_local_capability(&req.capability) {
             caps.dispatch(&req)
         } else {
-            let err = Err(tine_std::TineError::PermissionDenied(format!(
+            let err = Err(TineError::PermissionDenied(format!(
                 "capability `cx.{}` is unavailable in local `tine run` (use `tine serve` or `--features sim`)",
                 req.capability
             )));
@@ -519,29 +751,126 @@ impl HostBackend for LocalCapsBackend {
     }
 }
 
-fn cmd_run(args: RunArgs) -> Result<u8, String> {
-    let mut profile = parse_profile_arg(args.profile.as_deref())?;
-    if args.repo.is_some() || args.fixture.is_some() {
-        profile = profile.with(CapProfile::REPO);
-    }
+enum RunPrepError {
+    Check { rendered: String },
+    Message(String),
+}
 
-    #[cfg(not(feature = "sim"))]
-    if args.fixture.is_some() {
+impl From<String> for RunPrepError {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
+}
+
+struct FastPathRunReport {
+    enabled: bool,
+    runner_id: String,
+    warnings: Vec<String>,
+    stats: FastPathStats,
+    bug_reports: usize,
+}
+
+struct RunOutcomeReport {
+    ok: bool,
+    status_label: String,
+    stdout: String,
+    stderr: String,
+    error_is_tine_error: bool,
+    error_kind: Option<String>,
+    error_limit_kind: Option<&'static str>,
+    error_message: Option<String>,
+    error_hint: Option<String>,
+    fuel_used: u64,
+    peak_memory_bytes: u64,
+    host_calls_used: u64,
+    output_bytes_used: usize,
+    limits: VmLimits,
+    fastpath_report: Option<FastPathRunReport>,
+}
+
+fn validate_fastpath_config(cfg: &tine_host::FastPathConfig) -> Result<(), String> {
+    #[cfg(not(feature = "wasm-fastpath"))]
+    if cfg.enabled && !cfg.allow_native_runner {
         return Err(
-            "--fixture requires `tine` built with the `sim` feature (rebuild with `--features sim`)"
+            "--fast-path requires `tine` built with the `wasm-fastpath` feature \
+             (rebuild with `--features wasm-fastpath`, or pass `--fast-path-native` for unsandboxed development runs)"
                 .to_string(),
         );
     }
+    #[cfg(feature = "wasm-fastpath")]
+    let _ = cfg;
+    Ok(())
+}
 
-    let src = read_utf8_file(&args.file)?;
-    let module = Arc::new(check_and_compile(
-        &args.file,
-        &src,
-        args.lib_dir.as_deref(),
-        profile,
-    )?);
+fn cmd_run(args: RunArgs) -> Result<u8, String> {
+    match run_inner(&args) {
+        Ok(report) => {
+            if args.json {
+                emit_run_json(&report)?;
+                if args.verbose {
+                    print_verbose_run_metrics("tine run", &report);
+                }
+            } else {
+                emit_run_human("tine run", &report, args.verbose);
+            }
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        Err(RunPrepError::Check { rendered }) => {
+            if args.json {
+                emit_run_error_json("check", &rendered)?;
+            } else {
+                eprint!("{rendered}");
+            }
+            Ok(1)
+        }
+        Err(RunPrepError::Message(msg)) => {
+            if args.json {
+                emit_run_error_json("cli", &msg)?;
+                Ok(1)
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
 
-    let limits = build_vm_limits(args.fuel, args.mem);
+fn run_inner(args: &RunArgs) -> Result<RunOutcomeReport, RunPrepError> {
+    let clock_mode = args.clock.unwrap_or(CliClockMode::Virtual);
+    if clock_mode == CliClockMode::Real {
+        if args.record.is_none() {
+            return Err(RunPrepError::Message(
+                "--clock real requires --record <FILE>".to_string(),
+            ));
+        }
+        if args.clock_ms.is_some() {
+            return Err(RunPrepError::Message(
+                "--clock real conflicts with --clock-ms".to_string(),
+            ));
+        }
+    }
+
+    #[cfg(not(feature = "sim"))]
+    {
+        if !args.vc.is_empty() {
+            return Err(RunPrepError::Message(
+                "--vc requires `tine` built with the `sim` feature (rebuild with `--features sim`)"
+                    .to_string(),
+            ));
+        }
+        if args.fixture.is_some() {
+            return Err(RunPrepError::Message(
+                "--fixture requires `tine` built with the `sim` feature (rebuild with `--features sim`)"
+                    .to_string(),
+            ));
+        }
+        if clock_mode == CliClockMode::Real {
+            return Err(RunPrepError::Message(
+                "--clock real requires `tine` built with the `sim` feature (rebuild with `--features sim`)"
+                    .to_string(),
+            ));
+        }
+    }
+
     let mut fp_cfg = tine_host::FastPathConfig::default();
     if args.fast_path {
         fp_cfg.enabled = true;
@@ -552,51 +881,132 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
     if let Some(ref dir) = args.fast_path_cache {
         fp_cfg.cache_dir = dir.clone();
     }
-    let fp_mgr = FastPathManager::new(fp_cfg);
-    let mut fp_bundle = tine_host::SourceBundle {
-        main_source: src,
-        lib_sources: std::collections::BTreeMap::new(),
-    };
-    if let Some(dir) = args.lib_dir.as_deref() {
-        let reg = ModuleRegistry::new();
-        load_lib_dir_into_registry(dir, &reg)?;
-        fp_bundle.lib_sources = reg.source_map();
+    validate_fastpath_config(&fp_cfg)?;
+
+    let mut profile = parse_profile_arg(args.profile.as_deref())?;
+    if args.repo.is_some() || args.fixture.is_some() {
+        profile = profile.with(CapProfile::REPO);
     }
-    let (pt, fn_keys) = fp_mgr.build_path_table(&module, &fp_bundle);
-    let mut fp_handler = fp_mgr.handler_for_session(Arc::clone(&module), fn_keys, limits.clone());
-    let fastpath_enabled = fp_mgr.config().enabled;
+
+    let src = read_utf8_file(&args.file)?;
+    let source_hash = blake3_prefixed_str(&src);
+    let module = Arc::new(check_and_compile_inner(
+        &args.file,
+        &src,
+        args.lib_dir.as_deref(),
+        profile,
+    )?);
+    let bytecode_hash = module.blake3_hash();
+
+    let limits = build_vm_limits(
+        args.fuel,
+        args.mem,
+        args.max_depth,
+        args.max_output,
+        args.max_host_calls,
+    );
+
+    let (fp_mgr, pt, fn_keys) = if fp_cfg.enabled {
+        let mgr = FastPathManager::new(fp_cfg)?;
+        let mut bundle = tine_host::SourceBundle {
+            main_source: src,
+            lib_sources: std::collections::BTreeMap::new(),
+        };
+        if let Some(dir) = args.lib_dir.as_deref() {
+            let reg = ModuleRegistry::new();
+            load_lib_dir_into_registry(dir, &reg)?;
+            bundle.lib_sources = reg.source_map();
+        }
+        let (pt, fn_keys) = mgr.build_path_table(&module, &bundle);
+        (Some(mgr), pt, fn_keys)
+    } else {
+        (
+            None,
+            PathTable::all_vm(module.functions.len()),
+            std::collections::HashMap::new(),
+        )
+    };
+
+    let fastpath_enabled = fp_mgr.as_ref().is_some_and(|m| m.config().enabled);
+    let mut fp_handler = fp_mgr
+        .as_ref()
+        .map(|m| m.handler_for_session(Arc::clone(&module), fn_keys, limits.clone()));
 
     let use_overlay = args.overlay
         || args.overlay_store.is_some()
         || args.overlay_manifest.is_some()
         || args.overlay_max_bytes.is_some();
 
+    let show_vc_not_found_hint = args.vc.is_empty() && args.fixture.is_none();
+
     #[cfg(feature = "sim")]
-    {
-        run_with_sim(
-            &args,
+    let (vm_summary, fastpath_report) = {
+        let (vm, outcome) = run_with_sim(
+            args,
             profile,
-            module,
+            clock_mode,
+            Arc::clone(&module),
             limits,
             pt,
             fastpath_enabled,
-            &mut fp_handler,
+            fp_handler.as_mut(),
             use_overlay,
+            &source_hash,
+            &bytecode_hash,
+        )?;
+        let fp_rep = if args.fast_path || args.fast_path_native {
+            fp_mgr
+                .as_ref()
+                .map(|mgr| build_fastpath_report(mgr, &vm))
+        } else {
+            None
+        };
+        (
+            classify_vm_outcome_report(&vm, outcome, show_vc_not_found_hint),
+            fp_rep,
         )
-    }
+    };
 
     #[cfg(not(feature = "sim"))]
-    {
-        run_with_local_caps(
-            &args,
+    let (vm_summary, fastpath_report) = {
+        let (vm, outcome) = run_with_local_caps(
+            args,
             profile,
-            module,
+            Arc::clone(&module),
             limits,
             pt,
             fastpath_enabled,
-            &mut fp_handler,
+            fp_handler.as_mut(),
             use_overlay,
+            &source_hash,
+            &bytecode_hash,
+        )?;
+        let fp_rep = if args.fast_path || args.fast_path_native {
+            fp_mgr
+                .as_ref()
+                .map(|mgr| build_fastpath_report(mgr, &vm))
+        } else {
+            None
+        };
+        (
+            classify_vm_outcome_report(&vm, outcome, show_vc_not_found_hint),
+            fp_rep,
         )
+    };
+
+    let mut report = vm_summary;
+    report.fastpath_report = fastpath_report;
+    Ok(report)
+}
+
+fn build_fastpath_report(fp_mgr: &FastPathManager, vm: &Vm<'_>) -> FastPathRunReport {
+    fp_mgr.record_non_promoted_stats(&vm.fn_fuel_stats, vm.fuel_used);
+    FastPathRunReport {
+        enabled: fp_mgr.config().enabled,
+        runner_id: fp_mgr.runner_id().to_string(),
+        warnings: fp_mgr.warnings().to_vec(),
+        stats: fp_mgr.stats(),
+        bug_reports: fp_mgr.bug_reports().len(),
     }
 }
 
@@ -607,13 +1017,13 @@ fn build_vm_with_fastpath<'h>(
     limits: VmLimits,
     path_table: PathTable,
     fastpath_enabled: bool,
-    fp_handler: &'h mut HostFastPathHandler,
+    fp_handler: Option<&'h mut HostFastPathHandler>,
 ) -> Result<Vm<'h>, String> {
     let mut vm = Vm::new_with_profile(module, profile, allow_exec, limits)
-        .map_err(|e| format!("Vm::new failed: {e}"))?;
+        .map_err(|e| format!("failed to initialize VM: {e}"))?;
     vm.set_path_table(path_table);
-    if fastpath_enabled {
-        vm.set_fastpath_handler(fp_handler);
+    if fastpath_enabled && let Some(handler) = fp_handler {
+        vm.set_fastpath_handler(handler);
     }
     Ok(vm)
 }
@@ -625,9 +1035,13 @@ fn build_overlay_blob_store(overlay_store: Option<&Path>) -> Arc<dyn OverlayBlob
     }
 }
 
-fn write_record_log(record_path: &Path, log: &HostCallLog) -> Result<(), String> {
-    let jsonl =
-        write_replay_jsonl(log).map_err(|e| format!("failed to serialize replay log: {e}"))?;
+fn write_record_log(
+    record_path: &Path,
+    header: &ReplayLogHeader,
+    log: &HostCallLog,
+) -> Result<(), String> {
+    let jsonl = write_replay_jsonl_with_header(header, log)
+        .map_err(|e| format!("failed to serialize replay log: {e}"))?;
     ensure_parent_dir(record_path)?;
     fs::write(record_path, jsonl)
         .map_err(|e| format!("failed to write {}: {e}", record_path.display()))
@@ -649,33 +1063,130 @@ fn write_overlay_manifest_file(
         .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))
 }
 
-fn report_vm_run_result(vm: &Vm<'_>, outcome: VmOutcome, verbose: bool) -> Result<u8, String> {
-    print!("{}", vm.stdout);
-    eprint!("{}", vm.stderr);
-
-    let summary = classify_vm_outcome(outcome, &vm.heap);
-    if verbose || !summary.is_ok {
-        eprintln!(
-            "tine run: status={} fuel={} peak_memory_bytes={}",
-            summary.status_label, vm.fuel_used, vm.heap.peak_bytes
-        );
+fn emit_run_json(report: &RunOutcomeReport) -> Result<(), String> {
+    let mut payload = JsonMap::new();
+    payload.insert("ok".to_string(), JsonValue::Bool(report.ok));
+    payload.insert("stdout".to_string(), JsonValue::String(report.stdout.clone()));
+    payload.insert("stderr".to_string(), JsonValue::String(report.stderr.clone()));
+    if let (Some(kind), Some(msg)) = (&report.error_kind, &report.error_message) {
+        let mut err_obj = JsonMap::new();
+        err_obj.insert("kind".to_string(), JsonValue::String(kind.clone()));
+        if let Some(limit_kind) = report.error_limit_kind {
+            err_obj.insert(
+                "limit_kind".to_string(),
+                JsonValue::String(limit_kind.to_string()),
+            );
+        }
+        err_obj.insert("message".to_string(), JsonValue::String(msg.clone()));
+        if let Some(hint) = &report.error_hint {
+            err_obj.insert("hint".to_string(), JsonValue::String(hint.clone()));
+        }
+        payload.insert("error".to_string(), JsonValue::Object(err_obj));
     }
-    Ok(if summary.is_ok { 0 } else { 1 })
+    payload.insert("fuel".to_string(), json!(report.fuel_used));
+    payload.insert(
+        "peak_memory_bytes".to_string(),
+        json!(report.peak_memory_bytes),
+    );
+    let rendered = serde_json::to_string_pretty(&JsonValue::Object(payload))
+        .map_err(|e| format!("failed to serialize run JSON: {e}"))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn emit_run_error_json(kind: &str, message: &str) -> Result<(), String> {
+    let payload = json!({
+        "ok": false,
+        "stdout": "",
+        "stderr": "",
+        "error": {
+            "kind": kind,
+            "message": message,
+        },
+        "fuel": 0u64,
+        "peak_memory_bytes": 0u64,
+    });
+    let rendered = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize run JSON: {e}"))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn emit_run_human(cmd_label: &str, report: &RunOutcomeReport, verbose: bool) {
+    print!("{}", report.stdout);
+    eprint!("{}", report.stderr);
+
+    if !report.ok
+        && let (Some(kind), Some(msg)) = (&report.error_kind, &report.error_message)
+    {
+        if report.error_is_tine_error {
+            eprintln!("error: {msg} ({kind})");
+        } else {
+            eprintln!("error: {msg}");
+        }
+        if let Some(hint) = &report.error_hint {
+            eprintln!("hint: {hint}");
+        }
+    }
+
+    if verbose {
+        print_verbose_run_metrics(cmd_label, report);
+    }
+}
+
+fn print_verbose_run_metrics(cmd_label: &str, report: &RunOutcomeReport) {
+    eprintln!(
+        "{cmd_label}: status={} fuel={} peak_memory_bytes={}",
+        report.status_label, report.fuel_used, report.peak_memory_bytes
+    );
+    eprintln!(
+        "limits: fuel: {} / {}, peak_memory_bytes: {} / {}, host_calls: {} / {}, output_bytes: {} / {}, max_depth: {}",
+        report.fuel_used,
+        report.limits.max_fuel,
+        report.peak_memory_bytes,
+        report.limits.max_memory_bytes,
+        report.host_calls_used,
+        report.limits.default_max_host_calls,
+        report.output_bytes_used,
+        report.limits.max_output_bytes,
+        report.limits.max_recursion_depth,
+    );
+    if let Some(fp) = &report.fastpath_report {
+        eprintln!(
+            "fastpath: enabled={} runner={} {} bug_reports={}",
+            fp.enabled,
+            fp.runner_id,
+            fp.stats.format_summary(),
+            fp.bug_reports,
+        );
+        for w in &fp.warnings {
+            eprintln!("fastpath warning: {w}");
+        }
+    }
 }
 
 #[cfg(feature = "sim")]
 #[allow(clippy::too_many_arguments)]
-fn run_with_sim(
+fn run_with_sim<'h>(
     args: &RunArgs,
     profile: CapProfile,
+    clock_mode: CliClockMode,
     module: Arc<BcModule>,
     limits: VmLimits,
     path_table: PathTable,
     fastpath_enabled: bool,
-    fp_handler: &mut HostFastPathHandler,
+    fp_handler: Option<&'h mut HostFastPathHandler>,
     use_overlay: bool,
-) -> Result<u8, String> {
-    let (sim_fixture, repo_dir, _temp_repo) = load_sim_fixture_and_repo(
+    source_hash: &str,
+    bytecode_hash: &str,
+) -> Result<(Vm<'h>, VmOutcome), String> {
+    let mut vc_mounts = Vec::with_capacity(args.vc.len());
+    for spec in &args.vc {
+        let mount = VcMountConfig::parse_cli_spec(spec).map_err(|e| format_tine_error_concise(&e))?;
+        vc_mounts.push(mount);
+    }
+
+    let (sim_fixture, repo_dir_opt) = load_sim_fixture_and_repo(
         args.fixture.as_deref(),
         args.repo.as_deref(),
         args.allow_exec,
@@ -683,8 +1194,30 @@ fn run_with_sim(
     )?;
     let allow_exec = sim_fixture.allow_exec;
 
-    let sim_host = SimHost::new(&repo_dir, sim_fixture)
-        .map_err(|e| format!("failed to initialize SimHost: {e}"))?;
+    let sim_config = SimHostConfig {
+        clock_mode: match clock_mode {
+            CliClockMode::Virtual => ClockMode::Virtual,
+            CliClockMode::Real => ClockMode::Real,
+        },
+        clock_seed_ms: args.clock_ms,
+        rand_seed: args.rand_seed,
+        vc_mounts,
+    };
+
+    let sim_host = match repo_dir_opt {
+        Some(ref repo_dir) => SimHost::with_config(repo_dir, sim_fixture, sim_config),
+        None => SimHost::new_unmounted(sim_fixture, sim_config),
+    }
+    .map_err(|e| format!("failed to initialize simulation host: {}", format_tine_error_concise(&e)))?;
+
+    let replay_header = ReplayLogHeader::new(
+        env!("CARGO_PKG_VERSION"),
+        source_hash,
+        bytecode_hash,
+        profile.to_string(),
+        allow_exec,
+    );
+
     let mut vm = build_vm_with_fastpath(
         module,
         profile,
@@ -699,7 +1232,7 @@ fn run_with_sim(
         let store = build_overlay_blob_store(args.overlay_store.as_deref());
         let max_bytes = args.overlay_max_bytes.unwrap_or(DEFAULT_MAX_OVERLAY_BYTES);
         let overlay = OverlayFs::new(
-            &repo_dir,
+            sim_host.repo_path(),
             store,
             max_bytes,
             DEFAULT_MAX_OVERLAY_ENTRIES,
@@ -714,7 +1247,7 @@ fn run_with_sim(
         let outcome = vm.run_with_backend(&backend);
 
         if let Some(record_path) = args.record.as_deref() {
-            write_record_log(record_path, &backend.take_log())?;
+            write_record_log(record_path, &replay_header, &backend.take_log())?;
         }
 
         let overlay_guard = backend.overlay.lock().expect("overlay lock");
@@ -738,7 +1271,7 @@ fn run_with_sim(
         let outcome = vm.run_with_backend(&sim_host);
 
         if let Some(record_path) = args.record.as_deref() {
-            write_record_log(record_path, &sim_host.take_log())?;
+            write_record_log(record_path, &replay_header, &sim_host.take_log())?;
         }
 
         if let Some(work_out) = args.work.as_deref() {
@@ -747,21 +1280,23 @@ fn run_with_sim(
         outcome
     };
 
-    report_vm_run_result(&vm, outcome, args.verbose)
+    Ok((vm, outcome))
 }
 
 #[cfg(not(feature = "sim"))]
 #[allow(clippy::too_many_arguments)]
-fn run_with_local_caps(
+fn run_with_local_caps<'h>(
     args: &RunArgs,
     profile: CapProfile,
     module: Arc<BcModule>,
     limits: VmLimits,
     path_table: PathTable,
     fastpath_enabled: bool,
-    fp_handler: &mut HostFastPathHandler,
+    fp_handler: Option<&'h mut HostFastPathHandler>,
     use_overlay: bool,
-) -> Result<u8, String> {
+    source_hash: &str,
+    bytecode_hash: &str,
+) -> Result<(Vm<'h>, VmOutcome), String> {
     if let Some(repo) = args.repo.as_deref()
         && !repo.is_dir()
     {
@@ -780,13 +1315,13 @@ fn run_with_local_caps(
     let local_caps = LocalCaps::new(LocalCapsConfig {
         repo_root: args.repo.clone(),
         work_root: work_tmp.as_ref().map(|d| d.path().to_path_buf()),
-        clock_seed: DEFAULT_CLOCK_SEED,
-        rand_seed: DEFAULT_RAND_SEED,
+        clock_seed: args.clock_ms.unwrap_or(DEFAULT_CLOCK_SEED),
+        rand_seed: args.rand_seed.unwrap_or(DEFAULT_RAND_SEED),
         allow_clock: profile.has(CapProfile::CLOCK),
         allow_rand: profile.has(CapProfile::RAND),
         record_replay_log: args.record.is_some(),
     })
-    .map_err(|e| format!("failed to initialize LocalCaps: {e}"))?;
+    .map_err(|e| format!("failed to initialize local host: {}", format_tine_error_concise(&e)))?;
 
     let mut _temp_overlay_base: Option<TempDirGuard> = None;
     let overlay_opt = if use_overlay {
@@ -814,6 +1349,14 @@ fn run_with_local_caps(
         None
     };
 
+    let replay_header = ReplayLogHeader::new(
+        env!("CARGO_PKG_VERSION"),
+        source_hash,
+        bytecode_hash,
+        profile.to_string(),
+        args.allow_exec,
+    );
+
     let mut vm = build_vm_with_fastpath(
         module,
         profile,
@@ -833,7 +1376,7 @@ fn run_with_local_caps(
 
     if let Some(record_path) = args.record.as_deref() {
         let caps_guard = backend.caps.lock().expect("local caps lock");
-        write_record_log(record_path, caps_guard.log())?;
+        write_record_log(record_path, &replay_header, caps_guard.log())?;
     }
 
     if use_overlay {
@@ -861,35 +1404,131 @@ fn run_with_local_caps(
         copy_dir_recursive(tmp.path(), work_out)?;
     }
 
-    report_vm_run_result(&vm, outcome, args.verbose)
+    Ok((vm, outcome))
 }
 
 fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
     let src = read_utf8_file(&args.file)?;
     let log_raw = read_utf8_file(&args.log)?;
-    let log = read_replay_jsonl(&log_raw)
+    let (header_opt, log) = read_replay_jsonl_with_header(&log_raw)
         .map_err(|e| format!("failed to parse {}: {e}", args.log.display()))?;
 
-    let mut profile = parse_profile_arg(args.profile.as_deref())?;
-    if args.profile.is_none() && log.records.iter().any(|r| r.capability == "repo") {
-        profile = profile.with(CapProfile::REPO);
+    if args.strict && header_opt.is_none() {
+        return Err(format!(
+            "replay log `{}` has no provenance header (--strict requires a provenance header)",
+            args.log.display()
+        ));
     }
 
-    let allow_exec = args.allow_exec || log.records.iter().any(|r| r.capability == "exec");
-    let limits = build_vm_limits(args.fuel, args.mem);
+    let profile = match args.profile.as_deref() {
+        Some(p) => parse_profile_arg(Some(p))?,
+        None => match header_opt.as_ref() {
+            Some(hdr) => parse_profile_arg(Some(&hdr.profile)).map_err(|e| {
+                format!(
+                    "invalid profile `{}` in replay log header: {e}",
+                    hdr.profile
+                )
+            })?,
+            None => {
+                let mut p = CapProfile::default();
+                if log.records.iter().any(|r| r.capability == "repo") {
+                    p = p.with(CapProfile::REPO);
+                }
+                p
+            }
+        },
+    };
 
-    let module = Arc::new(check_and_compile(
-        &args.file,
-        &src,
-        args.lib_dir.as_deref(),
-        profile,
-    )?);
+    let allow_exec = if args.allow_exec {
+        true
+    } else if let Some(hdr) = header_opt.as_ref() {
+        hdr.allow_exec
+    } else {
+        log.records.iter().any(|r| r.capability == "exec")
+    };
+
+    let actual_source_hash = blake3_prefixed_str(&src);
+
+    if let Some(hdr) = header_opt.as_ref() {
+        match CapProfile::from_name(&hdr.profile) {
+            Ok(hdr_profile) => {
+                if profile != hdr_profile {
+                    let msg = format!(
+                        "replay profile `{profile}` differs from recorded header `{}`",
+                        hdr.profile
+                    );
+                    if args.strict {
+                        return Err(msg);
+                    }
+                    eprintln!("warning: {msg}");
+                }
+            }
+            Err(e) => {
+                let msg = format!("invalid profile `{}` in recorded header: {e}", hdr.profile);
+                if args.strict {
+                    return Err(msg);
+                }
+                eprintln!("warning: {msg}");
+            }
+        }
+        if allow_exec != hdr.allow_exec {
+            let msg = format!(
+                "replay exec permission ({allow_exec}) differs from recorded header ({})",
+                hdr.allow_exec
+            );
+            if args.strict {
+                return Err(msg);
+            }
+            eprintln!("warning: {msg}");
+        }
+        if actual_source_hash != hdr.source_hash {
+            let msg = format!(
+                "replay source hash `{actual_source_hash}` differs from recorded header `{}`",
+                hdr.source_hash
+            );
+            if args.strict {
+                return Err(msg);
+            }
+            eprintln!("warning: {msg}");
+        }
+    }
+
+    let limits = build_vm_limits(
+        args.fuel,
+        args.mem,
+        args.max_depth,
+        args.max_output,
+        args.max_host_calls,
+    );
+
+    let module = match check_and_compile_inner(&args.file, &src, args.lib_dir.as_deref(), profile)
+    {
+        Ok(m) => Arc::new(m),
+        Err(RunPrepError::Check { rendered }) => {
+            eprint!("{rendered}");
+            return Ok(1);
+        }
+        Err(RunPrepError::Message(msg)) => return Err(msg),
+    };
+
+    if let Some(hdr) = header_opt.as_ref() {
+        let actual_bytecode_hash = module.blake3_hash();
+        if actual_bytecode_hash != hdr.bytecode_hash {
+            let msg = format!(
+                "replay bytecode hash `{actual_bytecode_hash}` differs from recorded header `{}`",
+                hdr.bytecode_hash
+            );
+            if args.strict {
+                return Err(msg);
+            }
+            eprintln!("warning: {msg}");
+        }
+    }
+
     let mut vm = Vm::new_with_profile(module, profile, allow_exec, limits)
-        .map_err(|e| format!("Vm::new failed: {e}"))?;
+        .map_err(|e| format!("failed to initialize VM: {e}"))?;
     let session = ReplaySession::new(log);
-    let outcome = session
-        .run_vm(&mut vm)
-        .map_err(|e| format!("replay failed: {e}"))?;
+    let outcome = session.run_vm(&mut vm).map_err(|e| e.to_string())?;
 
     if !session.is_exhausted() {
         return Err(format!(
@@ -899,17 +1538,9 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
         ));
     }
 
-    print!("{}", vm.stdout);
-    eprint!("{}", vm.stderr);
-
-    let summary = classify_vm_outcome(outcome, &vm.heap);
-    if args.verbose || !summary.is_ok {
-        eprintln!(
-            "tine replay: status={} fuel={} peak_memory_bytes={}",
-            summary.status_label, vm.fuel_used, vm.heap.peak_bytes
-        );
-    }
-    Ok(if summary.is_ok { 0 } else { 1 })
+    let report = classify_vm_outcome_report(&vm, outcome, false);
+    emit_run_human("tine replay", &report, args.verbose);
+    Ok(if report.ok { 0 } else { 1 })
 }
 
 fn cmd_snap_inspect(args: SnapInspectArgs) -> Result<u8, String> {
@@ -971,9 +1602,35 @@ fn cmd_snap_migrate(args: SnapMigrateArgs) -> Result<u8, String> {
     Ok(0)
 }
 
+fn resolve_snap_key(key_hex: Option<&str>, key_file: Option<&Path>) -> Result<Vec<u8>, String> {
+    if let Some(path) = key_file {
+        let raw = read_utf8_file(path)?;
+        return decode_nonempty_hex_key(&raw, &format!("key file {}", path.display()));
+    }
+    if let Some(hex_str) = key_hex {
+        return decode_nonempty_hex_key(hex_str, "--key-hex");
+    }
+    match std::env::var("TINE_SNAP_KEY_HEX") {
+        Ok(val) if !val.trim().is_empty() => decode_nonempty_hex_key(&val, "TINE_SNAP_KEY_HEX"),
+        Ok(_) => Err("TINE_SNAP_KEY_HEX is set but empty".to_string()),
+        Err(_) => Err(
+            "missing snapshot signing key: pass --key-file <PATH>, --key-hex <HEX>, or set TINE_SNAP_KEY_HEX"
+                .to_string(),
+        ),
+    }
+}
+
+fn decode_nonempty_hex_key(raw: &str, source_label: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("empty hex key in {source_label}"));
+    }
+    decode_hex(trimmed).map_err(|e| format!("invalid {source_label}: {e}"))
+}
+
 fn cmd_snap_sign(args: SnapSignArgs) -> Result<u8, String> {
     let bytes = read_bytes_file(&args.file)?;
-    let key = decode_hex(&args.key_hex)?;
+    let key = resolve_snap_key(args.key_hex.as_deref(), args.key_file.as_deref())?;
     let tag = sign_snapshot(&key, &bytes);
     println!("{tag}");
     Ok(0)
@@ -981,7 +1638,7 @@ fn cmd_snap_sign(args: SnapSignArgs) -> Result<u8, String> {
 
 fn cmd_snap_verify(args: SnapVerifyArgs) -> Result<u8, String> {
     let bytes = read_bytes_file(&args.file)?;
-    let key = decode_hex(&args.key_hex)?;
+    let key = resolve_snap_key(args.key_hex.as_deref(), args.key_file.as_deref())?;
     if verify_snapshot(&key, &bytes, &args.tag) {
         println!("valid");
         Ok(0)
@@ -1013,12 +1670,13 @@ fn cmd_serve(args: ServeArgs) -> Result<u8, String> {
     if let Some(dir) = args.fast_path_cache {
         config.fastpath.cache_dir = dir;
     }
+    validate_fastpath_config(&config.fastpath)?;
 
     let registry = ModuleRegistry::new();
     if let Some(dir) = args.lib_dir.as_deref() {
         load_lib_dir_into_registry(dir, &registry)?;
     }
-    let fastpath = FastPathManager::new(config.fastpath.clone());
+    let fastpath = FastPathManager::new(config.fastpath.clone())?;
     let mut server = HostServer::with_modules_and_fastpath(config, registry, fastpath);
 
     let res = if args.nouse_stdio {
@@ -1032,103 +1690,247 @@ fn cmd_serve(args: ServeArgs) -> Result<u8, String> {
 
 // ── Shared Helpers ───────────────────────────────────────────────────────
 
-struct VmOutcomeSummary {
-    is_ok: bool,
-    status_label: String,
+enum GuestUnitError {
+    TineError { variant: String, message: String },
+    InvalidReturn(String),
 }
 
-fn classify_vm_outcome(outcome: VmOutcome, heap: &MeteredHeap) -> VmOutcomeSummary {
-    match outcome {
-        VmOutcome::Finished(val) => match decode_vm_unit_result(heap, val) {
-            Ok(()) => VmOutcomeSummary {
-                is_ok: true,
-                status_label: "ok".to_string(),
-            },
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                VmOutcomeSummary {
-                    is_ok: false,
-                    status_label: format!("err({msg})"),
-                }
-            }
-        },
-        VmOutcome::Panic(p) => {
-            eprintln!("error: guest panicked: {}", p.message);
-            VmOutcomeSummary {
-                is_ok: false,
-                status_label: format!("panic({})", p.message),
-            }
-        }
-        VmOutcome::LimitExceeded(k) => {
-            eprintln!("error: VM limit exceeded: {k}");
-            VmOutcomeSummary {
-                is_ok: false,
-                status_label: format!("limit({k})"),
-            }
-        }
-        VmOutcome::Error(e) => {
-            eprintln!("error: VM internal error: {e}");
-            VmOutcomeSummary {
-                is_ok: false,
-                status_label: format!("vm_error({e})"),
-            }
-        }
-        VmOutcome::Cancelled => {
-            eprintln!("error: VM execution cancelled");
-            VmOutcomeSummary {
-                is_ok: false,
-                status_label: "cancelled".to_string(),
-            }
-        }
-        VmOutcome::HostCall(req) => {
-            eprintln!(
-                "error: unexpected unresolved host call: {}.{}",
-                req.capability, req.method
-            );
-            VmOutcomeSummary {
-                is_ok: false,
-                status_label: format!("unresolved_host_call({}.{})", req.capability, req.method),
-            }
-        }
+fn limit_kind_str(kind: LimitKind) -> &'static str {
+    match kind {
+        LimitKind::Fuel => "fuel",
+        LimitKind::Memory => "memory",
+        LimitKind::RecursionDepth => "recursion_depth",
+        LimitKind::Output => "output",
+        LimitKind::HostCalls => "host_calls",
+        LimitKind::Time => "time",
     }
 }
 
-fn decode_vm_unit_result(heap: &MeteredHeap, val: Value) -> Result<(), String> {
+fn classify_vm_outcome_report(
+    vm: &Vm<'_>,
+    outcome: VmOutcome,
+    show_vc_not_found_hint: bool,
+) -> RunOutcomeReport {
+    let fuel_used = vm.fuel_used;
+    let peak_memory_bytes = vm.heap.peak_bytes;
+    let host_calls_used = vm.host_calls_used;
+    let output_bytes_used = vm.output_bytes_used;
+    let limits = vm.limits.clone();
+    let stdout = vm.stdout.clone();
+    let stderr = vm.stderr.clone();
+
+    match outcome {
+        VmOutcome::Finished(val) => match decode_vm_unit_result(&vm.heap, val) {
+            Ok(()) => RunOutcomeReport {
+                ok: true,
+                status_label: "ok".to_string(),
+                stdout,
+                stderr,
+                error_is_tine_error: false,
+                error_kind: None,
+                error_limit_kind: None,
+                error_message: None,
+                error_hint: None,
+                fuel_used,
+                peak_memory_bytes,
+                host_calls_used,
+                output_bytes_used,
+                limits,
+                fastpath_report: None,
+            },
+            Err(GuestUnitError::TineError { variant, message }) => {
+                let error_hint = if show_vc_not_found_hint
+                    && variant == "NotFound"
+                    && message.contains("repository not found")
+                {
+                    Some(
+                        "mount a repository with --vc <name>=<dir>, --vc <name>=git:<dir>, or --fixture <dir> (or use --profile local --repo <dir>)"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                RunOutcomeReport {
+                    ok: false,
+                    status_label: format!("err({variant})"),
+                    stdout,
+                    stderr,
+                    error_is_tine_error: true,
+                    error_kind: Some(variant),
+                    error_limit_kind: None,
+                    error_message: Some(message),
+                    error_hint,
+                    fuel_used,
+                    peak_memory_bytes,
+                    host_calls_used,
+                    output_bytes_used,
+                    limits,
+                    fastpath_report: None,
+                }
+            }
+            Err(GuestUnitError::InvalidReturn(msg)) => RunOutcomeReport {
+                ok: false,
+                status_label: format!("err({msg})"),
+                stdout,
+                stderr,
+                error_is_tine_error: false,
+                error_kind: Some("vm_error".to_string()),
+                error_limit_kind: None,
+                error_message: Some(msg),
+                error_hint: None,
+                fuel_used,
+                peak_memory_bytes,
+                host_calls_used,
+                output_bytes_used,
+                limits,
+                fastpath_report: None,
+            },
+        },
+        VmOutcome::Panic(p) => RunOutcomeReport {
+            ok: false,
+            status_label: format!("panic({})", p.message),
+            stdout,
+            stderr,
+            error_is_tine_error: false,
+            error_kind: Some("panic".to_string()),
+            error_limit_kind: None,
+            error_message: Some(format!("guest panicked: {}", p.message)),
+            error_hint: None,
+            fuel_used,
+            peak_memory_bytes,
+            host_calls_used,
+            output_bytes_used,
+            limits,
+            fastpath_report: None,
+        },
+        VmOutcome::LimitExceeded(k) => {
+            let msg = vm.format_limit_error(k);
+            RunOutcomeReport {
+                ok: false,
+                status_label: format!("limit({k})"),
+                stdout,
+                stderr,
+                error_is_tine_error: false,
+                error_kind: Some("limit".to_string()),
+                error_limit_kind: Some(limit_kind_str(k)),
+                error_message: Some(msg),
+                error_hint: None,
+                fuel_used,
+                peak_memory_bytes,
+                host_calls_used,
+                output_bytes_used,
+                limits,
+                fastpath_report: None,
+            }
+        }
+        VmOutcome::Error(e) => RunOutcomeReport {
+            ok: false,
+            status_label: format!("vm_error({e})"),
+            stdout,
+            stderr,
+            error_is_tine_error: false,
+            error_kind: Some("vm_error".to_string()),
+            error_limit_kind: None,
+            error_message: Some(format!("VM internal error: {e}")),
+            error_hint: None,
+            fuel_used,
+            peak_memory_bytes,
+            host_calls_used,
+            output_bytes_used,
+            limits,
+            fastpath_report: None,
+        },
+        VmOutcome::Cancelled => RunOutcomeReport {
+            ok: false,
+            status_label: "cancelled".to_string(),
+            stdout,
+            stderr,
+            error_is_tine_error: false,
+            error_kind: Some("cancelled".to_string()),
+            error_limit_kind: None,
+            error_message: Some("VM execution cancelled".to_string()),
+            error_hint: None,
+            fuel_used,
+            peak_memory_bytes,
+            host_calls_used,
+            output_bytes_used,
+            limits,
+            fastpath_report: None,
+        },
+        VmOutcome::HostCall(req) => RunOutcomeReport {
+            ok: false,
+            status_label: format!("unresolved_host_call({}.{})", req.capability, req.method),
+            stdout,
+            stderr,
+            error_is_tine_error: false,
+            error_kind: Some("unresolved_host_call".to_string()),
+            error_limit_kind: None,
+            error_message: Some(format!(
+                "unexpected unresolved host call: {}.{}",
+                req.capability, req.method
+            )),
+            error_hint: None,
+            fuel_used,
+            peak_memory_bytes,
+            host_calls_used,
+            output_bytes_used,
+            limits,
+            fastpath_report: None,
+        },
+    }
+}
+
+fn decode_vm_unit_result(heap: &MeteredHeap, val: Value) -> Result<(), GuestUnitError> {
     let Value::Heap(hid) = val else {
-        return Err(format!("expected Result<()> heap object, got {val:?}"));
+        return Err(GuestUnitError::InvalidReturn(format!(
+            "expected Result<()> heap object, got {val:?}"
+        )));
     };
-    let obj = heap.get(hid).map_err(|e| format!("heap error: {e}"))?;
+    let obj = heap
+        .get(hid)
+        .map_err(|e| GuestUnitError::InvalidReturn(format!("heap error: {e}")))?;
     match obj {
         HeapObj::Result(Ok(Value::Unit)) => Ok(()),
-        HeapObj::Result(Ok(other)) => Err(format!("expected Ok(()), got Ok({other:?})")),
+        HeapObj::Result(Ok(other)) => Err(GuestUnitError::InvalidReturn(format!(
+            "expected Ok(()), got Ok({other:?})"
+        ))),
         HeapObj::Result(Err(Value::Heap(ehid))) => match heap.get(*ehid) {
             Ok(HeapObj::TineError { variant, message }) => {
                 let msg = match heap.get(*message) {
                     Ok(HeapObj::String(s)) => s.clone(),
                     _ => "<non-string error>".to_string(),
                 };
-                Err(format!("guest returned Err({variant}({msg:?}))"))
+                Err(GuestUnitError::TineError {
+                    variant: variant.clone(),
+                    message: msg,
+                })
             }
-            Ok(other) => Err(format!("expected TineError in Err(..), got {other:?}")),
-            Err(e) => Err(format!("heap error reading TineError: {e}")),
+            Ok(other) => Err(GuestUnitError::InvalidReturn(format!(
+                "expected TineError in Err(..), got {other:?}"
+            ))),
+            Err(e) => Err(GuestUnitError::InvalidReturn(format!(
+                "heap error reading TineError: {e}"
+            ))),
         },
-        other => Err(format!("expected Result from run(), got {other:?}")),
+        other => Err(GuestUnitError::InvalidReturn(format!(
+            "expected Result from run(), got {other:?}"
+        ))),
     }
 }
 
-fn check_and_compile(
+fn check_and_compile_inner(
     file: &Path,
     src: &str,
     lib_dir: Option<&Path>,
     profile: CapProfile,
-) -> Result<BcModule, String> {
+) -> Result<BcModule, RunPrepError> {
     let opts = CheckOptions {
         require_entrypoint: true,
         profile,
     };
     let check_out = match lib_dir {
         Some(dir) => {
-            let provider = load_lib_dir_provider(dir)?;
+            let provider = load_lib_dir_provider(dir).map_err(RunPrepError::Message)?;
             check_source_with_provider(src, &provider, opts)
         }
         None => check_source_with_provider(src, &NoopModuleProvider, opts),
@@ -1136,12 +1938,11 @@ fn check_and_compile(
 
     if check_out.has_errors() {
         let rendered = check_out.render(&file.display().to_string());
-        eprint!("{rendered}");
-        return Err(format!("tine_check failed for {}", file.display()));
+        return Err(RunPrepError::Check { rendered });
     }
 
     tine_bc::compile_program(&check_out.program)
-        .map_err(|e| format!("bytecode compilation failed: {e}"))
+        .map_err(|e| RunPrepError::Message(format!("bytecode compilation failed: {e}")))
 }
 
 fn collect_lib_sources(dir: &Path) -> Result<Vec<(String, String)>, String> {
@@ -1187,16 +1988,25 @@ fn load_lib_dir_into_registry(dir: &Path, registry: &ModuleRegistry) -> Result<u
 }
 
 #[cfg(feature = "sim")]
+fn parse_sim_fixture_json(raw: &str) -> Result<SimFixture, String> {
+    let mut val: JsonValue = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("checker");
+    }
+    serde_json::from_value::<SimFixture>(val).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "sim")]
 fn load_sim_fixture_and_repo(
     fixture_dir: Option<&Path>,
     explicit_repo: Option<&Path>,
     allow_exec_flag: bool,
     default_allow_exec_without_fixture: bool,
-) -> Result<(SimFixture, PathBuf, Option<TempDirGuard>), String> {
+) -> Result<(SimFixture, Option<PathBuf>), String> {
     let mut sim_fixture = if let Some(dir) = fixture_dir {
         let json_path = dir.join("fixture.json");
         let raw = read_utf8_file(&json_path)?;
-        let mut parsed: SimFixture = serde_json::from_str(&raw)
+        let mut parsed = parse_sim_fixture_json(&raw)
             .map_err(|e| format!("failed to parse {}: {e}", json_path.display()))?;
         if allow_exec_flag {
             parsed.allow_exec = true;
@@ -1220,28 +2030,41 @@ fn load_sim_fixture_and_repo(
                 repo.display()
             ));
         }
-        return Ok((sim_fixture, repo.to_path_buf(), None));
+        return Ok((sim_fixture, Some(repo.to_path_buf())));
     }
 
     if let Some(dir) = fixture_dir {
         let candidate = dir.join("repo");
         if candidate.is_dir() {
-            return Ok((sim_fixture, candidate, None));
+            return Ok((sim_fixture, Some(candidate)));
         }
     }
 
-    let temp_repo = TempDirGuard::new("tine_cli_repo")?;
-    let path = temp_repo.path().to_path_buf();
-    Ok((sim_fixture, path, Some(temp_repo)))
+    Ok((sim_fixture, None))
 }
 
-fn build_vm_limits(fuel: Option<u64>, mem: Option<usize>) -> VmLimits {
+fn build_vm_limits(
+    fuel: Option<u64>,
+    mem: Option<usize>,
+    max_depth: Option<usize>,
+    max_output: Option<usize>,
+    max_host_calls: Option<u64>,
+) -> VmLimits {
     let mut limits = VmLimits::default();
     if let Some(f) = fuel {
         limits.max_fuel = f;
     }
     if let Some(m) = mem {
         limits.max_memory_bytes = m as u64;
+    }
+    if let Some(d) = max_depth {
+        limits.max_recursion_depth = d;
+    }
+    if let Some(o) = max_output {
+        limits.max_output_bytes = o;
+    }
+    if let Some(h) = max_host_calls {
+        limits.default_max_host_calls = h;
     }
     limits
 }
@@ -1315,10 +2138,12 @@ fn hex_nibble(byte: u8) -> Result<u8, String> {
     }
 }
 
+#[cfg(any(not(feature = "sim"), test))]
 struct TempDirGuard {
     path: PathBuf,
 }
 
+#[cfg(any(not(feature = "sim"), test))]
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
         let base = std::env::temp_dir();
@@ -1345,6 +2170,7 @@ impl TempDirGuard {
     }
 }
 
+#[cfg(any(not(feature = "sim"), test))]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -1389,6 +2215,10 @@ mod tests {
             "tine",
             "run",
             "sol.rs",
+            "--vc",
+            "demo=./d",
+            "--vc",
+            "upstream=git:./g",
             "--fixture",
             "fx",
             "--repo",
@@ -1401,11 +2231,24 @@ mod tests {
             "5000",
             "--mem",
             "1024",
+            "--max-depth",
+            "64",
+            "--max-output",
+            "2048",
+            "--max-host-calls",
+            "12",
             "--allow-exec",
             "--lib-dir",
             "libs",
+            "--rand-seed",
+            "99",
+            "--clock-ms",
+            "1234",
+            "--clock",
+            "virtual",
             "--record",
             "log.jsonl",
+            "--json",
             "--verbose",
         ])
         .unwrap();
@@ -1415,11 +2258,36 @@ mod tests {
                 profile: Some(_),
                 fuel: Some(5000),
                 mem: Some(1024),
+                max_depth: Some(64),
+                max_output: Some(2048),
+                max_host_calls: Some(12),
                 allow_exec: true,
+                rand_seed: Some(99),
+                clock_ms: Some(1234),
+                clock: Some(CliClockMode::Virtual),
+                json: true,
                 verbose: true,
                 ..
             })
         ));
+        if let Command::Run(ref run_args) = c2.command {
+            assert_eq!(run_args.vc, vec!["demo=./d", "upstream=git:./g"]);
+        }
+
+        // `--clock real` requires `--record` at clap parse time
+        assert!(Cli::try_parse_from(["tine", "run", "sol.rs", "--clock", "real"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "run",
+                "sol.rs",
+                "--clock",
+                "real",
+                "--record",
+                "log.jsonl"
+            ])
+            .is_ok()
+        );
 
         let c3 = Cli::try_parse_from([
             "tine",
@@ -1431,15 +2299,57 @@ mod tests {
             "local",
             "--lib-dir",
             "libs",
+            "--max-depth",
+            "128",
+            "--strict",
         ])
         .unwrap();
         assert!(matches!(
             c3.command,
             Command::Replay(ReplayArgs {
                 profile: Some(_),
+                max_depth: Some(128),
+                strict: true,
                 ..
             })
         ));
+        // Determinism flags are rejected on `tine replay`
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "replay",
+                "sol.rs",
+                "--log",
+                "log.jsonl",
+                "--rand-seed",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "replay",
+                "sol.rs",
+                "--log",
+                "log.jsonl",
+                "--clock-ms",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "replay",
+                "sol.rs",
+                "--log",
+                "log.jsonl",
+                "--clock",
+                "virtual"
+            ])
+            .is_err()
+        );
         assert!(
             Cli::try_parse_from(["tine", "replay", "sol.rs", "--log", "log.jsonl", "--oracle"])
                 .is_err()
@@ -1475,9 +2385,42 @@ mod tests {
         assert!(matches!(
             c6.command,
             Command::Snap {
-                cmd: SnapCommand::Sign(_)
+                cmd: SnapCommand::Sign(SnapSignArgs {
+                    key_hex: Some(_),
+                    key_file: None,
+                    ..
+                })
             }
         ));
+
+        let c6_file =
+            Cli::try_parse_from(["tine", "snap", "sign", "a.snap", "--key-file", "k.hex"])
+                .unwrap();
+        assert!(matches!(
+            c6_file.command,
+            Command::Snap {
+                cmd: SnapCommand::Sign(SnapSignArgs {
+                    key_hex: None,
+                    key_file: Some(_),
+                    ..
+                })
+            }
+        ));
+
+        // `--key-hex` and `--key-file` are mutually exclusive
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "snap",
+                "sign",
+                "a.snap",
+                "--key-hex",
+                "abcd",
+                "--key-file",
+                "k.hex",
+            ])
+            .is_err()
+        );
 
         let c7 = Cli::try_parse_from([
             "tine",
@@ -1496,6 +2439,21 @@ mod tests {
                 cmd: SnapCommand::Verify(_)
             }
         ));
+        assert!(
+            Cli::try_parse_from([
+                "tine",
+                "snap",
+                "verify",
+                "a.snap",
+                "--key-hex",
+                "abcd",
+                "--key-file",
+                "k.hex",
+                "--tag",
+                "hmac-sha256:00",
+            ])
+            .is_err()
+        );
 
         let c8 = Cli::try_parse_from([
             "tine",
@@ -1522,14 +2480,17 @@ mod tests {
     }
 
     #[test]
-    fn profile_arg_defaults_to_wot_and_parses_presets() {
+    fn profile_arg_defaults_to_wot_and_parses_presets_with_helpful_errors() {
         assert_eq!(parse_profile_arg(None).unwrap(), CapProfile::WOT);
         assert_eq!(
             parse_profile_arg(Some("wot-ro")).unwrap(),
             CapProfile::WOT_RO
         );
         assert_eq!(parse_profile_arg(Some("local")).unwrap(), CapProfile::LOCAL);
-        assert!(parse_profile_arg(Some("bogus-profile")).is_err());
+        let err = parse_profile_arg(Some("bogus-profile")).unwrap_err();
+        assert!(err.contains("wot"), "err: {err}");
+        assert!(err.contains("wot-ro"), "err: {err}");
+        assert!(err.contains("vc-write"), "err: {err}");
     }
 
     #[test]
@@ -1538,6 +2499,7 @@ mod tests {
         assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
+        assert!(decode_nonempty_hex_key("   \n", "test").is_err());
     }
 
     #[test]
@@ -1563,5 +2525,23 @@ mod tests {
         assert_eq!(count, 2);
         assert!(reg.contains("alpha"));
         assert!(reg.contains("beta"));
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn fixture_json_allows_checker_and_denies_unknown_fields() {
+        let with_checker = r#"{
+            "id": "demo",
+            "checker": { "stdout_contains": ["ok"] }
+        }"#;
+        let parsed = parse_sim_fixture_json(with_checker).unwrap();
+        assert_eq!(parsed.id, "demo");
+
+        let with_typo = r#"{
+            "id": "demo",
+            "unknown_typo_field": 123
+        }"#;
+        let err = parse_sim_fixture_json(with_typo).unwrap_err();
+        assert!(err.contains("unknown field"), "err: {err}");
     }
 }

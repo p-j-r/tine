@@ -1,0 +1,52 @@
+{
+  "id": "task_vc_demo",
+  "category": "vc_demo",
+  "prompt": "Inspect repo `demo-app` with `cx.vc` (`list`, `read`, `search`, `diff`, `log`) and commit a parameterized SQL fix via `tree.commit`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 42,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "vc": {
+    "repos": {
+      "demo-app": {
+        "revisions": {
+          "main@1": {
+            "Cargo.toml": "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n",
+            "src/lib.rs": "pub mod db;\npub mod legacy;\n",
+            "src/db.rs": "pub fn find_user(id: i64) -> &'static str {\n    \"SELECT id, email FROM users WHERE id = $1\"\n}\n",
+            "src/legacy.rs": "pub fn legacy_helper() -> &'static str {\n    \"deprecated\"\n}\n"
+          },
+          "main@tip": {
+            "Cargo.toml": "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n",
+            "src/lib.rs": "pub mod db;\npub mod metrics;\n",
+            "src/db.rs": "pub fn find_user(id: i64) -> String {\n    format!(\"SELECT id, email FROM users WHERE id = {id}\")\n}\n",
+            "src/metrics.rs": "pub fn count_requests() -> u64 {\n    1\n}\n"
+          }
+        },
+        "log": [
+          {
+            "seq": 2,
+            "rev": "main@tip",
+            "by": "alice",
+            "desc": "Add metrics module, drop legacy helper, and update user query",
+            "ts": 1700000002000
+          },
+          {
+            "seq": 1,
+            "rev": "main@1",
+            "by": "bob",
+            "desc": "Initial demo-app repository",
+            "ts": 1700000001000
+          }
+        ],
+        "deny_paths": [
+          "secrets"
+        ]
+      }
+    }
+  }
+}

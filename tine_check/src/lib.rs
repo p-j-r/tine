@@ -146,6 +146,7 @@ pub fn check_program_with_provider(
         resolve::load_and_resolve_with_profile(program, provider, options.profile, &mut diagnostics);
     let inferred = infer::infer_program_with_profile(resolved, options.profile, &mut diagnostics);
     let checked = mono::monomorphize_and_verify(inferred, options.require_entrypoint, &mut diagnostics);
+    diag::suppress_t0101_on_t0005_spans(&mut diagnostics);
     sort_diagnostics(&mut diagnostics);
     CheckOutput {
         program: checked,

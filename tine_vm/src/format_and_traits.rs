@@ -9,8 +9,11 @@ use tine_std::collections::HashMap as DetHashMap;
 use tine_std::json::Value as JsonValue;
 
 use crate::error::{LimitKind, VmError};
-use crate::fastpath::{json_repr_to_std, std_json_to_heap};
-use crate::heap::{ClosureCapture, DebugBuilderKind, FmtState, GrantVal, HeapObj, JsonRepr, MeteredHeap};
+use crate::fastpath::{json_repr_to_std, json_to_typed_value_gc, std_json_to_heap_gc};
+use crate::heap::{
+    ClosureCapture, DebugBuilderKind, FmtState, GcHeapMut, GrantVal, HeapObj, JsonRepr,
+    MeteredHeap,
+};
 use crate::value::{HeapId, Place, PlaceRoot, Projection, Value, ValueKey};
 
 /// Read-only access to local frame registers for resolving [`PlaceRoot::Local`].
@@ -758,13 +761,38 @@ pub fn write_place_value<L: LocalWriter>(
     place: &Place,
     new_val: Value,
 ) -> Result<(), VmError> {
+    write_place_value_inner(module, heap, locals, place, new_val, true)
+}
+
+/// Replaces the moved-out storage location denoted by `place` with `Value::Unit`
+/// WITHOUT running `drop_value` on the previous value.
+pub fn clear_place_value_moved<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &mut L,
+    place: &Place,
+) -> Result<(), VmError> {
+    write_place_value_inner(module, heap, locals, place, Value::Unit, false)
+}
+
+fn write_place_value_inner<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &mut L,
+    place: &Place,
+    new_val: Value,
+    drop_old: bool,
+) -> Result<(), VmError> {
     let norm = normalize_place_for_write(module, heap, locals, place)?;
     if norm.proj.is_empty() {
         return match norm.root {
             PlaceRoot::Local { frame_idx, reg } => {
                 let old = locals.get_local(frame_idx, reg)?.clone();
                 locals.set_local(frame_idx, reg, new_val)?;
-                heap.drop_value(old)
+                if drop_old {
+                    heap.drop_value(old)?;
+                }
+                Ok(())
             }
             PlaceRoot::Heap(_) => Err(VmError::InvalidBytecode(
                 "cannot overwrite bare Heap root without projection".into(),
@@ -993,7 +1021,7 @@ pub fn write_place_value<L: LocalWriter>(
             )));
         }
     };
-    if let Some(old) = replaced_old {
+    if drop_old && let Some(old) = replaced_old {
         heap.drop_value(old)?;
     }
     heap.sync_slot_cost(hid)?;
@@ -2064,7 +2092,7 @@ pub fn peel_for_cmp(
     val: &Value,
 ) -> Result<Value, VmError> {
     let mut cur = val.clone();
-    for _ in 0..8 {
+    for _ in 0..64 {
         match &cur {
             Value::Ref(p) => {
                 if p.proj.iter().any(|pr| {
@@ -3189,8 +3217,20 @@ pub fn tine_json_encode(
     ty: &CheckedTy,
     val: &Value,
 ) -> Result<Value, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    tine_json_encode_gc(module, &mut wrapped, locals, ty, val)
+}
+
+/// GC-aware variant of [`tine_json_encode`].
+pub fn tine_json_encode_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    locals: &dyn LocalReader,
+    ty: &CheckedTy,
+    val: &Value,
+) -> Result<Value, VmError> {
     let jv = tine_json_encode_std(module, heap, locals, ty, val, 0)?;
-    std_json_to_heap(heap, &jv, 0)
+    std_json_to_heap_gc(heap, &jv, 0)
 }
 
 fn tine_json_encode_std(
@@ -3397,12 +3437,58 @@ pub fn tine_json_decode(
         Value::Ref(p) if matches!(p.root, PlaceRoot::StaticJsonNull) => JsonValue::Null,
         _ => return Err(VmError::InvalidBytecode("from_json expected JsonValue".into())),
     };
-    tine_json_decode_std(module, heap, ty, &jv, 0)
+    tine_json_decode_std_gc(module, &mut GcHeapMut::uncollected(heap), ty, &jv, 0)
+}
+
+/// GC-aware variant of `tine_json_decode_std`.
+pub fn tine_json_decode_std_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    ty: &CheckedTy,
+    v: &JsonValue,
+    depth: usize,
+) -> Result<std::result::Result<Value, TineError>, VmError> {
+    gc_json_decode::tine_json_decode_std(module, heap, ty, v, depth)
 }
 
 pub fn tine_json_decode_std(
     module: &BcModule,
     heap: &mut MeteredHeap,
+    ty: &CheckedTy,
+    v: &JsonValue,
+    depth: usize,
+) -> Result<std::result::Result<Value, TineError>, VmError> {
+    tine_json_decode_std_gc(module, &mut GcHeapMut::uncollected(heap), ty, v, depth)
+}
+
+/// GC-aware variant of `tine_json_decode`.
+pub fn tine_json_decode_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    locals: &dyn LocalReader,
+    ty: &CheckedTy,
+    json_val: &Value,
+) -> Result<std::result::Result<Value, TineError>, VmError> {
+    let peeled = peel_for_cmp(module, heap, locals, json_val)?;
+    let jv = match peeled {
+        Value::Heap(hid) => match heap.get(hid)? {
+            HeapObj::Json(jr) => json_repr_to_std(heap, jr, 0)?,
+            _ => return Err(VmError::InvalidBytecode("from_json expected JsonValue".into())),
+        },
+        Value::Ref(p) if matches!(p.root, PlaceRoot::StaticJsonNull) => JsonValue::Null,
+        _ => return Err(VmError::InvalidBytecode("from_json expected JsonValue".into())),
+    };
+    tine_json_decode_std_gc(module, heap, ty, &jv, 0)
+}
+
+mod gc_json_decode {
+    use super::*;
+    use super::std_json_to_heap_gc as std_json_to_heap;
+    use super::json_to_typed_value_gc as json_to_typed_value;
+
+pub(super) fn tine_json_decode_std(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
     ty: &CheckedTy,
     v: &JsonValue,
     depth: usize,
@@ -3621,7 +3707,7 @@ pub fn tine_json_decode_std(
             Ok(Ok(Value::Heap(hid)))
         }
         CheckedTy::Struct(_) | CheckedTy::Enum(_) | CheckedTy::Array { .. } | CheckedTy::Box(_) | CheckedTy::Char => {
-            match crate::fastpath::json_to_typed_value(module, heap, ty, v, depth) {
+            match json_to_typed_value(module, heap, ty, v, depth) {
                 Ok(val) => Ok(Ok(val)),
                 Err(VmError::FastPath(msg)) => Ok(Err(TineError::Json(msg))),
                 Err(other) => Err(other),
@@ -3632,9 +3718,15 @@ pub fn tine_json_decode_std(
         )))),
     }
 }
+} // mod gc_json_decode
 
 /// Allocates a `HeapObj::TineError` on `heap` from a [`tine_std::TineError`].
 pub fn alloc_tine_error(heap: &mut MeteredHeap, err: &TineError) -> Result<Value, VmError> {
+    alloc_tine_error_gc(&mut GcHeapMut::uncollected(heap), err)
+}
+
+/// GC-aware variant of [`alloc_tine_error`].
+pub fn alloc_tine_error_gc(heap: &mut GcHeapMut<'_>, err: &TineError) -> Result<Value, VmError> {
     let (variant, msg) = match err {
         TineError::Io(m) => ("Io", m.as_str()),
         TineError::PermissionDenied(m) => ("PermissionDenied", m.as_str()),
@@ -3663,12 +3755,20 @@ pub fn alloc_tine_error(heap: &mut MeteredHeap, err: &TineError) -> Result<Value
 
 /// Helper to construct `Result::Ok` or `Result::Err` on `heap`.
 pub fn alloc_result_ok(heap: &mut MeteredHeap, val: Value) -> Result<Value, VmError> {
+    alloc_result_ok_gc(&mut GcHeapMut::uncollected(heap), val)
+}
+
+pub fn alloc_result_ok_gc(heap: &mut GcHeapMut<'_>, val: Value) -> Result<Value, VmError> {
     let hid = heap.alloc(HeapObj::Result(Ok(val)))?;
     Ok(Value::Heap(hid))
 }
 
 pub fn alloc_result_err(heap: &mut MeteredHeap, err: &TineError) -> Result<Value, VmError> {
-    let eval = alloc_tine_error(heap, err)?;
+    alloc_result_err_gc(&mut GcHeapMut::uncollected(heap), err)
+}
+
+pub fn alloc_result_err_gc(heap: &mut GcHeapMut<'_>, err: &TineError) -> Result<Value, VmError> {
+    let eval = alloc_tine_error_gc(heap, err)?;
     let hid = heap.alloc(HeapObj::Result(Err(eval)))?;
     Ok(Value::Heap(hid))
 }

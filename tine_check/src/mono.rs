@@ -8,7 +8,7 @@ use crate::hir::*;
 use crate::infer::*;
 use crate::resolve::{ModuleId, RawStructKind, ResolvedTraitTarget};
 use crate::types::{
-    BuiltinTrait, InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId,
+    BuiltinTrait, InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId, TypeCtx,
     is_checked_ty_copy, is_checked_ty_owned_serializable,
 };
 
@@ -40,6 +40,8 @@ pub fn monomorphize_and_verify(
         struct_args: BTreeMap::new(),
         enum_args: BTreeMap::new(),
         current_ret_ty: None,
+        current_fn_raw: None,
+        reported_ty_vars: BTreeSet::new(),
     };
 
     mono.init_traits();
@@ -126,6 +128,8 @@ struct Monomorphizer<'a> {
     struct_args: BTreeMap<StructId, Vec<CheckedTy>>,
     enum_args: BTreeMap<EnumId, Vec<CheckedTy>>,
     current_ret_ty: Option<CheckedTy>,
+    current_fn_raw: Option<RawFnId>,
+    reported_ty_vars: BTreeSet<(Option<RawFnId>, usize)>,
 }
 
 #[derive(Clone)]
@@ -180,8 +184,10 @@ impl<'a> Monomorphizer<'a> {
         };
         for rcid in cids {
             let rc = self.inferred.raw.consts[rcid.0].clone();
+            self.current_fn_raw = None;
             let cty = self.lower_ty(&rc.ty, &subst, rc.span);
             let val = if let Some(expr) = self.inferred.const_exprs.get(&rcid).cloned() {
+                self.precheck_unresolved_lets_in_expr(&expr);
                 let mut vmap = BTreeMap::new();
                 self.lower_expr(&expr, &subst, &mut vmap)
             } else {
@@ -375,6 +381,7 @@ impl<'a> Monomorphizer<'a> {
     }
 
     fn lower_fn_body(&mut self, raw_id: RawFnId, out_id: FnId, subst: &SubstCtx) -> CheckedFn {
+        let prev_fn = self.current_fn_raw.replace(raw_id);
         let (qual_name, is_pub, is_async, f_span, keep_body) = {
             let f = &self.inferred.raw.fns[raw_id.0];
             (
@@ -390,6 +397,7 @@ impl<'a> Monomorphizer<'a> {
             .fn_bodies
             .remove(&raw_id)
             .expect("function body should exist in InferredProgram");
+        self.precheck_unresolved_lets_in_block(&body_inf.body);
         let mut var_map = BTreeMap::new();
         let mut next_var = 0usize;
 
@@ -452,6 +460,7 @@ impl<'a> Monomorphizer<'a> {
         if keep_body {
             self.inferred.fn_bodies.insert(raw_id, body_inf);
         }
+        self.current_fn_raw = prev_fn;
 
         let name = if subst.generics.is_empty() {
             qual_name
@@ -822,7 +831,17 @@ impl<'a> Monomorphizer<'a> {
             InferTy::Usize => CheckedTy::Usize,
             InferTy::F32 => CheckedTy::F32,
             InferTy::F64 | InferTy::FloatVar(_) => CheckedTy::F64,
-            InferTy::Unit | InferTy::TyVar(_) | InferTy::Error => CheckedTy::Unit,
+            InferTy::Unit | InferTy::Error => CheckedTy::Unit,
+            InferTy::TyVar(id) => {
+                if self.reported_ty_vars.insert((self.current_fn_raw, id)) {
+                    self.diags.push(Diagnostic::new(
+                        "T0105",
+                        "type annotations needed",
+                        span,
+                    ));
+                }
+                CheckedTy::Unit
+            }
             InferTy::Never => CheckedTy::Never,
             InferTy::Str => CheckedTy::Str,
             InferTy::String => CheckedTy::String,
@@ -945,6 +964,309 @@ impl<'a> Monomorphizer<'a> {
             },
             InferTy::Future(t) => CheckedTy::Future(Box::new(self.lower_ty(&t, subst, span))),
             InferTy::ImplInto(t) => self.lower_ty(&t, subst, span),
+        }
+    }
+
+    fn precheck_unresolved_lets_in_block(&mut self, block: &InferredBlock) {
+        for stmt in &block.stmts {
+            match stmt {
+                InferredStmt::Let {
+                    pat,
+                    ty,
+                    init,
+                    else_branch,
+                    span,
+                } => {
+                    if let Some(init_expr) = init {
+                        self.precheck_unresolved_lets_in_expr(init_expr);
+                    }
+                    if let Some(eb) = else_branch {
+                        self.precheck_unresolved_lets_in_block(eb);
+                    }
+                    let diverging_or_err = init.as_ref().is_some_and(|e| {
+                        matches!(
+                            self.inferred.tcx.resolve_shallow(&e.ty),
+                            InferTy::Error | InferTy::Never
+                        )
+                    });
+                    if diverging_or_err {
+                        let mut vars = Vec::new();
+                        collect_ty_vars(&mut self.inferred.tcx, ty, &mut vars);
+                        for id in vars {
+                            self.reported_ty_vars.insert((self.current_fn_raw, id));
+                        }
+                        continue;
+                    }
+                    let is_json = init.as_ref().is_some_and(expr_originates_from_json);
+                    self.report_unresolved_let_pat(pat, ty, is_json, *span);
+                }
+                InferredStmt::Expr { expr, .. } => self.precheck_unresolved_lets_in_expr(expr),
+            }
+        }
+        if let Some(tail) = &block.tail_expr {
+            self.precheck_unresolved_lets_in_expr(tail);
+        }
+    }
+
+    fn report_unresolved_let_pat(
+        &mut self,
+        pat: &InferredPat,
+        let_ty: &InferTy,
+        is_json: bool,
+        stmt_span: Span,
+    ) {
+        let mut binding_vars: Vec<(Option<String>, Span, Vec<usize>)> = Vec::new();
+        collect_pat_binding_ty_vars(&mut self.inferred.tcx, pat, &mut binding_vars);
+        for (name_opt, bspan, vars) in binding_vars {
+            let clean_name = name_opt.filter(|n| n != "_");
+            for id in vars {
+                if self.reported_ty_vars.insert((self.current_fn_raw, id)) {
+                    let msg = match &clean_name {
+                        Some(name) => format!("type annotations needed for `{name}`"),
+                        None => "type annotations needed".to_string(),
+                    };
+                    let mut diag = Diagnostic::new("T0105", msg, bspan);
+                    if is_json {
+                        let help = match &clean_name {
+                            Some(name) => format!("consider giving `{name}` the explicit type `JsonValue`"),
+                            None => "consider giving the binding the explicit type `JsonValue`".to_string(),
+                        };
+                        diag = diag.with_help(help);
+                    }
+                    self.diags.push(diag);
+                }
+            }
+        }
+        let mut remaining = Vec::new();
+        collect_ty_vars(&mut self.inferred.tcx, let_ty, &mut remaining);
+        let fallback_name = first_binding_name(pat).filter(|n| n != "_");
+        for id in remaining {
+            if self.reported_ty_vars.insert((self.current_fn_raw, id)) {
+                let msg = match &fallback_name {
+                    Some(name) => format!("type annotations needed for `{name}`"),
+                    None => "type annotations needed".to_string(),
+                };
+                let mut diag = Diagnostic::new("T0105", msg, stmt_span);
+                if is_json {
+                    let help = match &fallback_name {
+                        Some(name) => format!("consider giving `{name}` the explicit type `JsonValue`"),
+                        None => "consider giving the binding the explicit type `JsonValue`".to_string(),
+                    };
+                    diag = diag.with_help(help);
+                }
+                self.diags.push(diag);
+            }
+        }
+    }
+
+    fn precheck_unresolved_lets_in_expr(&mut self, expr: &InferredExpr) {
+        match &expr.kind {
+            InferredExprKind::Lit(_)
+            | InferredExprKind::Var(_)
+            | InferredExprKind::Const(_)
+            | InferredExprKind::FnRef { .. }
+            | InferredExprKind::BuiltinFnRef { .. }
+            | InferredExprKind::Continue { .. }
+            | InferredExprKind::Closure(_)
+            | InferredExprKind::AsyncBlock(_) => {}
+            InferredExprKind::Tuple(elems)
+            | InferredExprKind::Array(elems)
+            | InferredExprKind::VecLit(elems) => {
+                for e in elems {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+            }
+            InferredExprKind::ArrayRepeat { value, .. }
+            | InferredExprKind::Field { base: value, .. }
+            | InferredExprKind::Unary { expr: value, .. }
+            | InferredExprKind::Ref { expr: value, .. }
+            | InferredExprKind::AutoRef { expr: value, .. }
+            | InferredExprKind::AutoDeref(value)
+            | InferredExprKind::Unsize { expr: value, .. }
+            | InferredExprKind::Cast { expr: value, .. }
+            | InferredExprKind::Try { expr: value, .. }
+            | InferredExprKind::Await(value)
+            | InferredExprKind::Let {
+                scrutinee: value, ..
+            } => {
+                self.precheck_unresolved_lets_in_expr(value);
+            }
+            InferredExprKind::StructLit { fields, rest, .. } => {
+                for (_, e) in fields {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+                if let Some(r) = rest {
+                    self.precheck_unresolved_lets_in_expr(r);
+                }
+            }
+            InferredExprKind::CapStructLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+            }
+            InferredExprKind::BuiltinVariantLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+            }
+            InferredExprKind::EnumVariantLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+            }
+            InferredExprKind::Index {
+                base: a, index: b, ..
+            }
+            | InferredExprKind::Binary {
+                lhs: a, rhs: b, ..
+            }
+            | InferredExprKind::Assign {
+                target: a,
+                value: b,
+                ..
+            }
+            | InferredExprKind::VecRepeat { value: a, count: b } => {
+                self.precheck_unresolved_lets_in_expr(a);
+                self.precheck_unresolved_lets_in_expr(b);
+            }
+            InferredExprKind::CallFn { args, .. } | InferredExprKind::CallBuiltin { args, .. } => {
+                for a in args {
+                    self.precheck_unresolved_lets_in_expr(a);
+                }
+            }
+            InferredExprKind::CallMethod { receiver, args, .. } => {
+                self.precheck_unresolved_lets_in_expr(receiver);
+                for a in args {
+                    self.precheck_unresolved_lets_in_expr(a);
+                }
+            }
+            InferredExprKind::CallClosure { callee, args } => {
+                self.precheck_unresolved_lets_in_expr(callee);
+                for a in args {
+                    self.precheck_unresolved_lets_in_expr(a);
+                }
+            }
+            InferredExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.precheck_unresolved_lets_in_expr(s);
+                }
+                if let Some(e) = end {
+                    self.precheck_unresolved_lets_in_expr(e);
+                }
+            }
+            InferredExprKind::Block(b) | InferredExprKind::Loop { body: b, .. } => {
+                self.precheck_unresolved_lets_in_block(b);
+            }
+            InferredExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.precheck_unresolved_lets_in_expr(cond);
+                self.precheck_unresolved_lets_in_block(then_branch);
+                if let Some(eb) = else_branch {
+                    self.precheck_unresolved_lets_in_expr(eb);
+                }
+            }
+            InferredExprKind::IfLet {
+                scrutinee,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.precheck_unresolved_lets_in_expr(scrutinee);
+                self.precheck_unresolved_lets_in_block(then_branch);
+                if let Some(eb) = else_branch {
+                    self.precheck_unresolved_lets_in_expr(eb);
+                }
+            }
+            InferredExprKind::Match { scrutinee, arms } => {
+                self.precheck_unresolved_lets_in_expr(scrutinee);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.precheck_unresolved_lets_in_expr(g);
+                    }
+                    self.precheck_unresolved_lets_in_expr(&a.body);
+                }
+            }
+            InferredExprKind::While { cond, body, .. } => {
+                self.precheck_unresolved_lets_in_expr(cond);
+                self.precheck_unresolved_lets_in_block(body);
+            }
+            InferredExprKind::WhileLet {
+                scrutinee, body, ..
+            } => {
+                self.precheck_unresolved_lets_in_expr(scrutinee);
+                self.precheck_unresolved_lets_in_block(body);
+            }
+            InferredExprKind::For { iter, body, .. } => {
+                self.precheck_unresolved_lets_in_expr(iter);
+                self.precheck_unresolved_lets_in_block(body);
+            }
+            InferredExprKind::Break { value, .. } | InferredExprKind::Return { value } => {
+                if let Some(v) = value {
+                    self.precheck_unresolved_lets_in_expr(v);
+                }
+            }
+            InferredExprKind::Matches { expr, guard, .. } => {
+                self.precheck_unresolved_lets_in_expr(expr);
+                if let Some(g) = guard {
+                    self.precheck_unresolved_lets_in_expr(g);
+                }
+            }
+            InferredExprKind::FormatCall { writer, args, .. } => {
+                if let Some(w) = writer {
+                    self.precheck_unresolved_lets_in_expr(w);
+                }
+                for a in args {
+                    self.precheck_unresolved_lets_in_expr(&a.expr);
+                }
+            }
+            InferredExprKind::Assert { cond, message } => {
+                self.precheck_unresolved_lets_in_expr(cond);
+                if let Some((_, args)) = message {
+                    for a in args {
+                        self.precheck_unresolved_lets_in_expr(&a.expr);
+                    }
+                }
+            }
+            InferredExprKind::AssertEq {
+                left,
+                right,
+                message,
+                ..
+            } => {
+                self.precheck_unresolved_lets_in_expr(left);
+                self.precheck_unresolved_lets_in_expr(right);
+                if let Some((_, args)) = message {
+                    for a in args {
+                        self.precheck_unresolved_lets_in_expr(&a.expr);
+                    }
+                }
+            }
+            InferredExprKind::AssertMatches {
+                expr,
+                guard,
+                message,
+                ..
+            } => {
+                self.precheck_unresolved_lets_in_expr(expr);
+                if let Some(g) = guard {
+                    self.precheck_unresolved_lets_in_expr(g);
+                }
+                if let Some((_, args)) = message {
+                    for a in args {
+                        self.precheck_unresolved_lets_in_expr(&a.expr);
+                    }
+                }
+            }
+            InferredExprKind::Panic { message, .. } => {
+                if let Some((_, args)) = message {
+                    for a in args {
+                        self.precheck_unresolved_lets_in_expr(&a.expr);
+                    }
+                }
+            }
         }
     }
 
@@ -1141,6 +1463,18 @@ impl<'a> Monomorphizer<'a> {
         subst: &SubstCtx,
         var_map: &mut BTreeMap<usize, VarId>,
     ) -> CheckedExpr {
+        if expr_originates_from_json(expr) {
+            let mut tvars = Vec::new();
+            collect_ty_vars(&mut self.inferred.tcx, &expr.ty, &mut tvars);
+            for id in tvars {
+                if self.reported_ty_vars.insert((self.current_fn_raw, id)) {
+                    self.diags.push(
+                        Diagnostic::new("T0105", "type annotations needed", expr.span)
+                            .with_help("consider giving the expression the explicit type `JsonValue`"),
+                    );
+                }
+            }
+        }
         let ty = self.lower_ty(&expr.ty, subst, expr.span);
         let kind = match &expr.kind {
             InferredExprKind::Lit(l) => CheckedExprKind::Lit(lower_lit(l, &ty)),
@@ -1431,6 +1765,79 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|a| self.lower_expr(a, subst, var_map))
                     .collect();
+                if let InferredMethodTarget::Builtin {
+                    owner,
+                    method,
+                    type_args,
+                } = target
+                    && owner == "Into"
+                    && method == "into"
+                {
+                    let from_ty = type_args
+                        .first()
+                        .map(|t| self.lower_ty(t, subst, expr.span))
+                        .unwrap_or_else(|| recv_out.ty.clone());
+                    if !subst.opaque_mode && from_ty == ty {
+                        return CheckedExpr {
+                            kind: recv_out.kind,
+                            ty,
+                            span: expr.span,
+                        };
+                    }
+                    if !subst.opaque_mode {
+                        let owner_args = self.owner_args_for_checked(&ty);
+                        let from_cands: Vec<(RawFnId, Option<InferTy>)> = self
+                            .inferred
+                            .raw
+                            .trait_impls
+                            .iter()
+                            .filter(|imp| {
+                                imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
+                                    && self.checked_matches_raw(&ty, &imp.self_ty)
+                            })
+                            .filter_map(|imp| {
+                                imp.methods
+                                    .get("from")
+                                    .copied()
+                                    .map(|fid| (fid, imp.trait_args.first().cloned()))
+                            })
+                            .collect();
+                        let mut matched_fid = None;
+                        for (fid, arg0) in from_cands {
+                            if let Some(a) = arg0 {
+                                let tmp_subst = SubstCtx {
+                                    generics: owner_args.clone(),
+                                    self_ty: Some(ty.clone()),
+                                    opaque_mode: false,
+                                };
+                                if self.lower_ty(&a, &tmp_subst, expr.span) == from_ty {
+                                    matched_fid = Some(fid);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(fid) = matched_fid {
+                            let mono_fid = self.get_or_enqueue_fn(fid, owner_args, Some(ty.clone()));
+                            return CheckedExpr {
+                                kind: CheckedExprKind::CallFn {
+                                    fn_id: mono_fid,
+                                    args: vec![recv_out],
+                                },
+                                ty,
+                                span: expr.span,
+                            };
+                        }
+                    }
+                    return CheckedExpr {
+                        kind: CheckedExprKind::CallBuiltin {
+                            path: "From::from".to_string(),
+                            args: vec![recv_out],
+                            type_args: vec![from_ty, ty.clone()],
+                        },
+                        ty,
+                        span: expr.span,
+                    };
+                }
                 let ctarget = match target {
                     InferredMethodTarget::Fn { fn_id, type_args } => {
                         let cargs: Vec<CheckedTy> = type_args
@@ -1503,7 +1910,11 @@ impl<'a> Monomorphizer<'a> {
                         type_args,
                     } => MethodTarget::Builtin {
                         owner: owner.clone(),
-                        method: method.clone(),
+                        method: if owner == "Slice" && method == "sort_unstable" {
+                            "sort".to_string()
+                        } else {
+                            method.clone()
+                        },
                         type_args: type_args
                             .iter()
                             .map(|t| self.lower_ty(t, subst, expr.span))
@@ -1844,6 +2255,7 @@ impl<'a> Monomorphizer<'a> {
         outer_var_map: &mut BTreeMap<usize, VarId>,
     ) -> ClosureId {
         let rcl = self.inferred.closures[rcid.0].clone();
+        self.precheck_unresolved_lets_in_expr(&rcl.body);
         let mut inner_var_map = BTreeMap::new();
         let mut next_var = 0usize;
 
@@ -1994,6 +2406,230 @@ fn peel_ref_checked(ty: &CheckedTy) -> CheckedTy {
         cur = inner;
     }
     cur.clone()
+}
+
+fn collect_ty_vars(tcx: &mut TypeCtx, ty: &InferTy, out: &mut Vec<usize>) {
+    match tcx.resolve_deep(ty) {
+        InferTy::TyVar(id) => {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        InferTy::Slice(t)
+        | InferTy::Vec(t)
+        | InferTy::Option(t)
+        | InferTy::Box(t)
+        | InferTy::Rc(t)
+        | InferTy::Weak(t)
+        | InferTy::RefCell(t)
+        | InferTy::Cell(t)
+        | InferTy::BTreeSet(t)
+        | InferTy::HashSet(t)
+        | InferTy::Range(t)
+        | InferTy::RangeInclusive(t)
+        | InferTy::Future(t)
+        | InferTy::ImplInto(t)
+        | InferTy::Array { elem: t, .. }
+        | InferTy::Ref { inner: t, .. }
+        | InferTy::RefGuard { inner: t, .. }
+        | InferTy::Iterator { item: t, .. }
+        | InferTy::ImplIter { item: t, .. } => collect_ty_vars(tcx, &t, out),
+        InferTy::Result { ok, err } => {
+            collect_ty_vars(tcx, &ok, out);
+            collect_ty_vars(tcx, &err, out);
+        }
+        InferTy::BTreeMap { key, val }
+        | InferTy::HashMap { key, val }
+        | InferTy::MapEntry { key, val, .. } => {
+            collect_ty_vars(tcx, &key, out);
+            collect_ty_vars(tcx, &val, out);
+        }
+        InferTy::Tuple(elems) => {
+            for e in &elems {
+                collect_ty_vars(tcx, e, out);
+            }
+        }
+        InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => {
+            for a in &args {
+                collect_ty_vars(tcx, a, out);
+            }
+        }
+        InferTy::FnDef { params, ret, .. }
+        | InferTy::BuiltinFnDef { params, ret, .. }
+        | InferTy::FnPtr { params, ret }
+        | InferTy::Closure { params, ret, .. } => {
+            for p in &params {
+                collect_ty_vars(tcx, p, out);
+            }
+            collect_ty_vars(tcx, &ret, out);
+        }
+        InferTy::GenericParam { .. }
+        | InferTy::SelfTy
+        | InferTy::Bool
+        | InferTy::Char
+        | InferTy::I8
+        | InferTy::I16
+        | InferTy::I32
+        | InferTy::IntVar(_)
+        | InferTy::I64
+        | InferTy::I128
+        | InferTy::Isize
+        | InferTy::U8
+        | InferTy::U16
+        | InferTy::U32
+        | InferTy::U64
+        | InferTy::U128
+        | InferTy::Usize
+        | InferTy::F32
+        | InferTy::F64
+        | InferTy::FloatVar(_)
+        | InferTy::Unit
+        | InferTy::Never
+        | InferTy::Str
+        | InferTy::String
+        | InferTy::Ordering
+        | InferTy::BorrowError
+        | InferTy::BorrowMutError
+        | InferTy::Cap(_)
+        | InferTy::TineError
+        | InferTy::JsonValue
+        | InferTy::Regex
+        | InferTy::RegexMatch
+        | InferTy::Captures
+        | InferTy::DiffLine
+        | InferTy::DiffTag
+        | InferTy::FmtFormatter
+        | InferTy::FmtError
+        | InferTy::FmtAlignment
+        | InferTy::FmtDebugStruct
+        | InferTy::FmtDebugTuple
+        | InferTy::FmtDebugList
+        | InferTy::FmtDebugSet
+        | InferTy::FmtDebugMap
+        | InferTy::DynError
+        | InferTy::DynTrait { .. }
+        | InferTy::Error => {}
+    }
+}
+
+fn collect_pat_binding_ty_vars(
+    tcx: &mut TypeCtx,
+    pat: &InferredPat,
+    out: &mut Vec<(Option<String>, Span, Vec<usize>)>,
+) {
+    match &pat.kind {
+        InferredPatKind::Binding {
+            name, subpat, ..
+        } => {
+            let mut vars = Vec::new();
+            collect_ty_vars(tcx, &pat.ty, &mut vars);
+            if !vars.is_empty() {
+                out.push((Some(name.clone()), pat.span, vars));
+            }
+            if let Some(sp) = subpat {
+                collect_pat_binding_ty_vars(tcx, sp, out);
+            }
+        }
+        InferredPatKind::Tuple(ps) | InferredPatKind::Slice(ps) | InferredPatKind::Or(ps) => {
+            for p in ps {
+                collect_pat_binding_ty_vars(tcx, p, out);
+            }
+        }
+        InferredPatKind::Struct { fields, .. } | InferredPatKind::EnumVariant { fields, .. } => {
+            for (_, p) in fields {
+                collect_pat_binding_ty_vars(tcx, p, out);
+            }
+        }
+        InferredPatKind::CapStruct { fields, .. } => {
+            for (_, p) in fields {
+                collect_pat_binding_ty_vars(tcx, p, out);
+            }
+        }
+        InferredPatKind::BuiltinVariant { fields, .. } => {
+            for (_, p) in fields {
+                collect_pat_binding_ty_vars(tcx, p, out);
+            }
+        }
+        InferredPatKind::Ref { pat: inner, .. } => {
+            collect_pat_binding_ty_vars(tcx, inner, out);
+        }
+        InferredPatKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_pat_binding_ty_vars(tcx, s, out);
+            }
+            if let Some(e) = end {
+                collect_pat_binding_ty_vars(tcx, e, out);
+            }
+        }
+        InferredPatKind::Wildcard | InferredPatKind::Rest | InferredPatKind::Lit { .. } => {}
+    }
+}
+
+fn first_binding_name(pat: &InferredPat) -> Option<String> {
+    match &pat.kind {
+        InferredPatKind::Binding { name, .. } => Some(name.clone()),
+        InferredPatKind::Tuple(ps) | InferredPatKind::Slice(ps) | InferredPatKind::Or(ps) => {
+            ps.iter().find_map(first_binding_name)
+        }
+        InferredPatKind::Struct { fields, .. } | InferredPatKind::EnumVariant { fields, .. } => {
+            fields.iter().find_map(|(_, p)| first_binding_name(p))
+        }
+        InferredPatKind::CapStruct { fields, .. } => {
+            fields.iter().find_map(|(_, p)| first_binding_name(p))
+        }
+        InferredPatKind::BuiltinVariant { fields, .. } => {
+            fields.iter().find_map(|(_, p)| first_binding_name(p))
+        }
+        InferredPatKind::Ref { pat: inner, .. } => first_binding_name(inner),
+        _ => None,
+    }
+}
+
+fn expr_originates_from_json(expr: &InferredExpr) -> bool {
+    match &expr.kind {
+        InferredExprKind::CallBuiltin { path, .. } => {
+            path == "from_json"
+                || path == "from_json_str"
+                || path.ends_with("::from_json")
+                || path.ends_with("::from_json_str")
+        }
+        InferredExprKind::Try { expr: inner, .. }
+        | InferredExprKind::Await(inner)
+        | InferredExprKind::AutoRef { expr: inner, .. }
+        | InferredExprKind::AutoDeref(inner)
+        | InferredExprKind::Ref { expr: inner, .. }
+        | InferredExprKind::Unsize { expr: inner, .. }
+        | InferredExprKind::Cast { expr: inner, .. } => expr_originates_from_json(inner),
+        InferredExprKind::CallMethod { receiver, .. } => expr_originates_from_json(receiver),
+        InferredExprKind::Block(b) => b.tail_expr.as_deref().is_some_and(expr_originates_from_json),
+        InferredExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch
+                .tail_expr
+                .as_deref()
+                .is_some_and(expr_originates_from_json)
+                || else_branch.as_deref().is_some_and(expr_originates_from_json)
+        }
+        InferredExprKind::IfLet {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch
+                .tail_expr
+                .as_deref()
+                .is_some_and(expr_originates_from_json)
+                || else_branch.as_deref().is_some_and(expr_originates_from_json)
+        }
+        InferredExprKind::Match {
+            scrutinee, arms, ..
+        } => expr_originates_from_json(scrutinee)
+            || arms.iter().any(|a| expr_originates_from_json(&a.body)),
+        _ => false,
+    }
 }
 
 fn format_checked_tys(tys: &[CheckedTy]) -> String {

@@ -1032,7 +1032,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
         methods: &[
             MethodSpec {
                 name: "run",
-                doc: "Run a shell command in the harness execution pool with a timeout in seconds.",
+                doc: "Run a shell command in the host execution pool with a timeout in seconds.",
                 is_async: true,
                 receiver: ReceiverKind::Ref,
                 generics: &[],
@@ -1066,7 +1066,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
             },
             MethodSpec {
                 name: "propose",
-                doc: "Propose an updated `transcript.json`; returns whether the harness accepted it.",
+                doc: "Propose an updated `transcript.json`; returns whether the host accepted it.",
                 is_async: true,
                 receiver: ReceiverKind::Ref,
                 generics: &[],

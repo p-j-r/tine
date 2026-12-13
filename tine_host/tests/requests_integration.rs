@@ -10,7 +10,9 @@ use tempfile::TempDir;
 use tine_bc::BcModule;
 use tine_check::{CheckOptions, check_source};
 use tine_host::fastpath::{FastPathConfig, FastPathManager};
-use tine_host::frame::{FrameCodec, FrameLimits, RawFrame, WireEncoding};
+use tine_host::frame::{
+    DEFAULT_MAX_CHUNK_BYTES, FrameCodec, FrameError, FrameLimits, RawFrame, WireEncoding,
+};
 use tine_host::modules::ModuleRegistry;
 use tine_host::overlay::{FsBlobStore, hydrate_vc_replay_log};
 use tine_host::server::{CapProfile, HostServer, HostServerConfig};
@@ -872,7 +874,7 @@ fn bytecode_cache_hits_lru_eviction_invalidation_payload_and_200_lean_sessions()
     cfg.bytecode_cache_capacity = 2;
     let reg = ModuleRegistry::new();
     reg.register("util", "1", "pub fn scale(x: i64) -> i64 { x * 2 }\n");
-    let fp_mgr = FastPathManager::new(cfg.fastpath.clone());
+    let fp_mgr = FastPathManager::new(cfg.fastpath.clone()).unwrap();
     let mut srv = HostServer::with_modules_and_fastpath(cfg, reg.clone(), fp_mgr);
 
     let lib_prog = r#"
@@ -1338,5 +1340,812 @@ pub async fn run(cx: Cx) -> Result<()> {
     })));
     assert_eq!(chk_local[0].header["ok"], false);
     assert_eq!(chk_local[0].header["errors"][0]["code"], "T0110");
+}
+
+#[test]
+fn done_result_ok_err_truncation_panic_and_non_result() {
+    let tmp = TempDir::new().unwrap();
+    let work_base = tmp.path().join("base");
+    std::fs::create_dir_all(&work_base).unwrap();
+    std::fs::write(work_base.join("in.txt"), "base").unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+
+    // 1. Ok(()) -> done.result = {"ok": true}
+    let ok_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    println!("ok:{t}");
+    Ok(())
+}
+"#;
+    let ok_done = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "done-ok",
+        "source": ok_src,
+        "record_replay_log": true,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(ok_done[0].op(), Some("done"));
+    assert_eq!(ok_done[0].header["result"], json!({ "ok": true }));
+    assert!(ok_done[0].header["replay_log"]["records"].as_array().unwrap().len() == 1);
+
+    // 2. Err(TineError::Rejected(...)) -> done.result = {"ok": false, "error": {"kind": "Rejected", "message": ...}}
+    //    with full metrics, replay_log, work_overlay, and work_overlay_diff!
+    let err_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _t = cx.clock.now().await?;
+    cx.work.write("out.txt", "dirty").await?;
+    println!("before-err");
+    eprintln!("warn-err");
+    Err(TineError::Rejected("bad change".to_string()))
+}
+"#;
+    let err_done = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "done-err",
+        "source": err_src,
+        "record_replay_log": true,
+        "grant": {
+            "work_overlay": { "base_dir": work_base }
+        },
+        "limits": {}
+    })));
+    assert_eq!(err_done[0].op(), Some("done"));
+    assert_eq!(
+        err_done[0].header["result"],
+        json!({
+            "ok": false,
+            "error": {
+                "kind": "Rejected",
+                "message": "bad change"
+            }
+        })
+    );
+    assert_eq!(err_done[0].header["stdout"], "before-err\n");
+    assert_eq!(err_done[0].header["stderr"], "warn-err\n");
+    assert!(err_done[0].header["fuel_used"].as_u64().unwrap() > 0);
+    assert!(err_done[0].header["peak_memory_bytes"].as_u64().unwrap() > 0);
+    assert!(!err_done[0].header["replay_log"]["records"].as_array().unwrap().is_empty());
+    assert!(err_done[0].header["work_overlay"].is_object());
+    assert!(err_done[0].header["work_overlay_diff"].is_array());
+
+    // 3. Oversized multi-byte UTF-8 TineError message (> 64 KiB) truncated safely <= 64 KiB + "..."
+    let giant_err_src = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let msg = "🦀".repeat(20_000);
+    Err(TineError::Host(msg))
+}
+"#;
+    let trunc_done = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "done-trunc",
+        "source": giant_err_src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(trunc_done[0].op(), Some("done"));
+    assert_eq!(trunc_done[0].header["result"]["ok"], false);
+    assert_eq!(trunc_done[0].header["result"]["error"]["kind"], "Host");
+    let bounded_msg = trunc_done[0].header["result"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(bounded_msg.len() <= 64 * 1024);
+    assert!(bounded_msg.ends_with("..."));
+    assert!(bounded_msg.starts_with("🦀"));
+
+    // 4. Non-Result<(), TineError> return (require_entrypoint: false) aborts with error/vm_error
+    let non_res_src = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> i64 {
+    42
+}
+"#;
+    let vm_err = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "non-res",
+        "source": non_res_src,
+        "require_entrypoint": false,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(vm_err[0].op(), Some("error"));
+    assert_eq!(vm_err[0].header["kind"], "vm_error");
+    assert!(!srv.has_session("non-res"));
+
+    // 5. Panic frame includes `replay_log` and `peak_memory_bytes`
+    let panic_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _t = cx.clock.now().await?;
+    panic!("boom-with-log");
+}
+"#;
+    let panic_resp = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "panic-log",
+        "source": panic_src,
+        "record_replay_log": true,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(panic_resp[0].op(), Some("error"));
+    assert_eq!(panic_resp[0].header["kind"], "panic");
+    assert!(panic_resp[0].header["peak_memory_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        panic_resp[0].header["replay_log"]["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn writer_thread_frame_too_large_does_not_kill_sibling_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_cfg(&tmp);
+    cfg.frame_limits.max_frame_bytes = 4096;
+
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let handle = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg);
+        srv.serve(&mut s_r, &mut s_w)
+    });
+
+    let mut codec = FrameCodec::default();
+    codec.limits.max_frame_bytes = 4096;
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+
+    // Start a healthy sibling session paused on `judge.ask`.
+    let sibling_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let v = cx.judge.ask("q", vec!["ok?".to_string()]).await?;
+    println!("sibling={}", v.all_yes());
+    Ok(())
+}
+"#;
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start",
+                "session_id": "healthy-sib",
+                "source": sibling_src,
+                "grant": {},
+                "limits": {}
+            }),
+            &[],
+        )
+        .unwrap();
+    let hc = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(hc.op(), Some("host_call"));
+    assert_eq!(hc.header["session_id"], "healthy-sib");
+
+    // Start a session whose `done` stdout exceeds `max_frame_bytes` (4096 bytes).
+    let oversize_src = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let s = "X".repeat(8192);
+    println!("{s}");
+    Ok(())
+}
+"#;
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start",
+                "session_id": "oversize-s",
+                "source": oversize_src,
+                "grant": {},
+                "limits": {}
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let err = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(err.op(), Some("error"));
+    assert_eq!(err.header["session_id"], "oversize-s");
+    assert_eq!(err.header["kind"], "frame_too_large");
+
+    // Sibling session is completely unaffected and completes cleanly!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "healthy-sib",
+                "reply": {
+                    "ok": true,
+                    "value": { "verdicts": [{ "question": "ok?", "answer": true, "reason": "yes" }] }
+                }
+            }),
+            &[],
+        )
+        .unwrap();
+    let done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(done.op(), Some("done"));
+    assert_eq!(done.header["session_id"], "healthy-sib");
+    assert_eq!(done.header["result"], json!({ "ok": true }));
+    assert_eq!(done.header["stdout"], "sibling=true\n");
+
+    drop(c_w);
+    drop(c_r);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn strict_reply_validation_and_zombie_session_eviction() {
+    let tmp = TempDir::new().unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+
+    // 1. Unit `agents.send`: `{"ok": true}` without `"value": null` -> bad_reply + evicted!
+    let send_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let h = cx.agents.spawn(Task::new("t")).await?;
+    cx.agents.send(&h, "hi".to_string()).await?;
+    Ok(())
+}
+"#;
+    let hc1 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "z-send",
+        "source": send_src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(hc1[0].op(), Some("host_call"));
+    let hc2 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-send",
+        "reply": { "ok": true, "value": { "id": "a1" } }
+    })));
+    assert_eq!(hc2[0].header["method"], "send");
+
+    // Bad reply: missing `value` field
+    let bad_send = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-send",
+        "reply": { "ok": true }
+    })));
+    assert_eq!(bad_send[0].op(), Some("error"));
+    assert_eq!(bad_send[0].header["session_id"], "z-send");
+    assert_eq!(bad_send[0].header["kind"], "bad_reply");
+    assert!(bad_send[0].header["message"].as_str().unwrap().contains("agents.send"));
+    assert!(!srv.has_session("z-send"), "failed resume must evict session");
+
+    let snap_after = srv.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "z-send"
+    })));
+    assert_eq!(snap_after[0].header["kind"], "session_not_found");
+
+    // 2. `vc.repo`: missing `"writable"` must NOT default to true -> bad_reply + evicted!
+    let vc_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _r = cx.vc.repo("demo").await?;
+    Ok(())
+}
+"#;
+    let v1 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "z-vc",
+        "source": vc_src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(v1[0].header["method"], "repo");
+    let bad_vc = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-vc",
+        "reply": { "ok": true, "value": {} }
+    })));
+    assert_eq!(bad_vc[0].op(), Some("error"));
+    assert_eq!(bad_vc[0].header["kind"], "bad_reply");
+    assert!(bad_vc[0].header["message"].as_str().unwrap().contains("vc.repo"));
+    assert!(!srv.has_session("z-vc"));
+
+    // 3. `agents.join_all`: length mismatch -> bad_reply + evicted!
+    let join_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let h1 = cx.agents.spawn(Task::new("a")).await?;
+    let h2 = cx.agents.spawn(Task::new("b")).await?;
+    let _ = join_all(vec![h1, h2]).await;
+    Ok(())
+}
+"#;
+    srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "z-join",
+        "source": join_src,
+        "grant": {},
+        "limits": {}
+    })));
+    srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-join",
+        "reply": { "ok": true, "value": { "id": "a1" } }
+    })));
+    let j_hc = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-join",
+        "reply": { "ok": true, "value": { "id": "a2" } }
+    })));
+    assert_eq!(j_hc[0].header["method"], "join_all");
+    let bad_join = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "z-join",
+        "reply": {
+            "ok": true,
+            "value": [
+                { "found": true, "summary": "s", "text": "", "status": "ok", "ok": true, "data": null }
+            ]
+        }
+    })));
+    assert_eq!(bad_join[0].op(), Some("error"));
+    assert_eq!(bad_join[0].header["kind"], "bad_reply");
+    assert!(bad_join[0].header["message"].as_str().unwrap().contains("agents.join_all"));
+    assert!(!srv.has_session("z-join"));
+
+    // 4. Non-empty RawPayload on non-`vc.read`, plus streaming `serve` zombie eviction & sibling health
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let cfg = make_cfg(&tmp);
+    let handle = thread::spawn(move || {
+        let mut s = HostServer::new(cfg);
+        s.serve(&mut s_r, &mut s_w)
+    });
+    let codec = FrameCodec::default();
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+
+    for sid in ["stream-bad", "stream-good"] {
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "start",
+                    "session_id": sid,
+                    "source": vc_src,
+                    "grant": {},
+                    "limits": {}
+                }),
+                &[],
+            )
+            .unwrap();
+        let hc = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(hc.op(), Some("host_call"));
+    }
+
+    // Send non-empty RawPayload on `vc.repo` for `stream-bad`
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "stream-bad",
+                "reply": { "ok": true, "value": { "writable": true } }
+            }),
+            b"unexpected-bytes",
+        )
+        .unwrap();
+    let bad_stream = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(bad_stream.op(), Some("error"));
+    assert_eq!(bad_stream.header["session_id"], "stream-bad");
+    assert_eq!(bad_stream.header["kind"], "bad_reply");
+
+    // Verify `stream-bad` was evicted from `active`!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "snapshot", "session_id": "stream-bad" }),
+            &[],
+        )
+        .unwrap();
+    let not_found = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(not_found.header["kind"], "session_not_found");
+
+    // Sibling `stream-good` completes cleanly!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "stream-good",
+                "reply": { "ok": true, "value": { "writable": false } }
+            }),
+            &[],
+        )
+        .unwrap();
+    let good_done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(good_done.op(), Some("done"));
+    assert_eq!(good_done.header["session_id"], "stream-good");
+    assert_eq!(good_done.header["result"], json!({ "ok": true }));
+
+    drop(c_w);
+    drop(c_r);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn recoverable_vs_fatal_frame_handling_json_and_etf() {
+    let tmp = TempDir::new().unwrap();
+
+    let write_raw_body = |w: &mut ChannelWriter, body: &[u8]| {
+        w.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        w.write_all(body).unwrap();
+        w.flush().unwrap();
+    };
+
+    // 1. JSON stream: InvalidJson, JsonNestingExceeded, ChunkTooLarge, missing op, unknown op -> all recoverable!
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let cfg = make_cfg(&tmp);
+    let h1 = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg);
+        srv.serve(&mut s_r, &mut s_w)
+    });
+    let codec = FrameCodec::default();
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+
+    // 1a. InvalidJson (preserving best-effort id/session_id!)
+    let bad_json = br#"{"id":"j1","session_id":"s1","op":broken}"#;
+    let mut body = Vec::new();
+    body.extend_from_slice(&(bad_json.len() as u32).to_be_bytes());
+    body.extend_from_slice(bad_json);
+    write_raw_body(&mut c_w, &body);
+    let e_json = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(e_json.op(), Some("error"));
+    assert_eq!(e_json.header["kind"], "invalid_json");
+    assert_eq!(e_json.header["id"], "j1");
+    assert_eq!(e_json.header["session_id"], "s1");
+
+    // 1b. ChunkTooLarge (`stream: true` > max_chunk_bytes)
+    let big_chunk = codec
+        .encode_frame(
+            &json!({ "op": "chunk", "stream": true, "id": "chk-big", "session_id": "s2" }),
+            &vec![b'a'; DEFAULT_MAX_CHUNK_BYTES + 16],
+        )
+        .unwrap();
+    c_w.write_all(&big_chunk).unwrap();
+    c_w.flush().unwrap();
+    let e_chunk = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(e_chunk.op(), Some("error"));
+    assert_eq!(e_chunk.header["kind"], "invalid_request");
+    assert_eq!(e_chunk.header["id"], "chk-big");
+    assert_eq!(e_chunk.header["session_id"], "s2");
+
+    // 1c. Missing op & unknown op
+    codec
+        .write_frame(&mut c_w, &json!({ "id": "no-op", "session_id": "s3" }), &[])
+        .unwrap();
+    let e_noop = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(e_noop.header["kind"], "invalid_request");
+    assert_eq!(e_noop.header["id"], "no-op");
+    assert_eq!(e_noop.header["session_id"], "s3");
+
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "mystery", "id": "unk-1" }), &[])
+        .unwrap();
+    let e_unk = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(e_unk.header["kind"], "invalid_request");
+    assert_eq!(e_unk.header["id"], "unk-1");
+
+    // Subsequent valid `check` still succeeds!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "check",
+                "id": "still-alive",
+                "source": "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }"
+            }),
+            &[],
+        )
+        .unwrap();
+    let ok_chk = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(ok_chk.op(), Some("checked"));
+    assert_eq!(ok_chk.header["id"], "still-alive");
+    assert_eq!(ok_chk.header["ok"], true);
+
+    // 1d. Fatal framing error (`frame_len = 2 < 4`): sends best-effort final `error` frame and exits Err!
+    c_w.write_all(&2u32.to_be_bytes()).unwrap();
+    c_w.flush().unwrap();
+    let fatal_frame = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(fatal_frame.op(), Some("error"));
+    assert_eq!(fatal_frame.header["kind"], "framing_error");
+    drop(c_w);
+    drop(c_r);
+    assert!(matches!(h1.join().unwrap(), Err(FrameError::InvalidFrame(_))));
+
+    // 2. ETF stream: InvalidEtf is recoverable and keeps serving!
+    let ((mut c_r2, mut c_w2), (mut s_r2, mut s_w2)) = duplex_pipes();
+    let cfg2 = make_cfg(&tmp);
+    let h2 = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg2);
+        srv.serve(&mut s_r2, &mut s_w2)
+    });
+    let mut etf_codec = FrameCodec::default();
+    etf_codec
+        .client_handshake_with_encoding(&mut c_r2, &mut c_w2, WireEncoding::Etf)
+        .unwrap();
+
+    let bad_etf = [0x00u8, 0xff, 0x01];
+    let mut etf_body = Vec::new();
+    etf_body.extend_from_slice(&(bad_etf.len() as u32).to_be_bytes());
+    etf_body.extend_from_slice(&bad_etf);
+    write_raw_body(&mut c_w2, &etf_body);
+
+    let e_etf = etf_codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(e_etf.op(), Some("error"));
+    assert_eq!(e_etf.header["kind"], "invalid_etf");
+
+    etf_codec
+        .write_frame(
+            &mut c_w2,
+            &json!({
+                "op": "check",
+                "id": "etf-alive",
+                "source": "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }"
+            }),
+            &[],
+        )
+        .unwrap();
+    let etf_ok = etf_codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(etf_ok.op(), Some("checked"));
+    assert_eq!(etf_ok.header["id"], "etf-alive");
+    assert_eq!(etf_ok.header["ok"], true);
+
+    drop(c_w2);
+    drop(c_r2);
+    h2.join().unwrap().unwrap();
+}
+
+#[test]
+fn p20_fastpath_fail_fast_without_wasm_and_stats_tracking() {
+    let tmp = TempDir::new().unwrap();
+
+    #[cfg(not(feature = "wasm-fastpath"))]
+    {
+        let err = FastPathManager::new(FastPathConfig {
+            enabled: true,
+            allow_native_runner: false,
+            cache_dir: tmp.path().join("fp_fail"),
+            ..FastPathConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "--fast-path requires a build with the wasm-fastpath feature (or explicit --fast-path-native)"
+        );
+
+        let mut bad_srv_cfg = make_cfg(&tmp);
+        bad_srv_cfg.fastpath.enabled = true;
+        bad_srv_cfg.fastpath.allow_native_runner = false;
+        assert_eq!(HostServer::try_new(bad_srv_cfg).err(), Some(err));
+
+        let disabled_mgr = FastPathManager::new(FastPathConfig {
+            enabled: false,
+            allow_native_runner: false,
+            cache_dir: tmp.path().join("fp_disabled"),
+            ..FastPathConfig::default()
+        })
+        .unwrap();
+        assert_eq!(disabled_mgr.runner_id(), "disabled");
+    }
+
+    #[cfg(feature = "wasm-fastpath")]
+    {
+        let wasm_mgr = FastPathManager::new(FastPathConfig {
+            enabled: true,
+            allow_native_runner: false,
+            cache_dir: tmp.path().join("fp_wasm_ok"),
+            ..FastPathConfig::default()
+        })
+        .unwrap();
+        assert_eq!(wasm_mgr.runner_id(), "wasm32-wasmtime-v1");
+    }
+
+    // Exercise FastPathStats across Run 1 (cache miss + promotion + skipped cold fn) and
+    // Run 2 (cache hit + compiled_calls + shadow_verified_calls).
+    let fp_cfg = FastPathConfig {
+        enabled: true,
+        allow_native_runner: true,
+        min_call_fuel: 50,
+        min_run_share: 0.20,
+        shadow_calls: 20,
+        cache_dir: tmp.path().join("fp_stats"),
+        ..FastPathConfig::default()
+    };
+    let srv_cfg = HostServerConfig {
+        fastpath: fp_cfg,
+        auto_promote_fastpath: true,
+        wait_fastpath_on_done: true,
+        ..make_cfg(&tmp)
+    };
+    let mut srv = HostServer::try_new(srv_cfg).unwrap();
+
+    let src = r#"
+use tine_std::prelude::*;
+
+fn cold_one(x: i64) -> i64 {
+    x + 1
+}
+
+fn hot_sum(n: i64) -> i64 {
+    let mut acc = 0i64;
+    for i in 0..n {
+        acc += i;
+    }
+    acc
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut total = cold_one(0);
+    for _ in 0..5 {
+        total += hot_sum(40);
+    }
+    println!("{total}");
+    Ok(())
+}
+"#;
+
+    let r1 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "fp-r1",
+        "source": src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(r1[0].op(), Some("done"));
+    assert_eq!(r1[0].header["result"], json!({ "ok": true }));
+    let s1 = srv.fastpath().stats();
+    assert!(s1.cache_misses >= 1, "expected cache miss on run 1: {s1:?}");
+    assert!(
+        s1.promoted_fns.iter().any(|n| n == "hot_sum"),
+        "expected hot_sum promoted: {s1:?}"
+    );
+    assert!(
+        s1.skipped_fns.iter().any(|(n, _)| n == "cold_one"),
+        "expected cold_one skipped with reason: {s1:?}"
+    );
+
+    srv.fastpath().reset_stats();
+    let r2 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "fp-r2",
+        "source": src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(r2[0].op(), Some("done"));
+    assert_eq!(r2[0].header["stdout"], r1[0].header["stdout"]);
+    let s2 = srv.fastpath().stats();
+    assert!(s2.cache_hits >= 1, "expected cache hit on run 2: {s2:?}");
+    assert!(
+        s2.active_compiled_fns.iter().any(|n| n == "hot_sum"),
+        "expected hot_sum active: {s2:?}"
+    );
+    assert_eq!(s2.compiled_calls, 5);
+    assert_eq!(s2.shadow_verified_calls, 5);
+    assert!(!s2.format_summary().is_empty());
+}
+
+#[test]
+fn reference_serve_client_protocol_flow_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_cfg(&tmp);
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let handle = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg);
+        srv.serve(&mut s_r, &mut s_w)
+    });
+
+    let source = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    let _tree = cx.vc.repo("demo").await?.at("main@tip").await?;
+    println!("clock={t}");
+    Ok(())
+}
+"#;
+
+    let codec = FrameCodec::default();
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start",
+                "session_id": "demo-1",
+                "source": source,
+                "grant": {},
+                "limits": {}
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let hc1 = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(hc1.op(), Some("host_call"));
+    assert_eq!(hc1.header["capability"], "vc");
+    assert_eq!(hc1.header["method"], "repo");
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "demo-1",
+                "reply": { "ok": true, "value": { "writable": false } }
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let hc2 = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(hc2.op(), Some("host_call"));
+    assert_eq!(hc2.header["capability"], "vc");
+    assert_eq!(hc2.header["method"], "at");
+
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "snapshot", "session_id": "demo-1" }), &[])
+        .unwrap();
+    let snap = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(snap.op(), Some("snapshot"));
+    assert!(snap.payload.starts_with(tine_snap::MAGIC));
+    let meta = tine_snap::inspect(&snap.payload).unwrap();
+    assert_eq!(meta.version, tine_snap::VERSION_V3);
+
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "stop", "session_id": "demo-1" }), &[])
+        .unwrap();
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "restore",
+                "session_id": "demo-2",
+                "source": source,
+                "grant": {},
+                "limits": {},
+                "clock_ms": snap.header["clock_ms"],
+                "rng_state": snap.header["rng_state"],
+                "replay_log": snap.header["replay_log"],
+            }),
+            &snap.payload,
+        )
+        .unwrap();
+
+    let hc_resumed = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(hc_resumed.op(), Some("host_call"));
+    assert_eq!(hc_resumed.header["method"], "at");
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "demo-2",
+                "reply": { "ok": true, "value": { "rev": "main@1", "writable": false } }
+            }),
+            &[],
+        )
+        .unwrap();
+    let done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(done.op(), Some("done"));
+    assert_eq!(done.header["result"], json!({ "ok": true }));
+    assert_eq!(done.header["stdout"], "clock=1700000000000\n");
+
+    drop(c_w);
+    drop(c_r);
+    handle.join().unwrap().unwrap();
 }
 

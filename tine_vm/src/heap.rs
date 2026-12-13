@@ -399,21 +399,62 @@ impl MeteredHeap {
 
     /// Allocates a [`HeapObj`] after checking memory limits.
     pub fn alloc(&mut self, obj: HeapObj) -> Result<HeapId, VmError> {
+        self.alloc_with_gc(obj, None)
+    }
+
+    /// Allocates a [`HeapObj`] after checking memory limits, reusing freed slots if `gc` is provided.
+    pub fn alloc_with_gc(
+        &mut self,
+        obj: HeapObj,
+        gc: Option<&mut HeapGcState>,
+    ) -> Result<HeapId, VmError> {
         let cost = obj.estimated_bytes();
-        self.alloc_with_cost(obj, cost)
+        self.alloc_with_cost_gc(obj, cost, gc)
     }
 
     /// Allocates a [`HeapObj`] with an explicit pre-reserved byte cost (e.g. `with_capacity`).
     pub fn alloc_with_cost(&mut self, obj: HeapObj, byte_cost: u64) -> Result<HeapId, VmError> {
+        self.alloc_with_cost_gc(obj, byte_cost, None)
+    }
+
+    /// Allocates a [`HeapObj`] with an explicit pre-reserved byte cost, reusing freed slots if `gc` is provided.
+    pub fn alloc_with_cost_gc(
+        &mut self,
+        obj: HeapObj,
+        byte_cost: u64,
+        mut gc: Option<&mut HeapGcState>,
+    ) -> Result<HeapId, VmError> {
         self.charge_bytes(byte_cost)?;
+        if let Some(gc_state) = gc.as_deref_mut()
+            && let Some(free_idx) = gc_state.free_list.pop()
+        {
+            let idx = free_idx as usize;
+            if idx < gc_state.freed_mask.len() {
+                gc_state.freed_mask[idx] = false;
+            }
+            self.slots[idx] = HeapSlot { obj, byte_cost };
+            return Ok(HeapId(free_idx));
+        }
         let id = u32::try_from(self.slots.len()).map_err(|_| VmError::Limit(LimitKind::Memory))?;
         self.slots.push(HeapSlot { obj, byte_cost });
+        if let Some(gc_state) = gc {
+            gc_state.freed_mask.resize(self.slots.len(), false);
+        }
         Ok(HeapId(id))
     }
 
     /// Allocates a metered string after checking its byte length against `max_memory_bytes`.
     pub fn alloc_string(&mut self, s: String) -> Result<HeapId, VmError> {
-        self.alloc(HeapObj::String(s))
+        self.alloc_string_gc(s, None)
+    }
+
+    /// Allocates a metered string, reusing freed slots if `gc` is provided.
+    pub fn alloc_string_gc(
+        &mut self,
+        s: String,
+        gc: Option<&mut HeapGcState>,
+    ) -> Result<HeapId, VmError> {
+        self.alloc_with_gc(HeapObj::String(s), gc)
     }
 
     pub fn get(&self, id: HeapId) -> Result<&HeapObj, VmError> {
@@ -558,6 +599,15 @@ impl MeteredHeap {
 
     /// Deep-clones a [`Value`] (used by `Clone::clone`, `MakeVecRepeat`, `MakeArrayRepeat`, `Vec::resize`, `Option::cloned`, etc.).
     pub fn deep_clone_value(&mut self, val: &Value) -> Result<Value, VmError> {
+        self.deep_clone_value_gc(val, None)
+    }
+
+    /// Deep-clones a [`Value`], reusing freed heap slots if `gc` is provided.
+    pub fn deep_clone_value_gc(
+        &mut self,
+        val: &Value,
+        mut gc: Option<&mut HeapGcState>,
+    ) -> Result<Value, VmError> {
         // Explicit iterative post-order cloning so deep heap graphs cannot overflow host stack.
         enum Task {
             Visit(Value),
@@ -649,7 +699,7 @@ impl MeteredHeap {
                         let obj = self.get(hid)?.clone();
                         match obj {
                             HeapObj::String(s) => {
-                                let new_id = self.alloc_string(s)?;
+                                let new_id = self.alloc_string_gc(s, gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::Tuple(elems) => {
@@ -708,7 +758,7 @@ impl MeteredHeap {
                                 }
                             }
                             HeapObj::Grant(g) => {
-                                let new_id = self.alloc(HeapObj::Grant(g))?;
+                                let new_id = self.alloc_with_gc(HeapObj::Grant(g), gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::Box(inner) => {
@@ -716,11 +766,14 @@ impl MeteredHeap {
                                 tasks.push(Task::Visit(inner));
                             }
                             HeapObj::DynTrait { vtable_id, box_hid } => {
-                                let new_id = self.alloc(HeapObj::DynTrait { vtable_id, box_hid })?;
+                                let new_id = self.alloc_with_gc(
+                                    HeapObj::DynTrait { vtable_id, box_hid },
+                                    gc.as_deref_mut(),
+                                )?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::Option(None) => {
-                                let new_id = self.alloc(HeapObj::Option(None))?;
+                                let new_id = self.alloc_with_gc(HeapObj::Option(None), gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::Option(Some(inner)) => {
@@ -808,7 +861,7 @@ impl MeteredHeap {
                             }
                             HeapObj::Json(jr) => match jr {
                                 JsonRepr::Null | JsonRepr::Bool(_) | JsonRepr::Int(_) | JsonRepr::Float(_) => {
-                                    let new_id = self.alloc(HeapObj::Json(jr))?;
+                                    let new_id = self.alloc_with_gc(HeapObj::Json(jr), gc.as_deref_mut())?;
                                     results.push(Value::Heap(new_id));
                                 }
                                 JsonRepr::String(shid) => {
@@ -825,7 +878,7 @@ impl MeteredHeap {
                                 }
                             },
                             HeapObj::Regex(r) => {
-                                let new_id = self.alloc(HeapObj::Regex(r))?;
+                                let new_id = self.alloc_with_gc(HeapObj::Regex(r), gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::RegexMatch { start, end, text } => {
@@ -863,11 +916,11 @@ impl MeteredHeap {
                                 tasks.push(Task::Visit(val));
                             }
                             HeapObj::BorrowError => {
-                                let new_id = self.alloc(HeapObj::BorrowError)?;
+                                let new_id = self.alloc_with_gc(HeapObj::BorrowError, gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::BorrowMutError => {
-                                let new_id = self.alloc(HeapObj::BorrowMutError)?;
+                                let new_id = self.alloc_with_gc(HeapObj::BorrowMutError, gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                             HeapObj::Future(_) => {
@@ -876,7 +929,7 @@ impl MeteredHeap {
                                 ));
                             }
                             other => {
-                                let new_id = self.alloc(other)?;
+                                let new_id = self.alloc_with_gc(other, gc.as_deref_mut())?;
                                 results.push(Value::Heap(new_id));
                             }
                         }
@@ -885,25 +938,25 @@ impl MeteredHeap {
                 Task::BuildTuple(n) => {
                     let start = results.len() - n;
                     let elems = results.drain(start..).collect();
-                    let id = self.alloc(HeapObj::Tuple(elems))?;
+                    let id = self.alloc_with_gc(HeapObj::Tuple(elems), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildArray(n) => {
                     let start = results.len() - n;
                     let elems = results.drain(start..).collect();
-                    let id = self.alloc(HeapObj::Array(elems))?;
+                    let id = self.alloc_with_gc(HeapObj::Array(elems), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildVec(n) => {
                     let start = results.len() - n;
                     let elems = results.drain(start..).collect();
-                    let id = self.alloc(HeapObj::Vec(elems))?;
+                    let id = self.alloc_with_gc(HeapObj::Vec(elems), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildStruct { struct_id, count } => {
                     let start = results.len() - count;
                     let fields = results.drain(start..).collect();
-                    let id = self.alloc(HeapObj::Struct { struct_id, fields })?;
+                    let id = self.alloc_with_gc(HeapObj::Struct { struct_id, fields }, gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildEnum {
@@ -913,11 +966,14 @@ impl MeteredHeap {
                 } => {
                     let start = results.len() - count;
                     let fields = results.drain(start..).collect();
-                    let id = self.alloc(HeapObj::Enum {
-                        enum_id,
-                        variant_idx,
-                        fields,
-                    })?;
+                    let id = self.alloc_with_gc(
+                        HeapObj::Enum {
+                            enum_id,
+                            variant_idx,
+                            fields,
+                        },
+                        gc.as_deref_mut(),
+                    )?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildCapStruct { kind, keys } => {
@@ -927,27 +983,27 @@ impl MeteredHeap {
                     for (k, v) in keys.into_iter().zip(vals) {
                         map.insert(k, v);
                     }
-                    let id = self.alloc(HeapObj::CapStruct { kind, fields: map })?;
+                    let id = self.alloc_with_gc(HeapObj::CapStruct { kind, fields: map }, gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildBox => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::Box(inner))?;
+                    let id = self.alloc_with_gc(HeapObj::Box(inner), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildOptionSome => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::Option(Some(inner)))?;
+                    let id = self.alloc_with_gc(HeapObj::Option(Some(inner)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildResultOk => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::Result(Ok(inner)))?;
+                    let id = self.alloc_with_gc(HeapObj::Result(Ok(inner)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildResultErr => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::Result(Err(inner)))?;
+                    let id = self.alloc_with_gc(HeapObj::Result(Err(inner)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildRange {
@@ -957,11 +1013,14 @@ impl MeteredHeap {
                 } => {
                     let end = if has_end { Some(results.pop().unwrap()) } else { None };
                     let start = if has_start { Some(results.pop().unwrap()) } else { None };
-                    let id = self.alloc(HeapObj::Range {
-                        start,
-                        end,
-                        inclusive,
-                    })?;
+                    let id = self.alloc_with_gc(
+                        HeapObj::Range {
+                            start,
+                            end,
+                            inclusive,
+                        },
+                        gc.as_deref_mut(),
+                    )?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildBTreeMap { keys, count } => {
@@ -969,10 +1028,10 @@ impl MeteredHeap {
                     let vals: Vec<Value> = results.drain(start..).collect();
                     let mut m = BTreeMap::new();
                     for ((vk, kv), vv) in keys.into_iter().zip(vals) {
-                        let kv_cloned = self.deep_clone_simple_key_val(&kv)?;
+                        let kv_cloned = self.deep_clone_simple_key_val_gc(&kv, gc.as_deref_mut())?;
                         m.insert(vk, (kv_cloned, vv));
                     }
-                    let id = self.alloc(HeapObj::BTreeMap(m))?;
+                    let id = self.alloc_with_gc(HeapObj::BTreeMap(m), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildHashMap { keys, count } => {
@@ -980,10 +1039,10 @@ impl MeteredHeap {
                     let vals: Vec<Value> = results.drain(start..).collect();
                     let mut m = DetHashMap::with_capacity(count);
                     for ((vk, kv), vv) in keys.into_iter().zip(vals) {
-                        let kv_cloned = self.deep_clone_simple_key_val(&kv)?;
+                        let kv_cloned = self.deep_clone_simple_key_val_gc(&kv, gc.as_deref_mut())?;
                         m.insert(vk, (kv_cloned, vv));
                     }
-                    let id = self.alloc(HeapObj::HashMap(m))?;
+                    let id = self.alloc_with_gc(HeapObj::HashMap(m), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildBTreeSet { keys, count } => {
@@ -993,7 +1052,7 @@ impl MeteredHeap {
                     for (vk, kv) in keys.into_iter().zip(vals) {
                         s.insert(vk, kv);
                     }
-                    let id = self.alloc(HeapObj::BTreeSet(s))?;
+                    let id = self.alloc_with_gc(HeapObj::BTreeSet(s), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildHashSet { keys, count } => {
@@ -1003,35 +1062,38 @@ impl MeteredHeap {
                     for (vk, kv) in keys.into_iter().zip(vals) {
                         s.insert(vk, kv);
                     }
-                    let id = self.alloc(HeapObj::HashSet(s))?;
+                    let id = self.alloc_with_gc(HeapObj::HashSet(s), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildJsonString => {
                     let Value::Heap(shid) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::Json(JsonRepr::String(shid)))?;
+                    let id = self.alloc_with_gc(HeapObj::Json(JsonRepr::String(shid)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildJsonArray => {
                     let Value::Heap(ahid) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::Json(JsonRepr::Array(ahid)))?;
+                    let id = self.alloc_with_gc(HeapObj::Json(JsonRepr::Array(ahid)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildJsonObject => {
                     let Value::Heap(ohid) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::Json(JsonRepr::Object(ohid)))?;
+                    let id = self.alloc_with_gc(HeapObj::Json(JsonRepr::Object(ohid)), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildRegexMatch { start, end } => {
                     let Value::Heap(text) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::RegexMatch { start, end, text })?;
+                    let id = self.alloc_with_gc(
+                        HeapObj::RegexMatch { start, end, text },
+                        gc.as_deref_mut(),
+                    )?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildCaptures { mask } => {
@@ -1050,34 +1112,37 @@ impl MeteredHeap {
                             groups.push(None);
                         }
                     }
-                    let id = self.alloc(HeapObj::Captures { groups })?;
+                    let id = self.alloc_with_gc(HeapObj::Captures { groups }, gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildDiffLine { tag } => {
                     let Value::Heap(value) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::DiffLine { tag, value })?;
+                    let id = self.alloc_with_gc(HeapObj::DiffLine { tag, value }, gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildTineError { variant } => {
                     let Value::Heap(message) = results.pop().unwrap() else {
                         unreachable!();
                     };
-                    let id = self.alloc(HeapObj::TineError { variant, message })?;
+                    let id = self.alloc_with_gc(HeapObj::TineError { variant, message }, gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildRefCell => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::RefCell {
-                        val: inner,
-                        borrow_state: 0,
-                    })?;
+                    let id = self.alloc_with_gc(
+                        HeapObj::RefCell {
+                            val: inner,
+                            borrow_state: 0,
+                        },
+                        gc.as_deref_mut(),
+                    )?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildCell => {
                     let inner = results.pop().unwrap();
-                    let id = self.alloc(HeapObj::Cell(inner))?;
+                    let id = self.alloc_with_gc(HeapObj::Cell(inner), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
             }
@@ -1085,15 +1150,19 @@ impl MeteredHeap {
         Ok(results.pop().unwrap_or(Value::Unit))
     }
 
-    fn deep_clone_simple_key_val(&mut self, kv: &Value) -> Result<Value, VmError> {
+    fn deep_clone_simple_key_val_gc(
+        &mut self,
+        kv: &Value,
+        mut gc: Option<&mut HeapGcState>,
+    ) -> Result<Value, VmError> {
         match kv {
             Value::Heap(hid) => {
                 if let HeapObj::String(s) = self.get(*hid)? {
                     let s = s.clone();
-                    let new_id = self.alloc_string(s)?;
+                    let new_id = self.alloc_string_gc(s, gc.as_deref_mut())?;
                     return Ok(Value::Heap(new_id));
                 }
-                self.deep_clone_value(kv)
+                self.deep_clone_value_gc(kv, gc)
             }
             other => Ok(other.clone()),
         }
@@ -1106,8 +1175,18 @@ impl MeteredHeap {
         module: &BcModule,
         val: &Value,
     ) -> Result<Value, VmError> {
+        self.copy_if_copy_aggregate_gc(module, val, None)
+    }
+
+    /// Clones `val` if it is a `Copy` heap aggregate, reusing freed heap slots if `gc` is provided.
+    pub fn copy_if_copy_aggregate_gc(
+        &mut self,
+        module: &BcModule,
+        val: &Value,
+        gc: Option<&mut HeapGcState>,
+    ) -> Result<Value, VmError> {
         if matches!(val, Value::Heap(_)) && self.is_copy_value(module, val)? {
-            self.deep_clone_value(val)
+            self.deep_clone_value_gc(val, gc)
         } else {
             Ok(val.clone())
         }
@@ -1196,15 +1275,20 @@ impl MeteredHeap {
                         | HeapObj::Cell(inner)
                         | HeapObj::DynError(inner)
                         | HeapObj::RefCell { val: inner, .. } => {
-                            work.push(inner.clone());
+                            if needs_drop_traverse(inner) {
+                                work.push(inner.clone());
+                            }
                         }
                         HeapObj::Option(opt) => {
-                            if let Some(v) = opt.as_ref() {
+                            if let Some(v) = opt.as_ref()
+                                && needs_drop_traverse(v)
+                            {
                                 work.push(v.clone());
                             }
                         }
                         HeapObj::Result(res) => match res {
-                            Ok(v) | Err(v) => work.push(v.clone()),
+                            Ok(v) | Err(v) if needs_drop_traverse(v) => work.push(v.clone()),
+                            _ => {}
                         },
                         HeapObj::Tuple(elems)
                         | HeapObj::Array(elems)
@@ -1212,31 +1296,45 @@ impl MeteredHeap {
                         | HeapObj::Struct { fields: elems, .. }
                         | HeapObj::Enum { fields: elems, .. } => {
                             for v in elems.iter().rev() {
-                                work.push(v.clone());
+                                if needs_drop_traverse(v) {
+                                    work.push(v.clone());
+                                }
                             }
                         }
                         HeapObj::BTreeMap(m) => {
                             for (_, (k, v)) in m.iter().rev() {
-                                work.push(v.clone());
-                                work.push(k.clone());
+                                if needs_drop_traverse(v) {
+                                    work.push(v.clone());
+                                }
+                                if needs_drop_traverse(k) {
+                                    work.push(k.clone());
+                                }
                             }
                         }
                         HeapObj::HashMap(m) => {
                             let pairs: Vec<(Value, Value)> = m.values().cloned().collect();
                             for (k, v) in pairs.into_iter().rev() {
-                                work.push(v);
-                                work.push(k);
+                                if needs_drop_traverse(&v) {
+                                    work.push(v);
+                                }
+                                if needs_drop_traverse(&k) {
+                                    work.push(k);
+                                }
                             }
                         }
                         HeapObj::BTreeSet(s) => {
                             for (_, v) in s.iter().rev() {
-                                work.push(v.clone());
+                                if needs_drop_traverse(v) {
+                                    work.push(v.clone());
+                                }
                             }
                         }
                         HeapObj::HashSet(s) => {
                             let vals: Vec<Value> = s.values().cloned().collect();
                             for v in vals.into_iter().rev() {
-                                work.push(v);
+                                if needs_drop_traverse(&v) {
+                                    work.push(v);
+                                }
                             }
                         }
                         HeapObj::DynTrait { box_hid, .. } => {
@@ -1489,5 +1587,113 @@ impl MeteredHeap {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[inline]
+fn needs_drop_traverse(v: &Value) -> bool {
+    !v.is_scalar_copy()
+        && !matches!(
+            v,
+            Value::Ref(_) | Value::Cap(_) | Value::FmtAlignment(_) | Value::FmtError
+        )
+}
+
+/// Runtime-only mark-and-sweep GC metadata owned by [`crate::vm::Vm`] (not serialized in snapshots).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeapGcState {
+    pub free_list: Vec<u32>,
+    pub freed_mask: Vec<bool>,
+    pub next_gc_bytes: u64,
+    pub gc_cycles: u64,
+    pub low_reclaim_streak: u32,
+}
+
+impl HeapGcState {
+    pub fn with_initial_limit(max_memory_bytes: u64) -> Self {
+        Self {
+            free_list: Vec::new(),
+            freed_mask: Vec::new(),
+            next_gc_bytes: compute_next_gc_bytes(0, max_memory_bytes),
+            gc_cycles: 0,
+            low_reclaim_streak: 0,
+        }
+    }
+}
+
+/// Computes deterministic next GC byte watermark from current `live_bytes` and `max_memory_bytes`.
+pub fn compute_next_gc_bytes(live_bytes: u64, max_memory_bytes: u64) -> u64 {
+    let soft_headroom = (max_memory_bytes / 16).min(64 * 1024);
+    if max_memory_bytes > soft_headroom && live_bytes < max_memory_bytes - soft_headroom {
+        live_bytes
+            .saturating_mul(2)
+            .max(64 * 1024)
+            .min(max_memory_bytes - soft_headroom)
+    } else {
+        let rem = max_memory_bytes.saturating_sub(live_bytes);
+        live_bytes
+            .saturating_add((rem / 2).max(256))
+            .min(max_memory_bytes)
+    }
+}
+
+/// Mutable borrow of [`MeteredHeap`] paired with optional runtime [`HeapGcState`] for free-list reuse.
+pub struct GcHeapMut<'a> {
+    pub heap: &'a mut MeteredHeap,
+    pub gc: Option<&'a mut HeapGcState>,
+}
+
+impl<'a> GcHeapMut<'a> {
+    pub fn new(heap: &'a mut MeteredHeap, gc: &'a mut HeapGcState) -> Self {
+        Self { heap, gc: Some(gc) }
+    }
+
+    pub fn uncollected(heap: &'a mut MeteredHeap) -> Self {
+        Self { heap, gc: None }
+    }
+
+    #[inline]
+    pub fn alloc(&mut self, obj: HeapObj) -> Result<HeapId, VmError> {
+        self.heap.alloc_with_gc(obj, self.gc.as_deref_mut())
+    }
+
+    #[inline]
+    pub fn alloc_with_cost(&mut self, obj: HeapObj, byte_cost: u64) -> Result<HeapId, VmError> {
+        self.heap
+            .alloc_with_cost_gc(obj, byte_cost, self.gc.as_deref_mut())
+    }
+
+    #[inline]
+    pub fn alloc_string(&mut self, s: String) -> Result<HeapId, VmError> {
+        self.heap.alloc_string_gc(s, self.gc.as_deref_mut())
+    }
+
+    #[inline]
+    pub fn deep_clone_value(&mut self, val: &Value) -> Result<Value, VmError> {
+        self.heap.deep_clone_value_gc(val, self.gc.as_deref_mut())
+    }
+
+    #[inline]
+    pub fn copy_if_copy_aggregate(
+        &mut self,
+        module: &BcModule,
+        val: &Value,
+    ) -> Result<Value, VmError> {
+        self.heap
+            .copy_if_copy_aggregate_gc(module, val, self.gc.as_deref_mut())
+    }
+}
+
+impl std::ops::Deref for GcHeapMut<'_> {
+    type Target = MeteredHeap;
+
+    fn deref(&self) -> &Self::Target {
+        self.heap
+    }
+}
+
+impl std::ops::DerefMut for GcHeapMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.heap
     }
 }

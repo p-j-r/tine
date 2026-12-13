@@ -314,7 +314,7 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(wot_ro_write.status.code(), Some(1));
     let wot_ro_json: JsonValue = serde_json::from_str(&stdout_str(&wot_ro_write)).unwrap();
     let wot_ro_diags = wot_ro_json["diagnostics"].as_array().unwrap();
-    assert!(wot_ro_diags.len() >= 2);
+    assert_eq!(wot_ro_diags.len(), 1);
     assert!(wot_ro_diags.iter().all(|d| d["code"] == "T0110"));
 
     // 3. `--profile local` and `--repo .` accept `cx.repo` and show `cx.repo` in T0005 help text
@@ -453,7 +453,7 @@ fn cli_run_lib_dir_replay_and_fuel_limit() {
         "10",
     ]);
     assert_eq!(low_fuel.status.code(), Some(1));
-    assert!(stderr_str(&low_fuel).contains("fuel limit exceeded"));
+    assert!(stderr_str(&low_fuel).contains("fuel limit exceeded (max 10)"));
 }
 
 #[test]
@@ -894,7 +894,7 @@ if out_stdout != b"":
                 &to_hex(&start_wire),
             ])
             .output()
-            .expect("invoke python3 nouse-stdio harness");
+            .expect("invoke python3 nouse-stdio client");
         assert!(
             py_out.status.success(),
             "nouse-stdio ({label}) failed:\nstdout: {}\nstderr: {}",
@@ -1033,7 +1033,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(missing_repo.status.code(), Some(1));
     assert!(stderr_str(&missing_repo).contains("T0110"));
 
-    // 2. Tight `--mem` limit causes exit 1 and prints VM metrics even without --verbose
+    // 2. Tight `--mem` limit causes exit 1; metrics are suppressed unless `--verbose` (`P5`, `P23`)
     let alloc_prog = tmp.path().join("alloc.rs");
     fs::write(
         &alloc_prog,
@@ -1056,11 +1056,30 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(mem_run.status.code(), Some(1));
     let mem_err = stderr_str(&mem_run);
     assert!(
-        mem_err.contains("memory limit exceeded"),
+        mem_err.contains("memory limit exceeded (max 256 bytes)"),
         "stderr: {mem_err}"
     );
-    assert!(mem_err.contains("fuel="), "stderr: {mem_err}");
-    assert!(mem_err.contains("peak_memory_bytes="), "stderr: {mem_err}");
+    assert!(!mem_err.contains("fuel="), "unexpected metrics without -v: {mem_err}");
+    assert!(
+        !mem_err.contains("peak_memory_bytes="),
+        "unexpected metrics without -v: {mem_err}"
+    );
+
+    let mem_run_v = run_tine(&[
+        "run",
+        alloc_prog.to_str().unwrap(),
+        "--mem",
+        "256",
+        "--verbose",
+    ]);
+    assert_eq!(mem_run_v.status.code(), Some(1));
+    let mem_v_err = stderr_str(&mem_run_v);
+    assert!(mem_v_err.contains("fuel="), "stderr: {mem_v_err}");
+    assert!(
+        mem_v_err.contains("peak_memory_bytes="),
+        "stderr: {mem_v_err}"
+    );
+    assert!(mem_v_err.contains(" / 256"), "stderr: {mem_v_err}");
 
     // 3. Deterministic `cx.clock.now()` + `cx.rand.u64()` work in local `tine run` (with & without `sim`)
     let local_prog = tmp.path().join("local_clock_rand.rs");
@@ -1087,7 +1106,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     #[cfg(not(feature = "sim"))]
     {
-        // `--fixture` is cleanly rejected when built without `sim`
+        // `--fixture` and `--vc` are cleanly rejected when built without `sim`
         let fx_err = run_tine(&[
             "run",
             local_prog.to_str().unwrap(),
@@ -1096,6 +1115,15 @@ pub async fn run(cx: Cx) -> Result<()> {
         ]);
         assert_eq!(fx_err.status.code(), Some(1));
         assert!(stderr_str(&fx_err).contains("sim"));
+
+        let vc_flag_err = run_tine(&[
+            "run",
+            local_prog.to_str().unwrap(),
+            "--vc",
+            &format!("demo={}", tmp.path().display()),
+        ]);
+        assert_eq!(vc_flag_err.status.code(), Some(1));
+        assert!(stderr_str(&vc_flag_err).contains("sim"));
 
         // Non-local `cx.vc` returns a clear PermissionDenied error in local `tine run`
         let vc_prog = tmp.path().join("vc_local_denied.rs");
@@ -1469,4 +1497,824 @@ pub async fn run(cx: Cx) -> Result<()> {
         fs::read_to_string(target_dir.join("added.txt")).unwrap(),
         "brand-new"
     );
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_vc_plain_git_task_demo_and_not_found_hint() {
+    let tmp = TestDir::new("vc_mounts");
+    let plain_dir = tmp.path().join("plain_repo");
+    fs::create_dir_all(plain_dir.join("src")).unwrap();
+    fs::write(plain_dir.join("src/lib.rs"), "pub fn val() -> i64 { 7 }\n").unwrap();
+
+    // 1. Plain directory `--vc demo=<dir>` with read + in-memory commit without mutating disk
+    let plain_prog = tmp.path().join("vc_plain.rs");
+    fs::write(
+        &plain_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("demo").await?.at("main@tip").await?;
+    let before = tree.read("src/lib.rs").await?;
+    let rev = tree.commit(CommitReq {
+        base_rev: "main@tip".to_string(),
+        change_id: "chg-1".to_string(),
+        expected_change_rev: String::new(),
+        edits: vec![VcEdit {
+            path: "src/lib.rs".to_string(),
+            content: Some(b"pub fn val() -> i64 { 42 }\n".to_vec()),
+        }],
+        description: "bump val".to_string(),
+    }).await?;
+    let after = cx.vc.repo("demo").await?.at(&rev.rev_id).await?.read("src/lib.rs").await?;
+    let diff = tree.diff("main@tip", &rev.rev_id).await?;
+    println!(
+        "before_hash={} after_hash={} has_42={}",
+        tine_std::hash::blake3(&before),
+        tine_std::hash::blake3(&after),
+        diff.contains("+pub fn val() -> i64 { 42 }"),
+    );
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let plain_out = run_tine(&[
+        "run",
+        plain_prog.to_str().unwrap(),
+        "--vc",
+        &format!("demo={}", plain_dir.display()),
+    ]);
+    assert!(
+        plain_out.status.success(),
+        "stderr: {}",
+        stderr_str(&plain_out)
+    );
+    assert!(stdout_str(&plain_out).contains("has_42=true"));
+    assert_eq!(
+        fs::read_to_string(plain_dir.join("src/lib.rs")).unwrap(),
+        "pub fn val() -> i64 { 7 }\n"
+    );
+
+    // 2. Git repository `--vc upstream=git:<dir>` with real commits, diff, log, blame
+    let git_dir = tmp.path().join("git_repo");
+    fs::create_dir_all(git_dir.join("src")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&git_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(git_dir.join("src/a.txt"), "v1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "first commit"]);
+    fs::write(git_dir.join("src/a.txt"), "v2\n").unwrap();
+    fs::write(git_dir.join("src/b.txt"), "added\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "second commit"]);
+
+    let git_prog = tmp.path().join("vc_git.rs");
+    fs::write(
+        &git_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("upstream").await?.at("main@tip").await?;
+    let diff = tree.diff("main@1", "main@tip").await?;
+    let log = tree.log(Some("src/a.txt"), 10).await?;
+    let blame = tree.blame("src/a.txt").await?;
+    println!(
+        "has_null={} log_len={} blame_by={}",
+        diff.contains("--- /dev/null"),
+        log.len(),
+        blame[0].by,
+    );
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let git_out = run_tine(&[
+        "run",
+        git_prog.to_str().unwrap(),
+        "--vc",
+        &format!("upstream=git:{}", git_dir.display()),
+    ]);
+    assert!(git_out.status.success(), "stderr: {}", stderr_str(&git_out));
+    assert_eq!(stdout_str(&git_out), "has_null=true log_len=2 blame_by=Tester\n");
+
+    // 3. `fixtures/task_vc_demo` executes cleanly end-to-end
+    let ws = workspace_root();
+    let vc_demo_dir = ws.join("fixtures/task_vc_demo");
+    let vc_demo_task = vc_demo_dir.join("task.rs");
+    let vc_demo_out = run_tine(&[
+        "run",
+        vc_demo_task.to_str().unwrap(),
+        "--fixture",
+        vc_demo_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        vc_demo_out.status.success(),
+        "task_vc_demo failed: {}",
+        stderr_str(&vc_demo_out)
+    );
+    assert!(stdout_str(&vc_demo_out).contains("diff_added=true diff_deleted=true"));
+
+    // 4. Missing repo without `--vc` / `--fixture` gives concise single error + actionable hint (`P2`, `P5`)
+    let billing_prog = tmp.path().join("missing_vc.rs");
+    fs::write(
+        &billing_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.vc.repo("billing").await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let not_found_out = run_tine(&["run", billing_prog.to_str().unwrap()]);
+    assert_eq!(not_found_out.status.code(), Some(1));
+    let err_txt = stderr_str(&not_found_out);
+    assert!(
+        err_txt.contains("error: repository not found: billing (NotFound)"),
+        "stderr was:\n{err_txt}"
+    );
+    assert!(err_txt.contains("--vc <name>=<dir>"), "stderr: {err_txt}");
+    assert!(err_txt.contains("--vc <name>=git:<dir>"), "stderr: {err_txt}");
+    assert!(err_txt.contains("--fixture <dir>"), "stderr: {err_txt}");
+    assert!(
+        err_txt.contains("--profile local --repo <dir>"),
+        "stderr: {err_txt}"
+    );
+    assert!(!err_txt.contains("fuel="), "unexpected metrics: {err_txt}");
+}
+
+#[test]
+fn cli_run_output_hygiene_and_json_mode() {
+    let tmp = TestDir::new("run_json");
+
+    // 1. Success JSON output
+    let ok_prog = tmp.path().join("ok.rs");
+    fs::write(
+        &ok_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("hello-out");
+    eprintln!("hello-err");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let ok_json = run_tine(&["run", ok_prog.to_str().unwrap(), "--json"]);
+    assert!(ok_json.status.success(), "stderr: {}", stderr_str(&ok_json));
+    assert_eq!(stderr_str(&ok_json), "");
+    let parsed_ok: JsonValue = serde_json::from_str(&stdout_str(&ok_json)).unwrap();
+    assert_eq!(parsed_ok["ok"], true);
+    assert_eq!(parsed_ok["stdout"], "hello-out\n");
+    assert_eq!(parsed_ok["stderr"], "hello-err\n");
+    assert!(parsed_ok.get("error").is_none());
+    assert!(parsed_ok["fuel"].as_u64().unwrap() > 0);
+    assert!(parsed_ok["peak_memory_bytes"].is_u64());
+
+    // 2. Guest Err(TineError) JSON output
+    let err_prog = tmp.path().join("guest_err.rs");
+    fs::write(
+        &err_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    Err(TineError::NotFound("repository not found: billing".to_string()))
+}
+"#,
+    )
+    .unwrap();
+    let err_json = run_tine(&["run", err_prog.to_str().unwrap(), "--json"]);
+    assert_eq!(err_json.status.code(), Some(1));
+    assert_eq!(stderr_str(&err_json), "");
+    let parsed_err: JsonValue = serde_json::from_str(&stdout_str(&err_json)).unwrap();
+    assert_eq!(parsed_err["ok"], false);
+    assert_eq!(parsed_err["error"]["kind"], "NotFound");
+    assert_eq!(
+        parsed_err["error"]["message"],
+        "repository not found: billing"
+    );
+
+    // 3. LimitExceeded JSON output
+    let loop_prog = tmp.path().join("loop.rs");
+    fs::write(
+        &loop_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut i = 0i64;
+    while i < 1000 { i += 1; }
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let lim_json = run_tine(&["run", loop_prog.to_str().unwrap(), "--fuel", "15", "--json"]);
+    assert_eq!(lim_json.status.code(), Some(1));
+    assert_eq!(stderr_str(&lim_json), "");
+    let parsed_lim: JsonValue = serde_json::from_str(&stdout_str(&lim_json)).unwrap();
+    assert_eq!(parsed_lim["ok"], false);
+    assert_eq!(parsed_lim["error"]["kind"], "limit");
+    assert_eq!(parsed_lim["error"]["limit_kind"], "fuel");
+    assert!(
+        parsed_lim["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("(max 15)")
+    );
+
+    // 4. Check failure on `tine run` omits redundant `tine_check failed` and returns pure JSON under `--json`
+    let bad_prog = tmp.path().join("bad_check.rs");
+    fs::write(
+        &bad_prog,
+        "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { unsafe { let _x = 1; } Ok(()) }\n",
+    )
+    .unwrap();
+    let bad_human = run_tine(&["run", bad_prog.to_str().unwrap()]);
+    assert_eq!(bad_human.status.code(), Some(1));
+    let bad_human_err = stderr_str(&bad_human);
+    assert!(bad_human_err.contains("T0001"), "stderr: {bad_human_err}");
+    assert!(
+        !bad_human_err.contains("tine_check failed"),
+        "unexpected redundant error line: {bad_human_err}"
+    );
+
+    let bad_json = run_tine(&["run", bad_prog.to_str().unwrap(), "--json"]);
+    assert_eq!(bad_json.status.code(), Some(1));
+    assert_eq!(stderr_str(&bad_json), "");
+    let parsed_bad: JsonValue = serde_json::from_str(&stdout_str(&bad_json)).unwrap();
+    assert_eq!(parsed_bad["ok"], false);
+    assert_eq!(parsed_bad["error"]["kind"], "check");
+
+    // 5. Panic on `tine run` and `tine run --json`
+    let panic_prog = tmp.path().join("panic_prog.rs");
+    fs::write(
+        &panic_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    panic!("kaboom");
+}
+"#,
+    )
+    .unwrap();
+    let panic_human = run_tine(&["run", panic_prog.to_str().unwrap()]);
+    assert_eq!(panic_human.status.code(), Some(1));
+    assert!(stderr_str(&panic_human).contains("guest panicked: kaboom"));
+
+    let panic_json = run_tine(&["run", panic_prog.to_str().unwrap(), "--json"]);
+    assert_eq!(panic_json.status.code(), Some(1));
+    assert_eq!(stderr_str(&panic_json), "");
+    let parsed_panic: JsonValue = serde_json::from_str(&stdout_str(&panic_json)).unwrap();
+    assert_eq!(parsed_panic["ok"], false);
+    assert_eq!(parsed_panic["error"]["kind"], "panic");
+    assert!(
+        parsed_panic["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("kaboom")
+    );
+}
+
+#[test]
+fn cli_help_profiles_matrix_and_compiled_feature_truth() {
+    for sub in [&[][..], &["check"][..], &["run"][..], &["replay"][..], &["serve"][..]] {
+        let mut args = sub.to_vec();
+        args.push("--help");
+        let out = run_tine(&args);
+        assert!(out.status.success(), "help {:?} failed", sub);
+        let help = stdout_str(&out);
+        for jargon in [
+            "HostCallLog",
+            "FsBlobStore",
+            "CapProfile::REPO",
+            "WasmFastPathRunner",
+            "§2.2",
+            "Appendix A.4",
+        ] {
+            assert!(
+                !help.contains(jargon),
+                "unexpected internal jargon `{jargon}` in `{:?}` help:\n{help}",
+                sub
+            );
+        }
+    }
+
+    for sub in ["check", "run", "replay"] {
+        let out = run_tine(&[sub, "--help"]);
+        let help = stdout_str(&out);
+        for tok in ["wot-ro", "local", "pure", "vc-write", "transcript"] {
+            assert!(
+                help.contains(tok),
+                "missing profile matrix token `{tok}` in `tine {sub} --help`"
+            );
+        }
+    }
+
+    let run_help = stdout_str(&run_tine(&["run", "--help"]));
+    for limit_default in ["100000000", "67108864", "512", "4194304", "10000"] {
+        assert!(
+            run_help.contains(limit_default),
+            "missing default limit `{limit_default}` in `tine run --help`"
+        );
+    }
+
+    #[cfg(feature = "sim")]
+    assert!(run_help.contains("sim=enabled"));
+    #[cfg(not(feature = "sim"))]
+    {
+        assert!(run_help.contains("sim=disabled"));
+        assert!(!run_help.contains("--vc <NAME=SPEC>"));
+    }
+    #[cfg(not(feature = "wasm-fastpath"))]
+    assert!(run_help.contains("wasm-fastpath=disabled"));
+    #[cfg(feature = "wasm-fastpath")]
+    assert!(run_help.contains("wasm-fastpath=enabled"));
+
+    // Invalid profile error lists presets and capability tokens
+    let tmp = TestDir::new("bad_profile");
+    let prog = tmp.path().join("p.rs");
+    fs::write(
+        &prog,
+        "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }\n",
+    )
+    .unwrap();
+    let bad_prof = run_tine(&["check", prog.to_str().unwrap(), "--profile", "does-not-exist"]);
+    assert_eq!(bad_prof.status.code(), Some(1));
+    let prof_err = stderr_str(&bad_prof);
+    assert!(prof_err.contains("wot-ro"), "stderr: {prof_err}");
+    assert!(prof_err.contains("vc-write"), "stderr: {prof_err}");
+}
+
+#[test]
+fn cli_run_limits_depth_output_host_calls_and_verbose_breakdown() {
+    let tmp = TestDir::new("limits");
+
+    // 1. `--max-depth`
+    let rec_prog = tmp.path().join("recurse.rs");
+    fs::write(
+        &rec_prog,
+        r#"
+use tine_std::prelude::*;
+fn dive(n: i64) -> i64 {
+    if n <= 0 { 0 } else { 1 + dive(n - 1) }
+}
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", dive(20));
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let depth_out = run_tine(&["run", rec_prog.to_str().unwrap(), "--max-depth", "5"]);
+    assert_eq!(depth_out.status.code(), Some(1));
+    assert!(
+        stderr_str(&depth_out).contains("recursion depth limit exceeded (max 5)"),
+        "stderr: {}",
+        stderr_str(&depth_out)
+    );
+
+    // 2. `--max-output`
+    let out_prog = tmp.path().join("noisy.rs");
+    fs::write(
+        &out_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("0123456789abcdef0123456789abcdef");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let output_lim = run_tine(&["run", out_prog.to_str().unwrap(), "--max-output", "8"]);
+    assert_eq!(output_lim.status.code(), Some(1));
+    assert!(
+        stderr_str(&output_lim).contains("output limit exceeded (max 8 bytes)"),
+        "stderr: {}",
+        stderr_str(&output_lim)
+    );
+
+    // 3. `--max-host-calls` + `-v` breakdown
+    let hc_prog = tmp.path().join("host_calls.rs");
+    fs::write(
+        &hc_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.clock.now().await?;
+    let _ = cx.clock.now().await?;
+    let _ = cx.clock.now().await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let hc_fail = run_tine(&["run", hc_prog.to_str().unwrap(), "--max-host-calls", "2"]);
+    assert_eq!(hc_fail.status.code(), Some(1));
+    assert!(
+        stderr_str(&hc_fail).contains("(max 2)"),
+        "stderr: {}",
+        stderr_str(&hc_fail)
+    );
+
+    let hc_ok_v = run_tine(&[
+        "run",
+        hc_prog.to_str().unwrap(),
+        "--max-host-calls",
+        "5",
+        "--verbose",
+    ]);
+    assert!(hc_ok_v.status.success(), "stderr: {}", stderr_str(&hc_ok_v));
+    let v_err = stderr_str(&hc_ok_v);
+    assert!(v_err.contains("host_calls: 3 / 5"), "stderr: {v_err}");
+    assert!(v_err.contains("max_depth: 512"), "stderr: {v_err}");
+}
+
+#[cfg(not(feature = "wasm-fastpath"))]
+#[test]
+fn cli_fastpath_without_wasm_feature_fails_cleanly_and_native_reports_stats() {
+    let tmp = TestDir::new("fp_no_wasm");
+    let prog = tmp.path().join("fp.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+fn add_one(x: i64) -> i64 { x + 1 }
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", add_one(41));
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    // `tine run --fast-path` without `wasm-fastpath` and without `--fast-path-native` fails cleanly
+    let run_err = run_tine(&["run", prog.to_str().unwrap(), "--fast-path"]);
+    assert_eq!(run_err.status.code(), Some(1));
+    let msg = stderr_str(&run_err);
+    assert!(msg.contains("wasm-fastpath"), "stderr: {msg}");
+    assert!(msg.contains("--fast-path-native"), "stderr: {msg}");
+
+    // `tine serve --fast-path` fails cleanly too
+    let serve_err = run_tine(&["serve", "--fast-path"]);
+    assert_eq!(serve_err.status.code(), Some(1));
+    assert!(stderr_str(&serve_err).contains("wasm-fastpath"));
+
+    // Opting into `--fast-path --fast-path-native -v` runs and reports fastpath stats
+    let cache_dir = tmp.path().join("fp_cache");
+    let run_ok = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--fast-path",
+        "--fast-path-native",
+        "--fast-path-cache",
+        cache_dir.to_str().unwrap(),
+        "--verbose",
+    ]);
+    assert!(run_ok.status.success(), "stderr: {}", stderr_str(&run_ok));
+    assert_eq!(stdout_str(&run_ok), "42\n");
+    assert!(
+        stderr_str(&run_ok).contains("fastpath: enabled=true"),
+        "stderr: {}",
+        stderr_str(&run_ok)
+    );
+}
+
+#[test]
+fn cli_snap_key_file_and_env_var_hygiene() {
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.clock.now().await?;
+    Ok(())
+}
+"#;
+    let checked = check_source(src, CheckOptions::default());
+    let module = compile_program(&checked.program).unwrap();
+    let mut vm = Vm::new(module, false, VmLimits::default()).unwrap();
+    assert!(matches!(vm.run(), VmOutcome::HostCall(_)));
+    let snap_bytes = tine_snap::snapshot_vm(&vm).unwrap();
+
+    let tmp = TestDir::new("snap_key");
+    let snap_path = tmp.path().join("s.snap");
+    fs::write(&snap_path, &snap_bytes).unwrap();
+
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let key_file = tmp.path().join("secret.key");
+    fs::write(&key_file, format!("  {key_hex}\n")).unwrap();
+
+    // 1. `--key-file` sign and verify
+    let sign_file = run_tine(&[
+        "snap",
+        "sign",
+        snap_path.to_str().unwrap(),
+        "--key-file",
+        key_file.to_str().unwrap(),
+    ]);
+    assert!(sign_file.status.success(), "stderr: {}", stderr_str(&sign_file));
+    let tag = stdout_str(&sign_file).trim().to_string();
+
+    let verify_file = run_tine(&[
+        "snap",
+        "verify",
+        snap_path.to_str().unwrap(),
+        "--key-file",
+        key_file.to_str().unwrap(),
+        "--tag",
+        &tag,
+    ]);
+    assert!(
+        verify_file.status.success(),
+        "stderr: {}",
+        stderr_str(&verify_file)
+    );
+
+    // 2. `TINE_SNAP_KEY_HEX` fallback
+    let sign_env = Command::new(tine_bin())
+        .args(["snap", "sign", snap_path.to_str().unwrap()])
+        .env("TINE_SNAP_KEY_HEX", key_hex)
+        .output()
+        .unwrap();
+    assert!(sign_env.status.success(), "stderr: {}", stderr_str(&sign_env));
+    assert_eq!(stdout_str(&sign_env).trim(), tag);
+
+    let verify_env = Command::new(tine_bin())
+        .args(["snap", "verify", snap_path.to_str().unwrap(), "--tag", &tag])
+        .env("TINE_SNAP_KEY_HEX", key_hex)
+        .output()
+        .unwrap();
+    assert!(verify_env.status.success());
+
+    // 3. Mutual exclusion between `--key-hex` and `--key-file`
+    let conflict = run_tine(&[
+        "snap",
+        "sign",
+        snap_path.to_str().unwrap(),
+        "--key-hex",
+        key_hex,
+        "--key-file",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // 4. Invalid key file rejects cleanly
+    let bad_key_file = tmp.path().join("bad.key");
+    fs::write(&bad_key_file, "not-valid-hex\n").unwrap();
+    let bad_key = run_tine(&[
+        "snap",
+        "sign",
+        snap_path.to_str().unwrap(),
+        "--key-file",
+        bad_key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_key.status.code(), Some(1));
+    assert!(stderr_str(&bad_key).contains("invalid"));
+}
+
+#[test]
+fn cli_determinism_seeds_clock_modes_and_replay_provenance() {
+    let tmp = TestDir::new("det_prov");
+    let prog = tmp.path().join("clock_rand.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    let r = cx.rand.u64().await?;
+    println!("t={t} r={r}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. `--clock-ms` and `--rand-seed` produce reproducible custom output
+    let r1 = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--clock-ms",
+        "9000",
+        "--rand-seed",
+        "12345",
+    ]);
+    let r2 = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--clock-ms",
+        "9000",
+        "--rand-seed",
+        "12345",
+    ]);
+    assert!(r1.status.success(), "stderr: {}", stderr_str(&r1));
+    assert!(stdout_str(&r1).starts_with("t=9000 r="));
+    assert_eq!(stdout_str(&r1), stdout_str(&r2));
+
+    // 2. `--clock real` requires `--record` and conflicts with `--clock-ms`
+    let missing_rec = run_tine(&["run", prog.to_str().unwrap(), "--clock", "real"]);
+    assert_eq!(missing_rec.status.code(), Some(2));
+
+    let log_path = tmp.path().join("calls.jsonl");
+    let conflict_ms = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--clock",
+        "real",
+        "--clock-ms",
+        "100",
+        "--record",
+        log_path.to_str().unwrap(),
+    ]);
+    assert_eq!(conflict_ms.status.code(), Some(1));
+    assert!(stderr_str(&conflict_ms).contains("conflicts"));
+
+    #[cfg(feature = "sim")]
+    {
+        let real_run = run_tine(&[
+            "run",
+            prog.to_str().unwrap(),
+            "--clock",
+            "real",
+            "--record",
+            log_path.to_str().unwrap(),
+        ]);
+        assert!(real_run.status.success(), "stderr: {}", stderr_str(&real_run));
+        let real_stdout = stdout_str(&real_run);
+        assert!(real_stdout.starts_with("t=1"), "stdout: {real_stdout}");
+
+        // Replay reproduces exact wall-clock output
+        let real_replay = run_tine(&[
+            "replay",
+            prog.to_str().unwrap(),
+            "--log",
+            log_path.to_str().unwrap(),
+            "--strict",
+        ]);
+        assert!(
+            real_replay.status.success(),
+            "stderr: {}",
+            stderr_str(&real_replay)
+        );
+        assert_eq!(stdout_str(&real_replay), real_stdout);
+    }
+
+    // 3. Replay provenance header written on `--record`, defaulted on `replay`, checked on `--strict`
+    let pure_log = tmp.path().join("pure.jsonl");
+    let pure_run = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--profile",
+        "pure",
+        "--record",
+        pure_log.to_str().unwrap(),
+    ]);
+    assert!(pure_run.status.success(), "stderr: {}", stderr_str(&pure_run));
+    let log_txt = fs::read_to_string(&pure_log).unwrap();
+    let first_line: JsonValue = serde_json::from_str(log_txt.lines().next().unwrap()).unwrap();
+    assert_eq!(first_line["kind"], "tine_replay_header");
+    assert_eq!(first_line["version"], 1);
+    assert_eq!(first_line["profile"], "pure");
+    assert_eq!(first_line["allow_exec"], false);
+    assert!(first_line.get("capability").is_none());
+
+    // Strict succeeds when matching (profile defaulted from header)
+    let strict_ok = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert!(strict_ok.status.success(), "stderr: {}", stderr_str(&strict_ok));
+
+    // Profile mismatch warns without `--strict`, fails with `--strict`
+    let warn_prof = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--profile",
+        "local",
+    ]);
+    assert!(warn_prof.status.success());
+    assert!(stderr_str(&warn_prof).contains("warning:"));
+
+    let strict_prof_fail = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--profile",
+        "local",
+        "--strict",
+    ]);
+    assert_eq!(strict_prof_fail.status.code(), Some(1));
+
+    // `--allow-exec` mismatch warns without `--strict`, fails with `--strict`
+    let warn_exec = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--allow-exec",
+    ]);
+    assert!(warn_exec.status.success());
+    assert!(stderr_str(&warn_exec).contains("warning:"));
+
+    let strict_exec_fail = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--allow-exec",
+        "--strict",
+    ]);
+    assert_eq!(strict_exec_fail.status.code(), Some(1));
+
+    // Modified source warns without `--strict` and fails with `--strict`
+    let edited_prog = tmp.path().join("edited_clock_rand.rs");
+    fs::write(
+        &edited_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    // comment changes source_hash while calls stay identical
+    let t = cx.clock.now().await?;
+    let r = cx.rand.u64().await?;
+    println!("t={t} r={r}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let warn_src = run_tine(&[
+        "replay",
+        edited_prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+    ]);
+    assert!(warn_src.status.success());
+    assert!(stderr_str(&warn_src).contains("warning:"));
+
+    let strict_src_fail = run_tine(&[
+        "replay",
+        edited_prog.to_str().unwrap(),
+        "--log",
+        pure_log.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(strict_src_fail.status.code(), Some(1));
+
+    // Legacy headerless log succeeds normally, fails under `--strict`
+    let legacy_log = tmp.path().join("legacy.jsonl");
+    let body_lines: Vec<&str> = log_txt.lines().skip(1).collect();
+    fs::write(&legacy_log, format!("{}\n", body_lines.join("\n"))).unwrap();
+    let legacy_ok = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        legacy_log.to_str().unwrap(),
+    ]);
+    assert!(legacy_ok.status.success(), "stderr: {}", stderr_str(&legacy_ok));
+    let legacy_strict_fail = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        legacy_log.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(legacy_strict_fail.status.code(), Some(1));
+
+    // `tine replay` rejects determinism flags
+    for bad_flag in [
+        &["--rand-seed", "1"][..],
+        &["--clock-ms", "1"][..],
+        &["--clock", "virtual"][..],
+    ] {
+        let mut cmd_args = vec!["replay", prog.to_str().unwrap(), "--log", pure_log.to_str().unwrap()];
+        cmd_args.extend_from_slice(bad_flag);
+        let rejected = run_tine(&cmd_args);
+        assert_eq!(rejected.status.code(), Some(2));
+    }
 }

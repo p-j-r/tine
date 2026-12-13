@@ -18,6 +18,7 @@ pub mod json;
 pub mod path;
 pub mod prelude;
 pub mod regex;
+pub mod reply_schema;
 
 pub use error::{Result, TineError};
 pub use tine_proto::CapProfile;

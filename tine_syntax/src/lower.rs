@@ -75,8 +75,9 @@ impl<'a> LowerCtx<'a> {
 
     pub(crate) fn push_ra_errors(&mut self, ra_errors: Vec<ra_ap_syntax::SyntaxError>) {
         for err in ra_errors {
+            let message = humanize_ra_error_message(&err.to_string());
             self.errors.push(SyntaxError {
-                message: err.to_string(),
+                message,
                 span: self.span(err.range()),
             });
         }
@@ -2970,6 +2971,7 @@ pub fn parse(src: &str) -> ParseOutput {
         ctx.push_ra_errors(parsed.errors());
         ctx.lower_source_file(&parsed.tree())
     };
+    suppress_cascading_errors(Some(&parsed.tree()), Some(&source_map), &mut errors);
     ParseOutput {
         program,
         source_map,
@@ -3002,6 +3004,8 @@ pub fn parse_expr(src: &str) -> (Option<Expr>, Vec<SyntaxError>) {
             other => other,
         })
         .map(|e| sub_ctx.lower_expr(e));
+    let sm = SourceMap::new(src);
+    suppress_cascading_errors(None, Some(&sm), &mut errors);
     (expr, errors)
 }
 
@@ -3022,6 +3026,8 @@ pub fn parse_expr_list(src: &str) -> (Vec<Expr>, Vec<SyntaxError>) {
             .collect(),
         None => Vec::new(),
     };
+    let sm = SourceMap::new(src);
+    suppress_cascading_errors(None, Some(&sm), &mut errors);
     (exprs, errors)
 }
 
@@ -3047,6 +3053,8 @@ pub fn parse_pat(src: &str) -> (Option<Pat>, Vec<SyntaxError>) {
     let pat = find_first_fn_match_arm(&parsed.tree())
         .and_then(|arm| arm.pat())
         .map(|p| sub_ctx.lower_pat(p));
+    let sm = SourceMap::new(src);
+    suppress_cascading_errors(None, Some(&sm), &mut errors);
     (pat, errors)
 }
 
@@ -3081,5 +3089,304 @@ pub fn parse_ty(src: &str) -> (Option<Ty>, Vec<SyntaxError>) {
             _ => None,
         })
         .map(|t| sub_ctx.lower_ty(t));
+    let sm = SourceMap::new(src);
+    suppress_cascading_errors(None, Some(&sm), &mut errors);
     (ty, errors)
+}
+
+fn humanize_ra_error_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve quoted/backticked spans verbatim.
+        if b == b'`' || b == b'"' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if quote == b'"' && c == b'\\' && i + 1 < bytes.len() {
+                    out.push(c as char);
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                out.push(c as char);
+                i += 1;
+                if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        let is_word_start = b.is_ascii_uppercase()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if is_word_start {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_uppercase() || bytes[i].is_ascii_digit() || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            // Only replace if the entire identifier is uppercase/digits/underscore (not e.g. CamelCase).
+            let whole_ident = i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+            let word = &raw[start..i];
+            if whole_ident && let Some(human) = humanize_syntax_kind_name(word) {
+                out.push_str(&human);
+                continue;
+            }
+            out.push_str(word);
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn humanize_syntax_kind_name(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    let static_str = match name {
+        "EOF" => "end of file",
+        "DOLLAR" => "'$'",
+        "SEMICOLON" => "';'",
+        "COMMA" => "','",
+        "L_PAREN" => "'('",
+        "R_PAREN" => "')'",
+        "L_CURLY" | "L_BRACE" => "'{'",
+        "R_CURLY" | "R_BRACE" => "'}'",
+        "L_BRACK" => "'['",
+        "R_BRACK" => "']'",
+        "L_ANGLE" => "'<'",
+        "R_ANGLE" => "'>'",
+        "AT" => "'@'",
+        "POUND" => "'#'",
+        "TILDE" => "'~'",
+        "QUESTION" => "'?'",
+        "AMP" => "'&'",
+        "PIPE" => "'|'",
+        "PLUS" => "'+'",
+        "STAR" => "'*'",
+        "SLASH" => "'/'",
+        "CARET" => "'^'",
+        "PERCENT" => "'%'",
+        "UNDERSCORE" => "'_'",
+        "DOT" => "'.'",
+        "DOT2" => "'..'",
+        "DOT3" => "'...'",
+        "DOT2EQ" => "'..='",
+        "COLON" => "':'",
+        "COLON2" => "'::'",
+        "EQ" => "'='",
+        "EQ2" => "'=='",
+        "FAT_ARROW" => "'=>'",
+        "BANG" => "'!'",
+        "NEQ" => "'!='",
+        "MINUS" => "'-'",
+        "THIN_ARROW" => "'->'",
+        "LTEQ" => "'<='",
+        "GTEQ" => "'>='",
+        "PLUSEQ" => "'+='",
+        "MINUSEQ" => "'-='",
+        "PIPEEQ" => "'|='",
+        "AMPEQ" => "'&='",
+        "CARETEQ" => "'^='",
+        "SLASHEQ" => "'/='",
+        "STAREQ" => "'*='",
+        "PERCENTEQ" => "'%='",
+        "AMP2" => "'&&'",
+        "PIPE2" => "'||'",
+        "SHL" => "'<<'",
+        "SHR" => "'>>'",
+        "SHLEQ" => "'<<='",
+        "SHREQ" => "'>>='",
+        "SELF_TYPE_KW" => "'Self'",
+        "SELF_KW" => "'self'",
+        "IDENT" => "identifier",
+        "LIFETIME_IDENT" => "lifetime",
+        "INT_NUMBER" => "integer literal",
+        "FLOAT_NUMBER" => "float literal",
+        "STRING" => "string literal",
+        "CHAR" => "character literal",
+        "BYTE" => "byte literal",
+        "BYTE_STRING" => "byte string literal",
+        "C_STRING" => "C string literal",
+        "NEWLINE" => "newline",
+        "WHITESPACE" => "whitespace",
+        "COMMENT" | "INNER_DOC_COMMENT" | "OUTER_DOC_COMMENT" => "comment",
+        "ERROR" => "invalid token",
+        "SHEBANG" => "shebang",
+        "FRONTMATTER" => "frontmatter",
+        _ => {
+            if let Some(prefix) = name.strip_suffix("_KW")
+                && !prefix.is_empty()
+            {
+                return Some(Cow::Owned(format!("'{}'", prefix.to_ascii_lowercase())));
+            }
+            return None;
+        }
+    };
+    Some(Cow::Borrowed(static_str))
+}
+
+fn enclosing_stmt_unit(tree: &SourceFile, span: Span) -> Option<TextRange> {
+    let root = tree.syntax();
+    let max_offset = u32::from(root.text_range().end());
+    let offset = ra_ap_syntax::TextSize::from(span.start.min(max_offset));
+    let token = match root.token_at_offset(offset) {
+        ra_ap_syntax::TokenAtOffset::None => return None,
+        ra_ap_syntax::TokenAtOffset::Single(t) => t,
+        ra_ap_syntax::TokenAtOffset::Between(left, right) => {
+            if right.kind().is_trivia() { left } else { right }
+        }
+    };
+    let mut macro_call_range: Option<TextRange> = None;
+    for anc in token.parent_ancestors() {
+        let k = anc.kind();
+        if k == SyntaxKind::MACRO_CALL && macro_call_range.is_none() {
+            macro_call_range = Some(anc.text_range());
+        }
+        if matches!(
+            k,
+            SyntaxKind::LET_STMT
+                | SyntaxKind::EXPR_STMT
+                | SyntaxKind::PARAM_LIST
+                | SyntaxKind::GENERIC_PARAM_LIST
+                | SyntaxKind::WHERE_CLAUSE
+                | SyntaxKind::RET_TYPE
+                | SyntaxKind::RECORD_FIELD_LIST
+                | SyntaxKind::VARIANT_LIST
+                | SyntaxKind::USE
+                | SyntaxKind::TYPE_ALIAS
+                | SyntaxKind::CONST
+                | SyntaxKind::STATIC
+                | SyntaxKind::EXTERN_CRATE
+                | SyntaxKind::MACRO_DEF
+        ) {
+            return Some(anc.text_range());
+        }
+        if matches!(
+            k,
+            SyntaxKind::BLOCK_EXPR
+                | SyntaxKind::STMT_LIST
+                | SyntaxKind::ITEM_LIST
+                | SyntaxKind::SOURCE_FILE
+        ) {
+            break;
+        }
+    }
+    macro_call_range
+}
+
+fn enclosing_block_or_fn_range(tree: &SourceFile, span: Span) -> Option<TextRange> {
+    let root = tree.syntax();
+    let max_offset = u32::from(root.text_range().end());
+    let offset = ra_ap_syntax::TextSize::from(span.start.min(max_offset));
+    let token = match root.token_at_offset(offset) {
+        ra_ap_syntax::TokenAtOffset::None => return None,
+        ra_ap_syntax::TokenAtOffset::Single(t) => t,
+        ra_ap_syntax::TokenAtOffset::Between(left, right) => {
+            if right.kind().is_trivia() { left } else { right }
+        }
+    };
+    for anc in token.parent_ancestors() {
+        if matches!(anc.kind(), SyntaxKind::FN | SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::IMPL | SyntaxKind::TRAIT) {
+            return Some(anc.text_range());
+        }
+    }
+    None
+}
+
+fn is_unclosed_delimiter_error(msg: &str) -> bool {
+    msg.contains("expected ')'")
+        || msg.contains("expected ']'")
+        || msg.contains("expected '}'")
+        || msg.contains("unclosed")
+        || msg.contains("Missing trailing")
+}
+
+fn is_closing_cascade_error(msg: &str) -> bool {
+    msg.starts_with("expected '}'")
+        || msg.starts_with("expected ')'")
+        || msg.starts_with("expected ']'")
+        || msg.starts_with("expected ';'")
+        || msg == "expected expression"
+        || msg == "expected an item"
+}
+
+fn suppress_cascading_errors(
+    tree: Option<&SourceFile>,
+    source_map: Option<&SourceMap>,
+    errors: &mut Vec<SyntaxError>,
+) {
+    if errors.len() <= 1 {
+        return;
+    }
+    errors.sort_by_key(|e| (e.span.start, e.span.end));
+
+    struct Kept {
+        span: Span,
+        line: Option<u32>,
+        unit: Option<TextRange>,
+        item: Option<TextRange>,
+        unclosed_delim: bool,
+    }
+
+    let eof_start = source_map.map(|sm| sm.source().trim_end().len() as u32);
+    let mut kept: Vec<Kept> = Vec::with_capacity(errors.len());
+    let mut out = Vec::with_capacity(errors.len());
+
+    for err in errors.drain(..) {
+        let line = source_map.map(|sm| sm.line_col(err.span.start).line);
+        let unit = tree.and_then(|t| enclosing_stmt_unit(t, err.span));
+        let item = tree.and_then(|t| enclosing_block_or_fn_range(t, err.span));
+        let is_eof = eof_start.is_some_and(|eof| err.span.start >= eof);
+
+        let suppress = kept.iter().any(|prev| {
+            // 1. Same offset or overlapping span.
+            if err.span.start == prev.span.start
+                || (prev.span.end > prev.span.start && err.span.start < prev.span.end)
+            {
+                return true;
+            }
+            // 2. Same enclosing statement/header/macro unit.
+            if let (Some(u1), Some(u2)) = (prev.unit, unit)
+                && u1 == u2
+            {
+                return true;
+            }
+            // 3. Same source line unless in clearly separate, non-overlapping statement units.
+            if let (Some(l1), Some(l2)) = (prev.line, line)
+                && l1 == l2
+            {
+                let separate_units = match (prev.unit, unit) {
+                    (Some(u1), Some(u2)) => u1.end() <= u2.start() || u2.end() <= u1.start(),
+                    _ => false,
+                };
+                if !separate_units {
+                    return true;
+                }
+            }
+            // 4. Cascading closing/EOF error after an unclosed delimiter in the same item (or at EOF).
+            prev.unclosed_delim
+                && is_closing_cascade_error(&err.message)
+                && (is_eof || (prev.item.is_some() && prev.item == item))
+        });
+
+        if !suppress {
+            kept.push(Kept {
+                span: err.span,
+                line,
+                unit,
+                item,
+                unclosed_delim: is_unclosed_delimiter_error(&err.message),
+            });
+            out.push(err);
+        }
+    }
+
+    *errors = out;
 }

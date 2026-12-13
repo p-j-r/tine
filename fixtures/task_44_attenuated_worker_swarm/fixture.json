@@ -1,7 +1,7 @@
 {
   "id": "task_44_attenuated_worker_swarm",
   "category": "coordination",
-  "prompt": "Narrow `cx.repo.subdir(\"modules\")` to read-only, spawn one worker per file with an attenuated `FileCap`, send a priority hint to the first worker via `cx.agents.send`, gather the first result via `join_any` and remaining via `join_all`, attempt `cx.transcript.propose` (which returns `false` when locked by the harness), record `cx.clock.now()`, write `swarm_coordination.json` in `cx.work`, and print `workers=<n> proposal_accepted=<bool>`.",
+  "prompt": "Narrow `cx.repo.subdir(\"modules\")` to read-only, spawn one worker per file with an attenuated `FileCap`, send a priority hint to the first worker via `cx.agents.send`, gather the first result via `join_any` and remaining via `join_all`, attempt `cx.transcript.propose` (which returns `false` when locked by the host), record `cx.clock.now()`, write `swarm_coordination.json` in `cx.work`, and print `workers=<n> proposal_accepted=<bool>`.",
   "clock_seed": 1700000030000,
   "rand_seed": 144,
   "allow_exec": false,

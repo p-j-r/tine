@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
+
 //! CLI entrypoint for `tine_ifgen` (`cargo run -p tine_ifgen [-- --check] [--workspace DIR]`).
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-use tine_ifgen::{CX_SOURCE_REL_PATH, check_up_to_date, generate_all};
+use tine_ifgen::{CX_SOURCE_REL_PATH, check_up_to_date, generate_all, generate_wire_doc};
 
 fn default_workspace_root() -> PathBuf {
     if let Ok(cwd) = env::current_dir() {
@@ -21,12 +23,14 @@ fn default_workspace_root() -> PathBuf {
 
 fn main() {
     let mut check_only = false;
+    let mut wire_only = false;
     let mut workspace: Option<PathBuf> = None;
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check_only = true,
+            "--wire-only" => wire_only = true,
             "--workspace" => {
                 let Some(path) = args.next() else {
                     eprintln!("error: --workspace requires a directory path");
@@ -35,7 +39,7 @@ fn main() {
                 workspace = Some(PathBuf::from(path));
             }
             "--help" | "-h" => {
-                println!("Usage: tine_ifgen [--workspace <DIR>] [--check]");
+                println!("Usage: tine_ifgen [--workspace <DIR>] [--check | --wire-only]");
                 return;
             }
             other => {
@@ -59,6 +63,14 @@ fn main() {
                 }
                 process::exit(1);
             }
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+    } else if wire_only {
+        match generate_wire_doc(&root) {
+            Ok(path) => println!("generated {}", path.display()),
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);

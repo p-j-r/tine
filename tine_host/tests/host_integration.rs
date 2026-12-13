@@ -141,7 +141,7 @@ fn frame_rejects_oversized_before_allocation_and_chunks() {
     let chunk_err = codec.read_chunk_frame(&mut Cursor::new(&wire)).unwrap_err();
     assert!(matches!(chunk_err, FrameError::FrameTooLarge { .. }));
     let stream_err = codec.read_frame(&mut Cursor::new(&wire)).unwrap_err();
-    assert!(matches!(stream_err, FrameError::FrameTooLarge { .. }));
+    assert!(matches!(stream_err, FrameError::ChunkTooLarge { .. }));
 }
 
 #[test]
@@ -749,7 +749,8 @@ pub async fn run(_cx: Cx) -> Result<()> {
             enabled: false,
             cache_dir: tmp.path().join("fp"),
             ..FastPathConfig::default()
-        }),
+        })
+        .unwrap(),
     );
     let done = srv.handle_frame(&RawFrame::json(json!({
         "op": "start",
@@ -1499,7 +1500,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         vc_replay_by_object_id: false,
         ..HostServerConfig::default()
     };
-    let fp_mgr = FastPathManager::new(fp_cfg);
+    let fp_mgr = FastPathManager::new(fp_cfg).unwrap();
     let mut srv = HostServer::with_modules_and_fastpath(srv_cfg, reg, fp_mgr);
 
     let r1 = srv.handle_frame(&RawFrame::json(json!({
@@ -1643,7 +1644,8 @@ fn t7_fastpath_default_disabled_and_wasmtime_default_runner() {
         enabled: true,
         cache_dir: tmp.path().join("wasm_cache"),
         ..FastPathConfig::default()
-    });
+    })
+    .unwrap();
     assert_eq!(mgr.runner().runner_id(), "wasm32-wasmtime-v1");
 }
 
@@ -1658,9 +1660,11 @@ fn t7_fastpath_rejects_world_writable_or_symlinked_cache_dir() {
 
     let mgr = FastPathManager::new(FastPathConfig {
         enabled: true,
+        allow_native_runner: true,
         cache_dir: unsafe_dir,
         ..FastPathConfig::default()
-    });
+    })
+    .unwrap();
     assert!(
         !mgr.config().enabled,
         "world-writable cache directory must disable fastpath"
@@ -1675,9 +1679,11 @@ fn t7_fastpath_rejects_world_writable_or_symlinked_cache_dir() {
 
     let mgr2 = FastPathManager::new(FastPathConfig {
         enabled: true,
+        allow_native_runner: true,
         cache_dir: link_dir,
         ..FastPathConfig::default()
-    });
+    })
+    .unwrap();
     assert!(!mgr2.config().enabled, "symlinked cache dir must be rejected");
     assert!(!mgr2.warnings().is_empty());
 }
@@ -1829,7 +1835,8 @@ pub async fn run(_cx: Cx) -> Result<()> {
         shadow_calls: 20,
         cache_dir: cache_dir.clone(),
         ..FastPathConfig::default()
-    });
+    })
+    .unwrap();
     assert_eq!(fp_mgr.runner().runner_id(), "wasm32-wasmtime-v1");
 
     let keys = fp_mgr.compute_fn_cache_keys(&bc, &bundle);

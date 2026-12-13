@@ -7,7 +7,7 @@ use tine_std::collections::HASHER_ID;
 use crate::caps::{CapTable, PendingHostCall};
 use crate::error::{FnFuelStats, VmError, VmLimits};
 use crate::fastpath::PathTable;
-use crate::heap::MeteredHeap;
+use crate::heap::{HeapGcState, MeteredHeap, compute_next_gc_bytes};
 use crate::value::Value;
 use crate::vm::{CallFrame, PREEMPT_CHECK_INTERVAL, Vm};
 
@@ -36,6 +36,19 @@ pub struct VmSnapshotData {
 impl VmSnapshotData {
     /// Captures the complete deterministic state of a [`Vm`] (at any suspension point or finish).
     pub fn from_vm(vm: &Vm<'_>) -> Self {
+        let mut heap = vm.heap.clone();
+        let mut frames = vm.frames.clone();
+        let mut const_vals = vm.const_vals.clone();
+        let mut pending_host_call = vm.pending_host_call.clone();
+        if !vm.gc.free_list.is_empty() {
+            crate::gc::compact_heap(
+                &mut heap,
+                &vm.gc.freed_mask,
+                &mut frames,
+                &mut const_vals,
+                pending_host_call.as_mut(),
+            );
+        }
         Self {
             bytecode_hash: vm.module.blake3_hash(),
             hasher_id: HASHER_ID.to_string(),
@@ -46,10 +59,10 @@ impl VmSnapshotData {
             host_calls_used: vm.host_calls_used,
             output_bytes_used: vm.output_bytes_used,
             caps: vm.caps.clone(),
-            heap: vm.heap.clone(),
-            frames: vm.frames.clone(),
-            const_vals: vm.const_vals.clone(),
-            pending_host_call: vm.pending_host_call.clone(),
+            heap,
+            frames,
+            const_vals,
+            pending_host_call,
             stdout: vm.stdout.clone(),
             stderr: vm.stderr.clone(),
             fn_fuel_stats: vm.fn_fuel_stats.clone(),
@@ -100,6 +113,9 @@ impl VmSnapshotData {
                 self.limits.max_recursion_depth
             )));
         }
+        let mut gc = HeapGcState::with_initial_limit(self.limits.max_memory_bytes);
+        gc.next_gc_bytes = compute_next_gc_bytes(self.heap.used_bytes, self.limits.max_memory_bytes);
+        gc.freed_mask.resize(self.heap.slots.len(), false);
         Ok(Vm {
             module,
             path_table: self.path_table,
@@ -110,6 +126,7 @@ impl VmSnapshotData {
             output_bytes_used: self.output_bytes_used,
             caps: self.caps,
             heap: self.heap,
+            gc,
             frames: self.frames,
             const_vals: self.const_vals,
             pending_host_call: self.pending_host_call,
@@ -121,6 +138,8 @@ impl VmSnapshotData {
             binary_vc_payload: false,
             cancel_flag: None,
             deadline: None,
+            wall_time_limit_ms: None,
+            last_limit_cap: None,
             preempt_check_countdown: PREEMPT_CHECK_INTERVAL,
         })
     }

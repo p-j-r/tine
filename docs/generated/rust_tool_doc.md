@@ -134,7 +134,7 @@ Tier-1 command execution capability (`cx.exec`).
 Methods:
 
 - `pub async fn run(&self, cmd: &str, timeout_s: u64) -> Result<ExecResult>`
-  Run a shell command in the harness execution pool with a timeout in seconds.
+  Run a shell command in the host execution pool with a timeout in seconds.
 
 ### `Transcript` (`brain`)
 
@@ -145,7 +145,7 @@ Methods:
 - `pub async fn read(&self) -> Result<String>`
   Read the current `transcript.json` contents.
 - `pub async fn propose(&self, new_json: String) -> Result<bool>`
-  Propose an updated `transcript.json`; returns whether the harness accepted it.
+  Propose an updated `transcript.json`; returns whether the host accepted it.
 
 ### `Clock` (`local`)
 

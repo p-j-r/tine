@@ -152,7 +152,7 @@ fn security_mismatch_and_corruption_rejections() {
     );
 
     // 8. HMAC authentication: invalid tags & tampered bytes with original tag
-    let secret = b"harness-brain-secret-key";
+    let secret = b"host-brain-secret-key";
     let tag = sign_snapshot(secret, &valid_bytes);
     assert!(verify_snapshot(secret, &valid_bytes, &tag));
 

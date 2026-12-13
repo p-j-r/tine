@@ -16,10 +16,11 @@ use tine_vm::{
 };
 
 use tine_snap::{
-    LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_latest,
-    encode_v1, encode_v2, encode_v3, inspect, migrate_to_latest, migrate_v1_to_v2, migrate_v2_to_v3,
-    read_replay_jsonl, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
-    write_replay_jsonl,
+    LATEST_VERSION, REPLAY_HEADER_KIND, REPLAY_HEADER_VERSION, ReplayLogHeader, ReplaySession,
+    SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_latest, encode_v1, encode_v2, encode_v3,
+    inspect, migrate_to_latest, migrate_v1_to_v2, migrate_v2_to_v3, read_replay_jsonl,
+    read_replay_jsonl_with_header, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
+    write_replay_jsonl, write_replay_jsonl_with_header,
 };
 
 fn compile_tine(src: &str) -> BcModule {
@@ -1087,4 +1088,49 @@ fn phase2_wot_profile_and_arc_module_survive_v3_snapshot_restore() {
         ),
         "expected disabled cx.repo error after restore, got {out:?}"
     );
+}
+
+#[test]
+fn replay_jsonl_provenance_header_roundtrip_and_vm_replay() {
+    let (repo_dir, fixture) = make_multi_step_repo();
+    let module = compile_tine(MULTI_STEP_SRC);
+
+    let sim_host = SimHost::new(repo_dir.path(), fixture).expect("SimHost");
+    let mut vm_live = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let live_out = vm_live.run_with_backend(&sim_host);
+    assert_ok_unit(&vm_live, live_out);
+
+    let log: HostCallLog = sim_host.take_log();
+    let header = ReplayLogHeader {
+        kind: REPLAY_HEADER_KIND.to_string(),
+        version: REPLAY_HEADER_VERSION,
+        tine_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_hash: format!("blake3:{}", blake3::hash(MULTI_STEP_SRC.as_bytes()).to_hex()),
+        bytecode_hash: module.blake3_hash(),
+        profile: "all".to_string(),
+        allow_exec: false,
+    };
+
+    let headered_jsonl =
+        write_replay_jsonl_with_header(&header, &log).expect("write_replay_jsonl_with_header");
+    assert_eq!(headered_jsonl.lines().count(), 1 + log.records.len());
+
+    let (parsed_header, parsed_log) =
+        read_replay_jsonl_with_header(&headered_jsonl).expect("read_replay_jsonl_with_header");
+    assert_eq!(parsed_header, Some(header.clone()));
+    assert_eq!(parsed_log, log);
+
+    // Existing `read_replay_jsonl` and `ReplaySession::from_jsonl` handle headered logs seamlessly
+    let compat_log = read_replay_jsonl(&headered_jsonl).expect("read_replay_jsonl on headered");
+    assert_eq!(compat_log, log);
+
+    let (sess_hdr, session) =
+        ReplaySession::from_jsonl_with_header(&headered_jsonl).expect("from_jsonl_with_header");
+    assert_eq!(sess_hdr, Some(header));
+    let mut vm_replay = Vm::new(module, false, VmLimits::default()).expect("Vm::new replay");
+    let replay_out = session.run_vm(&mut vm_replay).expect("run_vm");
+    assert_ok_unit(&vm_replay, replay_out);
+    assert!(session.is_exhausted());
+    assert_eq!(vm_replay.stdout, vm_live.stdout);
+    assert_eq!(vm_replay.fuel_used, vm_live.fuel_used);
 }

@@ -3383,12 +3383,104 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 // ── FastPathManager & Vm::FastPathHandler Bridge ─────────────────────────
 
+struct DisabledFastPathRunner;
+
+impl CompiledHelperRunner for DisabledFastPathRunner {
+    fn runner_id(&self) -> &str {
+        "disabled"
+    }
+
+    fn is_cached(&self, _cache_key: &str) -> bool {
+        false
+    }
+
+    fn compile_helper(
+        &self,
+        _spec: &CompiledHelperSpec,
+    ) -> Result<CompiledArtifact, FastPathError> {
+        Err(FastPathError::Runtime("fast path is disabled".to_string()))
+    }
+
+    fn call_compiled(
+        &self,
+        _cache_key: &str,
+        _args: &[TineJsonValue],
+    ) -> Result<TineJsonValue, FastPathError> {
+        Err(FastPathError::Runtime("fast path is disabled".to_string()))
+    }
+}
+
+/// Structured fast-path promotion, cache, and execution statistics (`P20`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastPathStats {
+    /// Pure helper functions compiled/promoted to fast-path artifacts.
+    pub promoted_fns: Vec<String>,
+    /// Functions already cached and activated in `PathTable` (`FnExecMode::Compiled`).
+    pub active_compiled_fns: Vec<String>,
+    /// Cache hits observed for fast-path-eligible functions.
+    pub cache_hits: u64,
+    /// Cache misses observed for fast-path-eligible functions.
+    pub cache_misses: u64,
+    /// Compiled helper invocations routed through [`HostFastPathHandler`].
+    pub compiled_calls: u64,
+    /// Compiled helper invocations shadow-verified against `tine_vm`.
+    pub shadow_verified_calls: u64,
+    /// Functions not promoted or skipped on the fast path, paired with reason `(fn_name, reason)`.
+    pub skipped_fns: Vec<(String, String)>,
+}
+
+impl FastPathStats {
+    fn push_promoted(&mut self, fn_name: &str) {
+        self.skipped_fns.retain(|(name, _)| name != fn_name);
+        if !self.promoted_fns.iter().any(|n| n == fn_name) {
+            self.promoted_fns.push(fn_name.to_string());
+        }
+    }
+
+    fn push_active(&mut self, fn_name: &str) {
+        self.skipped_fns.retain(|(name, _)| name != fn_name);
+        if !self.active_compiled_fns.iter().any(|n| n == fn_name) {
+            self.active_compiled_fns.push(fn_name.to_string());
+        }
+    }
+
+    fn push_skipped(&mut self, fn_name: &str, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(existing) = self.skipped_fns.iter_mut().find(|(n, _)| n == fn_name) {
+            existing.1 = reason;
+        } else {
+            self.skipped_fns.push((fn_name.to_string(), reason));
+        }
+    }
+
+    /// Formats a concise single-line summary suitable for verbose CLI reporting (`-v`).
+    pub fn format_summary(&self) -> String {
+        format!(
+            "promoted={:?} active={:?} cache_hits={} cache_misses={} compiled_calls={} shadow_verified={} skipped={:?}",
+            self.promoted_fns,
+            self.active_compiled_fns,
+            self.cache_hits,
+            self.cache_misses,
+            self.compiled_calls,
+            self.shadow_verified_calls,
+            self.skipped_fns,
+        )
+    }
+}
+
+impl std::fmt::Display for FastPathStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_summary())
+    }
+}
+
 /// Shared T7 fast-path coordinator owning cache, [`CompiledHelperRunner`], and [`ShadowVerifier`].
 #[derive(Clone)]
 pub struct FastPathManager {
     config: FastPathConfig,
     runner: Arc<dyn CompiledHelperRunner>,
     verifier: Arc<Mutex<ShadowVerifier>>,
+    stats: Arc<Mutex<FastPathStats>>,
     pending_jobs: Arc<Mutex<Vec<JoinHandle<()>>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     warnings: Vec<String>,
@@ -3405,7 +3497,15 @@ impl std::fmt::Debug for FastPathManager {
 }
 
 impl FastPathManager {
-    pub fn new(mut config: FastPathConfig) -> Self {
+    /// Creates a [`FastPathManager`], failing fast if `--fast-path` is requested without the
+    /// `wasm-fastpath` feature or explicit `allow_native_runner` (`--fast-path-native`).
+    pub fn new(mut config: FastPathConfig) -> Result<Self, String> {
+        if config.enabled && !config.allow_native_runner && !cfg!(feature = "wasm-fastpath") {
+            return Err(
+                "--fast-path requires a build with the wasm-fastpath feature (or explicit --fast-path-native)"
+                    .to_string(),
+            );
+        }
         let mut warnings = Vec::new();
         if config.enabled
             && let Err(reason) = validate_or_create_private_cache_dir(&config.cache_dir)
@@ -3414,23 +3514,25 @@ impl FastPathManager {
             warnings.push(reason);
             config.enabled = false;
         }
-        let runner: Arc<dyn CompiledHelperRunner> = if !config.allow_native_runner {
-            #[cfg(feature = "wasm-fastpath")]
-            {
-                Arc::new(WasmFastPathRunner::new(
-                    &config.cache_dir,
-                    config.max_memory_bytes,
-                    config.fuel_limit,
-                ))
-            }
-            #[cfg(not(feature = "wasm-fastpath"))]
-            {
-                Arc::new(RustcFastPathRunner::with_limits(
-                    &config.cache_dir,
-                    config.timeout_ms,
-                    config.max_memory_bytes,
-                ))
-            }
+        #[cfg(feature = "wasm-fastpath")]
+        let runner: Arc<dyn CompiledHelperRunner> = if !config.enabled {
+            Arc::new(DisabledFastPathRunner)
+        } else if !config.allow_native_runner {
+            Arc::new(WasmFastPathRunner::new(
+                &config.cache_dir,
+                config.max_memory_bytes,
+                config.fuel_limit,
+            ))
+        } else {
+            Arc::new(RustcFastPathRunner::with_limits(
+                &config.cache_dir,
+                config.timeout_ms,
+                config.max_memory_bytes,
+            ))
+        };
+        #[cfg(not(feature = "wasm-fastpath"))]
+        let runner: Arc<dyn CompiledHelperRunner> = if !config.enabled {
+            Arc::new(DisabledFastPathRunner)
         } else {
             Arc::new(RustcFastPathRunner::with_limits(
                 &config.cache_dir,
@@ -3440,7 +3542,7 @@ impl FastPathManager {
         };
         let mut mgr = Self::with_runner(config, runner);
         mgr.warnings.extend(warnings);
-        mgr
+        Ok(mgr)
     }
 
     pub fn with_runner(mut config: FastPathConfig, runner: Arc<dyn CompiledHelperRunner>) -> Self {
@@ -3460,6 +3562,7 @@ impl FastPathManager {
             config,
             runner,
             verifier,
+            stats: Arc::new(Mutex::new(FastPathStats::default())),
             pending_jobs: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             warnings,
@@ -3478,8 +3581,68 @@ impl FastPathManager {
         &self.runner
     }
 
+    pub fn runner_id(&self) -> &str {
+        self.runner.runner_id()
+    }
+
     pub fn verifier(&self) -> &Arc<Mutex<ShadowVerifier>> {
         &self.verifier
+    }
+
+    /// Returns a snapshot of accumulated fast-path promotion, cache, and execution stats.
+    pub fn stats(&self) -> FastPathStats {
+        self.stats.lock().expect("fastpath stats lock").clone()
+    }
+
+    /// Resets accumulated fast-path stats (useful when measuring a fresh run).
+    pub fn reset_stats(&self) {
+        *self.stats.lock().expect("fastpath stats lock") = FastPathStats::default();
+    }
+
+    /// Records skip reasons for functions in `fn_fuel_stats` that were not selected as promotion
+    /// candidates (e.g., impure or below `min_call_fuel` / `min_run_share` thresholds).
+    pub fn record_non_promoted_stats(&self, fn_fuel_stats: &[FnFuelStats], total_run_fuel: u64) {
+        if !self.config.enabled {
+            return;
+        }
+        let mut stats = self.stats.lock().expect("fastpath stats lock");
+        for st in fn_fuel_stats {
+            if st.name.starts_with("__") || st.name == "run" {
+                continue;
+            }
+            if stats.active_compiled_fns.iter().any(|n| n == &st.name)
+                || stats.promoted_fns.iter().any(|n| n == &st.name)
+            {
+                continue;
+            }
+            if !st.is_pure_fastpath_eligible {
+                stats.push_skipped(&st.name, "not pure fast-path eligible");
+                continue;
+            }
+            if st.calls == 0 {
+                stats.push_skipped(&st.name, "not called during run");
+                continue;
+            }
+            let run_share = if total_run_fuel == 0 {
+                0.0
+            } else {
+                st.total_fuel as f64 / total_run_fuel as f64
+            };
+            if st.max_single_call_fuel < self.config.min_call_fuel
+                && run_share < self.config.min_run_share
+            {
+                stats.push_skipped(
+                    &st.name,
+                    format!(
+                        "below promotion threshold (max_call_fuel={} < {}, run_share={:.1}% < {:.1}%)",
+                        st.max_single_call_fuel,
+                        self.config.min_call_fuel,
+                        run_share * 100.0,
+                        self.config.min_run_share * 100.0,
+                    ),
+                );
+            }
+        }
     }
 
     pub fn is_blacklisted(&self, cache_key: &str) -> bool {
@@ -3530,12 +3693,50 @@ impl FastPathManager {
             return (table, keys);
         }
 
-        let verifier = self.verifier.lock().expect("verifier lock");
-        for (fn_idx, cache_key) in &keys {
-            if !verifier.is_blacklisted(cache_key) && self.runner.is_cached(cache_key) {
-                let _ = table.set_mode(*fn_idx, FnExecMode::Compiled);
+        let mut active_names: Vec<String> = Vec::new();
+        let mut skipped: Vec<(String, String)> = Vec::new();
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        {
+            let verifier = self.verifier.lock().expect("verifier lock");
+            for f in &module.functions {
+                if !f.is_pure_fastpath_eligible {
+                    if !f.name.starts_with("__") && f.name != "run" {
+                        skipped.push((f.name.clone(), "not pure fast-path eligible".to_string()));
+                    }
+                    continue;
+                }
+                let Some(cache_key) = keys.get(&f.id) else {
+                    skipped.push((f.name.clone(), "source span unavailable".to_string()));
+                    continue;
+                };
+                if verifier.is_blacklisted(cache_key) {
+                    skipped.push((
+                        f.name.clone(),
+                        "blacklisted due to shadow mismatch".to_string(),
+                    ));
+                } else if self.runner.is_cached(cache_key) {
+                    hits += 1;
+                    let _ = table.set_mode(f.id, FnExecMode::Compiled);
+                    active_names.push(f.name.clone());
+                } else {
+                    misses += 1;
+                    skipped.push((f.name.clone(), "cache miss (not yet compiled)".to_string()));
+                }
             }
         }
+
+        let mut stats = self.stats.lock().expect("fastpath stats lock");
+        stats.cache_hits += hits;
+        stats.cache_misses += misses;
+        for name in active_names {
+            stats.push_active(&name);
+        }
+        for (name, reason) in skipped {
+            stats.push_skipped(&name, reason);
+        }
+
         (table, keys)
     }
 
@@ -3588,6 +3789,7 @@ impl FastPathManager {
         stats: &[FnFuelStats],
         total_run_fuel: u64,
     ) -> Vec<Result<CompiledArtifact, FastPathError>> {
+        self.record_non_promoted_stats(stats, total_run_fuel);
         let candidates = detect_candidates(stats, total_run_fuel, &self.config);
         if candidates.is_empty() {
             return Vec::new();
@@ -3596,9 +3798,20 @@ impl FastPathManager {
         let mut results = Vec::new();
         for cand in candidates {
             let Some(cache_key) = keys.get(&cand.fn_idx).cloned() else {
+                self.stats
+                    .lock()
+                    .expect("fastpath stats lock")
+                    .push_skipped(&cand.fn_name, "source span unavailable");
                 continue;
             };
-            if self.is_blacklisted(&cache_key) || self.runner.is_cached(&cache_key) {
+            if self.is_blacklisted(&cache_key) {
+                self.stats
+                    .lock()
+                    .expect("fastpath stats lock")
+                    .push_skipped(&cand.fn_name, "blacklisted due to shadow mismatch");
+                continue;
+            }
+            if self.runner.is_cached(&cache_key) {
                 continue;
             }
             let Some(f) = module.functions.get(cand.fn_idx as usize) else {
@@ -3613,7 +3826,15 @@ impl FastPathManager {
                 module: module.clone(),
                 bundle: bundle.clone(),
             };
-            results.push(self.runner.compile_helper(&spec));
+            let res = self.runner.compile_helper(&spec);
+            {
+                let mut fp_stats = self.stats.lock().expect("fastpath stats lock");
+                match &res {
+                    Ok(_) => fp_stats.push_promoted(&f.name),
+                    Err(e) => fp_stats.push_skipped(&f.name, format!("compile failed: {e:?}")),
+                }
+            }
+            results.push(res);
         }
         results
     }
@@ -3626,6 +3847,7 @@ impl FastPathManager {
         stats: &[FnFuelStats],
         total_run_fuel: u64,
     ) {
+        self.record_non_promoted_stats(stats, total_run_fuel);
         let candidates = detect_candidates(stats, total_run_fuel, &self.config);
         if candidates.is_empty() {
             return;
@@ -3633,9 +3855,20 @@ impl FastPathManager {
         let keys = self.compute_fn_cache_keys(module, bundle);
         for cand in candidates {
             let Some(cache_key) = keys.get(&cand.fn_idx).cloned() else {
+                self.stats
+                    .lock()
+                    .expect("fastpath stats lock")
+                    .push_skipped(&cand.fn_name, "source span unavailable");
                 continue;
             };
-            if self.is_blacklisted(&cache_key) || self.runner.is_cached(&cache_key) {
+            if self.is_blacklisted(&cache_key) {
+                self.stats
+                    .lock()
+                    .expect("fastpath stats lock")
+                    .push_skipped(&cand.fn_name, "blacklisted due to shadow mismatch");
+                continue;
+            }
+            if self.runner.is_cached(&cache_key) {
                 continue;
             }
             {
@@ -3647,6 +3880,7 @@ impl FastPathManager {
             let Some(f) = module.functions.get(cand.fn_idx as usize).cloned() else {
                 continue;
             };
+            let fn_name_for_stats = f.name.clone();
             let spec = CompiledHelperSpec {
                 cache_key: cache_key.clone(),
                 fn_idx: cand.fn_idx,
@@ -3658,8 +3892,17 @@ impl FastPathManager {
             };
             let runner = Arc::clone(&self.runner);
             let in_flight = Arc::clone(&self.in_flight);
+            let fp_stats_arc = Arc::clone(&self.stats);
             let handle = std::thread::spawn(move || {
-                let _ = runner.compile_helper(&spec);
+                let res = runner.compile_helper(&spec);
+                {
+                    let mut fp_stats = fp_stats_arc.lock().expect("fastpath stats lock");
+                    match &res {
+                        Ok(_) => fp_stats.push_promoted(&fn_name_for_stats),
+                        Err(e) => fp_stats
+                            .push_skipped(&fn_name_for_stats, format!("compile failed: {e:?}")),
+                    }
+                }
                 in_flight.lock().expect("in_flight lock").remove(&cache_key);
             });
             self.pending_jobs.lock().expect("jobs lock").push(handle);
@@ -3690,6 +3933,7 @@ impl FastPathManager {
             vm_limits,
             runner: Arc::clone(&self.runner),
             verifier: Arc::clone(&self.verifier),
+            stats: Arc::clone(&self.stats),
         }
     }
 }
@@ -3701,6 +3945,14 @@ pub struct HostFastPathHandler {
     vm_limits: VmLimits,
     runner: Arc<dyn CompiledHelperRunner>,
     verifier: Arc<Mutex<ShadowVerifier>>,
+    stats: Arc<Mutex<FastPathStats>>,
+}
+
+impl HostFastPathHandler {
+    /// Returns a snapshot of accumulated fast-path stats for the owning [`FastPathManager`].
+    pub fn stats(&self) -> FastPathStats {
+        self.stats.lock().expect("fastpath stats lock").clone()
+    }
 }
 
 impl FastPathHandler for HostFastPathHandler {
@@ -3730,21 +3982,51 @@ impl FastPathHandler for HostFastPathHandler {
                 .map(|v| (v, 1));
         };
 
-        let mut verifier = self.verifier.lock().expect("verifier lock");
-        let (outcome, fuel) = verifier.verify_and_run_with_budget(
-            self.runner.as_ref(),
-            &self.module,
-            fn_idx,
-            &cache_key,
-            args,
-            &self.vm_limits,
-            remaining_fuel,
-            remaining_memory_bytes,
-        );
+        let (outcome, fuel) = {
+            let mut verifier = self.verifier.lock().expect("verifier lock");
+            verifier.verify_and_run_with_budget(
+                self.runner.as_ref(),
+                &self.module,
+                fn_idx,
+                &cache_key,
+                args,
+                &self.vm_limits,
+                remaining_fuel,
+                remaining_memory_bytes,
+            )
+        };
+        let fn_name = self
+            .module
+            .functions
+            .get(fn_idx as usize)
+            .map(|f| f.name.as_str())
+            .unwrap_or("unknown");
         let res = match outcome {
-            ShadowOutcome::Matched(res) | ShadowOutcome::CompiledOnly(res) => res,
-            ShadowOutcome::Mismatched { vm_result, .. } => vm_result,
-            ShadowOutcome::AlreadyBlacklisted { vm_result } => vm_result,
+            ShadowOutcome::Matched(res) => {
+                let mut stats = self.stats.lock().expect("fastpath stats lock");
+                stats.compiled_calls += 1;
+                stats.shadow_verified_calls += 1;
+                res
+            }
+            ShadowOutcome::CompiledOnly(res) => {
+                let mut stats = self.stats.lock().expect("fastpath stats lock");
+                stats.compiled_calls += 1;
+                res
+            }
+            ShadowOutcome::Mismatched {
+                vm_result, report, ..
+            } => {
+                let mut stats = self.stats.lock().expect("fastpath stats lock");
+                stats.compiled_calls += 1;
+                stats.shadow_verified_calls += 1;
+                stats.push_skipped(&report.fn_name, "shadow verification mismatch (blacklisted)");
+                vm_result
+            }
+            ShadowOutcome::AlreadyBlacklisted { vm_result } => {
+                let mut stats = self.stats.lock().expect("fastpath stats lock");
+                stats.push_skipped(fn_name, "blacklisted due to shadow mismatch");
+                vm_result
+            }
         };
         res.map(|v| (v, fuel))
     }

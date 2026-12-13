@@ -35,6 +35,18 @@ async fn call_host_async(backend: &Arc<dyn HostBackend>, req: HostRequest) -> Re
     res
 }
 
+fn unwrap_bad_reply<T>(res: std::result::Result<T, crate::reply_schema::ReplyDecodeError>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(crate::reply_schema::ReplyDecodeError::BadReply(msg)) => {
+            panic!("bad_reply: {msg}");
+        }
+        Err(crate::reply_schema::ReplyDecodeError::GuestError { message, .. }) => {
+            panic!("bad_reply: unexpected guest error in reply payload: {message}");
+        }
+    }
+}
+
 /// Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) -> Result<()>`.
 pub struct Cx {
     pub repo: Dir,
@@ -156,16 +168,10 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("pattern".to_string(), Value::String(resolved));
         let val = self.call_async("glob", Value::Object(args)).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from glob".into()))?;
-        arr.iter()
-            .map(|v| {
-                v.as_str()
-                    .map(ToString::to_string)
-                    .ok_or_else(|| TineError::Host("expected string entry in glob".into()))
-            })
-            .collect()
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_glob(
+            self.capability,
+            &val,
+        )))
     }
 
     /// Read a UTF-8 file relative to this directory.
@@ -175,9 +181,9 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("read_to_string", Value::Object(args)).await?;
-        val.as_str()
-            .map(ToString::to_string)
-            .ok_or_else(|| TineError::Host("expected string from read_to_string".into()))
+        Ok(unwrap_bad_reply(
+            crate::reply_schema::decode_dir_read_to_string(self.capability, &val),
+        ))
     }
 
     /// Read raw bytes from a file relative to this directory.
@@ -187,7 +193,10 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("read", Value::Object(args)).await?;
-        decode_bytes(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_read(
+            self.capability,
+            &val,
+        )))
     }
 
     /// Query file/directory metadata.
@@ -197,11 +206,10 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("metadata", Value::Object(args)).await?;
-        Ok(Metadata {
-            is_file: val["is_file"].as_bool().unwrap_or(false),
-            is_dir: val["is_dir"].as_bool().unwrap_or(false),
-            len: val["len"].as_u64().unwrap_or(0),
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_metadata(
+            self.capability,
+            &val,
+        )))
     }
 
     /// Check whether a path exists inside this directory.
@@ -211,8 +219,10 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("exists", Value::Object(args)).await?;
-        val.as_bool()
-            .ok_or_else(|| TineError::Host("expected bool from exists".into()))
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_exists(
+            self.capability,
+            &val,
+        )))
     }
 
     /// List immediate entries of a directory.
@@ -222,19 +232,10 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("read_dir", Value::Object(args)).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from read_dir".into()))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            out.push(DirEntry {
-                name: item["name"].as_str().unwrap_or("").to_string(),
-                path: item["path"].as_str().unwrap_or("").to_string(),
-                is_file: item["is_file"].as_bool().unwrap_or(false),
-                is_dir: item["is_dir"].as_bool().unwrap_or(false),
-            });
-        }
-        Ok(out)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_read_dir(
+            self.capability,
+            &val,
+        )))
     }
 
     /// Narrow access to a single file handle.
@@ -244,12 +245,16 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved.clone()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        let _ = self.call_async("file", Value::Object(args)).await?;
+        let val = self.call_async("file", Value::Object(args)).await?;
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_dir_file(
+            self.capability,
+            &val,
+        ));
         Ok(FileCap {
             capability: self.capability,
             root: self.root.clone(),
             path: resolved,
-            writable: self.writable,
+            writable: self.writable && decoded.writable,
             backend: Arc::clone(&self.backend),
         })
     }
@@ -261,11 +266,15 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved.clone()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        let _ = self.call_async("subdir", Value::Object(args)).await?;
+        let val = self.call_async("subdir", Value::Object(args)).await?;
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_dir_subdir(
+            self.capability,
+            &val,
+        ));
         Ok(Dir {
             capability: self.capability,
             root: resolved,
-            writable: self.writable,
+            writable: self.writable && decoded.writable,
             backend: Arc::clone(&self.backend),
         })
     }
@@ -282,7 +291,12 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         args.insert("contents".to_string(), Value::String(contents.to_string()));
-        let _ = self.call_async("write", Value::Object(args)).await?;
+        let val = self.call_async("write", Value::Object(args)).await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit(
+            self.capability,
+            "write",
+            &val,
+        ));
         Ok(())
     }
 
@@ -298,7 +312,12 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         args.insert("bytes".to_string(), encode_bytes(contents));
-        let _ = self.call_async("write_bytes", Value::Object(args)).await?;
+        let val = self.call_async("write_bytes", Value::Object(args)).await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit(
+            self.capability,
+            "write_bytes",
+            &val,
+        ));
         Ok(())
     }
 
@@ -313,7 +332,14 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let _ = self.call_async("create_dir_all", Value::Object(args)).await?;
+        let val = self
+            .call_async("create_dir_all", Value::Object(args))
+            .await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit(
+            self.capability,
+            "create_dir_all",
+            &val,
+        ));
         Ok(())
     }
 
@@ -328,7 +354,12 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let _ = self.call_async("remove_file", Value::Object(args)).await?;
+        let val = self.call_async("remove_file", Value::Object(args)).await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit(
+            self.capability,
+            "remove_file",
+            &val,
+        ));
         Ok(())
     }
 
@@ -345,7 +376,12 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("from".to_string(), Value::String(resolved_from));
         args.insert("to".to_string(), Value::String(resolved_to));
-        let _ = self.call_async("rename", Value::Object(args)).await?;
+        let val = self.call_async("rename", Value::Object(args)).await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit(
+            self.capability,
+            "rename",
+            &val,
+        ));
         Ok(())
     }
 }
@@ -388,9 +424,9 @@ impl FileCap {
             },
         )
         .await?;
-        val.as_str()
-            .map(ToString::to_string)
-            .ok_or_else(|| TineError::Host("expected string from read_to_string".into()))
+        Ok(unwrap_bad_reply(
+            crate::reply_schema::decode_dir_read_to_string(self.capability, &val),
+        ))
     }
 
     /// Read this file's raw bytes.
@@ -407,7 +443,10 @@ impl FileCap {
             },
         )
         .await?;
-        decode_bytes(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_dir_read(
+            self.capability,
+            &val,
+        )))
     }
 }
 
@@ -607,7 +646,9 @@ impl IntoFuture for AgentHandle {
                 },
             )
             .await?;
-            Report::from_json_value(&val)
+            Ok(unwrap_bad_reply(crate::reply_schema::decode_agents_wait(
+                &val,
+            )))
         })
     }
 }
@@ -649,17 +690,8 @@ impl Report {
     }
 
     pub fn from_json_value(v: &Value) -> Result<Self> {
-        if !v.is_object() {
-            return Err(TineError::Host("expected object for Report".into()));
-        }
-        Ok(Report {
-            found: v["found"].as_bool().unwrap_or(false),
-            summary: v["summary"].as_str().unwrap_or("").to_string(),
-            text: v["text"].as_str().unwrap_or("").to_string(),
-            status: v["status"].as_str().unwrap_or("ok").to_string(),
-            ok: v["ok"].as_bool().unwrap_or(true),
-            data: v["data"].clone(),
-        })
+        crate::reply_schema::decode_report("report", "from_json_value", v)
+            .map_err(|e| TineError::Host(e.into_message()))
     }
 
     pub fn to_json_value(&self) -> Value {
@@ -691,12 +723,9 @@ impl Agents {
             },
         )
         .await?;
-        let id = val["id"]
-            .as_str()
-            .ok_or_else(|| TineError::Host("missing agent id in spawn reply".into()))?
-            .to_string();
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_agents_spawn(&val));
         Ok(AgentHandle {
-            id,
+            id: decoded.id,
             backend: Arc::clone(&self.backend),
         })
     }
@@ -706,7 +735,7 @@ impl Agents {
         let mut args = BTreeMap::new();
         args.insert("id".to_string(), Value::String(handle.id.clone()));
         args.insert("message".to_string(), Value::String(message));
-        let _ = call_host_async(
+        let val = call_host_async(
             &self.backend,
             HostRequest {
                 capability: "agents".to_string(),
@@ -715,6 +744,7 @@ impl Agents {
             },
         )
         .await?;
+        unwrap_bad_reply(crate::reply_schema::decode_unit("agents", "send", &val));
         Ok(())
     }
 
@@ -731,7 +761,9 @@ impl Agents {
             },
         )
         .await?;
-        Report::from_json_value(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_agents_wait(
+            &val,
+        )))
     }
 }
 
@@ -767,27 +799,10 @@ impl JoinAllItem for AgentHandle {
         )
         .await
         {
-            Ok(val) => {
-                if let Some(arr) = val.as_array() {
-                    arr.iter()
-                        .map(|item| {
-                            if item["ok"].as_bool() == Some(false) {
-                                let msg = item["error"]
-                                    .as_str()
-                                    .unwrap_or("child agent failed")
-                                    .to_string();
-                                Err(TineError::Host(msg))
-                            } else if !item["report"].is_null() {
-                                Report::from_json_value(&item["report"])
-                            } else {
-                                Report::from_json_value(item)
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![Err(TineError::Host("expected array from join_all".into()))]
-                }
-            }
+            Ok(val) => unwrap_bad_reply(crate::reply_schema::decode_agents_join_all(
+                &val,
+                Some(handles.len()),
+            )),
             Err(e) => (0..handles.len()).map(|_| Err(e.clone())).collect(),
         }
     }
@@ -870,16 +885,12 @@ impl JoinAnyItem for AgentHandle {
             },
         )
         .await?;
-        let idx = val["index"]
-            .as_u64()
-            .ok_or_else(|| TineError::Host("missing index in join_any reply".into()))?
-            as usize;
-        if idx >= handles.len() {
-            return Err(TineError::Host("join_any index out of bounds".into()));
-        }
-        let report = Report::from_json_value(&val["report"])?;
-        let _completed = handles.remove(idx);
-        Ok((idx, report, handles))
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_agents_join_any(
+            &val,
+            Some(handles.len()),
+        ));
+        let _completed = handles.remove(decoded.index);
+        Ok((decoded.index, decoded.report, handles))
     }
 }
 
@@ -986,18 +997,7 @@ impl Judge {
             },
         )
         .await?;
-        let arr = val["verdicts"]
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected verdicts array from judge.ask".into()))?;
-        let verdicts = arr
-            .iter()
-            .map(|v| Verdict {
-                question: v["question"].as_str().unwrap_or("").to_string(),
-                answer: v["answer"].as_bool().unwrap_or(false),
-                reason: v["reason"].as_str().unwrap_or("").to_string(),
-            })
-            .collect();
-        Ok(Verdicts { verdicts })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_ask(&val)))
     }
 }
 
@@ -1022,7 +1022,7 @@ pub struct Exec {
 }
 
 impl Exec {
-    /// Run a shell command in the harness execution pool with a timeout in seconds.
+    /// Run a shell command in the host execution pool with a timeout in seconds.
     pub async fn run(&self, cmd: &str, timeout_s: u64) -> Result<ExecResult> {
         if !self.allowed {
             return Err(TineError::PermissionDenied(
@@ -1041,11 +1041,7 @@ impl Exec {
             },
         )
         .await?;
-        Ok(ExecResult {
-            exit_code: val["exit_code"].as_i64().unwrap_or(-1) as i32,
-            stdout: val["stdout"].as_str().unwrap_or("").to_string(),
-            stderr: val["stderr"].as_str().unwrap_or("").to_string(),
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_exec_run(&val)))
     }
 }
 
@@ -1066,12 +1062,12 @@ impl Transcript {
             },
         )
         .await?;
-        val.as_str()
-            .map(ToString::to_string)
-            .ok_or_else(|| TineError::Host("expected string from transcript.read".into()))
+        Ok(unwrap_bad_reply(
+            crate::reply_schema::decode_transcript_read(&val),
+        ))
     }
 
-    /// Propose an updated `transcript.json`; returns whether the harness accepted it.
+    /// Propose an updated `transcript.json`; returns whether the host accepted it.
     pub async fn propose(&self, new_json: String) -> Result<bool> {
         let mut args = BTreeMap::new();
         args.insert("new_json".to_string(), Value::String(new_json));
@@ -1084,8 +1080,9 @@ impl Transcript {
             },
         )
         .await?;
-        val.as_bool()
-            .ok_or_else(|| TineError::Host("expected bool from transcript.propose".into()))
+        Ok(unwrap_bad_reply(
+            crate::reply_schema::decode_transcript_propose(&val),
+        ))
     }
 }
 
@@ -1106,8 +1103,7 @@ impl Clock {
             },
         )
         .await?;
-        val.as_u64()
-            .ok_or_else(|| TineError::Host("expected u64 from clock.now".into()))
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_clock_now(&val)))
     }
 }
 
@@ -1128,7 +1124,7 @@ impl Rand {
             },
         )
         .await?;
-        decode_u64(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_rand_u64(&val)))
     }
 
     /// Generate a recorded random `u64` in `[low, high)`.
@@ -1150,7 +1146,10 @@ impl Rand {
             },
         )
         .await?;
-        decode_u64(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_rand_range(
+            &val,
+            Some((low, high)),
+        )))
     }
 
     /// Deterministically Fisher-Yates shuffle a mutable slice via recorded `rand.range` calls.
@@ -1160,50 +1159,17 @@ impl Rand {
             return Ok(());
         }
         for i in (1..len).rev() {
-            let j = self.range(0, (i + 1) as u64).await? as usize;
+            let r = self.range(0, (i + 1) as u64).await?;
+            let j = usize::try_from(r)
+                .unwrap_or_else(|_| panic!("bad_reply: rand.range: expected usize, got {r}"));
             items.swap(i, j);
         }
         Ok(())
     }
 }
 
-fn decode_u64(val: &Value) -> Result<u64> {
-    if let Some(u) = val.as_u64() {
-        return Ok(u);
-    }
-    if let Some(s) = val.as_str() {
-        return s
-            .parse::<u64>()
-            .map_err(|_| TineError::Host(format!("invalid u64 string: {s}")));
-    }
-    Err(TineError::Host("expected u64 or u64 string".into()))
-}
-
 fn encode_bytes(bytes: &[u8]) -> Value {
     Value::Array(bytes.iter().map(|b| Value::Int(*b as i64)).collect())
-}
-
-fn decode_bytes(val: &Value) -> Result<Vec<u8>> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| TineError::Host("expected byte array".into()))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for v in arr {
-        let b = v
-            .as_u64()
-            .and_then(|u| u8::try_from(u).ok())
-            .ok_or_else(|| TineError::Host("invalid byte in array".into()))?;
-        out.push(b);
-    }
-    Ok(out)
-}
-
-fn decode_vc_read_bytes(val: &Value) -> Result<Vec<u8>> {
-    if val.is_object() && !val["bytes"].is_null() {
-        decode_bytes(&val["bytes"])
-    } else {
-        decode_bytes(val)
-    }
 }
 
 /// Directory entry returned by [`VcTree::list`].
@@ -1329,10 +1295,10 @@ impl Vc {
         let mut args = BTreeMap::new();
         args.insert("repo".to_string(), Value::String(repo.to_string()));
         let val = self.call_async("repo", Value::Object(args)).await?;
-        let writable = val["writable"].as_bool().unwrap_or(true);
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_vc_repo(&val));
         Ok(VcRepo {
             repo: repo.to_string(),
-            writable,
+            writable: decoded.writable,
             backend: Arc::clone(&self.backend),
         })
     }
@@ -1382,8 +1348,9 @@ impl VcRepo {
         args.insert("rev".to_string(), Value::String(rev.to_string()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
         let val = self.call_async("at", Value::Object(args)).await?;
-        let resolved_rev = val["rev"].as_str().unwrap_or(rev).to_string();
-        let writable = self.writable && val["writable"].as_bool().unwrap_or(true);
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_vc_at(&val));
+        let resolved_rev = decoded.rev.unwrap_or_else(|| rev.to_string());
+        let writable = self.writable && decoded.writable;
         Ok(VcTree {
             repo: self.repo.clone(),
             rev: resolved_rev,
@@ -1426,7 +1393,8 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved.clone()));
         let val = self.call_async("subdir", args).await?;
-        let writable = self.writable && val["writable"].as_bool().unwrap_or(true);
+        let decoded = unwrap_bad_reply(crate::reply_schema::decode_vc_subdir(&val));
+        let writable = self.writable && decoded.writable;
         Ok(VcTree {
             repo: self.repo.clone(),
             rev: self.rev.clone(),
@@ -1473,7 +1441,9 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("read", args).await?;
-        decode_vc_read_bytes(&val)
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_read_bytes(
+            &val,
+        )))
     }
 
     /// List entries of directory `dir` at this revision.
@@ -1482,17 +1452,7 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("list", args).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from vc.list".into()))?;
-        Ok(arr
-            .iter()
-            .map(|item| VcDirEntry {
-                name: item["name"].as_str().unwrap_or("").to_string(),
-                kind: item["kind"].as_str().unwrap_or("").to_string(),
-                size: item["size"].as_u64().unwrap_or(0),
-            })
-            .collect())
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_list(&val)))
     }
 
     /// Stat file/directory `p` at this revision.
@@ -1501,11 +1461,7 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("stat", args).await?;
-        Ok(VcMetadata {
-            kind: val["kind"].as_str().unwrap_or("").to_string(),
-            size: val["size"].as_u64().unwrap_or(0),
-            executable: val["executable"].as_bool().unwrap_or(false),
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_stat(&val)))
     }
 
     /// Compute unified diff between revisions `a` and `b` scoped to this repository/root.
@@ -1514,9 +1470,7 @@ impl VcTree {
         args.insert("a".to_string(), Value::String(a.to_string()));
         args.insert("b".to_string(), Value::String(b.to_string()));
         let val = self.call_async("diff", args).await?;
-        val.as_str()
-            .map(ToString::to_string)
-            .ok_or_else(|| TineError::Host("expected string from vc.diff".into()))
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_diff(&val)))
     }
 
     /// Search server-side trigram/regex index for `regex`, optionally filtered to `paths`.
@@ -1535,17 +1489,9 @@ impl VcTree {
         };
         args.insert("paths".to_string(), paths_val);
         let val = self.call_async("search", args).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from vc.search".into()))?;
-        Ok(arr
-            .iter()
-            .map(|item| SearchHit {
-                path: item["path"].as_str().unwrap_or("").to_string(),
-                line_no: item["line_no"].as_u64().unwrap_or(0) as u32,
-                text: item["text"].as_str().unwrap_or("").to_string(),
-            })
-            .collect())
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_search(
+            &val,
+        )))
     }
 
     /// Fetch revision history up to `limit` entries, optionally filtered to path `p`.
@@ -1558,19 +1504,7 @@ impl VcTree {
         args.insert("path".to_string(), path_val);
         args.insert("limit".to_string(), Value::Int(limit as i64));
         let val = self.call_async("log", args).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from vc.log".into()))?;
-        Ok(arr
-            .iter()
-            .map(|item| LogEntry {
-                seq: item["seq"].as_u64().unwrap_or(0),
-                rev: item["rev"].as_str().unwrap_or("").to_string(),
-                by: item["by"].as_str().unwrap_or("").to_string(),
-                desc: item["desc"].as_str().unwrap_or("").to_string(),
-                ts: item["ts"].as_u64().unwrap_or(0),
-            })
-            .collect())
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_log(&val)))
     }
 
     /// Fetch line-by-line blame annotations for `p`.
@@ -1579,18 +1513,9 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
         let val = self.call_async("blame", args).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from vc.blame".into()))?;
-        Ok(arr
-            .iter()
-            .map(|item| BlameLine {
-                line_no: item["line_no"].as_u64().unwrap_or(0) as u32,
-                main_seq: item["main_seq"].as_u64().unwrap_or(0),
-                rev: item["rev"].as_str().unwrap_or("").to_string(),
-                by: item["by"].as_str().unwrap_or("").to_string(),
-            })
-            .collect())
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_blame(
+            &val,
+        )))
     }
 
     /// Fetch server diagnostics attached to `change_id`.
@@ -1598,20 +1523,9 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
         let val = self.call_async("findings", args).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| TineError::Host("expected array from vc.findings".into()))?;
-        Ok(arr
-            .iter()
-            .map(|item| Diagnostic {
-                path: item["path"].as_str().unwrap_or("").to_string(),
-                start_line: item["start_line"].as_u64().unwrap_or(0) as u32,
-                end_line: item["end_line"].as_u64().unwrap_or(0) as u32,
-                severity: item["severity"].as_str().unwrap_or("").to_string(),
-                rule_id: item["rule_id"].as_str().unwrap_or("").to_string(),
-                message: item["message"].as_str().unwrap_or("").to_string(),
-            })
-            .collect())
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_findings(
+            &val,
+        )))
     }
 
     /// Fetch change review/conflict status for `change_id`.
@@ -1619,19 +1533,9 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
         let val = self.call_async("status", args).await?;
-        let conflicts = val["conflicts"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(ChangeStatus {
-            status: val["status"].as_str().unwrap_or("").to_string(),
-            rev_id: val["rev_id"].as_str().unwrap_or("").to_string(),
-            conflicts,
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_status(
+            &val,
+        )))
     }
 
     /// Commit file edits on the server (Phase 2; requires writable `VcTree`).
@@ -1670,10 +1574,9 @@ impl VcTree {
         args.insert("edits".to_string(), Value::Array(edits_json));
         args.insert("description".to_string(), Value::String(req.description));
         let val = self.call_async("commit", args).await?;
-        Ok(RevisionRef {
-            change_id: val["change_id"].as_str().unwrap_or("").to_string(),
-            rev_id: val["rev_id"].as_str().unwrap_or("").to_string(),
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_commit(
+            &val,
+        )))
     }
 
     /// Trigger server-side checks on `change_id` (Phase 2).
@@ -1682,18 +1585,9 @@ impl VcTree {
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
         args.insert("affected".to_string(), Value::Bool(affected));
         let val = self.call_async("check", args).await?;
-        let action_result_ids = val["action_result_ids"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(CheckRun {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            action_result_ids,
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_check(
+            &val,
+        )))
     }
 
     /// Submit `change_id` for server-side landing (Phase 2; requires writable `VcTree`).
@@ -1716,9 +1610,8 @@ impl VcTree {
         );
         args.insert("stack".to_string(), Value::Bool(stack));
         let val = self.call_async("submit", args).await?;
-        Ok(SubmitStatus {
-            state: val["state"].as_str().unwrap_or("").to_string(),
-            main_seq: val["main_seq"].as_u64(),
-        })
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_submit(
+            &val,
+        )))
     }
 }

@@ -53,13 +53,61 @@ jobs:
         run: |
           set -euo pipefail
           pkg_dir="tine-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${pkg_dir}"
+          mkdir -p "dist/${pkg_dir}/docs/generated" "dist/${pkg_dir}/fixtures"
           cp "target/${{ matrix.target }}/release/tine" "dist/${pkg_dir}/tine"
           chmod +x "dist/${pkg_dir}/tine"
           cp README.md "dist/${pkg_dir}/README.md"
+          cp LICENSE-APACHE "dist/${pkg_dir}/LICENSE-APACHE"
+          cp LICENSE-MIT "dist/${pkg_dir}/LICENSE-MIT"
           cp docs/wire-protocol.md "dist/${pkg_dir}/wire-protocol.md"
+          cp docs/wire-protocol.md "dist/${pkg_dir}/docs/wire-protocol.md"
+          cp docs/generated/rust_tool_doc.md "dist/${pkg_dir}/rust_tool_doc.md"
+          cp docs/generated/rust_tool_doc.md "dist/${pkg_dir}/docs/generated/rust_tool_doc.md"
+          cp -R docs/examples "dist/${pkg_dir}/docs/examples"
+          cp fixtures/README.md "dist/${pkg_dir}/fixtures/README.md"
+          cp -R fixtures/task_01_sql_audit "dist/${pkg_dir}/fixtures/task_01_sql_audit"
+          cp -R fixtures/task_vc_demo "dist/${pkg_dir}/fixtures/task_vc_demo"
           tar -C dist -czf "dist/${pkg_dir}.tar.gz" "${pkg_dir}"
           rm -rf "dist/${pkg_dir}"
+      - name: Verify archive contents
+        run: |
+          set -euo pipefail
+          pkg_dir="tine-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          archive="dist/${pkg_dir}.tar.gz"
+          listing="$(tar -tzf "${archive}" | sed 's|^\./||')"
+          for required in \
+            "${pkg_dir}/tine" \
+            "${pkg_dir}/README.md" \
+            "${pkg_dir}/LICENSE-APACHE" \
+            "${pkg_dir}/LICENSE-MIT" \
+            "${pkg_dir}/wire-protocol.md" \
+            "${pkg_dir}/rust_tool_doc.md" \
+            "${pkg_dir}/docs/wire-protocol.md" \
+            "${pkg_dir}/docs/generated/rust_tool_doc.md" \
+            "${pkg_dir}/docs/examples/serve_client.py" \
+            "${pkg_dir}/fixtures/README.md" \
+            "${pkg_dir}/fixtures/task_01_sql_audit/fixture.json" \
+            "${pkg_dir}/fixtures/task_01_sql_audit/solution.rs" \
+            "${pkg_dir}/fixtures/task_vc_demo/fixture.json" \
+            "${pkg_dir}/fixtures/task_vc_demo/task.rs"; do
+            printf '%s\n' "${listing}" | grep -Fxq "${required}" || {
+              echo "::error::missing expected archive entry: ${required}" >&2
+              exit 1
+            }
+          done
+      - name: Smoke test packaged archive
+        if: matrix.smoke_test
+        run: |
+          set -euo pipefail
+          pkg_dir="tine-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          tar -xzf "dist/${pkg_dir}.tar.gz" -C "${tmp_dir}"
+          cd "${tmp_dir}/${pkg_dir}"
+          ./tine --version
+          ./tine check fixtures/task_vc_demo/task.rs
+          ./tine check fixtures/task_01_sql_audit/solution.rs --profile local
+          ./tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: tine-${{ matrix.target }}
@@ -89,7 +137,22 @@ jobs:
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/tine-*.tar.gz dist/SHA256SUMS.txt --clobber
           else
+            notes="$(cat <<'EOF'
+### Prebuilt Binaries
+
+Each archive bundles `tine` (built with `tine_cli` default `sim` support for `--fixture` / `--vc`, and without `wasm-fastpath`), `README.md`, `wire-protocol.md`, `rust_tool_doc.md`, `docs/examples/serve_client.py`, `fixtures/task_01_sql_audit/`, and `fixtures/task_vc_demo/`.
+
+**macOS:** The prebuilt binary is unsigned. After extracting, clear Gatekeeper quarantine once:
+
+```bash
+xattr -d com.apple.quarantine ./tine
+```
+
+Verify archive checksums with `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS).
+EOF
+)"
             gh release create "${GITHUB_REF_NAME}" dist/tine-*.tar.gz dist/SHA256SUMS.txt \
               --title "Tine ${GITHUB_REF_NAME}" \
+              --notes "${notes}" \
               --generate-notes
           fi

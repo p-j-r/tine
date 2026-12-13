@@ -14,15 +14,18 @@ use tine_bc::BcModule;
 use tine_check::{CheckOptions, ModuleProvider, check_source_with_provider};
 pub use tine_proto::{CapProfile, CheckDiagnostic, GrantConfig, HostLimits, VcGrantConfig};
 use tine_proto::{
-    CheckReq, ModuleReplyMsg, OverlayCommitReq, RestoreReq, ResumeReplyMsg, ResumeReq,
-    SessionIdReq, StartReq,
+    CheckReq, ModuleReplyMsg, OverlayCommitReq, ReadFrameOutcome, RestoreReq, SessionIdReq,
+    StartReq,
 };
 use tine_std::error::TineError;
 use tine_std::host::HostCallLog;
 use tine_std::json::Value as TineJsonValue;
+use tine_std::reply_schema::{
+    ParsedHostReply, ReplyDecodeError, ReplyValidateOpts, validate_host_reply,
+};
 use tine_vm::{
-    CapTable, FnExecMode, LimitKind, MeteredHeap, PathTable, Vm, VmLimits, VmOutcome,
-    VmSnapshotData, value::CapId,
+    CapTable, FnExecMode, HeapObj, LimitKind, MeteredHeap, PathTable, PendingHostCall,
+    PendingHostCallKind, Value, Vm, VmError, VmLimits, VmOutcome, VmSnapshotData, value::CapId,
 };
 
 use crate::fastpath::{FastPathConfig, FastPathManager, SourceBundle};
@@ -36,6 +39,9 @@ use crate::overlay::{
 
 /// Default bounded LRU capacity for compiled [`BcModule`] entries.
 pub const DEFAULT_BYTECODE_CACHE_CAPACITY: usize = 256;
+
+/// Maximum UTF-8 byte length for error message fields emitted in `done.result.error` and `error` frames (`P12`).
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 64 * 1024;
 
 fn default_bytecode_cache_capacity() -> usize {
     DEFAULT_BYTECODE_CACHE_CAPACITY
@@ -288,12 +294,19 @@ pub struct HostServer {
 }
 
 impl HostServer {
-    pub fn new(config: HostServerConfig) -> Self {
-        Self::with_modules_and_fastpath(
-            config.clone(),
+    /// Constructs a [`HostServer`], failing fast if fast-path config is invalid (e.g. `--fast-path`
+    /// requested without the `wasm-fastpath` feature or `allow_native_runner`).
+    pub fn try_new(config: HostServerConfig) -> Result<Self, String> {
+        let fastpath = FastPathManager::new(config.fastpath.clone())?;
+        Ok(Self::with_modules_and_fastpath(
+            config,
             ModuleRegistry::new(),
-            FastPathManager::new(config.fastpath.clone()),
-        )
+            fastpath,
+        ))
+    }
+
+    pub fn new(config: HostServerConfig) -> Self {
+        Self::try_new(config).unwrap_or_else(|e| panic!("HostServer::new failed: {e}"))
     }
 
     pub fn with_modules_and_fastpath(
@@ -431,7 +444,7 @@ impl HostServer {
             Resume {
                 sid: String,
                 sess: Box<SessionState>,
-                req: ResumeReq,
+                raw_reply: JsonValue,
                 payload: Vec<u8>,
                 cancel: Arc<AtomicBool>,
             },
@@ -541,17 +554,89 @@ impl HostServer {
             let active_for_writer = &active;
             scope.spawn(move || {
                 while let Ok(resp) = out_rx.recv() {
-                    if let Err(_err) = codec.write_frame(writer, &resp.header, &resp.payload) {
-                        // On abrupt pipe disconnect (e.g., BrokenPipe), preempt active VMs so
-                        // workers don't spin without a consumer, then drain remaining queued frames.
-                        if let Ok(guard) = active_for_writer.lock() {
-                            for slot in guard.values() {
-                                if let SessionSlot::Running { cancel } = slot {
-                                    cancel.store(true, Ordering::Release);
+                    if let Err(err) = codec.write_frame(writer, &resp.header, &resp.payload) {
+                        match err {
+                            FrameError::Io(_) | FrameError::UnexpectedEof => {
+                                // On abrupt pipe disconnect (e.g., BrokenPipe), preempt active VMs
+                                // so workers don't spin without a consumer, then stop writing.
+                                if let Ok(guard) = active_for_writer.lock() {
+                                    for slot in guard.values() {
+                                        if let SessionSlot::Running { cancel } = slot {
+                                            cancel.store(true, Ordering::Release);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            other => {
+                                // Per-session frame size/encoding failure (e.g. `FrameTooLarge`):
+                                // `encode_frame` failed before writing any bytes, so the stream
+                                // boundary stays intact for all healthy sibling sessions.
+                                let sid = resp
+                                    .header
+                                    .get("session_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned);
+                                let id = resp.header.get("id").cloned();
+                                if resp.op() == Some("host_call")
+                                    && let Some(ref sid_str) = sid
+                                    && let Ok(mut guard) = active_for_writer.lock()
+                                    && matches!(guard.get(sid_str), Some(SessionSlot::Idle(_)))
+                                {
+                                    guard.remove(sid_str);
+                                }
+                                let kind = match &other {
+                                    FrameError::FrameTooLarge { .. } => "frame_too_large",
+                                    _ => other.wire_kind(),
+                                };
+                                let mut fallback = error_frame(
+                                    sid.as_deref(),
+                                    kind,
+                                    truncate_utf8_bytes(&other.to_string(), 1024),
+                                );
+                                attach_optional_id(&mut fallback.header, id);
+                                if let Err(fb_err) =
+                                    codec.write_frame(writer, &fallback.header, &fallback.payload)
+                                {
+                                    if matches!(
+                                        fb_err,
+                                        FrameError::Io(_) | FrameError::UnexpectedEof
+                                    ) {
+                                        if let Ok(guard) = active_for_writer.lock() {
+                                            for slot in guard.values() {
+                                                if let SessionSlot::Running { cancel } = slot {
+                                                    cancel.store(true, Ordering::Release);
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    let bare = serde_json::json!({
+                                        "op": "error",
+                                        "kind": kind,
+                                        "message": "response frame exceeded frame limits",
+                                    });
+                                    if let Err(bare_err) = codec.write_frame(writer, &bare, &[]) {
+                                        if matches!(
+                                            bare_err,
+                                            FrameError::Io(_) | FrameError::UnexpectedEof
+                                        ) {
+                                            if let Ok(guard) = active_for_writer.lock() {
+                                                for slot in guard.values() {
+                                                    if let SessionSlot::Running { cancel } = slot {
+                                                        cancel.store(true, Ordering::Release);
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        eprintln!(
+                                            "tine_host writer warning: failed encoding fallback error frame ({other}): {bare_err}"
+                                        );
+                                    }
                                 }
                             }
                         }
-                        break;
                     }
                 }
             });
@@ -707,7 +792,7 @@ impl HostServer {
                             WorkerJob::Resume {
                                 sid,
                                 mut sess,
-                                req,
+                                raw_reply,
                                 payload,
                                 cancel,
                             } => {
@@ -719,18 +804,15 @@ impl HostServer {
                                     ctx,
                                     &sid,
                                     &mut sess,
-                                    req.reply,
+                                    &raw_reply,
                                     payload,
                                     Some(Arc::clone(&cancel)),
                                 ) {
                                     Err(err_frame) => {
-                                        let mut guard = active_ref.lock().expect("active lock");
-                                        if cancel.load(Ordering::Acquire) {
-                                            guard.remove(&sid);
-                                            drop(guard);
-                                        } else {
-                                            guard.insert(sid, SessionSlot::Idle(sess));
-                                            drop(guard);
+                                        // Evict failed `Resume` session immediately — never
+                                        // re-insert into `SessionSlot::Idle` after failure.
+                                        active_ref.lock().expect("active lock").remove(&sid);
+                                        if !cancel.load(Ordering::Acquire) {
                                             let _ = worker_out.send(err_frame);
                                         }
                                     }
@@ -792,8 +874,8 @@ impl HostServer {
             };
 
             let res = loop {
-                match codec.read_frame_opt(reader) {
-                    Ok(None) => {
+                match codec.read_frame_partitioned(reader) {
+                    Ok(ReadFrameOutcome::Eof) => {
                         // Clean EOF: no more module_reply frames can arrive; let queued
                         // non-blocked jobs finish, then flush writer.
                         let mut p = pending_module_gets
@@ -815,8 +897,15 @@ impl HostServer {
                         q_cvar.notify_all();
                         break Ok(());
                     }
+                    Ok(ReadFrameOutcome::RecoverableError(rec)) => {
+                        let mut hdr = rec.to_error_header();
+                        bound_header_message(&mut hdr);
+                        let _ = out_tx.send(RawFrame::json(hdr));
+                        continue;
+                    }
                     Err(e) => {
-                        // Framing/IO error: cancel all running sessions, abort queue, wake waiters.
+                        // Fatal framing/IO error: cancel all running sessions, abort queue,
+                        // wake waiters, and send a best-effort final error frame.
                         if let Ok(guard) = active.lock() {
                             for slot in guard.values() {
                                 if let SessionSlot::Running { cancel } = slot {
@@ -838,22 +927,32 @@ impl HostServer {
                         q.closed = true;
                         q.jobs.clear();
                         q_cvar.notify_all();
+                        drop(q);
+
+                        if !is_eof_or_broken_pipe(&e) {
+                            let _ = out_tx.send(error_frame(None, e.wire_kind(), e.to_string()));
+                        }
                         break Err(e);
                     }
-                    Ok(Some(frame)) => {
-                        let Some(op) = frame.op() else {
-                            let _ = out_tx.send(error_frame(
-                                None,
+                    Ok(ReadFrameOutcome::Frame(mut frame)) => {
+                        let sid_hint = frame
+                            .header
+                            .get("session_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        let id_hint = frame.header.get("id").cloned();
+                        let Some(op) = frame.op().map(str::to_owned) else {
+                            let _ = out_tx.send(error_frame_with_id(
+                                sid_hint.as_deref(),
+                                id_hint,
                                 "invalid_request",
                                 "missing string `op` field in frame header",
                             ));
                             continue;
                         };
-                        match op {
+                        match op.as_str() {
                             "stop" => {
-                                if let Some(sid) =
-                                    frame.header.get("session_id").and_then(|v| v.as_str())
-                                {
+                                if let Some(sid) = sid_hint.as_deref() {
                                     let mut guard = active.lock().expect("active lock");
                                     match guard.get(sid) {
                                         Some(SessionSlot::Idle(_)) => {
@@ -871,8 +970,9 @@ impl HostServer {
                                     match serde_json::from_value(frame.header) {
                                         Ok(r) => r,
                                         Err(e) => {
-                                            let _ = out_tx.send(error_frame(
-                                                None,
+                                            let _ = out_tx.send(error_frame_with_id(
+                                                sid_hint.as_deref(),
+                                                id_hint,
                                                 "invalid_request",
                                                 format!("invalid module_reply: {e}"),
                                             ));
@@ -917,8 +1017,9 @@ impl HostServer {
                                 if let Err(ref e) = resolved
                                     && waiters.is_empty()
                                 {
-                                    let _ = out_tx.send(error_frame(
-                                        None,
+                                    let _ = out_tx.send(error_frame_with_id(
+                                        sid_hint.as_deref(),
+                                        id_hint,
                                         "invalid_request",
                                         e.clone(),
                                     ));
@@ -934,16 +1035,12 @@ impl HostServer {
                                 enqueue(WorkerJob::OverlayCommit { frame });
                             }
                             "start" => {
-                                let sid_hint = frame
-                                    .header
-                                    .get("session_id")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned);
                                 let req: StartReq = match serde_json::from_value(frame.header) {
                                     Ok(r) => r,
                                     Err(e) => {
-                                        let _ = out_tx.send(error_frame(
+                                        let _ = out_tx.send(error_frame_with_id(
                                             sid_hint.as_deref(),
+                                            id_hint,
                                             "invalid_request",
                                             format!("invalid start request: {e}"),
                                         ));
@@ -956,8 +1053,9 @@ impl HostServer {
                                     if guard.contains_key(&req.session_id) {
                                         let sid = req.session_id;
                                         drop(guard);
-                                        let _ = out_tx.send(error_frame(
+                                        let _ = out_tx.send(error_frame_with_id(
                                             Some(&sid),
+                                            id_hint,
                                             "session_exists",
                                             format!("session `{sid}` is already active"),
                                         ));
@@ -977,16 +1075,12 @@ impl HostServer {
                                 });
                             }
                             "restore" => {
-                                let sid_hint = frame
-                                    .header
-                                    .get("session_id")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned);
                                 let req: RestoreReq = match serde_json::from_value(frame.header) {
                                     Ok(r) => r,
                                     Err(e) => {
-                                        let _ = out_tx.send(error_frame(
+                                        let _ = out_tx.send(error_frame_with_id(
                                             sid_hint.as_deref(),
+                                            id_hint,
                                             "invalid_request",
                                             format!("invalid restore request: {e}"),
                                         ));
@@ -999,8 +1093,9 @@ impl HostServer {
                                     if guard.contains_key(&req.session_id) {
                                         let sid = req.session_id;
                                         drop(guard);
-                                        let _ = out_tx.send(error_frame(
+                                        let _ = out_tx.send(error_frame_with_id(
                                             Some(&sid),
+                                            id_hint,
                                             "session_exists",
                                             format!("session `{sid}` is already active"),
                                         ));
@@ -1020,31 +1115,37 @@ impl HostServer {
                                 });
                             }
                             "resume" => {
-                                let sid_hint = frame
-                                    .header
-                                    .get("session_id")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned);
-                                let req: ResumeReq = match serde_json::from_value(frame.header) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        let _ = out_tx.send(error_frame(
-                                            sid_hint.as_deref(),
-                                            "invalid_request",
-                                            format!("invalid resume request: {e}"),
-                                        ));
-                                        continue;
-                                    }
+                                let Some(sid) = sid_hint else {
+                                    let _ = out_tx.send(error_frame_with_id(
+                                        None,
+                                        id_hint,
+                                        "invalid_request",
+                                        "invalid resume request: missing string `session_id`",
+                                    ));
+                                    continue;
                                 };
-                                let sid = req.session_id.clone();
+                                let Some(raw_reply) = frame
+                                    .header
+                                    .as_object_mut()
+                                    .and_then(|obj| obj.remove("reply"))
+                                else {
+                                    let _ = out_tx.send(error_frame_with_id(
+                                        Some(&sid),
+                                        id_hint,
+                                        "invalid_request",
+                                        "invalid resume request: missing field `reply`",
+                                    ));
+                                    continue;
+                                };
                                 let cancel = Arc::new(AtomicBool::new(false));
                                 let taken_sess = {
                                     let mut guard = active.lock().expect("active lock");
                                     match guard.get(&sid) {
                                         None => {
                                             drop(guard);
-                                            let _ = out_tx.send(error_frame(
+                                            let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
+                                                id_hint,
                                                 "session_not_found",
                                                 format!(
                                                     "session `{sid}` not found or already terminated"
@@ -1054,8 +1155,9 @@ impl HostServer {
                                         }
                                         Some(SessionSlot::Running { .. }) => {
                                             drop(guard);
-                                            let _ = out_tx.send(error_frame(
+                                            let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
+                                                id_hint,
                                                 "session_busy",
                                                 format!("session `{sid}` is currently running"),
                                             ));
@@ -1077,22 +1179,18 @@ impl HostServer {
                                 enqueue(WorkerJob::Resume {
                                     sid,
                                     sess: taken_sess,
-                                    req,
+                                    raw_reply,
                                     payload: frame.payload,
                                     cancel,
                                 });
                             }
                             "snapshot" => {
-                                let sid_hint = frame
-                                    .header
-                                    .get("session_id")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned);
                                 let req: SessionIdReq = match serde_json::from_value(frame.header) {
                                     Ok(r) => r,
                                     Err(e) => {
-                                        let _ = out_tx.send(error_frame(
+                                        let _ = out_tx.send(error_frame_with_id(
                                             sid_hint.as_deref(),
+                                            id_hint,
                                             "invalid_request",
                                             format!("invalid snapshot request: {e}"),
                                         ));
@@ -1106,8 +1204,9 @@ impl HostServer {
                                     match guard.get(&sid) {
                                         None => {
                                             drop(guard);
-                                            let _ = out_tx.send(error_frame(
+                                            let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
+                                                id_hint,
                                                 "session_not_found",
                                                 format!(
                                                     "session `{sid}` not found or already terminated"
@@ -1117,8 +1216,9 @@ impl HostServer {
                                         }
                                         Some(SessionSlot::Running { .. }) => {
                                             drop(guard);
-                                            let _ = out_tx.send(error_frame(
+                                            let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
+                                                id_hint,
                                                 "session_busy",
                                                 format!("session `{sid}` is currently running"),
                                             ));
@@ -1144,9 +1244,9 @@ impl HostServer {
                                 });
                             }
                             other => {
-                                let sid = frame.header.get("session_id").and_then(|v| v.as_str());
-                                let _ = out_tx.send(error_frame(
-                                    sid,
+                                let _ = out_tx.send(error_frame_with_id(
+                                    sid_hint.as_deref(),
+                                    id_hint,
                                     "invalid_request",
                                     format!("unknown op `{other}`"),
                                 ));
@@ -1279,38 +1379,47 @@ impl HostServer {
         }
     }
 
-    fn op_resume(&mut self, frame: RawFrame) -> RawFrame {
-        let sid_hint = frame
+    fn op_resume(&mut self, mut frame: RawFrame) -> RawFrame {
+        let id_hint = frame.header.get("id").cloned();
+        let Some(sid) = frame
             .header
             .get("session_id")
             .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        let req: ResumeReq = match serde_json::from_value(frame.header) {
-            Ok(r) => r,
-            Err(e) => {
-                return error_frame(
-                    sid_hint.as_deref(),
-                    "invalid_request",
-                    format!("invalid resume request: {e}"),
-                );
-            }
+            .map(str::to_owned)
+        else {
+            return error_frame_with_id(
+                None,
+                id_hint,
+                "invalid_request",
+                "invalid resume request: missing string `session_id`",
+            );
         };
-        let sid = req.session_id;
+        let Some(raw_reply) = frame
+            .header
+            .as_object_mut()
+            .and_then(|obj| obj.remove("reply"))
+        else {
+            return error_frame_with_id(
+                Some(&sid),
+                id_hint,
+                "invalid_request",
+                "invalid resume request: missing field `reply`",
+            );
+        };
 
         let Some(mut sess) = self.sessions.remove(&sid) else {
-            return error_frame(
+            return error_frame_with_id(
                 Some(&sid),
+                id_hint,
                 "session_not_found",
                 format!("session `{sid}` not found or already terminated"),
             );
         };
 
         let ctx = self.ctx();
-        match resume_session_once(ctx, &sid, &mut sess, req.reply, frame.payload, None) {
-            Err(err_frame) => {
-                self.sessions.insert(sid, sess);
-                err_frame
-            }
+        match resume_session_once(ctx, &sid, &mut sess, &raw_reply, frame.payload, None) {
+            // Do NOT re-insert `sess` into `self.sessions` on resume error (evict zombie session).
+            Err(err_frame) => err_frame,
             Ok(initial_outcome) => {
                 let (sess_opt, resp_opt) =
                     drive_session_loop(ctx, &sid, sess, Some(initial_outcome), None);
@@ -1405,11 +1514,13 @@ fn op_check_with_ctx(
     frame: RawFrame,
     provider: &dyn ModuleProvider,
 ) -> RawFrame {
+    let id_hint = frame.header.get("id").cloned();
     let req: CheckReq = match serde_json::from_value(frame.header) {
         Ok(r) => r,
         Err(e) => {
-            return error_frame(
+            return error_frame_with_id(
                 None,
+                id_hint,
                 "invalid_request",
                 format!("invalid check request: {e}"),
             );
@@ -1553,7 +1664,7 @@ fn compile_error_frame(sid: &str, msg: String, errors: Option<Vec<CheckDiagnosti
         "op": "error",
         "session_id": sid,
         "kind": "compile",
-        "message": msg,
+        "message": truncate_utf8_bytes(&msg, MAX_ERROR_MESSAGE_BYTES),
     });
     if let Some(errs) = errors
         && let Some(obj) = h.as_object_mut()
@@ -2071,145 +2182,184 @@ fn build_restore_session(
     })
 }
 
+fn pending_reply_validate_opts(pending: &PendingHostCall) -> ReplyValidateOpts {
+    let mut kind = &pending.kind;
+    while let PendingHostCallKind::JoinCapReply { inner, .. } = kind {
+        kind = inner;
+    }
+    match kind {
+        PendingHostCallKind::AgentsJoinAll { count } => ReplyValidateOpts {
+            expected_count: Some(*count),
+            ..ReplyValidateOpts::default()
+        },
+        PendingHostCallKind::AgentsJoinAny { remaining_handles } => ReplyValidateOpts {
+            remaining_count: Some(remaining_handles.len()),
+            ..ReplyValidateOpts::default()
+        },
+        PendingHostCallKind::RandShuffle { i, .. } => ReplyValidateOpts {
+            rand_range_bounds: Some((0, (*i + 1) as u64)),
+            ..ReplyValidateOpts::default()
+        },
+        PendingHostCallKind::RandRange => {
+            let parse_u64 = |v: &TineJsonValue| -> Option<u64> {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            };
+            let bounds = parse_u64(&pending.request.args["low"])
+                .zip(parse_u64(&pending.request.args["high"]));
+            ReplyValidateOpts {
+                rand_range_bounds: bounds,
+                ..ReplyValidateOpts::default()
+            }
+        }
+        _ => ReplyValidateOpts::default(),
+    }
+}
+
 fn resume_session_once(
     ctx: ServerCtx<'_>,
     sid: &str,
     sess: &mut SessionState,
-    reply_msg: ResumeReplyMsg,
+    raw_reply: &JsonValue,
     payload: Vec<u8>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<VmOutcome, RawFrame> {
-    let is_recording = sess.local_caps.is_recording();
-    let pending_cap_method = sess
-        .pending_brain_req
-        .as_ref()
-        .map(|r| (r.capability.as_str(), r.method.as_str()))
-        .or_else(|| {
-            sess.pending_vm_request()
-                .map(|r| (r.capability.as_str(), r.method.as_str()))
-        });
-    let is_vc_read = matches!(pending_cap_method, Some(("vc", "read")));
-    let bytes_in_payload = reply_msg
-        .value
-        .as_ref()
-        .and_then(|v| v.get("bytes_in_payload"))
-        .and_then(|b| b.as_bool())
-        == Some(true);
-    let use_binary_vc_read = is_vc_read && reply_msg.ok && (!payload.is_empty() || bytes_in_payload);
-
-    if use_binary_vc_read {
-        let header_oid = reply_msg
-            .value
-            .as_ref()
-            .and_then(|v| v.get("object_id"))
-            .and_then(|s| s.as_str())
-            .map(str::to_owned);
-
-        if ctx.config.vc_replay_by_object_id {
-            if let Some(ref oid) = header_oid {
-                validate_blake3_hash(oid)
-                    .map_err(|e| error_frame(Some(sid), "invalid_request", e.to_string()))?;
-            }
-            let actual_hash = ctx
-                .blob_store
-                .put(&payload)
-                .map_err(|e| error_frame(Some(sid), "blob_store_error", e.to_string()))?;
-            if let Some(ref oid) = header_oid
-                && actual_hash != *oid
-            {
-                return Err(error_frame(
-                    Some(sid),
-                    "invalid_request",
-                    format!("vc.read object_id mismatch: header `{oid}`, actual `{actual_hash}`"),
-                ));
-            }
-            if is_recording
-                && let Some(pending_req) = sess.take_pending_host_request()
-            {
-                let mut compact = BTreeMap::new();
-                compact.insert(
-                    "object_id".to_string(),
-                    TineJsonValue::String(actual_hash),
-                );
-                sess.local_caps
-                    .record_external(pending_req, Ok(TineJsonValue::Object(compact)));
-            }
-        } else if is_recording
-            && let Some(pending_req) = sess.take_pending_host_request()
-        {
-            let arr: Vec<TineJsonValue> = payload
-                .iter()
-                .map(|&b| TineJsonValue::Int(i64::from(b)))
-                .collect();
-            let logged_val = if let Some(oid) = header_oid {
-                let mut m = BTreeMap::new();
-                m.insert("object_id".to_string(), TineJsonValue::String(oid));
-                m.insert("bytes".to_string(), TineJsonValue::Array(arr));
-                TineJsonValue::Object(m)
-            } else {
-                TineJsonValue::Array(arr)
-            };
-            sess.local_caps
-                .record_external(pending_req, Ok(logged_val));
-        }
-
-        sess.pending_brain_req = None;
-        return Ok(sess.resume_vm_with_payload(
-            Ok(TineJsonValue::Null),
-            Some(payload),
-            ctx.fastpath,
-            cancel,
+    let Some(pending) = sess.pending_vm_call() else {
+        return Err(error_frame(
+            Some(sid),
+            "vm_error",
+            "VM is not suspended on a host call",
         ));
-    }
+    };
+    let cap = pending.request.capability.clone();
+    let method = pending.request.method.clone();
+    let opts = pending_reply_validate_opts(pending);
+    let has_raw_payload = !payload.is_empty();
+    let is_recording = sess.local_caps.is_recording();
 
-    let reply = parse_host_reply(reply_msg)
-        .map_err(|msg| error_frame(Some(sid), "invalid_request", msg))?;
-
-    let mut recorded_override: Option<Result<TineJsonValue, TineError>> = None;
-    if ctx.config.vc_replay_by_object_id
-        && is_vc_read
-        && let Ok(TineJsonValue::Object(ref map)) = reply
-        && let (Some(TineJsonValue::String(oid)), Some(TineJsonValue::Array(arr))) =
-            (map.get("object_id"), map.get("bytes"))
-    {
-        let mut raw_bytes = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(b) = item.as_u64().and_then(|u| u8::try_from(u).ok()) else {
-                return Err(error_frame(
-                    Some(sid),
-                    "invalid_request",
-                    "invalid byte array in vc.read reply",
-                ));
-            };
-            raw_bytes.push(b);
+    // Validate the raw reply envelope AND inner method schema BEFORE touching `record_external`
+    // (preventing replay-log poisoning) and BEFORE `vm.resume_with_payload`.
+    let parsed = match validate_host_reply(&cap, &method, raw_reply, has_raw_payload, opts) {
+        Ok(p) => p,
+        Err(ReplyDecodeError::BadReply(msg)) => {
+            return Err(error_frame(Some(sid), "bad_reply", msg));
         }
-        validate_blake3_hash(oid)
-            .map_err(|e| error_frame(Some(sid), "invalid_request", e.to_string()))?;
-        let actual_hash = ctx
-            .blob_store
-            .put(&raw_bytes)
-            .map_err(|e| error_frame(Some(sid), "blob_store_error", e.to_string()))?;
-        if actual_hash != *oid {
-            return Err(error_frame(
-                Some(sid),
-                "invalid_request",
-                format!("vc.read object_id mismatch: header `{oid}`, actual `{actual_hash}`"),
-            ));
+        Err(e @ ReplyDecodeError::GuestError { .. }) => {
+            let guest_err: Result<TineJsonValue, TineError> = Err(e.into_tine_error());
+            if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+                sess.local_caps
+                    .record_external(pending_req, guest_err.clone());
+            }
+            sess.pending_brain_req = None;
+            return Ok(sess.resume_vm_with_payload(guest_err, None, ctx.fastpath, cancel));
         }
-        if is_recording {
-            let mut compact = BTreeMap::new();
-            compact.insert("object_id".to_string(), TineJsonValue::String(oid.clone()));
-            recorded_override = Some(Ok(TineJsonValue::Object(compact)));
+    };
+
+    match parsed {
+        ParsedHostReply::VcReadRawPayload { object_id } => {
+            if ctx.config.vc_replay_by_object_id {
+                if let Some(ref oid) = object_id {
+                    validate_blake3_hash(oid)
+                        .map_err(|e| error_frame(Some(sid), "bad_reply", e.to_string()))?;
+                }
+                let actual_hash = ctx
+                    .blob_store
+                    .put(&payload)
+                    .map_err(|e| error_frame(Some(sid), "blob_store_error", e.to_string()))?;
+                if let Some(ref oid) = object_id
+                    && actual_hash != *oid
+                {
+                    return Err(error_frame(
+                        Some(sid),
+                        "bad_reply",
+                        format!("vc.read object_id mismatch: header `{oid}`, actual `{actual_hash}`"),
+                    ));
+                }
+                if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+                    let mut compact = BTreeMap::new();
+                    compact.insert(
+                        "object_id".to_string(),
+                        TineJsonValue::String(actual_hash),
+                    );
+                    sess.local_caps
+                        .record_external(pending_req, Ok(TineJsonValue::Object(compact)));
+                }
+            } else if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+                let arr: Vec<TineJsonValue> = payload
+                    .iter()
+                    .map(|&b| TineJsonValue::Int(i64::from(b)))
+                    .collect();
+                let logged_val = if let Some(oid) = object_id {
+                    let mut m = BTreeMap::new();
+                    m.insert("object_id".to_string(), TineJsonValue::String(oid));
+                    m.insert("bytes".to_string(), TineJsonValue::Array(arr));
+                    TineJsonValue::Object(m)
+                } else {
+                    TineJsonValue::Array(arr)
+                };
+                sess.local_caps
+                    .record_external(pending_req, Ok(logged_val));
+            }
+
+            sess.pending_brain_req = None;
+            Ok(sess.resume_vm_with_payload(
+                Ok(TineJsonValue::Null),
+                Some(payload),
+                ctx.fastpath,
+                cancel,
+            ))
+        }
+        ParsedHostReply::Value(val) => {
+            let tine_val = TineJsonValue::from_serde_json(val.clone());
+            let mut recorded_override: Option<Result<TineJsonValue, TineError>> = None;
+            if ctx.config.vc_replay_by_object_id
+                && cap == "vc"
+                && method == "read"
+                && let TineJsonValue::Object(ref map) = tine_val
+                && let (Some(TineJsonValue::String(oid)), Some(TineJsonValue::Array(arr))) =
+                    (map.get("object_id"), map.get("bytes"))
+            {
+                let mut raw_bytes = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(b) = item.as_u64().and_then(|u| u8::try_from(u).ok()) else {
+                        return Err(error_frame(
+                            Some(sid),
+                            "bad_reply",
+                            "vc.read: expected u8 byte array, got invalid byte",
+                        ));
+                    };
+                    raw_bytes.push(b);
+                }
+                validate_blake3_hash(oid)
+                    .map_err(|e| error_frame(Some(sid), "bad_reply", e.to_string()))?;
+                let actual_hash = ctx
+                    .blob_store
+                    .put(&raw_bytes)
+                    .map_err(|e| error_frame(Some(sid), "blob_store_error", e.to_string()))?;
+                if actual_hash != *oid {
+                    return Err(error_frame(
+                        Some(sid),
+                        "bad_reply",
+                        format!("vc.read object_id mismatch: header `{oid}`, actual `{actual_hash}`"),
+                    ));
+                }
+                if is_recording {
+                    let mut compact = BTreeMap::new();
+                    compact.insert("object_id".to_string(), TineJsonValue::String(oid.clone()));
+                    recorded_override = Some(Ok(TineJsonValue::Object(compact)));
+                }
+            }
+
+            let reply: Result<TineJsonValue, TineError> = Ok(tine_val);
+            if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+                let log_reply = recorded_override.unwrap_or_else(|| reply.clone());
+                sess.local_caps.record_external(pending_req, log_reply);
+            }
+            sess.pending_brain_req = None;
+
+            Ok(sess.resume_vm_with_payload(reply, None, ctx.fastpath, cancel))
         }
     }
-
-    if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
-        let log_reply = recorded_override.unwrap_or_else(|| reply.clone());
-        sess.local_caps.record_external(pending_req, log_reply);
-    }
-    sess.pending_brain_req = None;
-
-    Ok(sess.resume_vm_with_payload(reply, None, ctx.fastpath, cancel))
 }
 
 fn build_snapshot_frame(sid: &str, sess: &SessionState) -> RawFrame {
@@ -2411,7 +2561,20 @@ fn drive_session_loop(
                 );
                 return (Some(sess), Some(frame));
             }
-            VmOutcome::Finished(_) => {
+            VmOutcome::Finished(val) => {
+                let result_json = match decode_guest_unit_result(sess.heap(), val) {
+                    Ok(GuestUnitResult::Ok) => serde_json::json!({ "ok": true }),
+                    Ok(GuestUnitResult::Err { kind, message }) => serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "kind": kind,
+                            "message": message,
+                        },
+                    }),
+                    Err(msg) => {
+                        return (None, Some(error_frame(Some(sid), "vm_error", msg)));
+                    }
+                };
                 let replay_log = sess.local_caps.log().clone();
                 let overlay_manifest = sess.local_caps.overlay_manifest();
                 let overlay_diff = sess.local_caps.overlay_diff().ok().flatten();
@@ -2441,6 +2604,7 @@ fn drive_session_loop(
                 let mut header = serde_json::json!({
                     "op": "done",
                     "session_id": sid,
+                    "result": result_json,
                     "stdout": stdout,
                     "stderr": stderr,
                     "fuel_used": fuel_used,
@@ -2472,24 +2636,30 @@ fn drive_session_loop(
                 );
             }
             VmOutcome::Panic(p) => {
-                let (_, stdout, stderr, fuel_used, _, _) = sess.finish_stats();
+                let replay_log = sess.local_caps.log().clone();
+                let (_, stdout, stderr, fuel_used, peak_mem, _) = sess.finish_stats();
                 return (
                     None,
                     Some(RawFrame::json(serde_json::json!({
                         "op": "error",
                         "session_id": sid,
                         "kind": "panic",
-                        "message": p.message,
+                        "message": truncate_utf8_bytes(&p.message, MAX_ERROR_MESSAGE_BYTES),
                         "fn_idx": p.fn_idx,
                         "pc": p.pc,
                         "stdout": stdout,
                         "stderr": stderr,
                         "fuel_used": fuel_used,
+                        "peak_memory_bytes": peak_mem,
+                        "replay_log": replay_log,
                     }))),
                 );
             }
             VmOutcome::Cancelled => {
                 return (None, None);
+            }
+            VmOutcome::Error(VmError::BadReply(msg)) => {
+                return (None, Some(error_frame(Some(sid), "bad_reply", msg)));
             }
             VmOutcome::Error(e) => {
                 return (
@@ -2511,13 +2681,22 @@ impl SessionVm {
 }
 
 impl SessionState {
-    fn pending_vm_request(&self) -> Option<&tine_vm::HostCallRequest> {
+    fn heap(&self) -> &MeteredHeap {
         match &self.vm {
-            SessionVm::Direct(vm) => vm.pending_host_call.as_ref().map(|p| &p.request),
-            SessionVm::WithFastPath { data, .. } => {
-                data.pending_host_call.as_ref().map(|p| &p.request)
-            }
+            SessionVm::Direct(vm) => &vm.heap,
+            SessionVm::WithFastPath { data, .. } => &data.heap,
         }
+    }
+
+    fn pending_vm_call(&self) -> Option<&PendingHostCall> {
+        match &self.vm {
+            SessionVm::Direct(vm) => vm.pending_host_call.as_ref(),
+            SessionVm::WithFastPath { data, .. } => data.pending_host_call.as_ref(),
+        }
+    }
+
+    fn pending_vm_request(&self) -> Option<&tine_vm::HostCallRequest> {
+        self.pending_vm_call().map(|p| &p.request)
     }
 
     fn take_pending_host_request(&mut self) -> Option<tine_std::host::HostRequest> {
@@ -2729,64 +2908,96 @@ fn dummy_snapshot_data() -> VmSnapshotData {
     }
 }
 
-fn parse_host_reply(msg: ResumeReplyMsg) -> Result<Result<TineJsonValue, TineError>, String> {
-    if msg.ok {
-        let jv = msg.value.unwrap_or(JsonValue::Null);
-        Ok(Ok(TineJsonValue::from_serde_json(jv)))
-    } else {
-        let err = match msg.error {
-            None | Some(JsonValue::Null) => TineError::Host("host call failed".into()),
-            Some(JsonValue::String(s)) => TineError::Host(s),
-            Some(JsonValue::Object(map)) => {
-                if let (Some(var), Some(m)) = (
-                    map.get("variant").and_then(|v| v.as_str()),
-                    map.get("message").and_then(|v| v.as_str()),
-                ) {
-                    build_tine_error(var, m.to_string())
-                } else if let Some(code) = map.get("code").and_then(|v| v.as_str()) {
-                    let msg = map
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(code)
-                        .to_string();
-                    TineError::from_wot_code(code, msg)
-                } else if let Ok(te) =
-                    serde_json::from_value::<TineError>(JsonValue::Object(map.clone()))
-                {
-                    te
-                } else {
-                    let msg_str = map
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| JsonValue::Object(map).to_string());
-                    TineError::Host(msg_str)
-                }
+enum GuestUnitResult {
+    Ok,
+    Err { kind: String, message: String },
+}
+
+fn decode_guest_unit_result(heap: &MeteredHeap, val: Value) -> Result<GuestUnitResult, String> {
+    let Value::Heap(hid) = val else {
+        return Err(format!(
+            "expected Result<(), TineError> heap object, got {val:?}"
+        ));
+    };
+    let obj = heap
+        .get(hid)
+        .map_err(|e| format!("heap error reading Result: {e}"))?;
+    match obj {
+        HeapObj::Result(Ok(Value::Unit)) => Ok(GuestUnitResult::Ok),
+        HeapObj::Result(Ok(other)) => Err(format!(
+            "expected Result<(), TineError>, got Ok({other:?})"
+        )),
+        HeapObj::Result(Err(Value::Heap(ehid))) => match heap.get(*ehid) {
+            Ok(HeapObj::TineError { variant, message }) => {
+                let msg = match heap.get(*message) {
+                    Ok(HeapObj::String(s)) => s.clone(),
+                    Ok(other) => {
+                        return Err(format!(
+                            "expected string message in TineError, got {other:?}"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!("heap error reading TineError message: {e}"));
+                    }
+                };
+                Ok(GuestUnitResult::Err {
+                    kind: variant.clone(),
+                    message: truncate_utf8_bytes(&msg, MAX_ERROR_MESSAGE_BYTES),
+                })
             }
-            Some(other) => TineError::Host(other.to_string()),
-        };
-        Ok(Err(err))
+            Ok(other) => Err(format!("expected TineError in Err(..), got {other:?}")),
+            Err(e) => Err(format!("heap error reading TineError: {e}")),
+        },
+        HeapObj::Result(Err(other)) => {
+            Err(format!("expected TineError in Err(..), got {other:?}"))
+        }
+        other => Err(format!(
+            "expected Result<(), TineError> from run(), got {other:?}"
+        )),
     }
 }
 
-fn build_tine_error(variant: &str, msg: String) -> TineError {
-    match variant {
-        "Io" => TineError::Io(msg),
-        "PermissionDenied" => TineError::PermissionDenied(msg),
-        "NotFound" => TineError::NotFound(msg),
-        "InvalidInput" => TineError::InvalidInput(msg),
-        "Json" => TineError::Json(msg),
-        "Regex" => TineError::Regex(msg),
-        "Csv" => TineError::Csv(msg),
-        "Patch" => TineError::Patch(msg),
-        "Host" => TineError::Host(msg),
-        "Limit" => TineError::Limit(msg),
-        "Conflict" => TineError::Conflict(msg),
-        "Rejected" => TineError::Rejected(msg),
-        "TooLarge" => TineError::TooLarge(msg),
-        "Unavailable" => TineError::Unavailable(msg),
-        "Other" => TineError::Other(msg),
-        _ => TineError::Custom(msg),
+/// Truncates `s` on a UTF-8 char boundary so total byte length is `<= max_bytes`,
+/// appending `"..."` when truncated (when `max_bytes >= 3`).
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&s[..end]);
+    out.push_str("...");
+    out
+}
+
+fn bound_header_message(header: &mut JsonValue) {
+    if let Some(obj) = header.as_object_mut()
+        && let Some(JsonValue::String(msg)) = obj.get("message")
+        && msg.len() > MAX_ERROR_MESSAGE_BYTES
+    {
+        let bounded = truncate_utf8_bytes(msg, MAX_ERROR_MESSAGE_BYTES);
+        obj.insert("message".to_string(), JsonValue::String(bounded));
+    }
+}
+
+fn is_eof_or_broken_pipe(err: &FrameError) -> bool {
+    match err {
+        FrameError::UnexpectedEof => true,
+        FrameError::Io(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("broken pipe") || lower.contains("brokenpipe")
+        }
+        _ => false,
     }
 }
 
@@ -2850,10 +3061,12 @@ fn limit_frame(sid: &str, kind: &str, fuel_used: u64, peak_memory_bytes: u64) ->
 }
 
 fn error_frame(sid: Option<&str>, kind: &str, message: impl Into<String>) -> RawFrame {
+    let raw_msg = message.into();
+    let bounded = truncate_utf8_bytes(&raw_msg, MAX_ERROR_MESSAGE_BYTES);
     let mut header = serde_json::json!({
         "op": "error",
         "kind": kind,
-        "message": message.into(),
+        "message": bounded,
     });
     if let Some(s) = sid
         && let Some(obj) = header.as_object_mut()
@@ -2861,4 +3074,105 @@ fn error_frame(sid: Option<&str>, kind: &str, message: impl Into<String>) -> Raw
         obj.insert("session_id".to_string(), JsonValue::String(s.to_string()));
     }
     RawFrame::json(header)
+}
+
+fn error_frame_with_id(
+    sid: Option<&str>,
+    id: Option<JsonValue>,
+    kind: &str,
+    message: impl Into<String>,
+) -> RawFrame {
+    let mut frame = error_frame(sid, kind, message);
+    attach_optional_id(&mut frame.header, id);
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_respects_boundaries_and_cap() {
+        let s = "abc🦀def";
+        assert_eq!(truncate_utf8_bytes(s, 100), s);
+        // "abc" (3) + "🦀" (4) = 7 + "def" (3) = 10.
+        // max=8 -> target prefix = 5 -> falls inside 🦀 (bytes 3..7), backs up to 3 ("abc") + "..." = 6 <= 8.
+        let t = truncate_utf8_bytes(s, 8);
+        assert!(t.len() <= 8);
+        assert_eq!(t, "abc...");
+        assert_eq!(truncate_utf8_bytes("abcdef", 6), "abcdef");
+        assert_eq!(truncate_utf8_bytes("abcdefg", 6), "abc...");
+    }
+
+    #[test]
+    fn resume_session_once_rejects_bad_reply_before_recording_replay_log() {
+        let srv = HostServer::new(HostServerConfig::default());
+        let ctx = srv.ctx();
+        let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _t = cx.clock.now().await?;
+    let h = cx.agents.spawn(Task::new("work")).await?;
+    cx.agents.send(&h, "hi".to_string()).await?;
+    Ok(())
+}
+"#;
+        let req = StartReq {
+            session_id: "s-prelog".to_string(),
+            source: Some(src.to_string()),
+            bytecode_hash: None,
+            bytecode_in_payload: false,
+            grant: GrantConfig::default(),
+            limits: HostLimits::default(),
+            clock_seed: 100,
+            rand_seed: 200,
+            require_entrypoint: true,
+            record_replay_log: Some(true),
+        };
+        let registry = ModuleRegistry::new();
+        let mut sess = build_start_session(ctx, req, Vec::new(), &registry).unwrap();
+        let (sess_opt, hc1) = drive_session_loop(ctx, "s-prelog", sess, None, None);
+        sess = sess_opt.expect("paused on agents.spawn");
+        assert_eq!(hc1.as_ref().unwrap().header["method"], "spawn");
+        assert_eq!(sess.local_caps.log().records.len(), 1);
+
+        // Missing `value` on ok:true -> must fail BEFORE recording!
+        let bad1 = serde_json::json!({ "ok": true });
+        let err1 = resume_session_once(ctx, "s-prelog", &mut sess, &bad1, Vec::new(), None)
+            .unwrap_err();
+        assert_eq!(err1.op(), Some("error"));
+        assert_eq!(err1.header["kind"], "bad_reply");
+        assert_eq!(
+            sess.local_caps.log().records.len(),
+            1,
+            "bad reply must NOT be recorded in replay_log"
+        );
+
+        // Valid spawn reply -> records spawn, advances to agents.send.
+        let good1 = serde_json::json!({ "ok": true, "value": { "id": "a1" } });
+        let out1 =
+            resume_session_once(ctx, "s-prelog", &mut sess, &good1, Vec::new(), None).unwrap();
+        let (sess_opt, hc2) = drive_session_loop(ctx, "s-prelog", sess, Some(out1), None);
+        sess = sess_opt.expect("paused on agents.send");
+        assert_eq!(hc2.as_ref().unwrap().header["method"], "send");
+        assert_eq!(sess.local_caps.log().records.len(), 2);
+
+        // Sending `{"ok": true}` without `"value": null` on unit `agents.send` must fail BEFORE recording!
+        let bad2 = serde_json::json!({ "ok": true });
+        let err2 = resume_session_once(ctx, "s-prelog", &mut sess, &bad2, Vec::new(), None)
+            .unwrap_err();
+        assert_eq!(err2.op(), Some("error"));
+        assert_eq!(err2.header["kind"], "bad_reply");
+        assert!(
+            err2.header["message"]
+                .as_str()
+                .unwrap()
+                .contains("agents.send")
+        );
+        assert_eq!(
+            sess.local_caps.log().records.len(),
+            2,
+            "bad agents.send reply must NOT poison replay_log"
+        );
+    }
 }

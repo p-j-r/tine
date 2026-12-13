@@ -492,6 +492,11 @@ pub enum Op {
         dst_opt: Reg,
         iter: Reg,
     },
+    IterNextJump {
+        dst_item: Reg,
+        iter: Reg,
+        empty_target: u32,
+    },
     DropVal {
         src: Reg,
     },

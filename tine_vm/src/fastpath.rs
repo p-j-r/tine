@@ -7,7 +7,7 @@ use tine_std::collections::HashMap as DetHashMap;
 use tine_std::json::Value as JsonValue;
 
 use crate::error::{LimitKind, VmError};
-use crate::heap::{GrantVal, HeapObj, JsonRepr, MeteredHeap};
+use crate::heap::{GcHeapMut, GrantVal, HeapObj, JsonRepr, MeteredHeap};
 use crate::value::{DiffTagVal, OrderingVal, Value, ValueKey};
 
 /// Execution mode configured per function in [`PathTable`] (T7).
@@ -549,6 +549,50 @@ pub fn std_json_to_heap(
     val: &JsonValue,
     depth: usize,
 ) -> Result<Value, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    std_json_to_heap_gc(&mut wrapped, val, depth)
+}
+
+/// Allocates a [`tine_std::json::Value`] onto [`GcHeapMut`] as a [`HeapObj::Json`].
+pub fn std_json_to_heap_gc(
+    heap: &mut GcHeapMut<'_>,
+    val: &JsonValue,
+    depth: usize,
+) -> Result<Value, VmError> {
+    gc_alloc_impl::std_json_to_heap(heap, val, depth)
+}
+
+/// Reconstructs a typed VM [`Value`] from a [`tine_std::json::Value`] according to `ty`.
+pub fn json_to_typed_value(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    ty: &CheckedTy,
+    val: &JsonValue,
+    depth: usize,
+) -> Result<Value, VmError> {
+    let mut wrapped = GcHeapMut::uncollected(heap);
+    json_to_typed_value_gc(module, &mut wrapped, ty, val, depth)
+}
+
+/// Reconstructs a typed VM [`Value`] from a [`tine_std::json::Value`], reusing GC free slots.
+pub fn json_to_typed_value_gc(
+    module: &BcModule,
+    heap: &mut GcHeapMut<'_>,
+    ty: &CheckedTy,
+    val: &JsonValue,
+    depth: usize,
+) -> Result<Value, VmError> {
+    gc_alloc_impl::json_to_typed_value(module, heap, ty, val, depth)
+}
+
+mod gc_alloc_impl {
+    use super::*;
+
+pub(super) fn std_json_to_heap(
+    heap: &mut GcHeapMut<'_>,
+    val: &JsonValue,
+    depth: usize,
+) -> Result<Value, VmError> {
     if depth > 256 {
         return Err(VmError::Limit(LimitKind::RecursionDepth));
     }
@@ -587,9 +631,9 @@ pub fn std_json_to_heap(
 }
 
 /// Reconstructs a typed VM [`Value`] from a [`tine_std::json::Value`] according to `ty`.
-pub fn json_to_typed_value(
+pub(super) fn json_to_typed_value(
     module: &BcModule,
-    heap: &mut MeteredHeap,
+    heap: &mut GcHeapMut<'_>,
     ty: &CheckedTy,
     val: &JsonValue,
     depth: usize,
@@ -1221,6 +1265,7 @@ pub fn json_to_typed_value(
         ))),
     }
 }
+} // mod gc_alloc_impl
 
 fn decode_json_u64(val: &JsonValue) -> Result<u64, VmError> {
     if let Some(u) = val.as_u64() {

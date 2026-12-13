@@ -13,10 +13,10 @@ use tine_proto::{
     DEFAULT_PROTECTED_VC_PATHS, DEFAULT_RAND_SEED, FrameCodec, FrameError, FrameLimits,
     GrantConfig, HostLimits, ModuleReplyMsg, OVERLAY_MANIFEST_VERSION, OverlayCommitReq,
     OverlayEntry, OverlayGrantConfig, OverlayManifest, PROTOCOL_NAME, PROTOCOL_VERSION,
-    RawFrame, RestoreReq, ResumeReplyMsg, ResumeReq, SessionIdReq, StartReq, VcGrantConfig,
-    WireEncoding, WotErrorKind, check_json_depth, decode_etf, default_protected_vc_paths,
-    encode_etf, is_protected_vc_path, is_protected_vc_path_with, map_wot_error_code,
-    normalize_relative_path,
+    RawFrame, ReadFrameOutcome, RestoreReq, ResumeReplyMsg, ResumeReq, SessionIdReq, StartReq,
+    VcGrantConfig, WireEncoding, WotErrorKind, check_json_depth, decode_etf,
+    default_protected_vc_paths, encode_etf, is_protected_vc_path, is_protected_vc_path_with,
+    map_wot_error_code, normalize_relative_path,
 };
 
 struct ChannelReader {
@@ -388,50 +388,50 @@ fn etf_decodes_erlang_specific_tags_and_rejects_malformed_inputs() {
     ));
 
     // 3. Malformed / truncated / OOM-guard cases
-    assert!(matches!(decode_etf(&[], 64), Err(FrameError::InvalidJson(_))));
-    assert!(matches!(decode_etf(&[130, 97, 1], 64), Err(FrameError::InvalidJson(_))));
-    assert!(matches!(decode_etf(&[131], 64), Err(FrameError::InvalidJson(_))));
-    assert!(matches!(decode_etf(&[131, 97, 1, 97, 2], 64), Err(FrameError::InvalidJson(_))));
-    assert!(matches!(decode_etf(&[131, 250], 64), Err(FrameError::InvalidJson(_))));
+    assert!(matches!(decode_etf(&[], 64), Err(FrameError::InvalidEtf(_))));
+    assert!(matches!(decode_etf(&[130, 97, 1], 64), Err(FrameError::InvalidEtf(_))));
+    assert!(matches!(decode_etf(&[131], 64), Err(FrameError::InvalidEtf(_))));
+    assert!(matches!(decode_etf(&[131, 97, 1, 97, 2], 64), Err(FrameError::InvalidEtf(_))));
+    assert!(matches!(decode_etf(&[131, 250], 64), Err(FrameError::InvalidEtf(_))));
     // Huge list length u32::MAX must fail before OOM
     assert!(matches!(
         decode_etf(&[131, 108, 0xff, 0xff, 0xff, 0xff, 106], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // Huge map arity u32::MAX must fail before OOM
     assert!(matches!(
         decode_etf(&[131, 116, 0xff, 0xff, 0xff, 0xff], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // 0-length LIST_EXT with NIL_EXT tail decodes as []
     assert_eq!(decode_etf(&[131, 108, 0, 0, 0, 0, 106], 64).unwrap(), json!([]));
     assert!(matches!(
         decode_etf(&[131, 108, 0, 0, 0, 0, 97, 1], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // Improper list (tail != NIL_EXT)
     assert!(matches!(
         decode_etf(&[131, 108, 0, 0, 0, 1, 97, 1, 97, 2], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // Non-finite float (NaN)
     let mut nan_etf = vec![131, 70];
     nan_etf.extend_from_slice(&f64::NAN.to_be_bytes());
-    assert!(matches!(decode_etf(&nan_etf, 64), Err(FrameError::InvalidJson(_))));
+    assert!(matches!(decode_etf(&nan_etf, 64), Err(FrameError::InvalidEtf(_))));
     // Invalid UTF-8 in BINARY_EXT
     assert!(matches!(
         decode_etf(&[131, 109, 0, 0, 0, 2, 0xff, 0xfe], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // Non-binary/atom key in MAP_EXT
     assert!(matches!(
         decode_etf(&[131, 116, 0, 0, 0, 1, 97, 1, 97, 2], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
     // >64-bit bignum
     assert!(matches!(
         decode_etf(&[131, 110, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 64),
-        Err(FrameError::InvalidJson(_))
+        Err(FrameError::InvalidEtf(_))
     ));
 }
 
@@ -507,7 +507,7 @@ fn frame_codec_json_and_etf_roundtrips_typed_frames_and_limits() {
     ));
     assert!(matches!(
         json_codec.read_frame(&mut Cursor::new(&chunk_err)),
-        Err(FrameError::FrameTooLarge { .. })
+        Err(FrameError::ChunkTooLarge { .. })
     ));
 }
 
@@ -853,4 +853,239 @@ fn grant_config_effective_profile_and_protocol_request_defaults() {
     };
     let _mod_reply: ModuleReplyMsg =
         serde_json::from_value(json!({ "name": "helper", "found": false })).unwrap();
+}
+
+fn raw_packet_frame(header_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+    let body_len = 4 + header_bytes.len() + payload.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(header_bytes);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn frame_error_partitioning_is_fatal_wire_kind_and_stream_recovery() {
+    // 1. Exhaustive classification of is_fatal() and wire_kind()
+    let fatal_cases = [
+        (FrameError::Io("reset".into()), "framing_error"),
+        (FrameError::UnexpectedEof, "framing_error"),
+        (FrameError::InvalidFrame("short".into()), "framing_error"),
+        (
+            FrameError::FrameTooLarge { len: 100, max: 50 },
+            "frame_too_large",
+        ),
+        (FrameError::HandshakeFailed("bad vsn".into()), "framing_error"),
+    ];
+    for (err, expected_kind) in fatal_cases {
+        assert!(err.is_fatal(), "expected fatal: {err:?}");
+        assert_eq!(err.wire_kind(), expected_kind);
+    }
+
+    let recoverable_cases = [
+        (FrameError::InvalidJson("eof".into()), "invalid_json"),
+        (FrameError::InvalidEtf("bad tag".into()), "invalid_etf"),
+        (
+            FrameError::JsonNestingExceeded { depth: 65, max: 64 },
+            "invalid_request",
+        ),
+        (FrameError::InvalidHeader("array".into()), "invalid_request"),
+        (
+            FrameError::ChunkTooLarge { len: 2048, max: 1024 },
+            "invalid_request",
+        ),
+    ];
+    for (err, expected_kind) in recoverable_cases {
+        assert!(!err.is_fatal(), "expected recoverable: {err:?}");
+        assert_eq!(err.wire_kind(), expected_kind);
+    }
+
+    // 2. Partitioned JSON stream: valid -> invalid_json -> depth bomb (with ids) ->
+    //    non-object header -> header_len > body -> chunk too large (with ids) -> valid -> EOF
+    let limits = FrameLimits {
+        max_frame_bytes: 8192,
+        max_chunk_bytes: 256,
+        max_json_depth: 4,
+    };
+    let json_codec = FrameCodec::new(limits);
+
+    let mut stream = Vec::new();
+    let f_ok1 = json_codec
+        .encode_frame(&json!({"op": "check", "id": 1, "source": "fn a() {}"}), &[])
+        .unwrap();
+    stream.extend_from_slice(&f_ok1);
+
+    // Invalid JSON with id + session_id prefix intact
+    stream.extend_from_slice(&raw_packet_frame(
+        br#"{"id": "req-2", "session_id": "s-2", "broken": "#,
+        &[],
+    ));
+
+    // Depth bomb (depth 5 > max 4) with nested skip before session_id + id
+    stream.extend_from_slice(&raw_packet_frame(
+        br#"{"meta":{"x":1},"session_id":"s-3","id":3,"bomb":[[[[[]]]]]}"#,
+        &[],
+    ));
+
+    // Non-object JSON header
+    stream.extend_from_slice(&raw_packet_frame(br#"[1, 2, 3]"#, &[]));
+
+    // header_len > body.len() (claims header_len = 500 inside a 12-byte body)
+    let mut bad_hlen = Vec::new();
+    bad_hlen.extend_from_slice(&12u32.to_be_bytes());
+    bad_hlen.extend_from_slice(&500u32.to_be_bytes());
+    bad_hlen.extend_from_slice(b"12345678");
+    stream.extend_from_slice(&bad_hlen);
+
+    // Chunk too large with id + session_id
+    stream.extend_from_slice(
+        &json_codec
+            .encode_frame(
+                &json!({"op": "chunk", "stream": true, "id": 5, "session_id": "s-5"}),
+                &vec![b'a'; 300],
+            )
+            .unwrap(),
+    );
+
+    // Trailing healthy frame proves stream framing stayed 100% aligned!
+    let f_ok2 = json_codec
+        .encode_frame(&json!({"op": "stop", "session_id": "s-ok"}), b"tail")
+        .unwrap();
+    stream.extend_from_slice(&f_ok2);
+
+    let mut cur = Cursor::new(stream);
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::Frame(f) => assert_eq!(f.header["id"], 1),
+        other => panic!("expected frame 1, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidJson(_)));
+            assert!(!rec.error.is_fatal());
+            assert_eq!(rec.error.wire_kind(), "invalid_json");
+            assert_eq!(rec.id, Some(json!("req-2")));
+            assert_eq!(rec.session_id.as_deref(), Some("s-2"));
+            let hdr = rec.to_error_header();
+            assert_eq!(hdr["op"], "error");
+            assert_eq!(hdr["kind"], "invalid_json");
+            assert_eq!(hdr["id"], "req-2");
+            assert_eq!(hdr["session_id"], "s-2");
+        }
+        other => panic!("expected recoverable invalid_json, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::JsonNestingExceeded { .. }));
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+            assert_eq!(rec.id, Some(json!(3)));
+            assert_eq!(rec.session_id.as_deref(), Some("s-3"));
+        }
+        other => panic!("expected recoverable depth error, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidHeader(_)));
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+            assert_eq!(rec.id, None);
+            assert_eq!(rec.session_id, None);
+        }
+        other => panic!("expected recoverable non-object header, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidHeader(_)));
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+        }
+        other => panic!("expected recoverable header_len overflow, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::ChunkTooLarge { .. }));
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+            assert_eq!(rec.id, Some(json!(5)));
+            assert_eq!(rec.session_id.as_deref(), Some("s-5"));
+        }
+        other => panic!("expected recoverable chunk error, got {other:?}"),
+    }
+    match json_codec.read_frame_partitioned(&mut cur).unwrap() {
+        ReadFrameOutcome::Frame(f) => {
+            assert_eq!(f.op(), Some("stop"));
+            assert_eq!(f.header["session_id"], "s-ok");
+            assert_eq!(f.payload, b"tail");
+        }
+        other => panic!("expected trailing valid frame, got {other:?}"),
+    }
+    assert_eq!(
+        json_codec.read_frame_partitioned(&mut cur).unwrap(),
+        ReadFrameOutcome::Eof
+    );
+
+    // 3. Partitioned ETF stream: valid -> InvalidEtf -> non-map ETF -> valid -> EOF
+    let etf_codec = FrameCodec::with_encoding(limits, WireEncoding::Etf);
+    let mut etf_stream = Vec::new();
+    etf_stream.extend_from_slice(
+        &etf_codec
+            .encode_frame(&json!({"op": "check", "id": "etf-1"}), &[])
+            .unwrap(),
+    );
+    etf_stream.extend_from_slice(&raw_packet_frame(&[131, 250], &[]));
+    etf_stream.extend_from_slice(&raw_packet_frame(&[131, 97, 42], &[])); // ETF integer 42 (not a map)
+    etf_stream.extend_from_slice(
+        &etf_codec
+            .encode_frame(&json!({"op": "stop", "session_id": "etf-s"}), &[])
+            .unwrap(),
+    );
+
+    let mut etf_cur = Cursor::new(etf_stream);
+    assert!(matches!(
+        etf_codec.read_frame_partitioned(&mut etf_cur).unwrap(),
+        ReadFrameOutcome::Frame(_)
+    ));
+    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidEtf(_)));
+            assert!(!rec.error.is_fatal());
+            assert_eq!(rec.error.wire_kind(), "invalid_etf");
+        }
+        other => panic!("expected recoverable invalid_etf, got {other:?}"),
+    }
+    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidHeader(_)));
+            assert!(!rec.error.is_fatal());
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+        }
+        other => panic!("expected recoverable non-map ETF header, got {other:?}"),
+    }
+    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
+        ReadFrameOutcome::Frame(f) => assert_eq!(f.header["session_id"], "etf-s"),
+        other => panic!("expected trailing ETF frame, got {other:?}"),
+    }
+    assert_eq!(
+        etf_codec.read_frame_partitioned(&mut etf_cur).unwrap(),
+        ReadFrameOutcome::Eof
+    );
+
+    // 4. Fatal pre-body errors
+    let err_small = json_codec
+        .read_frame_partitioned(&mut Cursor::new(3u32.to_be_bytes()))
+        .unwrap_err();
+    assert!(err_small.is_fatal());
+    assert!(matches!(err_small, FrameError::InvalidFrame(_)));
+
+    let err_big = json_codec
+        .read_frame_partitioned(&mut Cursor::new(9000u32.to_be_bytes()))
+        .unwrap_err();
+    assert!(err_big.is_fatal());
+    assert!(matches!(err_big, FrameError::FrameTooLarge { .. }));
+
+    let mut trunc_body = Vec::new();
+    trunc_body.extend_from_slice(&20u32.to_be_bytes());
+    trunc_body.extend_from_slice(b"short");
+    let err_eof = json_codec
+        .read_frame_partitioned(&mut Cursor::new(trunc_body))
+        .unwrap_err();
+    assert!(err_eof.is_fatal());
+    assert!(matches!(err_eof, FrameError::UnexpectedEof));
 }

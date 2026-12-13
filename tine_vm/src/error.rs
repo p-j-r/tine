@@ -20,6 +20,55 @@ pub enum LimitKind {
     Time,
 }
 
+impl LimitKind {
+    /// Formats this limit category including the configured threshold from `limits`.
+    pub fn format_with_limits(self, limits: &VmLimits) -> String {
+        self.format_with_details(limits, None, None)
+    }
+
+    /// Formats this limit category including configured thresholds and optional wall-time cap.
+    pub fn format_with_limits_and_wall_ms(
+        self,
+        limits: &VmLimits,
+        wall_time_ms: Option<u64>,
+    ) -> String {
+        self.format_with_details(limits, None, wall_time_ms)
+    }
+
+    /// Formats this limit category with exact configured threshold, optional capability name, and optional wall-time cap.
+    pub fn format_with_details(
+        self,
+        limits: &VmLimits,
+        cap_name: Option<&str>,
+        wall_time_ms: Option<u64>,
+    ) -> String {
+        match self {
+            Self::Fuel => format!("fuel limit exceeded (max {})", limits.max_fuel),
+            Self::Memory => format!("memory limit exceeded (max {} bytes)", limits.max_memory_bytes),
+            Self::RecursionDepth => {
+                format!("recursion depth limit exceeded (max {})", limits.max_recursion_depth)
+            }
+            Self::Output => format!("output limit exceeded (max {} bytes)", limits.max_output_bytes),
+            Self::HostCalls => {
+                if let Some(cap) = cap_name {
+                    let max_calls = limits
+                        .max_host_calls_per_cap
+                        .get(cap)
+                        .copied()
+                        .unwrap_or(limits.default_max_host_calls);
+                    format!("host call limit exceeded for `{cap}` (max {max_calls})")
+                } else {
+                    format!("host call limit exceeded (max {})", limits.default_max_host_calls)
+                }
+            }
+            Self::Time => match wall_time_ms {
+                Some(ms) => format!("wall time limit exceeded (max {ms} ms)"),
+                None => "wall time limit exceeded".to_owned(),
+            },
+        }
+    }
+}
+
 impl fmt::Display for LimitKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -57,6 +106,7 @@ pub enum VmError {
     Limit(LimitKind),
     Panic(VmPanic),
     FastPath(String),
+    BadReply(String),
     Cancelled,
 }
 
@@ -70,6 +120,7 @@ impl fmt::Display for VmError {
             Self::Limit(k) => write!(f, "{k}"),
             Self::Panic(p) => write!(f, "{p}"),
             Self::FastPath(m) => write!(f, "fast-path error: {m}"),
+            Self::BadReply(m) => write!(f, "bad host reply: {m}"),
             Self::Cancelled => write!(f, "execution cancelled"),
         }
     }
@@ -98,6 +149,22 @@ impl Default for VmLimits {
             default_max_host_calls: 10_000,
             max_host_calls_per_cap: BTreeMap::new(),
         }
+    }
+}
+
+impl VmLimits {
+    /// Formats a [`LimitKind`] failure message including this configuration's threshold.
+    pub fn format_limit_exceeded(&self, kind: LimitKind) -> String {
+        kind.format_with_limits(self)
+    }
+
+    /// Formats a [`LimitKind`] failure message including configured threshold and optional wall-time limit.
+    pub fn format_limit_exceeded_with_wall_ms(
+        &self,
+        kind: LimitKind,
+        wall_time_ms: Option<u64>,
+    ) -> String {
+        kind.format_with_limits_and_wall_ms(self, wall_time_ms)
     }
 }
 

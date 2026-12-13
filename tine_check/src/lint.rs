@@ -917,9 +917,10 @@ impl<'a> Linter<'a> {
                 }
                 GenericParam::Lifetime(lp) => {
                     self.check_attrs(&lp.attrs, AttrTarget::Other);
+                    let display_name = lp.name.trim_start_matches('\'');
                     self.emit(
                         "T0002",
-                        format!("explicit lifetime parameter `'{} ` is forbidden in Tine", lp.name),
+                        format!("explicit lifetime parameter `'{display_name}` is forbidden in Tine"),
                         lp.span,
                         "remove explicit lifetime parameters; Tine uses owned types and inferred `&self` borrows",
                     );
@@ -955,9 +956,10 @@ impl<'a> Linter<'a> {
                     }
                 }
                 WherePredKind::Lifetime { lifetime, .. } => {
+                    let display_name = lifetime.trim_start_matches('\'');
                     self.emit(
                         "T0002",
-                        format!("lifetime bound `'{lifetime}` in `where` clause is forbidden in Tine"),
+                        format!("lifetime bound `'{display_name}` in `where` clause is forbidden in Tine"),
                         pred.span,
                         "remove lifetime predicates from `where` clauses",
                     );
@@ -993,9 +995,10 @@ impl<'a> Linter<'a> {
                 self.check_path(path, false, TyPos::Other);
             }
             TypeBound::Lifetime { name, span } => {
+                let display_name = name.trim_start_matches('\'');
                 self.emit(
                     "T0002",
-                    format!("lifetime bound `'{name}` is forbidden in Tine"),
+                    format!("lifetime bound `'{display_name}` is forbidden in Tine"),
                     *span,
                     "remove explicit lifetime bounds",
                 );
@@ -1022,9 +1025,10 @@ impl<'a> Linter<'a> {
                 ..
             } => {
                 if let Some(lt) = lifetime {
+                    let display_name = lt.trim_start_matches('\'');
                     self.emit(
                         "T0002",
-                        format!("explicit reference lifetime `'{lt}` is forbidden in Tine"),
+                        format!("explicit reference lifetime `'{display_name}` is forbidden in Tine"),
                         *span,
                         "write `&T` or `&mut T` without explicit lifetimes",
                     );
@@ -1565,9 +1569,10 @@ impl<'a> Linter<'a> {
                     match ga {
                         GenericArg::Type(t) => self.check_ty(t, TyPos::Other),
                         GenericArg::Lifetime { name, span } => {
+                            let display_name = name.trim_start_matches('\'');
                             self.emit(
                                 "T0002",
-                                format!("explicit lifetime `'{name}` in turbofish is forbidden in Tine"),
+                                format!("explicit lifetime `'{display_name}` in turbofish is forbidden in Tine"),
                                 *span,
                                 "remove explicit lifetime arguments",
                             );

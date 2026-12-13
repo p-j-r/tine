@@ -467,6 +467,25 @@ fn decode_vm_unit_result(heap: &MeteredHeap, val: Value) -> Result<(), String> {
     }
 }
 
+/// Envelope allowing `fixture.json` files to carry a benchmark `"checker"` block
+/// alongside [`SimFixture`]'s strict `#[serde(deny_unknown_fields)]` schema.
+#[derive(Debug, Clone)]
+pub struct FixtureJsonEnvelope {
+    pub sim: SimFixture,
+    pub checker: Option<serde_json::Value>,
+}
+
+impl FixtureJsonEnvelope {
+    /// Parses a `fixture.json` string, allowing an optional top-level `"checker"` object
+    /// while preserving `#[serde(deny_unknown_fields)]` validation on [`SimFixture`].
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        let mut value: serde_json::Value = serde_json::from_str(raw)?;
+        let checker = value.as_object_mut().and_then(|obj| obj.remove("checker"));
+        let sim: SimFixture = serde_json::from_value(value)?;
+        Ok(Self { sim, checker })
+    }
+}
+
 fn load_sim_fixture_and_repo(
     fixture_dir: Option<&Path>,
     explicit_repo: Option<&Path>,
@@ -476,8 +495,9 @@ fn load_sim_fixture_and_repo(
     let mut sim_fixture = if let Some(dir) = fixture_dir {
         let json_path = dir.join("fixture.json");
         let raw = read_utf8_file(&json_path)?;
-        let mut parsed: SimFixture = serde_json::from_str(&raw)
-            .map_err(|e| format!("failed to parse {}: {e}", json_path.display()))?;
+        let mut parsed = FixtureJsonEnvelope::from_json_str(&raw)
+            .map_err(|e| format!("failed to parse {}: {e}", json_path.display()))?
+            .sim;
         if allow_exec_flag {
             parsed.allow_exec = true;
         }

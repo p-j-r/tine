@@ -6,5 +6,7 @@ Cargo.lock
 # Temporary & scratch test artifacts
 *.tmp
 .DS_Store
+__pycache__/
+*.py[cod]
 /fuzz/corpus/
 /fuzz/artifacts/

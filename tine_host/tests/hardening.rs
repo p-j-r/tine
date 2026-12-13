@@ -1,4 +1,4 @@
-//! T6 Security Hardening, Escape Suite, Deterministic Fuzz Harness, and Determinism Tests.
+//! T6 Security Hardening, Escape Suite, Deterministic Fuzz Suite, and Determinism Tests.
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
@@ -129,7 +129,7 @@ fn duplex_pipes() -> ((ChannelReader, ChannelWriter), (ChannelReader, ChannelWri
     )
 }
 
-/// Deterministic SplitMix64 PRNG for the in-test fuzz harness.
+/// Deterministic SplitMix64 PRNG for the in-test fuzz suite.
 struct SplitMix64 {
     state: u64,
 }
@@ -1022,7 +1022,7 @@ fn escape_10_wire_frame_oversized_and_10000_deep_json_bomb_preparse() {
     ));
     assert!(matches!(
         codec.read_frame(&mut Cursor::new(&oversized_chunk)),
-        Err(FrameError::FrameTooLarge { .. })
+        Err(FrameError::ChunkTooLarge { .. })
     ));
 
     // 2. 10,000-deep JSON nesting bombs (array and object) rejected pre-serde_json
@@ -1053,49 +1053,79 @@ fn escape_10_wire_frame_oversized_and_10000_deep_json_bomb_preparse() {
         ));
     }
 
-    // 3. Streaming HostServer::serve rejects both bombs over live pipes cleanly
-    let send_evil_after_handshake = |raw_evil_bytes: Vec<u8>| -> FrameError {
-        let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
-        let tmp = TempDir::new().unwrap();
-        let cfg = make_server_cfg(tmp.path().join("fp"));
-        let t = thread::spawn(move || {
-            let mut srv = HostServer::new(cfg);
-            srv.serve(&mut s_r, &mut s_w)
-        });
-        codec.client_handshake(&mut c_r, &mut c_w).unwrap();
-        // Server rejects oversized frames as soon as the 4-byte length prefix arrives
-        // and drops its reader, so sending trailing bytes over byte-wise channels may
-        // observe BrokenPipe.
-        match c_w.write_all(&raw_evil_bytes) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(e) => panic!("unexpected write error sending evil frame: {e}"),
-        }
-        let _ = c_w.flush();
-        drop(c_w);
-        drop(c_r);
-        t.join().unwrap().unwrap_err()
-    };
-
+    // 3. Streaming HostServer::serve rejects fatal oversized FrameLen with Err(FrameTooLarge)
+    //    AND recovers cleanly on post-read_exact 10,000-deep JSON nesting bombs (P19/F14).
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_server_cfg(tmp.path().join("fp"));
+    let t = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg);
+        srv.serve(&mut s_r, &mut s_w)
+    });
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+    // Server rejects oversized frames as soon as the 4-byte length prefix arrives
+    // and may observe BrokenPipe if client closes early; keep c_r open to read best-effort error.
+    match c_w.write_all(&evil_max) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("unexpected write error sending evil frame: {e}"),
+    }
+    let _ = c_w.flush();
+    let final_err = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(final_err.op(), Some("error"));
+    assert_eq!(final_err.header["kind"], "frame_too_large");
+    drop(c_w);
+    drop(c_r);
     assert!(matches!(
-        send_evil_after_handshake(evil_max),
-        FrameError::FrameTooLarge { .. }
+        t.join().unwrap(),
+        Err(FrameError::FrameTooLarge { .. })
     ));
+
+    // Recoverable JSON nesting bomb: emits `error` (`invalid_request`) and keeps serving!
+    let ((mut c_r2, mut c_w2), (mut s_r2, mut s_w2)) = duplex_pipes();
+    let cfg2 = make_server_cfg(tmp.path().join("fp2"));
+    let t2 = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg2);
+        srv.serve(&mut s_r2, &mut s_w2)
+    });
+    codec.client_handshake(&mut c_r2, &mut c_w2).unwrap();
 
     let mut bomb_wire = Vec::with_capacity(8 + array_bomb.len());
     bomb_wire.extend_from_slice(&((4 + array_bomb.len()) as u32).to_be_bytes());
     bomb_wire.extend_from_slice(&(array_bomb.len() as u32).to_be_bytes());
     bomb_wire.extend_from_slice(array_bomb.as_bytes());
-    assert!(matches!(
-        send_evil_after_handshake(bomb_wire),
-        FrameError::JsonNestingExceeded { .. }
-    ));
+    c_w2.write_all(&bomb_wire).unwrap();
+    c_w2.flush().unwrap();
+
+    let rec_err = codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(rec_err.op(), Some("error"));
+    assert_eq!(rec_err.header["kind"], "invalid_request");
+
+    // Subsequent valid request on the same stream succeeds!
+    codec
+        .write_frame(
+            &mut c_w2,
+            &json!({
+                "op": "check",
+                "id": "after-bomb",
+                "source": "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }"
+            }),
+            &[],
+        )
+        .unwrap();
+    let chk = codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(chk.op(), Some("checked"));
+    assert_eq!(chk.header["id"], "after-bomb");
+    assert_eq!(chk.header["ok"], true);
+    drop(c_w2);
+    drop(c_r2);
+    t2.join().unwrap().unwrap();
 }
 
-// ── 2. In-Test Deterministic Fuzz Harness (2,500+ inputs, zero panics) ──────
+// ── 2. In-Test Deterministic Fuzz Suite (2,500+ inputs, zero panics) ──────
 
 #[test]
-fn fuzz_harness_deterministic_3000_inputs_zero_panics() {
+fn fuzz_suite_deterministic_3000_inputs_zero_panics() {
     let mut prng = SplitMix64::new(0x5449_4e45_2026_0006);
 
     // Seed corpus for structural mutations

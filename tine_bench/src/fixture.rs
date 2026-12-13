@@ -84,7 +84,9 @@ pub fn estimate_tokens(code: &str) -> usize {
     tokens
 }
 
-/// Discovers and lexicographically sorts all task fixture directories inside `fixtures_dir`.
+/// Discovers and lexicographically sorts all benchmark task fixture directories inside
+/// `fixtures_dir` (requiring both `fixture.json` and `solution.rs`, so standalone demo
+/// fixtures such as `task_vc_demo` are excluded from the benchmark suite).
 pub fn discover_fixtures(fixtures_dir: &Path) -> Result<Vec<PathBuf>, BenchError> {
     if !fixtures_dir.is_dir() {
         return Err(BenchError::Fixture(format!(
@@ -97,7 +99,7 @@ pub fn discover_fixtures(fixtures_dir: &Path) -> Result<Vec<PathBuf>, BenchError
     for entry in fs::read_dir(fixtures_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() && path.join("fixture.json").is_file() {
+        if path.is_dir() && path.join("fixture.json").is_file() && path.join("solution.rs").is_file() {
             dirs.push(path);
         }
     }
@@ -253,4 +255,29 @@ fn collect_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discover_fixtures;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn discover_fixtures_skips_directories_without_solution_rs() {
+        let tmp = TempDir::new().unwrap();
+        let bench_dir = tmp.path().join("task_01_bench");
+        let demo_dir = tmp.path().join("task_vc_demo");
+        fs::create_dir_all(&bench_dir).unwrap();
+        fs::create_dir_all(&demo_dir).unwrap();
+
+        fs::write(bench_dir.join("fixture.json"), "{}").unwrap();
+        fs::write(bench_dir.join("solution.rs"), "").unwrap();
+
+        fs::write(demo_dir.join("fixture.json"), "{}").unwrap();
+        fs::write(demo_dir.join("task.rs"), "").unwrap();
+
+        let found = discover_fixtures(tmp.path()).unwrap();
+        assert_eq!(found, vec![bench_dir]);
+    }
 }

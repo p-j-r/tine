@@ -43,6 +43,71 @@ pub fn unified_diff(old: &str, new: &str, old_name: &str, new_name: &str) -> Str
         .to_string()
 }
 
+/// Render a unified diff for a file that may be newly added (`old = None`, emitting
+/// `--- /dev/null`) or deleted (`new = None`, emitting `+++ /dev/null`).
+pub fn unified_diff_file(old: Option<&str>, new: Option<&str>, path: &str) -> String {
+    match (old, new) {
+        (None, None) => String::new(),
+        (None, Some(new_text)) => {
+            if new_text.is_empty() {
+                format!("--- /dev/null\n+++ b/{path}\n")
+            } else {
+                unified_diff("", new_text, "/dev/null", &format!("b/{path}"))
+            }
+        }
+        (Some(old_text), None) => {
+            if old_text.is_empty() {
+                format!("--- a/{path}\n+++ /dev/null\n")
+            } else {
+                unified_diff(old_text, "", &format!("a/{path}"), "/dev/null")
+            }
+        }
+        (Some(old_text), Some(new_text)) => {
+            if old_text == new_text {
+                String::new()
+            } else {
+                unified_diff(old_text, new_text, &format!("a/{path}"), &format!("b/{path}"))
+            }
+        }
+    }
+}
+
+/// Render a unified diff for raw file bytes, falling back to a binary marker when either
+/// side contains NUL bytes or invalid UTF-8, and emitting `/dev/null` headers for adds/deletes.
+pub fn unified_diff_bytes(old: Option<&[u8]>, new: Option<&[u8]>, path: &str) -> String {
+    if old == new {
+        return String::new();
+    }
+    fn as_utf8(side: Option<&[u8]>) -> Option<Option<&str>> {
+        match side {
+            None => Some(None),
+            Some(bytes) => {
+                if bytes.contains(&0) {
+                    None
+                } else {
+                    std::str::from_utf8(bytes).ok().map(Some)
+                }
+            }
+        }
+    }
+    match (as_utf8(old), as_utf8(new)) {
+        (Some(o), Some(n)) => unified_diff_file(o, n, path),
+        _ => {
+            let a_hdr = if old.is_some() {
+                format!("a/{path}")
+            } else {
+                "/dev/null".to_string()
+            };
+            let b_hdr = if new.is_some() {
+                format!("b/{path}")
+            } else {
+                "/dev/null".to_string()
+            };
+            format!("--- {a_hdr}\n+++ {b_hdr}\nBinary files {a_hdr} and {b_hdr} differ\n")
+        }
+    }
+}
+
 /// Apply a unified diff patch to `base` text cleanly (deterministic line-based patcher).
 pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
     let mut base_lines: Vec<String> = base.lines().map(ToString::to_string).collect();

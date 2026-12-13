@@ -295,7 +295,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn vc_double_check_enforcement_handle_and_harness_grant() {
+fn vc_double_check_enforcement_handle_and_host_grant() {
     // 1. Unit check VcGrantConfig::attenuate rules.
     let parent = VcGrantConfig {
         repos: vec!["billing".into()],
@@ -359,7 +359,7 @@ fn vc_double_check_enforcement_handle_and_harness_grant() {
             .is_err()
     );
 
-    // 2. End-to-end HostServer enforcement: handle-level + VcGrantConfig harness checks
+    // 2. End-to-end HostServer enforcement: handle-level + VcGrantConfig host checks
     // refuse out-of-scope repos/paths, deny patterns, ro-vs-rw writes, and protected paths
     // BEFORE any `host_call` reaches the brain.
     let tmp = TempDir::new().unwrap();
@@ -397,7 +397,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         Err(TineError::PermissionDenied(_))
     );
 
-    // Harness VcGrantConfig refuses reading outside `ro` or inside `deny`, and refuses
+    // Host VcGrantConfig refuses reading outside `ro` or inside `deny`, and refuses
     // writing to `ro`-only path or protected paths (`.wot/`, `.eh/`, `OWNERS`, `protected_paths`).
     let e_outside_ro = matches!(tree.read("other/file.rs").await, Err(TineError::PermissionDenied(_)));
     let e_subdir_out = matches!(tree.subdir("other").await, Err(TineError::PermissionDenied(_)));
@@ -507,7 +507,7 @@ pub async fn run(cx: Cx) -> Result<()> {
                 assert_eq!(args["edits"][0]["path"], "src/billing/fixes/patch.rs");
                 json!({ "ok": true, "value": { "change_id": "chg-1", "rev_id": "rev:99" } })
             }
-            other => panic!("harness failed to block disallowed vc.{other} before brain: {args:?}"),
+            other => panic!("host failed to block disallowed vc.{other} before brain: {args:?}"),
         }
     });
     assert_eq!(done.op(), Some("done"), "unexpected outcome: {done:?}");
@@ -519,7 +519,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn vc_wot_acl_denied_even_when_harness_grant_allows() {
+fn vc_wot_acl_denied_even_when_host_grant_allows() {
     let tmp = TempDir::new().unwrap();
     let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
 
@@ -557,7 +557,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             "at" => json!({ "ok": true, "value": { "rev": "main@5", "writable": false } }),
             "read" => {
                 assert_eq!(args["path"], "src/billing/payroll.rs");
-                // Harness grant allowed `src/billing/payroll.rs`, so Wot's ACL check rejects it.
+                // Host grant allowed `src/billing/payroll.rs`, so Wot's ACL check rejects it.
                 json!({
                     "ok": false,
                     "error": {

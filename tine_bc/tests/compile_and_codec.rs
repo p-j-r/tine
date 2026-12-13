@@ -89,6 +89,11 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
         | Op::IterNext {
             dst_opt: dst,
             iter: src,
+        }
+        | Op::IterNextJump {
+            dst_item: dst,
+            iter: src,
+            ..
         } => {
             check_r(*dst, "dst");
             check_r(*src, "src");
@@ -586,6 +591,11 @@ fn compile_all_iterator_adapters_and_consumers() {
         .functions
         .iter()
         .any(|f| f.code.iter().any(|op| matches!(op, Op::IterNext { .. })));
+    let has_iter_next_jump = module.functions.iter().any(|f| {
+        f.code
+            .iter()
+            .any(|op| matches!(op, Op::IterNextJump { .. }))
+    });
     let has_iter_make = module
         .functions
         .iter()
@@ -595,6 +605,7 @@ fn compile_all_iterator_adapters_and_consumers() {
         .iter()
         .any(|f| f.code.iter().any(|op| matches!(op, Op::IterAdapt { .. })));
     assert!(has_iter_next);
+    assert!(has_iter_next_jump);
     assert!(has_iter_make);
     assert!(has_iter_adapt);
     verify_codec_roundtrip_and_hash(&module);
@@ -1058,4 +1069,75 @@ fn compile_higher_order_builtins_refs_casts_and_edge_cases() {
         f.code.iter().any(|op| matches!(op, Op::LoadBytes { .. }))
     }));
     verify_codec_roundtrip_and_hash(&module);
+}
+
+#[test]
+fn compile_integer_range_loops_without_iter_make_or_iter_next() {
+    let range_only_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut sum = 0u64;
+            for i in 0u64..100 {
+                if i == 10 { continue; }
+                sum += i;
+                if i == 50 { break; }
+            }
+            for j in 0u8..=u8::MAX {
+                sum += j as u64;
+            }
+            println!("{sum}");
+            Ok(())
+        }
+    "#;
+    let range_mod = check_and_compile(range_only_src, true);
+    let run_fn = range_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .expect("run fn");
+    assert!(!run_fn.code.iter().any(|op| matches!(
+        op,
+        Op::IterMake {
+            kind: tine_check::hir::IterKind::Range | tine_check::hir::IterKind::RangeInclusive,
+            ..
+        } | Op::IterNext { .. }
+            | Op::IterNextJump { .. }
+    )));
+    verify_codec_roundtrip_and_hash(&range_mod);
+
+    let iter_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let xs = vec![1i32, 2, 3];
+            let mut sum = 0i32;
+            for x in xs {
+                sum += x;
+            }
+            let mut it = [4i32, 5].into_iter();
+            let first = it.next();
+            println!("{sum} {first:?}");
+            Ok(())
+        }
+    "#;
+    let iter_mod = check_and_compile(iter_src, true);
+    let iter_run = iter_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .expect("run fn");
+    assert!(
+        iter_run
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::IterNextJump { .. }))
+    );
+    assert!(
+        iter_run
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::IterNext { .. }))
+    );
+    verify_codec_roundtrip_and_hash(&iter_mod);
 }

@@ -5,6 +5,7 @@ pub mod caps;
 pub mod error;
 pub mod fastpath;
 pub mod format_and_traits;
+pub(crate) mod gc;
 pub mod heap;
 pub mod iter;
 pub mod snapshot;

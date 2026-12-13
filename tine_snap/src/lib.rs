@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! `tine_snap` — Versioned binary VM snapshots, V1→V2→V3 migrations, HMAC-SHA256
-//! harness authentication helpers, and deterministic JSONL host-call replay.
+//! snapshot authentication helpers, and deterministic JSONL host-call replay.
 
 pub mod auth;
 pub mod codec;
@@ -17,4 +17,7 @@ pub use codec::{
 };
 pub use error::SnapError;
 pub use migrate::{migrate_to_latest, migrate_v1_to_v2, migrate_v2_to_v3};
-pub use replay::{ReplaySession, read_replay_jsonl, write_replay_jsonl};
+pub use replay::{
+    REPLAY_HEADER_KIND, REPLAY_HEADER_VERSION, ReplayLogHeader, ReplaySession, read_replay_jsonl,
+    read_replay_jsonl_with_header, write_replay_jsonl, write_replay_jsonl_with_header,
+};

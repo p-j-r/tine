@@ -1667,3 +1667,87 @@ fn ok_cases(x: Option<i32>, other: Option<i32>) {
         );
     }
 }
+
+#[test]
+fn humanizes_syntax_kind_tokens_and_suppresses_cascading_errors() {
+    let cases = [
+        ("fn f() { let x = v[0; }", "']'"),
+        ("fn f() { let v = [1, 2; }", "','"),
+        ("fn f() { let x = foo(1, 2; }", "')'"),
+        ("fn f() { let a = 1\nlet b = 2; }", "';'"),
+        ("fn f() { match x { 1 => 2, 3 4 } }", "'=>'"),
+        ("struct S { a i32 }", "':'"),
+        ("fn f(x: i32 y: i32) {}", "`,`"),
+        ("fn f() -> { 1 }", "type"),
+        ("fn f() { let (a b) = (1, 2); }", "expected ','"),
+        ("fn f() { let [a b] = [1, 2]; }", "expected ',', got identifier"),
+    ];
+    for (src, expected_needle) in cases {
+        let out = parse(src);
+        assert!(out.has_errors(), "expected error for `{src}`");
+        for err in &out.errors {
+            for raw in [
+                "COMMA",
+                "R_BRACK",
+                "L_BRACK",
+                "SEMICOLON",
+                "COLON",
+                "R_PAREN",
+                "L_PAREN",
+                "L_CURLY",
+                "R_CURLY",
+                "FAT_ARROW",
+                "THIN_ARROW",
+                "IDENT",
+            ] {
+                assert!(
+                    !err.message.contains(raw),
+                    "raw SyntaxKind `{raw}` leaked in `{}` for `{src}`",
+                    err.message
+                );
+            }
+        }
+        assert!(
+            out.errors.iter().any(|e| e.message.contains(expected_needle)),
+            "expected `{expected_needle}` in errors for `{src}`, got: {:?}",
+            out.errors
+        );
+    }
+
+    // Missing delimiter in a single statement must not flood with cascading errors.
+    let missing_rbrack = "fn f() {\n    let v = [1, 2, 3;\n    let y = 4;\n}\n";
+    let out_rbrack = parse(missing_rbrack);
+    assert_eq!(
+        out_rbrack.errors.len(),
+        1,
+        "expected single non-cascading error for missing `]`, got: {:?}",
+        out_rbrack.errors
+    );
+
+    let missing_rparen = "fn f() {\n    let x = foo(1, 2;\n    let y = 3;\n}\n";
+    let out_rparen = parse(missing_rparen);
+    assert_eq!(
+        out_rparen.errors.len(),
+        1,
+        "expected single non-cascading error for missing `)`, got: {:?}",
+        out_rparen.errors
+    );
+
+    let missing_semi = "fn f() {\n    let x = 1\n    let y = 2;\n}\n";
+    let out_semi = parse(missing_semi);
+    assert_eq!(
+        out_semi.errors.len(),
+        1,
+        "expected single non-cascading error for missing `;`, got: {:?}",
+        out_semi.errors
+    );
+
+    let missing_macro_rbrack = "fn f() {\n    let v = vec![1, 2;\n    let y = 3;\n}\n";
+    let out_macro = parse(missing_macro_rbrack);
+    assert_eq!(
+        out_macro.errors.len(),
+        1,
+        "expected single non-cascading error for missing `]` in vec!, got: {:?}",
+        out_macro.errors
+    );
+}
