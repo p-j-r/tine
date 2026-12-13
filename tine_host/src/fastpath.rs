@@ -1867,7 +1867,8 @@ fn generate_fastpath_rust_source(spec: &CompiledHelperSpec) -> Result<String, Fa
 fn generate_fastpath_wasm_source(spec: &CompiledHelperSpec) -> Result<String, FastPathError> {
     let mut out = generate_fastpath_rt_module(spec)?;
     out.push_str(
-        r#"unsafe extern "C" {
+        r#"#[link(wasm_import_module = "env")]
+unsafe extern "C" {
     fn tine_record_panic(ptr: i32, len: i32);
 }
 

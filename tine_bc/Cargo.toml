@@ -9,4 +9,3 @@ tine_check.workspace = true
 tine_syntax.workspace = true
 blake3.workspace = true
 serde.workspace = true
-serde_json.workspace = true
