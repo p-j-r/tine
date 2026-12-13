@@ -210,9 +210,7 @@ impl<K, V> HashMap<K, V> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        for b in &mut self.buckets {
-            *b = Bucket::Empty;
-        }
+        self.buckets.fill(Bucket::Empty);
         self.tombstones = 0;
     }
 

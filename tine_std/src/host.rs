@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, Poll, Waker};
 
 /// A host call issued by `cx` capabilities or replayed by the `test-host` oracle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,17 +37,7 @@ pub trait HostBackend: Send + Sync {
 
 /// Tiny single-threaded executor used by the `rustc` oracle and `sim` runners.
 pub fn block_on<F: Future>(fut: F) -> F::Output {
-    fn noop_raw_waker() -> RawWaker {
-        fn no_op(_: *const ()) {}
-        fn clone(data: *const ()) -> RawWaker {
-            RawWaker::new(data, &VTABLE)
-        }
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-
-    let waker = unsafe_free_waker(noop_raw_waker());
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut pinned = Box::pin(fut);
     loop {
         match Pin::as_mut(&mut pinned).poll(&mut cx) {
@@ -55,16 +45,6 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
             Poll::Pending => {}
         }
     }
-}
-
-fn unsafe_free_waker(raw: RawWaker) -> Waker {
-    // Wait: `Waker::from_raw` is unsafe in std! Let's use `std::task::Wake` + `Arc` so we stay `#![forbid(unsafe_code)]`!
-    let _ = raw;
-    struct NoopWake;
-    impl std::task::Wake for NoopWake {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-    Waker::from(std::sync::Arc::new(NoopWake))
 }
 
 /// Deterministic test-host backend that replays a recorded [`HostCallLog`].
