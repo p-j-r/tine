@@ -1374,3 +1374,51 @@ pub async fn run(_cx: Cx) -> Result<()> {
         rep.tine_diagnostics
     );
 }
+
+#[test]
+fn b3_harmless_attributes_accepted_with_rustc_parity() {
+    let src = r#"
+#![allow(dead_code)]
+#![doc = "Crate-level doc attribute"]
+use tine_std::prelude::*;
+
+#[doc = "Custom struct documentation"]
+/// Line doc comment on struct
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[rustfmt::skip]
+struct Packet {
+    #[doc = "Field doc"]
+    kind: u32,
+}
+
+#[allow(clippy::needless_return)]
+#[warn(unused_variables)]
+#[expect(unused_variables)]
+#[must_use]
+#[inline(always)]
+fn add_fast(a: i32, b: i32) -> i32 {
+    let temp = 999;
+    return a + b;
+}
+
+#[inline]
+#[inline(never)]
+#[cold]
+fn slow_branch(flag: bool) -> String {
+    if flag { "cold".to_string() } else { "warm".to_string() }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let p = Packet { kind: 7 };
+    let v = add_fast(20, 22);
+    let tag = slow_branch(p.kind > 0);
+    println!("p={:?};v={v};tag={tag}", p);
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default())
+        .expect("B3 harmless attributes must behave identically under VM and rustc");
+    assert_eq!(rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(rep.vm.stdout, "p=Packet { kind: 7 };v=42;tag=cold\n");
+}

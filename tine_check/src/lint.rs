@@ -275,70 +275,123 @@ impl<'a> Linter<'a> {
 
     fn check_attrs(&mut self, attrs: &[Attr], target: AttrTarget) {
         for attr in attrs {
-            if attr.name == "allow" {
-                if attr.meta_list_items().is_none() {
-                    self.emit(
-                        "T0009",
-                        "malformed `#[allow(...)]` attribute",
-                        attr.span,
-                        "expected `#[allow(lint_name)]`",
-                    );
-                }
-                continue;
-            }
-            if attr.name == "derive" && !attr.is_inner {
-                if target != AttrTarget::StructOrEnum {
-                    self.emit(
-                        "T0009",
-                        "`#[derive(...)]` is only allowed on struct and enum definitions",
-                        attr.span,
-                        "move `#[derive(...)]` onto a `struct` or `enum`",
-                    );
-                    continue;
-                }
-                let Some(items) = attr.meta_list_items() else {
-                    self.emit(
-                        "T0009",
-                        "malformed `#[derive(...)]` attribute",
-                        attr.span,
-                        "provide one or more supported traits such as `#[derive(Debug, Clone)]`",
-                    );
-                    continue;
-                };
-                if items.is_empty() {
-                    self.emit(
-                        "T0009",
-                        "empty `#[derive()]` attribute is not allowed",
-                        attr.span,
-                        "specify at least one supported trait or remove `#[derive()]`",
-                    );
-                    continue;
-                }
-                for raw_trait in items {
-                    let trimmed = raw_trait.trim();
-                    let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
-                    if !ALLOWED_DERIVES.contains(&simple) {
-                        let help = if simple == "Display" {
-                            "Rust has no `Display` derive: print with `{:?}` and `derive(Debug)`, or write a method that returns a `String`"
-                        } else {
-                            "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
-                        };
+            let norm_name: String = attr.name.chars().filter(|c| !c.is_whitespace()).collect();
+            let simple_name = norm_name.as_str();
+            match simple_name {
+                "allow" | "warn" | "expect" => {
+                    if attr.meta_list_items().is_none() {
                         self.emit(
                             "T0009",
-                            format!("unsupported derive trait `{trimmed}` in Tine"),
+                            format!("malformed `#[{simple_name}(...)]` attribute"),
                             attr.span,
-                            help,
+                            format!("expected `#[{simple_name}(lint_name)]`"),
                         );
                     }
+                    continue;
                 }
-                continue;
+                "inline" => {
+                    let ok = if attr.tokens_text.trim().is_empty() {
+                        true
+                    } else if let Some(items) = attr.meta_list_items() {
+                        items.len() == 1 && matches!(items[0].trim(), "always" | "never")
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        self.emit(
+                            "T0009",
+                            "malformed `#[inline]` attribute",
+                            attr.span,
+                            "use `#[inline]`, `#[inline(always)]`, or `#[inline(never)]`",
+                        );
+                    }
+                    continue;
+                }
+                "must_use" | "cold" | "non_exhaustive" | "doc" => {
+                    continue;
+                }
+                "rustfmt::skip" => {
+                    continue;
+                }
+                _ if simple_name.starts_with("clippy::") => {
+                    continue;
+                }
+                "deny" | "forbid" => {
+                    self.emit(
+                        "T0009",
+                        format!("attribute `#[{simple_name}]` is forbidden in Tine"),
+                        attr.span,
+                        format!(
+                            "`#[{simple_name}(...)]` turns warnings into errors so `rustc` could reject a program the VM accepts; use `#[warn(...)]` or `#[allow(...)]` instead"
+                        ),
+                    );
+                    continue;
+                }
+                "track_caller" => {
+                    self.emit(
+                        "T0009",
+                        "attribute `#[track_caller]` is forbidden in Tine",
+                        attr.span,
+                        "`#[track_caller]` changes panic file and line locations so VM panic output would differ from `rustc`",
+                    );
+                    continue;
+                }
+                "derive" if !attr.is_inner => {
+                    if target != AttrTarget::StructOrEnum {
+                        self.emit(
+                            "T0009",
+                            "`#[derive(...)]` is only allowed on struct and enum definitions",
+                            attr.span,
+                            "move `#[derive(...)]` onto a `struct` or `enum`",
+                        );
+                        continue;
+                    }
+                    let Some(items) = attr.meta_list_items() else {
+                        self.emit(
+                            "T0009",
+                            "malformed `#[derive(...)]` attribute",
+                            attr.span,
+                            "provide one or more supported traits such as `#[derive(Debug, Clone)]`",
+                        );
+                        continue;
+                    };
+                    if items.is_empty() {
+                        self.emit(
+                            "T0009",
+                            "empty `#[derive()]` attribute is not allowed",
+                            attr.span,
+                            "specify at least one supported trait or remove `#[derive()]`",
+                        );
+                        continue;
+                    }
+                    for raw_trait in items {
+                        let trimmed = raw_trait.trim();
+                        let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+                        if !ALLOWED_DERIVES.contains(&simple) {
+                            let help = if simple == "Display" {
+                                "Rust has no `Display` derive: print with `{:?}` and `derive(Debug)`, or write a method that returns a `String`"
+                            } else {
+                                "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
+                            };
+                            self.emit(
+                                "T0009",
+                                format!("unsupported derive trait `{trimmed}` in Tine"),
+                                attr.span,
+                                help,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    self.emit(
+                        "T0009",
+                        format!("attribute `#[{}]` is forbidden in Tine", attr.name),
+                        attr.span,
+                        "only `#[derive(...)]`, `#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[allow]`/`#[warn]`/`#[expect]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, and `#[clippy::...]` are allowed",
+                    );
+                }
             }
-            self.emit(
-                "T0009",
-                format!("attribute `#[{}]` is forbidden in Tine", attr.name),
-                attr.span,
-                "only `#[derive(...)]` for supported traits and `#[allow(...)]` are allowed",
-            );
         }
     }
 

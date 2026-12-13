@@ -115,6 +115,28 @@ pub async fn run(_cx: Cx) -> Result<()> {
     );
     assert_has_code("#[test] fn f() {}", "T0009");
     assert_has_code("#[cfg(target_os = \"linux\")] fn f() {}", "T0009");
+    assert_has_code("#[repr(C)] struct R { x: i32 }", "T0009");
+    assert_has_code("#[no_mangle] fn nm() {}", "T0009");
+    assert_has_code("#[export_name = \"foo\"] fn en() {}", "T0009");
+    assert_has_code("#[path = \"other.rs\"] mod sub {}", "T0009");
+    let deny_out = check_source("#[deny(unused)] fn d() { let x = 1; }", lib_opts());
+    assert!(
+        deny_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("errors")),
+        "expected T0009 for #[deny(unused)] explaining warnings->errors, got:\n{}",
+        deny_out.render("deny.rs")
+    );
+    let forbid_out = check_source("#[forbid(unused)] fn fb() {}", lib_opts());
+    assert!(
+        forbid_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("errors")),
+        "expected T0009 for #[forbid(unused)], got:\n{}",
+        forbid_out.render("forbid.rs")
+    );
+    let tc_out = check_source("#[track_caller] fn tc() {}", lib_opts());
+    assert!(
+        tc_out.diagnostics.iter().any(|d| d.code == "T0009" && d.help.as_deref().unwrap_or("").contains("panic")),
+        "expected T0009 for #[track_caller], got:\n{}",
+        tc_out.render("track_caller.rs")
+    );
 
     // T0010: external crate paths
     assert_has_code("use serde::Deserialize;", "T0010");
