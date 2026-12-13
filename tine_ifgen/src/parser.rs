@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use syn::{
     Attribute, Block, Expr, Fields, FnArg, GenericArgument, GenericParam, Item, Lit, Meta, Pat,
-    PathArguments, ReturnType, Stmt, Type, TypeParamBound, Visibility,
+    PathArguments, PointerMutability, ReturnType, Stmt, Type, TypeParamBound, Visibility,
 };
 
 /// Determine Appendix A.4 routing for a root `Cx` capability field.
@@ -396,14 +396,13 @@ fn extract_fn_inputs<'a>(
     for arg in inputs {
         match arg {
             FnArg::Receiver(recv) => {
-                receiver = if recv.reference.is_some() {
-                    if recv.mutability.is_some() {
-                        ReceiverKind::RefMut
-                    } else {
-                        ReceiverKind::Ref
+                receiver = match &recv.kind {
+                    syn::ReceiverKind::Reference(_, _, Some(_)) => ReceiverKind::RefMut,
+                    syn::ReceiverKind::Reference(_, _, None) => ReceiverKind::Ref,
+                    syn::ReceiverKind::Value | syn::ReceiverKind::Typed(_, _) => {
+                        ReceiverKind::Value
                     }
-                } else {
-                    ReceiverKind::Value
+                    _ => ReceiverKind::Value,
                 };
             }
             FnArg::Typed(pat_ty) => {
@@ -492,22 +491,17 @@ pub fn format_type(ty: &Type) -> String {
         }
         Type::Paren(tp) => format!("({})", format_type(&tp.elem)),
         Type::Ptr(tp) => {
-            let kw = if tp.mutability.is_some() {
-                "*mut"
-            } else {
-                "*const"
+            let kw = match tp.mutability {
+                PointerMutability::Mut(_) => "*mut",
+                PointerMutability::Const(_) => "*const",
             };
             format!("{kw} {}", format_type(&tp.elem))
         }
         Type::Never(_) => "!".to_string(),
         Type::Infer(_) => "_".to_string(),
-        Type::BareFn(bf) => {
-            let inputs: Vec<String> = bf
-                .inputs
-                .iter()
-                .map(|arg| format_type(&arg.ty))
-                .collect();
-            let ret = match &bf.output {
+        Type::FnPtr(fp) => {
+            let inputs: Vec<String> = fp.inputs.iter().map(|arg| format_type(&arg.ty)).collect();
+            let ret = match &fp.output {
                 ReturnType::Default => String::new(),
                 ReturnType::Type(_, rty) => format!(" -> {}", format_type(rty)),
             };
@@ -574,7 +568,11 @@ fn format_path_segment(seg: &syn::PathSegment) -> String {
             out.push('>');
         }
         PathArguments::Parenthesized(paren) => {
-            let inputs: Vec<String> = paren.inputs.iter().map(format_type).collect();
+            let inputs: Vec<String> = paren
+                .inputs
+                .iter()
+                .map(|arg| format_type(&arg.ty))
+                .collect();
             out.push('(');
             out.push_str(&inputs.join(", "));
             out.push(')');
@@ -772,9 +770,7 @@ fn extract_host_call_in_expr(expr: &Expr) -> Option<HostCallInfo> {
                 return Some(found);
             }
             for arm in &em.arms {
-                if let Some((_, guard)) = &arm.guard
-                    && let Some(found) = extract_host_call_in_expr(guard)
-                {
+                if let Some(found) = extract_host_call_in_pat(&arm.pat) {
                     return Some(found);
                 }
                 if let Some(found) = extract_host_call_in_expr(&arm.body) {
@@ -802,6 +798,31 @@ fn extract_host_call_in_expr(expr: &Expr) -> Option<HostCallInfo> {
         Expr::Index(ei) => extract_host_call_in_expr(&ei.expr)
             .or_else(|| extract_host_call_in_expr(&ei.index)),
         Expr::Cast(ec) => extract_host_call_in_expr(&ec.expr),
+        _ => None,
+    }
+}
+
+fn extract_host_call_in_pat(pat: &Pat) -> Option<HostCallInfo> {
+    match pat {
+        Pat::Guard(pg) => {
+            extract_host_call_in_pat(&pg.pat).or_else(|| extract_host_call_in_expr(&pg.guard))
+        }
+        Pat::Or(po) => po.cases.iter().find_map(extract_host_call_in_pat),
+        Pat::Paren(pp) => extract_host_call_in_pat(&pp.pat),
+        Pat::Reference(pr) => extract_host_call_in_pat(&pr.pat),
+        Pat::Type(pt) => extract_host_call_in_pat(&pt.pat),
+        Pat::Ident(pi) => pi
+            .subpat
+            .as_ref()
+            .and_then(|(_, sub)| extract_host_call_in_pat(sub)),
+        Pat::Tuple(pt) => pt.elems.iter().find_map(extract_host_call_in_pat),
+        Pat::Slice(ps) => ps.elems.iter().find_map(extract_host_call_in_pat),
+        Pat::TupleStruct(pts) => pts.elems.iter().find_map(extract_host_call_in_pat),
+        Pat::Struct(ps) => ps
+            .fields
+            .iter()
+            .find_map(|f| extract_host_call_in_pat(&f.pat)),
+        Pat::Const(pc) => extract_host_call_in_block(&pc.block),
         _ => None,
     }
 }
@@ -895,6 +916,54 @@ mod tests {
 
         let ty_impl: Type = parse_quote!(impl Into<String>);
         assert_eq!(format_type(&ty_impl), "impl Into<String>");
+
+        let ty_ptr_const: Type = parse_quote!(*const u8);
+        assert_eq!(format_type(&ty_ptr_const), "*const u8");
+
+        let ty_ptr_mut: Type = parse_quote!(*mut u8);
+        assert_eq!(format_type(&ty_ptr_mut), "*mut u8");
+
+        let ty_fn_ptr: Type = parse_quote!(fn(usize, &str) -> Result<()>);
+        assert_eq!(format_type(&ty_fn_ptr), "fn(usize, &str) -> Result<()>");
+
+        let ty_fn_ptr_unit: Type = parse_quote!(fn());
+        assert_eq!(format_type(&ty_fn_ptr_unit), "fn()");
+
+        let ty_fn_trait: Type = parse_quote!(impl FnMut(usize, &str) -> bool);
+        assert_eq!(format_type(&ty_fn_trait), "impl FnMut(usize, &str) -> bool");
+    }
+
+    #[test]
+    fn extract_fn_inputs_handles_syn3_receivers() {
+        let method_val: syn::ImplItemFn = parse_quote!(pub fn a(self, x: usize) {});
+        let (recv_val, params_val) = extract_fn_inputs(&method_val.sig.inputs).unwrap();
+        assert_eq!(recv_val, ReceiverKind::Value);
+        assert_eq!(params_val.len(), 1);
+        assert_eq!(params_val[0].name, "x");
+
+        let method_mut_val: syn::ImplItemFn = parse_quote!(pub fn b(mut self) {});
+        let (recv_mut_val, _) = extract_fn_inputs(&method_mut_val.sig.inputs).unwrap();
+        assert_eq!(recv_mut_val, ReceiverKind::Value);
+
+        let method_ref: syn::ImplItemFn = parse_quote!(pub fn c(&self) {});
+        let (recv_ref, _) = extract_fn_inputs(&method_ref.sig.inputs).unwrap();
+        assert_eq!(recv_ref, ReceiverKind::Ref);
+
+        let method_ref_mut: syn::ImplItemFn = parse_quote!(pub fn d(&mut self) {});
+        let (recv_ref_mut, _) = extract_fn_inputs(&method_ref_mut.sig.inputs).unwrap();
+        assert_eq!(recv_ref_mut, ReceiverKind::RefMut);
+    }
+
+    #[test]
+    fn extract_host_call_walks_match_arm_pat_guard() {
+        let block: Block = parse_quote!({
+            match flag {
+                true if self.call_sync("guarded_call", ()) => Ok(()),
+                _ => Ok(()),
+            }
+        });
+        let hc = extract_host_call_in_block(&block).expect("expected host call in match guard");
+        assert_eq!(hc.method.as_deref(), Some("guarded_call"));
     }
 
     #[test]

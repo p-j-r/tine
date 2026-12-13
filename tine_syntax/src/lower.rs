@@ -972,21 +972,12 @@ impl<'a> LowerCtx<'a> {
             if idx == 0 {
                 if let Some(anchor) = seg.type_anchor() {
                     let anchor_span = self.span(anchor.syntax().text_range());
-                    let mut anchor_types = anchor
-                        .syntax()
-                        .children()
-                        .filter_map(ast::Type::cast);
-                    let ty = anchor_types
-                        .next()
+                    let ty = anchor
+                        .self_ty()
                         .map(|t| self.lower_ty(t))
                         .unwrap_or_else(|| Ty::Error(anchor_span));
-                    let as_trait = anchor.path_type().or_else(|| {
-                        anchor_types.next().and_then(|t| match t {
-                            ast::Type::PathType(pt) => Some(pt),
-                            _ => None,
-                        })
-                    });
-                    let as_trait = as_trait
+                    let as_trait = anchor
+                        .trait_()
                         .and_then(|pt| pt.path())
                         .map(|p| Box::new(self.lower_path(p)));
                     qualified_self = Some(QualifiedSelf {
@@ -1574,36 +1565,22 @@ impl<'a> LowerCtx<'a> {
                 Expr::Paren { expr: inner, span }
             }
             ast::Expr::UnderscoreExpr(ue) => Expr::Underscore(self.span(ue.syntax().text_range())),
-            ast::Expr::AsmExpr(it) => Expr::Unsupported {
-                kind: "asm".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
-            ast::Expr::BecomeExpr(it) => Expr::Unsupported {
-                kind: "become".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
-            ast::Expr::YieldExpr(it) => Expr::Unsupported {
-                kind: "yield".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
-            ast::Expr::YeetExpr(it) => Expr::Unsupported {
-                kind: "yeet".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
-            ast::Expr::OffsetOfExpr(it) => Expr::Unsupported {
-                kind: "offset_of".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
-            ast::Expr::FormatArgsExpr(it) => Expr::Unsupported {
-                kind: "format_args".to_owned(),
-                text: it.syntax().text().to_string(),
-                span: self.span(it.syntax().text_range()),
-            },
+            ast::Expr::AsmExpr(it) => self.unsupported_expr("asm", &it),
+            ast::Expr::BecomeExpr(it) => self.unsupported_expr("become", &it),
+            ast::Expr::YieldExpr(it) => self.unsupported_expr("yield", &it),
+            ast::Expr::YeetExpr(it) => self.unsupported_expr("yeet", &it),
+            ast::Expr::OffsetOfExpr(it) => self.unsupported_expr("offset_of", &it),
+            ast::Expr::FormatArgsExpr(it) => self.unsupported_expr("format_args", &it),
+            ast::Expr::CfgPredExpr(it) => self.unsupported_expr("cfg_pred", &it),
+            ast::Expr::IncludeBytesExpr(it) => self.unsupported_expr("include_bytes", &it),
+        }
+    }
+
+    fn unsupported_expr(&self, kind: &str, node: &impl AstNode) -> Expr {
+        Expr::Unsupported {
+            kind: kind.to_owned(),
+            text: node.syntax().text().to_string(),
+            span: self.span(node.syntax().text_range()),
         }
     }
 
@@ -1895,16 +1872,19 @@ impl<'a> LowerCtx<'a> {
                 Some(mc) => Pat::MacroCall(self.lower_macro_call(mc)),
                 None => Pat::Error(self.span(mp.syntax().text_range())),
             },
-            ast::Pat::BoxPat(bp) => Pat::Unsupported {
-                kind: "box_pat".to_owned(),
-                text: bp.syntax().text().to_string(),
-                span: self.span(bp.syntax().text_range()),
-            },
-            ast::Pat::ConstBlockPat(cbp) => Pat::Unsupported {
-                kind: "const_block_pat".to_owned(),
-                text: cbp.syntax().text().to_string(),
-                span: self.span(cbp.syntax().text_range()),
-            },
+            ast::Pat::BoxPat(bp) => self.unsupported_pat("box_pat", &bp),
+            ast::Pat::ConstBlockPat(cbp) => self.unsupported_pat("const_block_pat", &cbp),
+            ast::Pat::CfgPredPat(it) => self.unsupported_pat("cfg_pred_pat", &it),
+            ast::Pat::DerefPat(it) => self.unsupported_pat("deref_pat", &it),
+            ast::Pat::NotNull(it) => self.unsupported_pat("not_null_pat", &it),
+        }
+    }
+
+    fn unsupported_pat(&self, kind: &str, node: &impl AstNode) -> Pat {
+        Pat::Unsupported {
+            kind: kind.to_owned(),
+            text: node.syntax().text().to_string(),
+            span: self.span(node.syntax().text_range()),
         }
     }
 
@@ -2058,6 +2038,15 @@ impl<'a> LowerCtx<'a> {
                 Some(mc) => Ty::MacroCall(self.lower_macro_call(mc)),
                 None => Ty::Error(self.span(mt.syntax().text_range())),
             },
+            ast::Type::PatternType(it) => self.unsupported_ty("pattern_type", &it),
+        }
+    }
+
+    fn unsupported_ty(&self, kind: &str, node: &impl AstNode) -> Ty {
+        Ty::Unsupported {
+            kind: kind.to_owned(),
+            text: node.syntax().text().to_string(),
+            span: self.span(node.syntax().text_range()),
         }
     }
 

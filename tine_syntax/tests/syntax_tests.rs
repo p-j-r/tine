@@ -1089,3 +1089,365 @@ fn complex<'a>(
     ));
 }
 
+#[test]
+fn qualified_self_type_anchor_lowering() {
+    use tine_syntax::ast::Expr;
+
+    let src = r#"
+type Assoc = <[u8; 4] as MyTrait>::Item;
+type Nested = <<A as B>::C as D>::E;
+
+fn f() {
+    let _ = <Vec<i32> as IntoIterator>::into_iter(vec![1]);
+    let _ = <Vec<i32>>::new();
+    let _: <[u8; 4] as MyTrait>::Item = 0;
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+
+    // 1. `type Assoc = <[u8; 4] as MyTrait>::Item;`
+    let Item::TypeAlias(ta0) = &out.program.items[0] else {
+        panic!("expected TypeAlias Assoc");
+    };
+    let Some(Ty::Path(p0)) = &ta0.ty else {
+        panic!("expected Ty::Path");
+    };
+    let qs0 = p0.qualified_self.as_ref().expect("expected qualified_self");
+    assert!(matches!(qs0.ty.as_ref(), Ty::Array { .. }));
+    let tr0 = qs0.as_trait.as_ref().expect("expected as_trait");
+    assert_eq!(tr0.as_ident(), Some("MyTrait"));
+    assert_eq!(p0.segment_names(), vec!["Item"]);
+    assert_eq!(out.source_map.snippet(qs0.span), "<[u8; 4] as MyTrait>");
+
+    // 2. `type Nested = <<A as B>::C as D>::E;`
+    let Item::TypeAlias(ta1) = &out.program.items[1] else {
+        panic!("expected TypeAlias Nested");
+    };
+    let Some(Ty::Path(p1)) = &ta1.ty else {
+        panic!("expected Ty::Path");
+    };
+    let qs1 = p1.qualified_self.as_ref().expect("expected outer qualified_self");
+    let Ty::Path(inner_p) = qs1.ty.as_ref() else {
+        panic!("expected inner Ty::Path");
+    };
+    let inner_qs = inner_p
+        .qualified_self
+        .as_ref()
+        .expect("expected inner qualified_self");
+    assert!(matches!(inner_qs.ty.as_ref(), Ty::Path(p) if p.as_ident() == Some("A")));
+    assert_eq!(
+        inner_qs.as_trait.as_ref().and_then(|p| p.as_ident()),
+        Some("B")
+    );
+    assert_eq!(inner_p.segment_names(), vec!["C"]);
+    assert_eq!(qs1.as_trait.as_ref().and_then(|p| p.as_ident()), Some("D"));
+    assert_eq!(p1.segment_names(), vec!["E"]);
+
+    // 3. `<Vec<i32> as IntoIterator>::into_iter(...)` and `<Vec<i32>>::new()`
+    let Item::Fn(f) = &out.program.items[2] else {
+        panic!("expected fn f");
+    };
+    let body = f.body.as_ref().unwrap();
+    let Stmt::Let(l0) = &body.stmts[0] else {
+        panic!("expected let 0");
+    };
+    let Some(Expr::Call { callee, .. }) = &l0.init else {
+        panic!("expected Call");
+    };
+    let Expr::Path(call_p0) = callee.as_ref() else {
+        panic!("expected callee Path");
+    };
+    let call_qs0 = call_p0.qualified_self.as_ref().unwrap();
+    assert!(matches!(call_qs0.ty.as_ref(), Ty::Path(p) if p.segments[0].ident == "Vec"));
+    assert_eq!(
+        call_qs0.as_trait.as_ref().and_then(|p| p.as_ident()),
+        Some("IntoIterator")
+    );
+    assert_eq!(call_p0.segment_names(), vec!["into_iter"]);
+
+    let Stmt::Let(l1) = &body.stmts[1] else {
+        panic!("expected let 1");
+    };
+    let Some(Expr::Call { callee: callee1, .. }) = &l1.init else {
+        panic!("expected Call");
+    };
+    let Expr::Path(call_p1) = callee1.as_ref() else {
+        panic!("expected callee1 Path");
+    };
+    let call_qs1 = call_p1.qualified_self.as_ref().unwrap();
+    assert!(matches!(call_qs1.ty.as_ref(), Ty::Path(p) if p.segments[0].ident == "Vec"));
+    assert!(call_qs1.as_trait.is_none());
+    assert_eq!(call_p1.segment_names(), vec!["new"]);
+
+    // 4. Malformed type anchors must recover cleanly without panicking.
+    let (ty_missing_self, errs1) = parse_ty("< as Trait>::Assoc");
+    assert!(!errs1.is_empty());
+    let Some(Ty::Path(p_err1)) = ty_missing_self else {
+        panic!("expected recovered Ty::Path");
+    };
+    let qs_err1 = p_err1.qualified_self.as_ref().unwrap();
+    assert!(matches!(qs_err1.ty.as_ref(), Ty::Error(_)));
+
+    let (ty_missing_trait, errs_mt) = parse_ty("<T as >::Assoc");
+    assert!(!errs_mt.is_empty());
+    let Some(Ty::Path(p_err_mt)) = ty_missing_trait else {
+        panic!("expected recovered Ty::Path");
+    };
+    let qs_err_mt = p_err_mt.qualified_self.as_ref().unwrap();
+    assert!(matches!(qs_err_mt.ty.as_ref(), Ty::Path(p) if p.as_ident() == Some("T")));
+    assert!(qs_err_mt.as_trait.is_none());
+
+    let (ty_bad_trait, errs2) = parse_ty("<T as ()>::Assoc");
+    assert!(!errs2.is_empty());
+    let Some(Ty::Path(p_err2)) = ty_bad_trait else {
+        panic!("expected recovered Ty::Path");
+    };
+    let qs_err2 = p_err2.qualified_self.as_ref().unwrap();
+    assert!(matches!(qs_err2.ty.as_ref(), Ty::Path(p) if p.as_ident() == Some("T")));
+    assert!(qs_err2.as_trait.is_none());
+}
+
+#[test]
+fn lowers_new_ra_ap_syntax_0_370_unsupported_constructs_losslessly() {
+    use tine_syntax::ast::Expr;
+
+    let src = r#"
+type Bounded = k#pattern_type(u8 is 0..10);
+type BoundedBuiltin = builtin#pattern_type(i32 is 1..=5);
+
+fn unsupported_items() {
+    let a = k#cfg(any(true, x = "y"));
+    let b = builtin#cfg(unix);
+    let c = k#include_bytes;
+    let d = builtin#include_bytes;
+
+    let k#cfg(unix) = true;
+    let builtin#cfg(all()) = true;
+    let k#deref(_) = 1;
+    let builtin#deref(inner) = 2;
+    let (!p | !&0) = ();
+    let !null = ();
+    let _ = (a, b, c, d);
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+
+    // Types: Type::PatternType
+    let Item::TypeAlias(ta0) = &out.program.items[0] else {
+        panic!("expected TypeAlias Bounded");
+    };
+    assert!(matches!(
+        &ta0.ty,
+        Some(Ty::Unsupported { kind, text, span })
+            if kind == "pattern_type"
+            && out.source_map.snippet(*span) == text
+            && text.contains("u8 is 0..10")
+    ));
+
+    let Item::TypeAlias(ta1) = &out.program.items[1] else {
+        panic!("expected TypeAlias BoundedBuiltin");
+    };
+    assert!(matches!(
+        &ta1.ty,
+        Some(Ty::Unsupported { kind, text, span })
+            if kind == "pattern_type"
+            && out.source_map.snippet(*span) == text
+    ));
+
+    let Item::Fn(f) = &out.program.items[2] else {
+        panic!("expected fn");
+    };
+    let body = f.body.as_ref().unwrap();
+
+    // Expr::CfgPredExpr and Expr::IncludeBytesExpr
+    let expected_exprs = [
+        (0, "cfg_pred"),
+        (1, "cfg_pred"),
+        (2, "include_bytes"),
+        (3, "include_bytes"),
+    ];
+    for (idx, expected_kind) in expected_exprs {
+        let Stmt::Let(ls) = &body.stmts[idx] else {
+            panic!("expected let stmt {idx}");
+        };
+        match &ls.init {
+            Some(Expr::Unsupported { kind, text, span }) => {
+                assert_eq!(kind, expected_kind);
+                assert_eq!(out.source_map.snippet(*span), text);
+            }
+            other => panic!("expected Expr::Unsupported at stmt {idx}, got {other:?}"),
+        }
+    }
+
+    // Pat::CfgPredPat, Pat::DerefPat, Pat::NotNull
+    let expected_pats = [
+        (4, "cfg_pred_pat"),
+        (5, "cfg_pred_pat"),
+        (6, "deref_pat"),
+        (7, "deref_pat"),
+        (9, "not_null_pat"),
+    ];
+    for (idx, expected_kind) in expected_pats {
+        let Stmt::Let(ls) = &body.stmts[idx] else {
+            panic!("expected let stmt {idx}");
+        };
+        match &ls.pat {
+            Pat::Unsupported { kind, text, span } => {
+                assert_eq!(kind, expected_kind);
+                assert_eq!(out.source_map.snippet(*span), text);
+            }
+            other => panic!("expected Pat::Unsupported at stmt {idx}, got {other:?}"),
+        }
+    }
+
+    // `let (!p | !&0) = ();` -> Pat::Or containing Pat::Unsupported("not_null_pat")
+    let Stmt::Let(or_let) = &body.stmts[8] else {
+        panic!("expected or_let");
+    };
+    let Pat::Paren { pat: inner_or, .. } = &or_let.pat else {
+        panic!("expected Paren pat, got {:?}", or_let.pat);
+    };
+    let Pat::Or { pats, .. } = inner_or.as_ref() else {
+        panic!("expected Or pat, got {:?}", inner_or);
+    };
+    assert_eq!(pats.len(), 2);
+    assert!(matches!(&pats[0], Pat::Unsupported { kind, .. } if kind == "not_null_pat"));
+    assert!(matches!(&pats[1], Pat::Unsupported { kind, .. } if kind == "not_null_pat"));
+
+    // Serde round-trip works for all new Unsupported AST nodes.
+    let json = serde_json::to_string(&out).expect("serialize");
+    let decoded: tine_syntax::ParseOutput = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(out, decoded);
+
+    // Fragment helpers and malformed `!` pattern recovery.
+    let (e, errs) = parse_expr("k#cfg(unix)");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(e, Some(Expr::Unsupported { kind, .. }) if kind == "cfg_pred"));
+
+    let (e2, errs) = parse_expr("k#include_bytes");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(e2, Some(Expr::Unsupported { kind, .. }) if kind == "include_bytes"));
+
+    let (p, errs) = parse_pat("k#deref(x)");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(p, Some(Pat::Unsupported { kind, .. }) if kind == "deref_pat"));
+
+    let (p_bad, errs_bad) = parse_pat("!");
+    assert!(!errs_bad.is_empty());
+    assert!(matches!(p_bad, Some(Pat::Unsupported { kind, .. }) if kind == "not_null_pat"));
+
+    let (ty, errs) = parse_ty("k#pattern_type(u8 is 0..10)");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(matches!(ty, Some(Ty::Unsupported { kind, .. }) if kind == "pattern_type"));
+}
+
+#[test]
+fn parses_chained_let_guards_in_match_arms_and_if_while() {
+    use tine_syntax::ast::Expr;
+
+    let src = r#"
+struct Foo {
+    a: i32,
+}
+
+fn check(opt: Option<i32>, other: Option<i32>, third: Option<i32>, flag: bool) -> i32 {
+    if let Some(a) = opt && let Some(b) = other && a == b {
+        return a;
+    }
+    while let Some(v) = opt && v > 0 {
+        break;
+    }
+    let m_ok = matches!(opt, Some(x) if let Some(y) = other && y > x);
+    let _ = m_ok;
+    match opt {
+        Some(x) if let Some(y) = other && y > x => y,
+        Some(x) if flag && let Some(y) = other && let Some(z) = third && y == z => y + z,
+        _ if let Foo { a } = Foo { a: 1 } => a,
+        _ => 0,
+    }
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+
+    let Item::Fn(f) = &out.program.items[1] else {
+        panic!("expected fn check");
+    };
+    let body = f.body.as_ref().unwrap();
+
+    // `if let Some(a) = opt && let Some(b) = other && a == b`
+    let Stmt::Expr(Expr::If { cond, .. }, false) = &body.stmts[0] else {
+        panic!("expected if expr");
+    };
+    assert!(matches!(
+        cond.as_ref(),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Binary { op: BinOp::And, .. })
+    ));
+
+    // `matches!(opt, Some(x) if let Some(y) = other && y > x)`
+    let Stmt::Let(m_let) = &body.stmts[2] else {
+        panic!("expected let m_ok");
+    };
+    let Some(Expr::MacroCall(mc)) = &m_let.init else {
+        panic!("expected matches! macro");
+    };
+    let MacroArgs::Matches { guard, .. } = &mc.args else {
+        panic!("expected MacroArgs::Matches");
+    };
+    let g = guard.as_ref().expect("expected matches! guard");
+    assert!(matches!(
+        g.as_ref(),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Let { .. })
+    ));
+
+    // Tail `match opt { ... }`
+    let Some(Expr::Match { arms, .. }) = body.tail_expr.as_deref() else {
+        panic!("expected tail match");
+    };
+    assert_eq!(arms.len(), 4);
+
+    // Arm 0: `Some(x) if let Some(y) = other && y > x`
+    let g0 = arms[0].guard.as_ref().expect("arm 0 guard");
+    assert!(matches!(
+        g0,
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Let { .. })
+            && matches!(rhs.as_ref(), Expr::Binary { op: BinOp::Gt, .. })
+    ));
+
+    // Arm 1: `Some(x) if flag && let Some(y) = other && let Some(z) = third && y == z`
+    let g1 = arms[1].guard.as_ref().expect("arm 1 guard");
+    assert!(matches!(
+        g1,
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Binary { op: BinOp::And, .. })
+            && matches!(rhs.as_ref(), Expr::Binary { op: BinOp::Eq, .. })
+    ));
+
+    // Arm 2: `_ if let Foo { a } = Foo { a: 1 }`
+    let g2 = arms[2].guard.as_ref().expect("arm 2 guard");
+    assert!(matches!(
+        g2,
+        Expr::Let { pat, expr, .. }
+            if matches!(pat.as_ref(), Pat::Struct { .. })
+            && matches!(expr.as_ref(), Expr::StructLit { .. })
+    ));
+}
