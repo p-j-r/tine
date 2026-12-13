@@ -58,6 +58,7 @@ pub struct InferredClosure {
     pub owner_fn: RawFnId,
     pub kind: ClosureKind,
     pub is_move: bool,
+    pub is_async: bool,
     pub captures: Vec<InferredCapture>,
     pub params: Vec<(usize, String, InferTy, bool, InferredPat, Span)>,
     pub ret_ty: InferTy,
@@ -275,6 +276,7 @@ pub enum InferredExprKind {
         args: Vec<InferredExpr>,
     },
     Closure(RawClosureId),
+    AsyncBlock(RawClosureId),
     Range {
         start: Option<Box<InferredExpr>>,
         end: Option<Box<InferredExpr>>,
@@ -2157,6 +2159,13 @@ impl<'a> BodyChecker<'a> {
                     InferTy::Future(inner_t) => {
                         self.unify(&out_ty, &inner_t, span);
                     }
+                    InferTy::Cap(CapTyKind::AgentHandle) => {
+                        let rep_res = InferTy::Result {
+                            ok: Box::new(InferTy::Cap(CapTyKind::Report)),
+                            err: Box::new(InferTy::TineError),
+                        };
+                        self.unify(&out_ty, &rep_res, span);
+                    }
                     InferTy::Error => {
                         self.unify(&out_ty, &InferTy::Error, span);
                     }
@@ -2184,11 +2193,12 @@ impl<'a> BodyChecker<'a> {
             } => self.check_method_call(receiver, method, turbofish, args, expected, span),
             Expr::Closure {
                 is_move,
+                is_async,
                 params,
                 ret_ty,
                 body,
                 ..
-            } => self.check_closure(*is_move, params, ret_ty.as_ref(), body, expected, span),
+            } => self.check_closure(*is_move, *is_async, params, ret_ty.as_ref(), body, expected, span),
             Expr::Range {
                 start,
                 end,
@@ -2225,6 +2235,7 @@ impl<'a> BodyChecker<'a> {
                     span,
                 }
             }
+            Expr::Block(b) if b.is_async => self.check_async_block(b, expected),
             Expr::Block(b) => {
                 let cb = self.check_block(b, expected);
                 let ty = cb.ty.clone();
@@ -3217,10 +3228,12 @@ impl<'a> BodyChecker<'a> {
                         };
                     }
                 }
-                if segs.len() == 2 && !p.leading_colon && segs[0] == "Self" {
-                    if let Some(aty) = self.assoc_types.get(segs[1]) {
-                        return aty.clone();
-                    }
+                if segs.len() == 2
+                    && !p.leading_colon
+                    && segs[0] == "Self"
+                    && let Some(aty) = self.assoc_types.get(segs[1])
+                {
+                    return aty.clone();
                 }
                 let mut targs = Vec::new();
                 if let Some(last) = p.segments.last()
@@ -5172,6 +5185,14 @@ impl<'a> BodyChecker<'a> {
                             });
                         }
                     }
+                    InferTy::TyVar(_) => {
+                        let ok_var = self.tcx.fresh_var();
+                        let inferred_ret = InferTy::Result {
+                            ok: Box::new(ok_var),
+                            err: err.clone(),
+                        };
+                        let _ = self.tcx.unify(&self.ret_ty, &inferred_ret);
+                    }
                     InferTy::Error => {}
                     other => {
                         self.emit(
@@ -5196,6 +5217,10 @@ impl<'a> BodyChecker<'a> {
             InferTy::Option(inner_t) => {
                 match ret_ty {
                     InferTy::Option(_) => {}
+                    InferTy::TyVar(_) => {
+                        let some_var = self.tcx.fresh_var();
+                        let _ = self.tcx.unify(&self.ret_ty, &InferTy::Option(Box::new(some_var)));
+                    }
                     InferTy::Error => {}
                     other => {
                         self.emit(
@@ -5275,6 +5300,9 @@ impl<'a> BodyChecker<'a> {
                 params,
                 ret,
             } => {
+                if path == "tine_std::cx::join_all" || path == "tine_std::cx::join_any" {
+                    return self.check_call_join(path, args, expected, span);
+                }
                 self.unify_call_ret_with_expected(&ret, expected);
                 let args_out = self.check_call_args(&params, args, span);
                 InferredExpr {
@@ -8320,16 +8348,158 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
+    fn check_call_join(
+        &mut self,
+        path: String,
+        args: &[Expr],
+        expected: Option<&InferTy>,
+        span: Span,
+    ) -> InferredExpr {
+        let is_any = path == "tine_std::cx::join_any";
+        if args.len() != 1 {
+            self.emit(
+                "T0105",
+                format!("expected 1 argument for `{}`, found {}", path.rsplit("::").next().unwrap_or(&path), args.len()),
+                span,
+            );
+            return InferredExpr {
+                kind: InferredExprKind::CallBuiltin {
+                    path,
+                    args: Vec::new(),
+                    type_args: Vec::new(),
+                },
+                ty: InferTy::Error,
+                span,
+            };
+        }
+        let elem_var = self.tcx.fresh_var();
+        let expected_vec = InferTy::Vec(Box::new(elem_var.clone()));
+        let arg0 = self.check_expr_expect(&args[0], Some(&expected_vec));
+        let arg0 = self.coerce_expr(arg0, &expected_vec);
+
+        let mut resolved_elem = self.tcx.resolve_shallow(&elem_var);
+        if matches!(resolved_elem, InferTy::TyVar(_)) {
+            let mut hint_elem = None;
+            if let Some(exp) = expected
+                && let InferTy::Future(exp_out) = self.tcx.resolve_shallow(exp)
+                && !is_any
+                && let InferTy::Vec(out_elem) = self.tcx.resolve_shallow(&exp_out)
+            {
+                let out_elem_res = self.tcx.resolve_deep(&out_elem);
+                let agent_res = InferTy::Result {
+                    ok: Box::new(InferTy::Cap(CapTyKind::Report)),
+                    err: Box::new(InferTy::TineError),
+                };
+                if !matches!(out_elem_res, InferTy::TyVar(_)) && out_elem_res != agent_res {
+                    hint_elem = Some(InferTy::Future(Box::new(out_elem_res)));
+                }
+            }
+            let default_ty = hint_elem.unwrap_or(InferTy::Cap(CapTyKind::AgentHandle));
+            let _ = self.tcx.unify(&elem_var, &default_ty);
+            resolved_elem = self.tcx.resolve_shallow(&elem_var);
+        }
+
+        let ret_inner = match &resolved_elem {
+            InferTy::Cap(CapTyKind::AgentHandle) => {
+                if is_any {
+                    InferTy::Result {
+                        ok: Box::new(InferTy::Tuple(vec![
+                            InferTy::Usize,
+                            InferTy::Cap(CapTyKind::Report),
+                            InferTy::Vec(Box::new(InferTy::Cap(CapTyKind::AgentHandle))),
+                        ])),
+                        err: Box::new(InferTy::TineError),
+                    }
+                } else {
+                    InferTy::Vec(Box::new(InferTy::Result {
+                        ok: Box::new(InferTy::Cap(CapTyKind::Report)),
+                        err: Box::new(InferTy::TineError),
+                    }))
+                }
+            }
+            InferTy::Future(out_ty) => {
+                if is_any {
+                    InferTy::Result {
+                        ok: Box::new(InferTy::Tuple(vec![
+                            InferTy::Usize,
+                            (**out_ty).clone(),
+                            InferTy::Vec(Box::new(InferTy::Future(out_ty.clone()))),
+                        ])),
+                        err: Box::new(InferTy::TineError),
+                    }
+                } else {
+                    InferTy::Vec(out_ty.clone())
+                }
+            }
+            InferTy::Error => InferTy::Error,
+            other => {
+                self.emit(
+                    "T0105",
+                    format!(
+                        "`{}` expects `Vec<AgentHandle>` or `Vec<impl Future>`, found `Vec<{}>`",
+                        if is_any { "join_any" } else { "join_all" },
+                        format_infer_ty(other)
+                    ),
+                    span,
+                );
+                InferTy::Error
+            }
+        };
+
+        let ret = InferTy::Future(Box::new(ret_inner));
+        self.unify_call_ret_with_expected(&ret, expected);
+        InferredExpr {
+            kind: InferredExprKind::CallBuiltin {
+                path,
+                args: vec![arg0],
+                type_args: vec![resolved_elem],
+            },
+            ty: ret,
+            span,
+        }
+    }
+
+    fn check_async_block(
+        &mut self,
+        block: &Block,
+        expected: Option<&InferTy>,
+    ) -> InferredExpr {
+        let mut sync_block = block.clone();
+        sync_block.is_async = false;
+        sync_block.is_move = false;
+        let span = block.span;
+        let body = Expr::Block(sync_block);
+        let exp_ret = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+            Some(InferTy::Future(inner)) => Some(*inner),
+            _ => None,
+        };
+        let (cid, c_ret_ty, _param_tys, _kind) = self.check_closure_common(
+            block.is_move,
+            true,
+            &[],
+            exp_ret,
+            &body,
+            span,
+        );
+        InferredExpr {
+            kind: InferredExprKind::AsyncBlock(cid),
+            ty: InferTy::Future(Box::new(c_ret_ty)),
+            span,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_closure(
         &mut self,
         is_move: bool,
+        is_async: bool,
         params: &[ast::ClosureParam],
         ret_ty: Option<&ast::Ty>,
         body: &Expr,
         expected: Option<&InferTy>,
         span: Span,
     ) -> InferredExpr {
-        let (exp_params, exp_ret) = match expected.map(|e| self.tcx.resolve_shallow(e)) {
+        let (exp_params, exp_ret_outer) = match expected.map(|e| self.tcx.resolve_shallow(e)) {
             Some(InferTy::FnPtr { params: ps, ret })
             | Some(InferTy::Closure { params: ps, ret, .. }) => (Some(ps), Some(*ret)),
             _ => (None, None),
@@ -8349,12 +8519,74 @@ impl<'a> BodyChecker<'a> {
             );
         }
 
+        let explicit_ret = ret_ty.map(|rt| self.resolve_ty_infer(rt));
+        let exp_body_ret = if is_async {
+            match exp_ret_outer.map(|r| self.tcx.resolve_shallow(&r)) {
+                Some(InferTy::Future(inner)) => Some(*inner),
+                Some(other @ InferTy::TyVar(_)) => {
+                    let inner = explicit_ret.clone().unwrap_or_else(|| self.tcx.fresh_var());
+                    let _ = self.tcx.unify(&other, &InferTy::Future(Box::new(inner.clone())));
+                    Some(inner)
+                }
+                _ => explicit_ret,
+            }
+        } else {
+            explicit_ret.or(exp_ret_outer)
+        };
+
+        let saved_param_tys = exp_params;
+        let param_inputs: Vec<(Option<&ast::Ty>, &ast::Pat, Span, Option<InferTy>)> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ep = saved_param_tys.as_ref().and_then(|v| v.get(i)).cloned();
+                (p.ty.as_ref(), &p.pat, p.span, ep)
+            })
+            .collect();
+
+        let (cid, c_ret_ty, param_tys, kind) = self.check_closure_common(
+            is_move,
+            is_async,
+            &param_inputs,
+            exp_body_ret,
+            body,
+            span,
+        );
+
+        let ret_out = if is_async {
+            InferTy::Future(Box::new(c_ret_ty))
+        } else {
+            c_ret_ty
+        };
+
+        InferredExpr {
+            kind: InferredExprKind::Closure(cid),
+            ty: InferTy::Closure {
+                id: cid,
+                params: param_tys,
+                ret: Box::new(ret_out),
+                kind,
+            },
+            span,
+        }
+    }
+
+    fn check_closure_common(
+        &mut self,
+        is_move: bool,
+        is_async: bool,
+        params: &[(Option<&ast::Ty>, &ast::Pat, Span, Option<InferTy>)],
+        exp_ret: Option<InferTy>,
+        body: &Expr,
+        span: Span,
+    ) -> (RawClosureId, InferTy, Vec<InferTy>, ClosureKind) {
         let cid = RawClosureId(self.closures.len());
         self.closures.push(InferredClosure {
             id: cid,
             owner_fn: self.fn_id,
             kind: ClosureKind::Fn,
             is_move,
+            is_async,
             captures: Vec::new(),
             params: Vec::new(),
             ret_ty: InferTy::Unit,
@@ -8386,24 +8618,21 @@ impl<'a> BodyChecker<'a> {
 
         let mut param_tys = Vec::with_capacity(params.len());
         let mut params_out = Vec::with_capacity(params.len());
-        for (i, p) in params.iter().enumerate() {
-            let pty = if let Some(ty_ast) = &p.ty {
+        for (i, (ty_opt, pat, pspan, exp_p)) in params.iter().enumerate() {
+            let pty = if let Some(ty_ast) = ty_opt {
                 self.resolve_ty_infer(ty_ast)
-            } else if let Some(ep) = exp_params.as_ref().and_then(|v| v.get(i)) {
+            } else if let Some(ep) = exp_p {
                 ep.clone()
             } else {
                 self.tcx.fresh_var()
             };
-            let pat_out = self.bind_pat(&p.pat, &pty, false, None, true);
-            let var_id = first_pat_var(&pat_out).unwrap_or_else(|| self.alloc_var(format!("_p{i}"), pty.clone(), false, p.span));
+            let pat_out = self.bind_pat(pat, &pty, false, None, true);
+            let var_id = first_pat_var(&pat_out).unwrap_or_else(|| self.alloc_var(format!("_p{i}"), pty.clone(), false, *pspan));
             param_tys.push(pty.clone());
-            params_out.push((var_id, format!("_p{i}"), pty, false, pat_out, p.span));
+            params_out.push((var_id, format!("_p{i}"), pty, false, pat_out, *pspan));
         }
 
-        let c_ret_ty = ret_ty
-            .map(|rt| self.resolve_ty_infer(rt))
-            .or(exp_ret)
-            .unwrap_or_else(|| self.tcx.fresh_var());
+        let c_ret_ty = exp_ret.unwrap_or_else(|| self.tcx.fresh_var());
         self.ret_ty = c_ret_ty.clone();
 
         let body_out = self.check_expr_expect(body, Some(&c_ret_ty));
@@ -8420,6 +8649,7 @@ impl<'a> BodyChecker<'a> {
             owner_fn: cs.owner_fn,
             kind,
             is_move: cs.is_move,
+            is_async,
             captures: cs.captures,
             params: params_out,
             ret_ty: c_ret_ty.clone(),
@@ -8428,17 +8658,7 @@ impl<'a> BodyChecker<'a> {
             span,
         };
         self.closures[cid.0] = cl;
-
-        InferredExpr {
-            kind: InferredExprKind::Closure(cid),
-            ty: InferTy::Closure {
-                id: cid,
-                params: param_tys,
-                ret: Box::new(c_ret_ty),
-                kind,
-            },
-            span,
-        }
+        (cid, c_ret_ty, param_tys, kind)
     }
 
     fn check_if(
@@ -9849,8 +10069,10 @@ impl<'a> BodyChecker<'a> {
                 CapTyKind::Report => {
                     matches!(tr, BuiltinTrait::Clone | BuiltinTrait::Debug | BuiltinTrait::PartialEq)
                 }
+                CapTyKind::AgentHandle => matches!(tr, BuiltinTrait::IntoFuture),
                 _ => false,
             },
+            InferTy::Future(_) => matches!(tr, BuiltinTrait::Future | BuiltinTrait::IntoFuture),
             InferTy::Struct { id, args } => {
                 let sdef = &self.raw.structs[id.0];
                 let derived = DeriveKind::from_name(tr.name()).is_some_and(|d| sdef.derives.contains(&d));
@@ -9948,95 +10170,74 @@ impl<'a> BodyChecker<'a> {
                 true
             }
             (InferTy::Vec(_), InferTy::JsonValue) => true,
-            (InferTy::Bool, dst)
-                if matches!(
-                    dst,
-                    InferTy::U8
-                        | InferTy::U16
-                        | InferTy::U32
-                        | InferTy::U64
-                        | InferTy::U128
-                        | InferTy::Usize
-                        | InferTy::I8
-                        | InferTy::I16
-                        | InferTy::I32
-                        | InferTy::I64
-                        | InferTy::I128
-                        | InferTy::Isize
-                ) =>
-            {
-                true
-            }
-            (InferTy::Char, dst) if matches!(dst, InferTy::U32 | InferTy::U64 | InferTy::U128) => true,
-            (InferTy::U8, dst)
-                if matches!(
-                    dst,
-                    InferTy::U16
-                        | InferTy::U32
-                        | InferTy::U64
-                        | InferTy::U128
-                        | InferTy::Usize
-                        | InferTy::I16
-                        | InferTy::I32
-                        | InferTy::I64
-                        | InferTy::I128
-                        | InferTy::Isize
-                        | InferTy::F32
-                        | InferTy::F64
-                ) =>
-            {
-                true
-            }
-            (InferTy::U16, dst)
-                if matches!(
-                    dst,
-                    InferTy::U32
-                        | InferTy::U64
-                        | InferTy::U128
-                        | InferTy::Usize
-                        | InferTy::I32
-                        | InferTy::I64
-                        | InferTy::I128
-                        | InferTy::F32
-                        | InferTy::F64
-                ) =>
-            {
-                true
-            }
-            (InferTy::U32, dst)
-                if matches!(
-                    dst,
-                    InferTy::U64 | InferTy::U128 | InferTy::I64 | InferTy::I128 | InferTy::F64
-                ) =>
-            {
-                true
-            }
-            (InferTy::U64, dst) if matches!(dst, InferTy::U128 | InferTy::I128) => true,
-            (InferTy::I8, dst)
-                if matches!(
-                    dst,
-                    InferTy::I16
-                        | InferTy::I32
-                        | InferTy::I64
-                        | InferTy::I128
-                        | InferTy::Isize
-                        | InferTy::F32
-                        | InferTy::F64
-                ) =>
-            {
-                true
-            }
-            (InferTy::I16, dst)
-                if matches!(
-                    dst,
-                    InferTy::I32 | InferTy::I64 | InferTy::I128 | InferTy::Isize | InferTy::F32 | InferTy::F64
-                ) =>
-            {
-                true
-            }
-            (InferTy::I32, dst) if matches!(dst, InferTy::I64 | InferTy::I128 | InferTy::F64) => {
-                true
-            }
+            (
+                InferTy::Bool,
+                InferTy::U8
+                | InferTy::U16
+                | InferTy::U32
+                | InferTy::U64
+                | InferTy::U128
+                | InferTy::Usize
+                | InferTy::I8
+                | InferTy::I16
+                | InferTy::I32
+                | InferTy::I64
+                | InferTy::I128
+                | InferTy::Isize,
+            ) => true,
+            (InferTy::Char, InferTy::U32 | InferTy::U64 | InferTy::U128) => true,
+            (
+                InferTy::U8,
+                InferTy::U16
+                | InferTy::U32
+                | InferTy::U64
+                | InferTy::U128
+                | InferTy::Usize
+                | InferTy::I16
+                | InferTy::I32
+                | InferTy::I64
+                | InferTy::I128
+                | InferTy::Isize
+                | InferTy::F32
+                | InferTy::F64,
+            ) => true,
+            (
+                InferTy::U16,
+                InferTy::U32
+                | InferTy::U64
+                | InferTy::U128
+                | InferTy::Usize
+                | InferTy::I32
+                | InferTy::I64
+                | InferTy::I128
+                | InferTy::F32
+                | InferTy::F64,
+            ) => true,
+            (
+                InferTy::U32,
+                InferTy::U64 | InferTy::U128 | InferTy::I64 | InferTy::I128 | InferTy::F64,
+            ) => true,
+            (InferTy::U64, InferTy::U128 | InferTy::I128) => true,
+            (
+                InferTy::I8,
+                InferTy::I16
+                | InferTy::I32
+                | InferTy::I64
+                | InferTy::I128
+                | InferTy::Isize
+                | InferTy::F32
+                | InferTy::F64,
+            ) => true,
+            (
+                InferTy::I16,
+                InferTy::I32
+                | InferTy::I64
+                | InferTy::I128
+                | InferTy::Isize
+                | InferTy::F32
+                | InferTy::F64,
+            ) => true,
+            (InferTy::I32, InferTy::I64 | InferTy::I128 | InferTy::F64) => true,
             (InferTy::I64, InferTy::I128) | (InferTy::F32, InferTy::F64) => true,
             _ => self.raw.trait_impls.iter().any(|imp| {
                 imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)

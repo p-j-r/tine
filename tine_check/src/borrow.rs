@@ -1237,7 +1237,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 Vec::new()
             }
 
-            CheckedExprKind::Closure(cid) => {
+            CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
                 let mut capture_origins = Vec::new();
                 let closures = self.checker.closures;
                 if let Some(cl) = closures.get(cid.0) {
@@ -1902,7 +1902,7 @@ fn compute_expr_last_use(
         CheckedExprKind::Var(vid) => {
             last_use.insert(*vid, cur);
         }
-        CheckedExprKind::Closure(cid) => {
+        CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
             if let Some(cl) = closures.get(cid.0) {
                 for cap in &cl.captures {
                     last_use.insert(cap.outer_var, cur);

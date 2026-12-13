@@ -149,11 +149,10 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_has_code("use serde::Deserialize;", "T0010");
     assert_has_code("fn f() { let _ = tokio::spawn(1); }", "T0010");
 
-    // T0011: .await in closures, non-async fn, async blocks/closures, gen fn/blocks
+    // T0011: .await in sync closures/fn, gen fn/blocks
     assert_has_code("async fn f() { let v = vec![1]; let _ = v.iter().map(|x| foo(x).await); } async fn foo(_x: &i32) -> i32 { 1 }", "T0011");
     assert_has_code("fn f() { let _ = bar().await; } async fn bar() -> i32 { 1 }", "T0011");
-    assert_has_code("async fn f() { let _ = async { 1 }; }", "T0011");
-    assert_has_code("async fn f() { let _ = async || 1; }", "T0011");
+    assert_has_code("async fn f() { let _ = || { bar().await }; } async fn bar() -> i32 { 1 }", "T0011");
     assert_has_code("gen fn f() -> i32 { 1 }", "T0011");
     assert_has_code("fn f() { let _ = gen { 1 }; }", "T0011");
 

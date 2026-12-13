@@ -57,6 +57,8 @@ struct ProgramCompiler<'a> {
     functions: Vec<BcFunction>,
     consts: Vec<BcConst>,
     builtin_wrappers: BTreeMap<(String, Vec<CheckedTy>, Vec<CheckedTy>, CheckedTy), FnIdx>,
+    async_closure_wrappers: BTreeMap<ClosureId, FnIdx>,
+    join_thunks: [Option<FnIdx>; 2],
     struct_needs_drop: Vec<bool>,
     enum_needs_drop: Vec<bool>,
     closure_needs_drop: Vec<bool>,
@@ -153,6 +155,8 @@ impl<'a> ProgramCompiler<'a> {
             functions: Vec::new(),
             consts: Vec::new(),
             builtin_wrappers: BTreeMap::new(),
+            async_closure_wrappers: BTreeMap::new(),
+            join_thunks: [None, None],
             struct_needs_drop,
             enum_needs_drop,
             closure_needs_drop,
@@ -194,6 +198,124 @@ impl<'a> ProgramCompiler<'a> {
         self.bytes_pool.push(bs.to_vec());
         self.bytes_map.insert(bs.to_vec(), idx);
         idx
+    }
+
+    fn get_or_create_async_closure_wrapper(
+        &mut self,
+        cid: ClosureId,
+        span: Span,
+    ) -> Result<FnIdx, CompileError> {
+        if let Some(&idx) = self.async_closure_wrappers.get(&cid) {
+            return Ok(idx);
+        }
+        let cl = self.checked.closures[cid.0].clone();
+        let body_fn_idx = self.closure_fn_idx(cid);
+        let wrapper_idx = self.functions.len() as FnIdx;
+        let param_tys: Vec<CheckedTy> = cl.params.iter().map(|p| p.ty.clone()).collect();
+        let ret_ty = CheckedTy::Future(Box::new(cl.ret_ty.clone()));
+        let cap_count = u16::try_from(cl.captures.len())
+            .map_err(|_| CompileError::new("too many closure captures", span))?;
+        let param_count = u16::try_from(cl.params.len())
+            .map_err(|_| CompileError::new("too many closure parameters", span))?;
+
+        self.functions.push(BcFunction {
+            id: wrapper_idx,
+            name: format!("__async_closure_wrap_{}", cid.0),
+            is_closure: true,
+            is_async: false,
+            is_pure_fastpath_eligible: false,
+            param_count,
+            capture_count: cap_count,
+            reg_count: 0,
+            param_tys: param_tys.clone(),
+            ret_ty: ret_ty.clone(),
+            callees: Vec::new(),
+            source_span: span,
+            code: Vec::new(),
+            spans: Vec::new(),
+        });
+        self.async_closure_wrappers.insert(cid, wrapper_idx);
+
+        let mut fc = FnCompiler::new(self, span);
+        let mut cap_specs = Vec::with_capacity(cl.captures.len());
+        let mut clear_regs = Vec::new();
+        for cap in &cl.captures {
+            let r = fc.alloc_reg()?;
+            cap_specs.push((r, cap.mode));
+            if cap.mode == CaptureMode::ByValue && fc.ty_needs_drop(&cap.ty) {
+                clear_regs.push(r);
+            }
+        }
+        let mut arg_regs = Vec::with_capacity(cl.params.len());
+        for _ in &cl.params {
+            arg_regs.push(fc.alloc_reg()?);
+        }
+        let dst = fc.alloc_reg()?;
+        fc.emit(
+            Op::MakeFuture {
+                dst,
+                fn_idx: body_fn_idx,
+                captures: cap_specs,
+                args: arg_regs,
+            },
+            span,
+        );
+        for r in clear_regs {
+            fc.emit(Op::LoadUnit { dst: r }, span);
+        }
+        fc.emit(Op::Return(dst), span);
+        let built = fc.finish(
+            wrapper_idx,
+            format!("__async_closure_wrap_{}", cid.0),
+            true,
+            false,
+            false,
+            param_count,
+            cap_count,
+            param_tys,
+            ret_ty,
+        )?;
+        self.functions[wrapper_idx as usize] = built;
+        Ok(wrapper_idx)
+    }
+
+    fn get_or_create_join_thunk(&mut self, is_any: bool, span: Span) -> Result<FnIdx, CompileError> {
+        let slot = usize::from(is_any);
+        if let Some(idx) = self.join_thunks[slot] {
+            return Ok(idx);
+        }
+        let fn_idx = self.functions.len() as FnIdx;
+        let name = if is_any {
+            "__join_any_thunk".to_owned()
+        } else {
+            "__join_all_thunk".to_owned()
+        };
+        let param_tys = vec![CheckedTy::Vec(Box::new(CheckedTy::Future(Box::new(CheckedTy::Unit))))];
+        self.functions.push(BcFunction {
+            id: fn_idx,
+            name: name.clone(),
+            is_closure: false,
+            is_async: true,
+            is_pure_fastpath_eligible: false,
+            param_count: 1,
+            capture_count: 0,
+            reg_count: 2,
+            param_tys: param_tys.clone(),
+            ret_ty: CheckedTy::Unit,
+            callees: Vec::new(),
+            source_span: span,
+            code: vec![
+                Op::JoinFutures {
+                    dst: 1,
+                    items: 0,
+                    is_any,
+                },
+                Op::Return(1),
+            ],
+            spans: vec![span, span],
+        });
+        self.join_thunks[slot] = Some(fn_idx);
+        Ok(fn_idx)
     }
 
     fn get_or_create_builtin_wrapper(
@@ -383,6 +505,9 @@ impl<'a> ProgramCompiler<'a> {
             let r = fc.alloc_reg()?;
             fc.var_regs.insert(cap.inner_var, r);
             fc.local_tys.insert(cap.inner_var, cap.ty.clone());
+            if cl.is_async && cap.mode == CaptureMode::ByValue {
+                fc.register_drop_local(r, &cap.ty);
+            }
         }
         let mut param_tys = Vec::with_capacity(cl.params.len());
         let mut param_regs = Vec::with_capacity(cl.params.len());
@@ -412,7 +537,7 @@ impl<'a> ProgramCompiler<'a> {
             fn_idx,
             format!("__closure_{}", cl.id.0),
             true,
-            false,
+            cl.is_async,
             false,
             param_count,
             capture_count,
@@ -668,7 +793,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match &op {
             Op::Call { fn_idx, .. }
             | Op::LoadFn { fn_idx, .. }
-            | Op::MakeClosure { fn_idx, .. } => {
+            | Op::MakeClosure { fn_idx, .. }
+            | Op::MakeFuture { fn_idx, .. } => {
                 self.callees.insert(*fn_idx);
             }
             _ => {}
@@ -1405,7 +1531,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 target_ty,
             } => self.compile_cast(inner, target_ty, span),
             CheckedExprKind::Try { expr: inner, kind } => self.compile_try(inner, *kind, span),
-            CheckedExprKind::Await(inner) => self.compile_expr_inner(inner),
+            CheckedExprKind::Await(inner) => self.compile_await_expr(inner, span),
             CheckedExprKind::CallFn { fn_id, args } => {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1414,14 +1540,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::Call {
-                        dst,
-                        fn_idx: fn_id.0 as FnIdx,
-                        args: arg_regs,
-                    },
-                    span,
-                );
+                if self.prog.checked.functions[fn_id.0].is_async {
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            captures: Vec::new(),
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::Call {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             CheckedExprKind::CallBuiltin {
@@ -1465,13 +1603,44 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         clear_regs.push(r);
                     }
                 }
-                let fn_idx = self.prog.closure_fn_idx(*cid);
+                let fn_idx = if cl.is_async {
+                    self.prog.get_or_create_async_closure_wrapper(*cid, span)?
+                } else {
+                    self.prog.closure_fn_idx(*cid)
+                };
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::MakeClosure {
                         dst,
                         fn_idx,
                         captures,
+                    },
+                    span,
+                );
+                for r in clear_regs {
+                    self.emit(Op::LoadUnit { dst: r }, span);
+                }
+                Ok(dst)
+            }
+            CheckedExprKind::AsyncBlock(cid) => {
+                let cl = self.prog.checked.closures[cid.0].clone();
+                let mut captures = Vec::with_capacity(cl.captures.len());
+                let mut clear_regs = Vec::new();
+                for cap in &cl.captures {
+                    let r = self.ensure_var_reg(cap.outer_var)?;
+                    captures.push((r, cap.mode));
+                    if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
+                        clear_regs.push(r);
+                    }
+                }
+                let fn_idx = self.prog.closure_fn_idx(*cid);
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::MakeFuture {
+                        dst,
+                        fn_idx,
+                        captures,
+                        args: Vec::new(),
                     },
                     span,
                 );
@@ -2490,6 +2659,141 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
     }
 
+    fn compile_await_expr(&mut self, inner: &CheckedExpr, span: Span) -> Result<Reg, CompileError> {
+        match &inner.kind {
+            CheckedExprKind::CallFn { fn_id, args }
+                if self.prog.checked.functions[fn_id.0].is_async =>
+            {
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::Call {
+                        dst,
+                        fn_idx: fn_id.0 as FnIdx,
+                        args: arg_regs,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallMethod {
+                receiver,
+                receiver_kind,
+                target: MethodTarget::Fn(fn_id),
+                args,
+            } if self.prog.checked.functions[fn_id.0].is_async => {
+                let recv = self.compile_expr(receiver)?;
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                if *receiver_kind != MethodReceiverKind::None {
+                    call_args.push(recv);
+                }
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    call_args.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::Call {
+                        dst,
+                        fn_idx: fn_id.0 as FnIdx,
+                        args: call_args,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallMethod {
+                receiver,
+                receiver_kind,
+                target:
+                    MethodTarget::CapMethod {
+                        cap_type,
+                        method,
+                        is_async: true,
+                        host_method,
+                    },
+                args,
+            } => {
+                let recv = self.compile_expr(receiver)?;
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    let r = self.compile_expr(a)?;
+                    self.unmark_temp_drop(r);
+                    arg_regs.push(r);
+                }
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::CapCall {
+                        dst,
+                        receiver: Some(recv),
+                        cap_type: cap_type.clone(),
+                        method: method.clone(),
+                        host_method: host_method.clone(),
+                        is_async: true,
+                        args: arg_regs,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            CheckedExprKind::CallBuiltin { path, args, .. }
+                if path == "tine_std::cx::join_all" || path == "tine_std::cx::join_any" =>
+            {
+                let is_any = path == "tine_std::cx::join_any";
+                let method = if is_any { "join_any" } else { "join_all" };
+                let r0 = self.compile_expr(&args[0])?;
+                self.unmark_temp_drop(r0);
+                let dst = self.alloc_reg()?;
+                let is_future_join = matches!(
+                    &args[0].ty,
+                    CheckedTy::Vec(elem) if matches!(elem.as_ref(), CheckedTy::Future(_))
+                );
+                if is_future_join {
+                    self.emit(
+                        Op::JoinFutures {
+                            dst,
+                            items: r0,
+                            is_any,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::CapCall {
+                            dst,
+                            receiver: None,
+                            cap_type: "Agents".to_owned(),
+                            method: method.to_owned(),
+                            host_method: Some(method.to_owned()),
+                            is_async: true,
+                            args: vec![r0],
+                        },
+                        span,
+                    );
+                }
+                return Ok(dst);
+            }
+            _ => {}
+        }
+        let fut = self.compile_expr(inner)?;
+        self.unmark_temp_drop(fut);
+        let dst = self.alloc_reg()?;
+        self.emit(Op::AwaitFuture { dst, future: fut }, span);
+        Ok(dst)
+    }
+
     fn compile_call_builtin(
         &mut self,
         path: &str,
@@ -2629,33 +2933,39 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Op::DropVal { src }, span);
                 self.emit(Op::LoadUnit { dst }, span);
             }
-            "tine_std::cx::join_all" => {
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: None,
-                        cap_type: "Agents".to_owned(),
-                        method: "join_all".to_owned(),
-                        host_method: Some("join_all".to_owned()),
-                        is_async: true,
-                        args: arg_regs.to_vec(),
-                    },
-                    span,
-                );
-            }
-            "tine_std::cx::join_any" => {
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: None,
-                        cap_type: "Agents".to_owned(),
-                        method: "join_any".to_owned(),
-                        host_method: Some("join_any".to_owned()),
-                        is_async: true,
-                        args: arg_regs.to_vec(),
-                    },
-                    span,
-                );
+            "tine_std::cx::join_all" | "tine_std::cx::join_any" => {
+                let is_any = path == "tine_std::cx::join_any";
+                let method = if is_any { "join_any" } else { "join_all" };
+                let is_future_join = arg_tys
+                    .first()
+                    .is_some_and(|t| matches!(t, CheckedTy::Vec(elem) if matches!(elem.as_ref(), CheckedTy::Future(_))));
+                if is_future_join {
+                    let items = *arg_regs
+                        .first()
+                        .ok_or_else(|| CompileError::new("join expects 1 arg", span))?;
+                    let thunk = self.prog.get_or_create_join_thunk(is_any, span)?;
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: thunk,
+                            captures: Vec::new(),
+                            args: vec![items],
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::MakeCapFuture {
+                            dst,
+                            receiver: None,
+                            cap_type: "Agents".to_owned(),
+                            method: method.to_owned(),
+                            host_method: Some(method.to_owned()),
+                            args: arg_regs.to_vec(),
+                        },
+                        span,
+                    );
+                }
             }
             _ if path == "Default::default" || path.ends_with("::default") => {
                 self.compile_default_value(ret_ty, dst, span)?;
@@ -2961,14 +3271,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     call_args.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::Call {
-                        dst,
-                        fn_idx: fn_id.0 as FnIdx,
-                        args: call_args,
-                    },
-                    span,
-                );
+                if self.prog.checked.functions[fn_id.0].is_async {
+                    self.emit(
+                        Op::MakeFuture {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            captures: Vec::new(),
+                            args: call_args,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::Call {
+                            dst,
+                            fn_idx: fn_id.0 as FnIdx,
+                            args: call_args,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             MethodTarget::TraitDyn { method_idx, .. } => {
@@ -3011,18 +3333,32 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     arg_regs.push(r);
                 }
                 let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::CapCall {
-                        dst,
-                        receiver: Some(recv),
-                        cap_type: cap_type.clone(),
-                        method: method.clone(),
-                        host_method: host_method.clone(),
-                        is_async: *is_async,
-                        args: arg_regs,
-                    },
-                    span,
-                );
+                if *is_async {
+                    self.emit(
+                        Op::MakeCapFuture {
+                            dst,
+                            receiver: Some(recv),
+                            cap_type: cap_type.clone(),
+                            method: method.clone(),
+                            host_method: host_method.clone(),
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        Op::CapCall {
+                            dst,
+                            receiver: Some(recv),
+                            cap_type: cap_type.clone(),
+                            method: method.clone(),
+                            host_method: host_method.clone(),
+                            is_async: false,
+                            args: arg_regs,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             MethodTarget::Builtin {
@@ -6584,7 +6920,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     .cloned()
                     .unwrap_or_else(|| b.binding_ty.clone());
                 self.register_drop_local(dst, &bind_ty);
-                if self.ty_needs_drop(&bind_ty)
+                if !self.is_copy(&bind_ty)
                     && let Some(origin) = b.origin
                 {
                     self.emit_clear_move_origins(&[origin], span);
@@ -6607,7 +6943,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 .cloned()
                 .unwrap_or_else(|| b.binding_ty.clone());
             self.register_drop_local(dst, &bind_ty);
-            if self.ty_needs_drop(&bind_ty)
+            if !self.is_copy(&bind_ty)
                 && let Some(origin) = b.origin
             {
                 if let Some(flag_reg) = b.guard_flag {
@@ -8100,7 +8436,10 @@ fn ty_needs_drop_with_tables(
     closures: &[bool],
 ) -> bool {
     match ty {
-        CheckedTy::Rc(_) | CheckedTy::Weak(_) | CheckedTy::RefGuard { .. } => true,
+        CheckedTy::Rc(_)
+        | CheckedTy::Weak(_)
+        | CheckedTy::RefGuard { .. }
+        | CheckedTy::Future(_) => true,
         CheckedTy::Box(inner)
         | CheckedTy::RefCell(inner)
         | CheckedTy::Cell(inner)

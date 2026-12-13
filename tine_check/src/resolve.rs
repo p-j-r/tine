@@ -1122,6 +1122,14 @@ impl ResolvedProgram {
             );
             return true;
         }
+        if segs == ["std", "future"] || segs == ["core", "future"] {
+            for tr in [BuiltinTrait::Future, BuiltinTrait::IntoFuture] {
+                self.modules[mod_id.0]
+                    .imported_traits
+                    .insert(tr.name().to_string(), (ResolvedTraitTarget::Builtin(tr), is_reexport));
+            }
+            return true;
+        }
 
         if let Some(target_mod) = self.resolve_module_path(mod_id, segs, span, emit_errors, diags) {
             match target_mod {
@@ -1877,6 +1885,8 @@ impl ResolvedProgram {
                     "fmt::Debug" => Some(BuiltinTrait::Debug),
                     "fmt::Write" => Some(BuiltinTrait::FmtWrite),
                     "error::Error" => Some(BuiltinTrait::Error),
+                    "future::Future" => Some(BuiltinTrait::Future),
+                    "future::IntoFuture" => Some(BuiltinTrait::IntoFuture),
                     "cmp::PartialEq" => Some(BuiltinTrait::PartialEq),
                     "cmp::Eq" => Some(BuiltinTrait::Eq),
                     "cmp::PartialOrd" => Some(BuiltinTrait::PartialOrd),
@@ -2883,6 +2893,8 @@ impl ResolvedProgram {
                         | BuiltinTrait::FromIterator
                         | BuiltinTrait::DoubleEndedIterator
                         | BuiltinTrait::ExactSizeIterator
+                        | BuiltinTrait::Future
+                        | BuiltinTrait::IntoFuture
                 )
             {
                 return Some(ResolvedTraitTarget::Builtin(bt));

@@ -2997,6 +2997,7 @@ fn format_debug_inner(
                     Ok(format!("Cell {{ value: {rendered} }}"))
                 }
             }
+            HeapObj::Future(_) => Ok("<future>".to_string()),
         },
     }
 }

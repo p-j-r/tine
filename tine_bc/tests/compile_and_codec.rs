@@ -275,6 +275,42 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
                 check_r(*d, "dyn_idx");
             }
         }
+        Op::MakeFuture {
+            dst,
+            captures,
+            args,
+            ..
+        } => {
+            check_r(*dst, "dst");
+            for (r, _) in captures {
+                check_r(*r, "capture");
+            }
+            for r in args {
+                check_r(*r, "arg");
+            }
+        }
+        Op::MakeCapFuture {
+            dst,
+            receiver,
+            args,
+            ..
+        } => {
+            check_r(*dst, "dst");
+            if let Some(rv) = receiver {
+                check_r(*rv, "receiver");
+            }
+            for r in args {
+                check_r(*r, "arg");
+            }
+        }
+        Op::AwaitFuture { dst, future } => {
+            check_r(*dst, "dst");
+            check_r(*future, "future");
+        }
+        Op::JoinFutures { dst, items, .. } => {
+            check_r(*dst, "dst");
+            check_r(*items, "items");
+        }
     }
 }
 

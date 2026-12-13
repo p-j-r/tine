@@ -6,7 +6,7 @@ use tine_std::TineError;
 use tine_std::json::Value as JsonValue;
 
 use crate::error::{HostCallRequest, LimitKind, VmError, VmLimits};
-use crate::value::{CapId, Place, Value};
+use crate::value::{CapId, HeapId, Place, Value};
 
 /// Opaque capability entry inside [`CapTable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +397,11 @@ pub enum PendingHostCallKind {
     VcCommit,
     VcCheck,
     VcSubmit,
+    JoinCapReply {
+        future_id: HeapId,
+        join_frame_idx: usize,
+        inner: Box<PendingHostCallKind>,
+    },
 }
 
 /// Helper to decode `u64` from JSON `Int` or decimal `String` (matching `tine_std::cx::decode_u64`).

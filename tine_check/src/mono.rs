@@ -1558,6 +1558,10 @@ impl<'a> Monomorphizer<'a> {
                 let cid = self.lower_closure(*rcid, subst, var_map);
                 CheckedExprKind::Closure(cid)
             }
+            InferredExprKind::AsyncBlock(rcid) => {
+                let cid = self.lower_closure(*rcid, subst, var_map);
+                CheckedExprKind::AsyncBlock(cid)
+            }
             InferredExprKind::Range {
                 start,
                 end,
@@ -1909,6 +1913,7 @@ impl<'a> Monomorphizer<'a> {
             id: cid,
             kind: rcl.kind,
             is_move: rcl.is_move,
+            is_async: rcl.is_async,
             captures,
             params,
             ret_ty,
@@ -2138,6 +2143,11 @@ fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut 
         }
         CheckedExprKind::Break { value: Some(v), .. }
         | CheckedExprKind::Return { value: Some(v) } => check_exhaust_expr(v, program, diags),
+        CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
+            if let Some(cl) = program.closures.get(cid.0).cloned() {
+                check_exhaust_expr(&cl.body, program, diags);
+            }
+        }
         _ => {}
     }
 }
@@ -2388,6 +2398,12 @@ fn scan_expr_purity(
                         *uses_impure = true;
                     }
                 }
+                scan_expr_purity(&cl.body, closures, vtables, uses_impure, callees);
+            }
+        }
+        CheckedExprKind::AsyncBlock(cid) => {
+            *uses_impure = true;
+            if let Some(cl) = closures.get(cid.0) {
                 scan_expr_purity(&cl.body, closures, vtables, uses_impure, callees);
             }
         }

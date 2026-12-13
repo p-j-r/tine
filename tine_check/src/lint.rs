@@ -99,8 +99,7 @@ struct Linter<'a> {
     diags: &'a mut Vec<Diagnostic>,
     lib_exports: &'a BTreeMap<String, Vec<String>>,
     scopes: Vec<BTreeSet<String>>,
-    in_async_fn: bool,
-    closure_depth: usize,
+    in_async_ctx: bool,
 }
 
 impl<'a> Linter<'a> {
@@ -167,6 +166,8 @@ impl<'a> Linter<'a> {
             "DoubleEndedIterator",
             "ExactSizeIterator",
             "FromIterator",
+            "Future",
+            "IntoFuture",
             "Fn",
             "FnMut",
             "FnOnce",
@@ -190,8 +191,7 @@ impl<'a> Linter<'a> {
             diags,
             lib_exports,
             scopes: vec![root],
-            in_async_fn: false,
-            closure_depth: 0,
+            in_async_ctx: false,
         }
     }
 
@@ -683,13 +683,10 @@ impl<'a> Linter<'a> {
         self.check_where_clause(&f.where_clause);
 
         if let Some(body) = &f.body {
-            let prev_async = self.in_async_fn;
-            let prev_closure = self.closure_depth;
-            self.in_async_fn = f.is_async;
-            self.closure_depth = 0;
+            let prev_async = self.in_async_ctx;
+            self.in_async_ctx = f.is_async;
             self.check_block(body);
-            self.in_async_fn = prev_async;
-            self.closure_depth = prev_closure;
+            self.in_async_ctx = prev_async;
         }
         self.pop_scope();
     }
@@ -1350,7 +1347,12 @@ impl<'a> Linter<'a> {
             }
             "ptr" => Some("raw pointers in `ptr` are forbidden; use safe references, slices, or `Box<T>`"),
             "io" => Some("use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"),
-            "os" | "ffi" | "arch" | "alloc" | "task" | "future" | "pin" | "hint" | "panic" => {
+            "future"
+                if segs.get(2).is_some_and(|s| !matches!(*s, "Future" | "IntoFuture")) =>
+            {
+                Some("only `Future` and `IntoFuture` are allowed in `std::future`")
+            }
+            "os" | "ffi" | "arch" | "alloc" | "task" | "pin" | "hint" | "panic" => {
                 Some("low-level runtime modules are forbidden in Tine; use `tine_std::prelude::*` and `cx.*`")
             }
             "collections" => {
@@ -1395,13 +1397,9 @@ impl<'a> Linter<'a> {
                 "remove the `unsafe` block and write safe Rust",
             );
         }
+        let prev_async = self.in_async_ctx;
         if block.is_async {
-            self.emit(
-                "T0011",
-                "`async` blocks are forbidden in Tine",
-                block.span,
-                "use an `async fn` and `.await` directly instead of `async { ... }`",
-            );
+            self.in_async_ctx = true;
         }
         if block.is_gen_block {
             self.emit(
@@ -1451,6 +1449,7 @@ impl<'a> Linter<'a> {
             self.check_expr(tail);
         }
         self.pop_scope();
+        self.in_async_ctx = prev_async;
     }
 
     fn check_expr(&mut self, expr: &Expr) {
@@ -1568,19 +1567,12 @@ impl<'a> Linter<'a> {
                 self.check_ty(ty, TyPos::Other);
             }
             Expr::Await { expr, span } => {
-                if self.closure_depth > 0 {
+                if !self.in_async_ctx {
                     self.emit(
                         "T0011",
-                        "`.await` inside closures or iterator adapters is forbidden in Tine",
+                        "`.await` can only be used inside an `async` function, block, or closure",
                         *span,
-                        "collect items first and `.await` inside a `for` loop in the enclosing `async fn`",
-                    );
-                } else if !self.in_async_fn {
-                    self.emit(
-                        "T0011",
-                        "`.await` can only be used inside an `async fn`",
-                        *span,
-                        "mark the enclosing function `async fn` or perform synchronous work here",
+                        "mark the enclosing function `async fn` or wrap in an `async` block/closure",
                     );
                 }
                 self.check_expr(expr);
@@ -1643,14 +1635,6 @@ impl<'a> Linter<'a> {
                 span,
                 ..
             } => {
-                if *is_async {
-                    self.emit(
-                        "T0011",
-                        "`async` closures are forbidden in Tine",
-                        *span,
-                        "use a synchronous closure or loop with `.await` in an `async fn`",
-                    );
-                }
                 if *is_gen_closure {
                     self.emit(
                         "T0011",
@@ -1677,9 +1661,10 @@ impl<'a> Linter<'a> {
                 if let Some(rt) = ret_ty {
                     self.check_ty(rt, TyPos::Other);
                 }
-                self.closure_depth += 1;
+                let prev_async = self.in_async_ctx;
+                self.in_async_ctx = *is_async;
                 self.check_expr(body);
-                self.closure_depth -= 1;
+                self.in_async_ctx = prev_async;
             }
             Expr::Range { start, end, .. } => {
                 if let Some(s) = start {

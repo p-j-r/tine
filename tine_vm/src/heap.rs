@@ -8,6 +8,7 @@ use tine_std::collections::HashMap as DetHashMap;
 use crate::error::{LimitKind, VmError, VmPanic};
 use crate::iter::{IterNode, MapIntoKind};
 use crate::value::{DiffTagVal, HeapId, Place, Value, ValueKey};
+use crate::vm::CallFrame;
 
 /// Deterministic byte weight charged per slot in `Vec`/`Tuple`/`Array`/`Struct`/`Enum`.
 pub const SLOT_BYTES: u64 = 24;
@@ -15,6 +16,30 @@ pub const SLOT_BYTES: u64 = 24;
 pub const MAP_ENTRY_BYTES: u64 = 48;
 /// Base byte weight for any heap allocation.
 pub const BASE_OBJ_BYTES: u64 = 24;
+
+/// State of a lazy or suspended asynchronous computation stored as `HeapObj::Future`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FutureState {
+    PendingFn {
+        fn_idx: FnIdx,
+        captures: Vec<ClosureCapture>,
+        args: Vec<Value>,
+    },
+    PendingCapCall {
+        receiver: Option<Value>,
+        cap_type: String,
+        method: String,
+        host_method: Option<String>,
+        args: Vec<Value>,
+    },
+    Suspended {
+        base_frame_idx: usize,
+        frames: Vec<CallFrame>,
+    },
+    AwaitingCapReply,
+    Ready(Value),
+    Completed,
+}
 
 /// Captured variable binding stored inside a heap-allocated closure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +242,7 @@ pub enum HeapObj {
     Cell(Value),
     BorrowError,
     BorrowMutError,
+    Future(FutureState),
 }
 
 impl HeapObj {
@@ -258,6 +284,33 @@ impl HeapObj {
             Self::RcBox { .. } | Self::RefCell { .. } => 48,
             Self::RefGuard { .. } | Self::Cell(_) => 32,
             Self::BorrowError | Self::BorrowMutError => 16,
+            Self::Future(f) => estimate_future_bytes(f),
+        }
+    }
+}
+
+fn estimate_future_bytes(state: &FutureState) -> u64 {
+    match state {
+        FutureState::PendingFn { captures, args, .. } => {
+            BASE_OBJ_BYTES
+                + ((captures.len() + args.len()) as u64).saturating_mul(SLOT_BYTES)
+        }
+        FutureState::PendingCapCall {
+            method, args, ..
+        } => {
+            BASE_OBJ_BYTES
+                + method.len() as u64
+                + (args.len() as u64).saturating_mul(SLOT_BYTES)
+        }
+        FutureState::Suspended { frames, .. } => {
+            let regs_bytes: u64 = frames
+                .iter()
+                .map(|f| BASE_OBJ_BYTES + (f.regs.len() as u64).saturating_mul(SLOT_BYTES))
+                .sum();
+            BASE_OBJ_BYTES + regs_bytes
+        }
+        FutureState::AwaitingCapReply | FutureState::Ready(_) | FutureState::Completed => {
+            BASE_OBJ_BYTES
         }
     }
 }
@@ -817,6 +870,11 @@ impl MeteredHeap {
                                 let new_id = self.alloc(HeapObj::BorrowMutError)?;
                                 results.push(Value::Heap(new_id));
                             }
+                            HeapObj::Future(_) => {
+                                return Err(VmError::InvalidBytecode(
+                                    "cannot deep-clone Future heap object".into(),
+                                ));
+                            }
                             other => {
                                 let new_id = self.alloc(other)?;
                                 results.push(Value::Heap(new_id));
@@ -1069,6 +1127,7 @@ impl MeteredHeap {
             return Ok(());
         }
         let mut work = vec![root];
+        let mut visited_containers = std::collections::BTreeSet::<HeapId>::new();
         let mut steps = 0usize;
         while let Some(cur) = work.pop() {
             steps += 1;
@@ -1128,76 +1187,104 @@ impl MeteredHeap {
                     }
                 }
                 Value::Weak(None) => {}
-                Value::Heap(hid) => match self.get_mut(hid)? {
-                    HeapObj::Box(inner) | HeapObj::Cell(inner) | HeapObj::DynError(inner) => {
-                        let v = std::mem::replace(inner, Value::Unit);
-                        work.push(v);
+                Value::Heap(hid) => {
+                    if !visited_containers.insert(hid) {
+                        continue;
                     }
-                    HeapObj::RefCell { val, .. } => {
-                        let v = std::mem::replace(val, Value::Unit);
-                        work.push(v);
-                    }
-                    HeapObj::Option(opt) => {
-                        if let Some(v) = opt.take() {
-                            work.push(v);
+                    match self.get_mut(hid)? {
+                        HeapObj::Box(inner)
+                        | HeapObj::Cell(inner)
+                        | HeapObj::DynError(inner)
+                        | HeapObj::RefCell { val: inner, .. } => {
+                            work.push(inner.clone());
                         }
-                    }
-                    HeapObj::Result(res) => {
-                        let old = std::mem::replace(res, Ok(Value::Unit));
-                        match old {
-                            Ok(v) | Err(v) => work.push(v),
+                        HeapObj::Option(opt) => {
+                            if let Some(v) = opt.as_ref() {
+                                work.push(v.clone());
+                            }
                         }
-                    }
-                    HeapObj::Tuple(elems) | HeapObj::Array(elems) | HeapObj::Vec(elems) => {
-                        let taken = std::mem::take(elems);
-                        for v in taken.into_iter().rev() {
-                            work.push(v);
+                        HeapObj::Result(res) => match res {
+                            Ok(v) | Err(v) => work.push(v.clone()),
+                        },
+                        HeapObj::Tuple(elems)
+                        | HeapObj::Array(elems)
+                        | HeapObj::Vec(elems)
+                        | HeapObj::Struct { fields: elems, .. }
+                        | HeapObj::Enum { fields: elems, .. } => {
+                            for v in elems.iter().rev() {
+                                work.push(v.clone());
+                            }
                         }
-                    }
-                    HeapObj::Struct { fields, .. } | HeapObj::Enum { fields, .. } => {
-                        let taken = std::mem::take(fields);
-                        for v in taken.into_iter().rev() {
-                            work.push(v);
+                        HeapObj::BTreeMap(m) => {
+                            for (_, (k, v)) in m.iter().rev() {
+                                work.push(v.clone());
+                                work.push(k.clone());
+                            }
                         }
-                    }
-                    HeapObj::BTreeMap(m) => {
-                        let taken = std::mem::take(m);
-                        for (_, (k, v)) in taken.into_iter().rev() {
-                            work.push(v);
-                            work.push(k);
+                        HeapObj::HashMap(m) => {
+                            let pairs: Vec<(Value, Value)> = m.values().cloned().collect();
+                            for (k, v) in pairs.into_iter().rev() {
+                                work.push(v);
+                                work.push(k);
+                            }
                         }
-                    }
-                    HeapObj::HashMap(m) => {
-                        let drained: Vec<(Value, Value)> = m.values().cloned().collect();
-                        m.clear();
-                        for (k, v) in drained.into_iter().rev() {
-                            work.push(v);
-                            work.push(k);
+                        HeapObj::BTreeSet(s) => {
+                            for (_, v) in s.iter().rev() {
+                                work.push(v.clone());
+                            }
                         }
-                    }
-                    HeapObj::BTreeSet(s) => {
-                        let taken = std::mem::take(s);
-                        for (_, v) in taken.into_iter().rev() {
-                            work.push(v);
-                        }
-                    }
-                    HeapObj::HashSet(s) => {
-                        let drained: Vec<Value> = s.values().cloned().collect();
-                        s.clear();
-                        for v in drained.into_iter().rev() {
-                            work.push(v);
-                        }
-                    }
-                    HeapObj::DynTrait { box_hid, .. } => {
-                        let bh = *box_hid;
-                        work.push(Value::Heap(bh));
-                    }
-                    HeapObj::Closure { captures, .. } => {
-                        let taken = std::mem::take(captures);
-                        for cap in taken.into_iter().rev() {
-                            if let ClosureCapture::Owned(v) = cap {
+                        HeapObj::HashSet(s) => {
+                            let vals: Vec<Value> = s.values().cloned().collect();
+                            for v in vals.into_iter().rev() {
                                 work.push(v);
                             }
+                        }
+                        HeapObj::DynTrait { box_hid, .. } => {
+                            let bh = *box_hid;
+                            work.push(Value::Heap(bh));
+                        }
+                        HeapObj::Closure { captures, .. } => {
+                            for cap in captures.iter().rev() {
+                                if let ClosureCapture::Owned(v) = cap {
+                                    work.push(v.clone());
+                                }
+                            }
+                        }
+                    HeapObj::Future(state) => {
+                        let taken = std::mem::replace(state, FutureState::Completed);
+                        match taken {
+                            FutureState::PendingFn { captures, args, .. } => {
+                                for a in args.into_iter().rev() {
+                                    work.push(a);
+                                }
+                                for cap in captures.into_iter().rev() {
+                                    if let ClosureCapture::Owned(v) = cap {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                            FutureState::PendingCapCall { receiver, args, .. } => {
+                                for a in args.into_iter().rev() {
+                                    work.push(a);
+                                }
+                                if let Some(r) = receiver {
+                                    work.push(r);
+                                }
+                            }
+                            FutureState::Suspended { frames, .. } => {
+                                for frame in frames.into_iter().rev() {
+                                    if let Some(j) = frame.active_join {
+                                        for r in j.results.into_iter().flatten().rev() {
+                                            work.push(r);
+                                        }
+                                    }
+                                    for v in frame.regs.into_iter().rev() {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                            FutureState::Ready(v) => work.push(v),
+                            FutureState::AwaitingCapReply | FutureState::Completed => {}
                         }
                     }
                     HeapObj::Iter(node) => {
@@ -1368,7 +1455,8 @@ impl MeteredHeap {
                         work.extend(extra);
                     }
                     _ => {}
-                },
+                }
+                }
                 _ => {}
             }
         }

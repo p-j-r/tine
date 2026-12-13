@@ -10,7 +10,7 @@ use tine_vm::error::{FnFuelStats, HostCallRequest, VmError, VmLimits, VmOutcome}
 use tine_vm::fastpath::{FnExecMode, PathTable};
 use tine_vm::format_and_traits::MutSliceTarget;
 use tine_vm::heap::{
-    ClosureCapture, CompiledRegex, GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
+    ClosureCapture, CompiledRegex, FutureState, GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
 };
 use tine_vm::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, MapIntoKind, MapIterKind,
@@ -19,12 +19,14 @@ use tine_vm::iter::{
 use tine_vm::value::{
     CapId, DiffTagVal, HeapId, OrderingVal, Place, PlaceRoot, Projection, Value, ValueKey,
 };
-use tine_vm::vm::{CallFrame, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm};
+use tine_vm::vm::{
+    CallFrame, JoinEvalState, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm,
+};
 use tine_vm::VmSnapshotData;
 
 use tine_snap::{
-    LATEST_VERSION, MAGIC, SnapError, VERSION_V3, decode_and_migrate, decode_latest, encode_v3,
-    inspect, migrate_to_latest, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
+    LATEST_VERSION, MAGIC, SnapError, VERSION_V3, decode_and_migrate, decode_latest, encode_v2,
+    encode_v3, inspect, migrate_to_latest, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
 };
 
 fn compile_tine(src: &str) -> BcModule {
@@ -686,6 +688,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
                 next_idx: 1,
                 keys: vec![Value::I64(10)],
             }),
+            active_join: None,
         },
         CallFrame {
             fn_idx: 1,
@@ -704,6 +707,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
             active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
+            active_join: None,
         },
     ];
 
@@ -1085,4 +1089,90 @@ fn comprehensive_all_variants_binary_roundtrip() {
         let enc = encode_v3(&s).unwrap();
         assert_eq!(decode_latest(&enc).unwrap(), s);
     }
+}
+
+#[test]
+fn b5_v3_future_join_codec_roundtrip_and_v2_rejects() {
+    let (_, valid_v3) = minimal_valid_snapshot();
+    let base_snap = decode_latest(&valid_v3).unwrap();
+
+    let inner_frame = CallFrame {
+        fn_idx: 2,
+        pc: 5,
+        regs: vec![Value::I64(42)],
+        capture_aliases: vec![None],
+        return_target: ReturnTarget::JoinSlot {
+            join_frame_idx: 0,
+            slot_idx: 1,
+        },
+        fn_fuel: 17,
+        active_iter: None,
+        active_fmt: None,
+        active_sort_by: None,
+        active_sort_key: None,
+        active_join: None,
+    };
+
+    let future_states = [
+        FutureState::PendingFn {
+            fn_idx: 1,
+            captures: vec![
+                ClosureCapture::Owned(Value::Usize(9)),
+                ClosureCapture::Ref(Place::local(0, 1, false)),
+            ],
+            args: vec![Value::Bool(true)],
+        },
+        FutureState::PendingCapCall {
+            receiver: Some(Value::Cap(CapId(0))),
+            cap_type: "Dir".to_string(),
+            method: "read_to_string".to_string(),
+            host_method: Some("read_to_string".to_string()),
+            args: vec![Value::Heap(HeapId(0))],
+        },
+        FutureState::Suspended {
+            base_frame_idx: 1,
+            frames: vec![inner_frame],
+        },
+        FutureState::AwaitingCapReply,
+        FutureState::Ready(Value::I32(123)),
+        FutureState::Completed,
+    ];
+
+    for fs in future_states {
+        let mut s = base_snap.clone();
+        let obj = HeapObj::Future(fs);
+        let byte_cost = obj.estimated_bytes();
+        s.heap.slots.push(HeapSlot { obj, byte_cost });
+        let enc = encode_v3(&s).unwrap();
+        assert_eq!(decode_latest(&enc).unwrap(), s);
+        assert!(matches!(
+            encode_v2(&s),
+            Err(SnapError::UnsupportedVersion(_))
+        ));
+    }
+
+    // CallFrame::active_join & ReturnTarget::JoinSlot & PendingHostCallKind::JoinCapReply
+    let mut s_join = base_snap.clone();
+    s_join.frames[0].return_target = ReturnTarget::JoinSlot {
+        join_frame_idx: 0,
+        slot_idx: 2,
+    };
+    s_join.frames[0].active_join = Some(JoinEvalState {
+        dst: 3,
+        is_any: true,
+        slots: vec![HeapId(0), HeapId(1)],
+        results: vec![Some(Value::I64(10)), None],
+        cursor: 1,
+    });
+    s_join.pending_host_call.as_mut().unwrap().kind = PendingHostCallKind::JoinCapReply {
+        future_id: HeapId(1),
+        join_frame_idx: 0,
+        inner: Box::new(PendingHostCallKind::DirReadToString),
+    };
+    let enc_join = encode_v3(&s_join).unwrap();
+    assert_eq!(decode_latest(&enc_join).unwrap(), s_join);
+    assert!(matches!(
+        encode_v2(&s_join),
+        Err(SnapError::UnsupportedVersion(_))
+    ));
 }

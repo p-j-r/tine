@@ -4,7 +4,36 @@ use crate::host::{HostBackend, HostRequest};
 use crate::json::Value;
 use crate::path;
 use serde::{Deserialize, Serialize};
+use std::future::{Future, IntoFuture, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.0 {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+async fn yield_once() {
+    YieldOnce(false).await;
+}
+
+async fn call_host_async(backend: &Arc<dyn HostBackend>, req: HostRequest) -> Result<Value> {
+    let res = backend.call(req);
+    yield_once().await;
+    res
+}
 
 /// Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) -> Result<()>`.
 pub struct Cx {
@@ -108,12 +137,16 @@ impl Dir {
         path::join(&self.root, rel)
     }
 
-    fn call_sync(&self, method: &str, args: Value) -> Result<Value> {
-        self.backend.call(HostRequest {
-            capability: self.capability.to_string(),
-            method: method.to_string(),
-            args,
-        })
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: self.capability.to_string(),
+                method: method.to_string(),
+                args,
+            },
+        )
+        .await
     }
 
     /// Find relative paths matching `pattern` under this directory.
@@ -122,7 +155,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("pattern".to_string(), Value::String(resolved));
-        let val = self.call_sync("glob", Value::Object(args))?;
+        let val = self.call_async("glob", Value::Object(args)).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from glob".into()))?;
@@ -141,7 +174,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("read_to_string", Value::Object(args))?;
+        let val = self.call_async("read_to_string", Value::Object(args)).await?;
         val.as_str()
             .map(ToString::to_string)
             .ok_or_else(|| TineError::Host("expected string from read_to_string".into()))
@@ -153,7 +186,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("read", Value::Object(args))?;
+        let val = self.call_async("read", Value::Object(args)).await?;
         decode_bytes(&val)
     }
 
@@ -163,7 +196,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("metadata", Value::Object(args))?;
+        let val = self.call_async("metadata", Value::Object(args)).await?;
         Ok(Metadata {
             is_file: val["is_file"].as_bool().unwrap_or(false),
             is_dir: val["is_dir"].as_bool().unwrap_or(false),
@@ -177,7 +210,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("exists", Value::Object(args))?;
+        let val = self.call_async("exists", Value::Object(args)).await?;
         val.as_bool()
             .ok_or_else(|| TineError::Host("expected bool from exists".into()))
     }
@@ -188,7 +221,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("read_dir", Value::Object(args))?;
+        let val = self.call_async("read_dir", Value::Object(args)).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from read_dir".into()))?;
@@ -211,7 +244,7 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved.clone()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        let _ = self.call_sync("file", Value::Object(args))?;
+        let _ = self.call_async("file", Value::Object(args)).await?;
         Ok(FileCap {
             capability: self.capability,
             root: self.root.clone(),
@@ -228,7 +261,7 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved.clone()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        let _ = self.call_sync("subdir", Value::Object(args))?;
+        let _ = self.call_async("subdir", Value::Object(args)).await?;
         Ok(Dir {
             capability: self.capability,
             root: resolved,
@@ -249,7 +282,7 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         args.insert("contents".to_string(), Value::String(contents.to_string()));
-        let _ = self.call_sync("write", Value::Object(args))?;
+        let _ = self.call_async("write", Value::Object(args)).await?;
         Ok(())
     }
 
@@ -265,7 +298,7 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
         args.insert("bytes".to_string(), encode_bytes(contents));
-        let _ = self.call_sync("write_bytes", Value::Object(args))?;
+        let _ = self.call_async("write_bytes", Value::Object(args)).await?;
         Ok(())
     }
 
@@ -280,7 +313,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let _ = self.call_sync("create_dir_all", Value::Object(args))?;
+        let _ = self.call_async("create_dir_all", Value::Object(args)).await?;
         Ok(())
     }
 
@@ -295,7 +328,7 @@ impl Dir {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(resolved));
-        let _ = self.call_sync("remove_file", Value::Object(args))?;
+        let _ = self.call_async("remove_file", Value::Object(args)).await?;
         Ok(())
     }
 
@@ -312,7 +345,7 @@ impl Dir {
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("from".to_string(), Value::String(resolved_from));
         args.insert("to".to_string(), Value::String(resolved_to));
-        let _ = self.call_sync("rename", Value::Object(args))?;
+        let _ = self.call_async("rename", Value::Object(args)).await?;
         Ok(())
     }
 }
@@ -346,11 +379,15 @@ impl FileCap {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(self.path.clone()));
-        let val = self.backend.call(HostRequest {
-            capability: self.capability.to_string(),
-            method: "read_to_string".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: self.capability.to_string(),
+                method: "read_to_string".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         val.as_str()
             .map(ToString::to_string)
             .ok_or_else(|| TineError::Host("expected string from read_to_string".into()))
@@ -361,11 +398,15 @@ impl FileCap {
         let mut args = BTreeMap::new();
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("path".to_string(), Value::String(self.path.clone()));
-        let val = self.backend.call(HostRequest {
-            capability: self.capability.to_string(),
-            method: "read".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: self.capability.to_string(),
+                method: "read".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         decode_bytes(&val)
     }
 }
@@ -549,6 +590,28 @@ impl AgentHandle {
     }
 }
 
+impl IntoFuture for AgentHandle {
+    type Output = Result<Report>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let mut args = BTreeMap::new();
+            args.insert("id".to_string(), Value::String(self.id));
+            let val = call_host_async(
+                &self.backend,
+                HostRequest {
+                    capability: "agents".to_string(),
+                    method: "wait".to_string(),
+                    args: Value::Object(args),
+                },
+            )
+            .await?;
+            Report::from_json_value(&val)
+        })
+    }
+}
+
 /// Structured result returned when a child agent finishes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -619,11 +682,15 @@ pub struct Agents {
 impl Agents {
     /// Spawn a child agent to execute `task`.
     pub async fn spawn(&self, task: Task) -> Result<AgentHandle> {
-        let val = self.backend.call(HostRequest {
-            capability: "agents".to_string(),
-            method: "spawn".to_string(),
-            args: task.to_json_value(),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "agents".to_string(),
+                method: "spawn".to_string(),
+                args: task.to_json_value(),
+            },
+        )
+        .await?;
         let id = val["id"]
             .as_str()
             .ok_or_else(|| TineError::Host("missing agent id in spawn reply".into()))?
@@ -639,11 +706,15 @@ impl Agents {
         let mut args = BTreeMap::new();
         args.insert("id".to_string(), Value::String(handle.id.clone()));
         args.insert("message".to_string(), Value::String(message));
-        let _ = self.backend.call(HostRequest {
-            capability: "agents".to_string(),
-            method: "send".to_string(),
-            args: Value::Object(args),
-        })?;
+        let _ = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "agents".to_string(),
+                method: "send".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -651,86 +722,205 @@ impl Agents {
     pub async fn wait(&self, handle: &AgentHandle) -> Result<Report> {
         let mut args = BTreeMap::new();
         args.insert("id".to_string(), Value::String(handle.id.clone()));
-        let val = self.backend.call(HostRequest {
-            capability: "agents".to_string(),
-            method: "wait".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "agents".to_string(),
+                method: "wait".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         Report::from_json_value(&val)
     }
 }
 
-/// Wait for all `handles` to finish, preserving their input order.
-pub async fn join_all(handles: Vec<AgentHandle>) -> Vec<Result<Report>> {
-    if handles.is_empty() {
-        return Vec::new();
-    }
-    let backend = Arc::clone(&handles[0].backend);
-    let ids: Vec<Value> = handles
-        .iter()
-        .map(|h| Value::String(h.id.clone()))
-        .collect();
-    let mut args = BTreeMap::new();
-    args.insert("ids".to_string(), Value::Array(ids));
-    match backend.call(HostRequest {
-        capability: "agents".to_string(),
-        method: "join_all".to_string(),
-        args: Value::Object(args),
-    }) {
-        Ok(val) => {
-            if let Some(arr) = val.as_array() {
-                arr.iter()
-                    .map(|item| {
-                        if item["ok"].as_bool() == Some(false) {
-                            let msg = item["error"]
-                                .as_str()
-                                .unwrap_or("child agent failed")
-                                .to_string();
-                            Err(TineError::Host(msg))
-                        } else if !item["report"].is_null() {
-                            Report::from_json_value(&item["report"])
-                        } else {
-                            Report::from_json_value(item)
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![Err(TineError::Host("expected array from join_all".into()))]
-            }
+/// Trait unifying `AgentHandle` batch joins and generic `Future` deterministic joins in [`join_all`].
+pub trait JoinAllItem: Sized {
+    type Output;
+
+    #[doc(hidden)]
+    fn join_all_items(items: Vec<Self>) -> impl Future<Output = Vec<Self::Output>>;
+}
+
+impl JoinAllItem for AgentHandle {
+    type Output = Result<Report>;
+
+    async fn join_all_items(handles: Vec<Self>) -> Vec<Self::Output> {
+        if handles.is_empty() {
+            return Vec::new();
         }
-        Err(e) => (0..handles.len()).map(|_| Err(e.clone())).collect(),
+        let backend = Arc::clone(&handles[0].backend);
+        let ids: Vec<Value> = handles
+            .iter()
+            .map(|h| Value::String(h.id.clone()))
+            .collect();
+        let mut args = BTreeMap::new();
+        args.insert("ids".to_string(), Value::Array(ids));
+        match call_host_async(
+            &backend,
+            HostRequest {
+                capability: "agents".to_string(),
+                method: "join_all".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await
+        {
+            Ok(val) => {
+                if let Some(arr) = val.as_array() {
+                    arr.iter()
+                        .map(|item| {
+                            if item["ok"].as_bool() == Some(false) {
+                                let msg = item["error"]
+                                    .as_str()
+                                    .unwrap_or("child agent failed")
+                                    .to_string();
+                                Err(TineError::Host(msg))
+                            } else if !item["report"].is_null() {
+                                Report::from_json_value(&item["report"])
+                            } else {
+                                Report::from_json_value(item)
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![Err(TineError::Host("expected array from join_all".into()))]
+                }
+            }
+            Err(e) => (0..handles.len()).map(|_| Err(e.clone())).collect(),
+        }
     }
 }
 
-/// Wait until any one of `handles` completes, returning `(index, report, remaining)`.
-pub async fn join_any(mut handles: Vec<AgentHandle>) -> Result<(usize, Report, Vec<AgentHandle>)> {
-    if handles.is_empty() {
-        return Err(TineError::InvalidInput(
-            "join_any requires at least one AgentHandle".into(),
-        ));
+impl<F: Future> JoinAllItem for F {
+    type Output = F::Output;
+
+    async fn join_all_items(items: Vec<Self>) -> Vec<Self::Output> {
+        let mut slots: Vec<Option<Pin<Box<F>>>> =
+            items.into_iter().map(|f| Some(Box::pin(f))).collect();
+        let mut results: Vec<Option<F::Output>> = (0..slots.len()).map(|_| None).collect();
+        poll_fn(move |cx| {
+            let mut all_done = true;
+            for i in 0..slots.len() {
+                if let Some(fut) = slots[i].as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(out) => {
+                            results[i] = Some(out);
+                            slots[i] = None;
+                        }
+                        Poll::Pending => {
+                            all_done = false;
+                        }
+                    }
+                }
+            }
+            if all_done {
+                Poll::Ready(
+                    results
+                        .iter_mut()
+                        .map(|r| r.take().expect("slot completed"))
+                        .collect(),
+                )
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
     }
-    let backend = Arc::clone(&handles[0].backend);
-    let ids: Vec<Value> = handles
-        .iter()
-        .map(|h| Value::String(h.id.clone()))
-        .collect();
-    let mut args = BTreeMap::new();
-    args.insert("ids".to_string(), Value::Array(ids));
-    let val = backend.call(HostRequest {
-        capability: "agents".to_string(),
-        method: "join_any".to_string(),
-        args: Value::Object(args),
-    })?;
-    let idx = val["index"]
-        .as_u64()
-        .ok_or_else(|| TineError::Host("missing index in join_any reply".into()))?
-        as usize;
-    if idx >= handles.len() {
-        return Err(TineError::Host("join_any index out of bounds".into()));
+}
+
+/// Trait unifying `AgentHandle` batch races and generic `Future` deterministic races in [`join_any`].
+pub trait JoinAnyItem: Sized {
+    type Output;
+    type Remaining;
+
+    #[doc(hidden)]
+    fn join_any_items(
+        items: Vec<Self>,
+    ) -> impl Future<Output = Result<(usize, Self::Output, Vec<Self::Remaining>)>>;
+}
+
+impl JoinAnyItem for AgentHandle {
+    type Output = Report;
+    type Remaining = AgentHandle;
+
+    async fn join_any_items(
+        mut handles: Vec<Self>,
+    ) -> Result<(usize, Self::Output, Vec<Self::Remaining>)> {
+        if handles.is_empty() {
+            return Err(TineError::InvalidInput(
+                "join_any requires at least one AgentHandle".into(),
+            ));
+        }
+        let backend = Arc::clone(&handles[0].backend);
+        let ids: Vec<Value> = handles
+            .iter()
+            .map(|h| Value::String(h.id.clone()))
+            .collect();
+        let mut args = BTreeMap::new();
+        args.insert("ids".to_string(), Value::Array(ids));
+        let val = call_host_async(
+            &backend,
+            HostRequest {
+                capability: "agents".to_string(),
+                method: "join_any".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
+        let idx = val["index"]
+            .as_u64()
+            .ok_or_else(|| TineError::Host("missing index in join_any reply".into()))?
+            as usize;
+        if idx >= handles.len() {
+            return Err(TineError::Host("join_any index out of bounds".into()));
+        }
+        let report = Report::from_json_value(&val["report"])?;
+        let _completed = handles.remove(idx);
+        Ok((idx, report, handles))
     }
-    let report = Report::from_json_value(&val["report"])?;
-    let _completed = handles.remove(idx);
-    Ok((idx, report, handles))
+}
+
+impl<F: Future> JoinAnyItem for F {
+    type Output = F::Output;
+    type Remaining = Pin<Box<F>>;
+
+    async fn join_any_items(
+        items: Vec<Self>,
+    ) -> Result<(usize, Self::Output, Vec<Self::Remaining>)> {
+        if items.is_empty() {
+            return Err(TineError::InvalidInput(
+                "join_any requires at least one future".into(),
+            ));
+        }
+        let mut slots: Vec<Pin<Box<F>>> = items.into_iter().map(Box::pin).collect();
+        Ok(poll_fn(move |cx| {
+            for i in 0..slots.len() {
+                if let Poll::Ready(out) = slots[i].as_mut().poll(cx) {
+                    let _completed = slots.remove(i);
+                    let remaining = std::mem::take(&mut slots);
+                    return Poll::Ready((i, out, remaining));
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await)
+    }
+}
+
+/// Wait for all items (`AgentHandle`s or futures) to finish, preserving their input order.
+pub async fn join_all<T: JoinAllItem>(items: Vec<T>) -> Vec<T::Output> {
+    T::join_all_items(items).await
+}
+
+/// Wait until any one item (`AgentHandle` or future) completes, returning `(index, output, remaining)`.
+pub async fn join_any<T: JoinAnyItem>(
+    items: Vec<T>,
+) -> Result<(usize, T::Output, Vec<T::Remaining>)> {
+    T::join_any_items(items).await
 }
 
 /// Individual verdict entry from [`Judge::ask`].
@@ -787,11 +977,15 @@ impl Judge {
             "questions".to_string(),
             Value::Array(questions.into_iter().map(Value::String).collect()),
         );
-        let val = self.backend.call(HostRequest {
-            capability: "judge".to_string(),
-            method: "ask".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "judge".to_string(),
+                method: "ask".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         let arr = val["verdicts"]
             .as_array()
             .ok_or_else(|| TineError::Host("expected verdicts array from judge.ask".into()))?;
@@ -838,11 +1032,15 @@ impl Exec {
         let mut args = BTreeMap::new();
         args.insert("cmd".to_string(), Value::String(cmd.to_string()));
         args.insert("timeout_s".to_string(), Value::Int(timeout_s as i64));
-        let val = self.backend.call(HostRequest {
-            capability: "exec".to_string(),
-            method: "run".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "exec".to_string(),
+                method: "run".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         Ok(ExecResult {
             exit_code: val["exit_code"].as_i64().unwrap_or(-1) as i32,
             stdout: val["stdout"].as_str().unwrap_or("").to_string(),
@@ -859,11 +1057,15 @@ pub struct Transcript {
 impl Transcript {
     /// Read the current `transcript.json` contents.
     pub async fn read(&self) -> Result<String> {
-        let val = self.backend.call(HostRequest {
-            capability: "transcript".to_string(),
-            method: "read".to_string(),
-            args: Value::Object(BTreeMap::new()),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "transcript".to_string(),
+                method: "read".to_string(),
+                args: Value::Object(BTreeMap::new()),
+            },
+        )
+        .await?;
         val.as_str()
             .map(ToString::to_string)
             .ok_or_else(|| TineError::Host("expected string from transcript.read".into()))
@@ -873,11 +1075,15 @@ impl Transcript {
     pub async fn propose(&self, new_json: String) -> Result<bool> {
         let mut args = BTreeMap::new();
         args.insert("new_json".to_string(), Value::String(new_json));
-        let val = self.backend.call(HostRequest {
-            capability: "transcript".to_string(),
-            method: "propose".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "transcript".to_string(),
+                method: "propose".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         val.as_bool()
             .ok_or_else(|| TineError::Host("expected bool from transcript.propose".into()))
     }
@@ -891,11 +1097,15 @@ pub struct Clock {
 impl Clock {
     /// Current epoch timestamp in milliseconds, recorded for replay.
     pub async fn now(&self) -> Result<u64> {
-        let val = self.backend.call(HostRequest {
-            capability: "clock".to_string(),
-            method: "now".to_string(),
-            args: Value::Object(BTreeMap::new()),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "clock".to_string(),
+                method: "now".to_string(),
+                args: Value::Object(BTreeMap::new()),
+            },
+        )
+        .await?;
         val.as_u64()
             .ok_or_else(|| TineError::Host("expected u64 from clock.now".into()))
     }
@@ -909,11 +1119,15 @@ pub struct Rand {
 impl Rand {
     /// Generate a recorded random `u64`.
     pub async fn u64(&self) -> Result<u64> {
-        let val = self.backend.call(HostRequest {
-            capability: "rand".to_string(),
-            method: "u64".to_string(),
-            args: Value::Object(BTreeMap::new()),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "rand".to_string(),
+                method: "u64".to_string(),
+                args: Value::Object(BTreeMap::new()),
+            },
+        )
+        .await?;
         decode_u64(&val)
     }
 
@@ -927,11 +1141,15 @@ impl Rand {
         let mut args = BTreeMap::new();
         args.insert("low".to_string(), Value::String(low.to_string()));
         args.insert("high".to_string(), Value::String(high.to_string()));
-        let val = self.backend.call(HostRequest {
-            capability: "rand".to_string(),
-            method: "range".to_string(),
-            args: Value::Object(args),
-        })?;
+        let val = call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "rand".to_string(),
+                method: "range".to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await?;
         decode_u64(&val)
     }
 
@@ -1094,19 +1312,23 @@ pub struct Vc {
 }
 
 impl Vc {
-    fn call_sync(&self, method: &str, args: Value) -> Result<Value> {
-        self.backend.call(HostRequest {
-            capability: "vc".to_string(),
-            method: method.to_string(),
-            args,
-        })
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "vc".to_string(),
+                method: method.to_string(),
+                args,
+            },
+        )
+        .await
     }
 
     /// Select a Grove repository handle.
     pub async fn repo(&self, repo: &str) -> Result<VcRepo> {
         let mut args = BTreeMap::new();
         args.insert("repo".to_string(), Value::String(repo.to_string()));
-        let val = self.call_sync("repo", Value::Object(args))?;
+        let val = self.call_async("repo", Value::Object(args)).await?;
         let writable = val["writable"].as_bool().unwrap_or(true);
         Ok(VcRepo {
             repo: repo.to_string(),
@@ -1141,12 +1363,16 @@ impl VcRepo {
         }
     }
 
-    fn call_sync(&self, method: &str, args: Value) -> Result<Value> {
-        self.backend.call(HostRequest {
-            capability: "vc".to_string(),
-            method: method.to_string(),
-            args,
-        })
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "vc".to_string(),
+                method: method.to_string(),
+                args,
+            },
+        )
+        .await
     }
 
     /// Bind this repository handle to a Grove revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).
@@ -1155,7 +1381,7 @@ impl VcRepo {
         args.insert("repo".to_string(), Value::String(self.repo.clone()));
         args.insert("rev".to_string(), Value::String(rev.to_string()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        let val = self.call_sync("at", Value::Object(args))?;
+        let val = self.call_async("at", Value::Object(args)).await?;
         let resolved_rev = val["rev"].as_str().unwrap_or(rev).to_string();
         let writable = self.writable && val["writable"].as_bool().unwrap_or(true);
         Ok(VcTree {
@@ -1199,7 +1425,7 @@ impl VcTree {
         let resolved = path::join(&self.root, p)?;
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved.clone()));
-        let val = self.call_sync("subdir", args)?;
+        let val = self.call_async("subdir", args).await?;
         let writable = self.writable && val["writable"].as_bool().unwrap_or(true);
         Ok(VcTree {
             repo: self.repo.clone(),
@@ -1225,16 +1451,20 @@ impl VcTree {
         path::join(&self.root, rel)
     }
 
-    fn call_sync(&self, method: &str, mut args: BTreeMap<String, Value>) -> Result<Value> {
+    async fn call_async(&self, method: &str, mut args: BTreeMap<String, Value>) -> Result<Value> {
         args.insert("repo".to_string(), Value::String(self.repo.clone()));
         args.insert("rev".to_string(), Value::String(self.rev.clone()));
         args.insert("root".to_string(), Value::String(self.root.clone()));
         args.insert("writable".to_string(), Value::Bool(self.writable));
-        self.backend.call(HostRequest {
-            capability: "vc".to_string(),
-            method: method.to_string(),
-            args: Value::Object(args),
-        })
+        call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "vc".to_string(),
+                method: method.to_string(),
+                args: Value::Object(args),
+            },
+        )
+        .await
     }
 
     /// Read raw bytes of file `p` at this revision on the Grove server.
@@ -1242,7 +1472,7 @@ impl VcTree {
         let resolved = self.resolve(p)?;
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("read", args)?;
+        let val = self.call_async("read", args).await?;
         decode_vc_read_bytes(&val)
     }
 
@@ -1251,7 +1481,7 @@ impl VcTree {
         let resolved = self.resolve(dir)?;
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("list", args)?;
+        let val = self.call_async("list", args).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from vc.list".into()))?;
@@ -1270,7 +1500,7 @@ impl VcTree {
         let resolved = self.resolve(p)?;
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("stat", args)?;
+        let val = self.call_async("stat", args).await?;
         Ok(VcMetadata {
             kind: val["kind"].as_str().unwrap_or("").to_string(),
             size: val["size"].as_u64().unwrap_or(0),
@@ -1283,7 +1513,7 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("a".to_string(), Value::String(a.to_string()));
         args.insert("b".to_string(), Value::String(b.to_string()));
-        let val = self.call_sync("diff", args)?;
+        let val = self.call_async("diff", args).await?;
         val.as_str()
             .map(ToString::to_string)
             .ok_or_else(|| TineError::Host("expected string from vc.diff".into()))
@@ -1304,7 +1534,7 @@ impl VcTree {
             None => Value::Null,
         };
         args.insert("paths".to_string(), paths_val);
-        let val = self.call_sync("search", args)?;
+        let val = self.call_async("search", args).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from vc.search".into()))?;
@@ -1327,7 +1557,7 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), path_val);
         args.insert("limit".to_string(), Value::Int(limit as i64));
-        let val = self.call_sync("log", args)?;
+        let val = self.call_async("log", args).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from vc.log".into()))?;
@@ -1348,7 +1578,7 @@ impl VcTree {
         let resolved = self.resolve(p)?;
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), Value::String(resolved));
-        let val = self.call_sync("blame", args)?;
+        let val = self.call_async("blame", args).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from vc.blame".into()))?;
@@ -1367,7 +1597,7 @@ impl VcTree {
     pub async fn findings(&self, change_id: &str) -> Result<Vec<Diagnostic>> {
         let mut args = BTreeMap::new();
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
-        let val = self.call_sync("findings", args)?;
+        let val = self.call_async("findings", args).await?;
         let arr = val
             .as_array()
             .ok_or_else(|| TineError::Host("expected array from vc.findings".into()))?;
@@ -1388,7 +1618,7 @@ impl VcTree {
     pub async fn status(&self, change_id: &str) -> Result<ChangeStatus> {
         let mut args = BTreeMap::new();
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
-        let val = self.call_sync("status", args)?;
+        let val = self.call_async("status", args).await?;
         let conflicts = val["conflicts"]
             .as_array()
             .map(|arr| {
@@ -1439,7 +1669,7 @@ impl VcTree {
         );
         args.insert("edits".to_string(), Value::Array(edits_json));
         args.insert("description".to_string(), Value::String(req.description));
-        let val = self.call_sync("commit", args)?;
+        let val = self.call_async("commit", args).await?;
         Ok(RevisionRef {
             change_id: val["change_id"].as_str().unwrap_or("").to_string(),
             rev_id: val["rev_id"].as_str().unwrap_or("").to_string(),
@@ -1451,7 +1681,7 @@ impl VcTree {
         let mut args = BTreeMap::new();
         args.insert("change_id".to_string(), Value::String(change_id.to_string()));
         args.insert("affected".to_string(), Value::Bool(affected));
-        let val = self.call_sync("check", args)?;
+        let val = self.call_async("check", args).await?;
         let action_result_ids = val["action_result_ids"]
             .as_array()
             .map(|arr| {
@@ -1485,7 +1715,7 @@ impl VcTree {
             Value::String(expected_rev.to_string()),
         );
         args.insert("stack".to_string(), Value::Bool(stack));
-        let val = self.call_sync("submit", args)?;
+        let val = self.call_async("submit", args).await?;
         Ok(SubmitStatus {
             state: val["state"].as_str().unwrap_or("").to_string(),
             main_seq: val["main_seq"].as_u64(),

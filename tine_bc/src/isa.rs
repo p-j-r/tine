@@ -500,4 +500,27 @@ pub enum Op {
         field_idx: u32,
         dyn_idx: Option<Reg>,
     },
+    MakeFuture {
+        dst: Reg,
+        fn_idx: FnIdx,
+        captures: Vec<(Reg, CaptureMode)>,
+        args: Vec<Reg>,
+    },
+    MakeCapFuture {
+        dst: Reg,
+        receiver: Option<Reg>,
+        cap_type: String,
+        method: String,
+        host_method: Option<String>,
+        args: Vec<Reg>,
+    },
+    AwaitFuture {
+        dst: Reg,
+        future: Reg,
+    },
+    JoinFutures {
+        dst: Reg,
+        items: Reg,
+        is_any: bool,
+    },
 }

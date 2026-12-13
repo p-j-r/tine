@@ -2318,3 +2318,212 @@ pub async fn run(_cx: Cx) -> Result<()> { let _ = UnsafeCell::new(1); Ok(()) }
         assert!(res.is_err(), "expected rejection for:\n{bad}");
     }
 }
+
+#[test]
+fn b5_ten_repo_read_futures_join_all_and_replay() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for i in 0..10 {
+        std::fs::write(tmp.path().join(format!("f{i}.txt")), format!("val-{i}\n")).unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let names: Vec<String> = (0..10).map(|i| format!("f{i}.txt")).collect();
+    let mut futs = Vec::new();
+    for p in &names {
+        futs.push(cx.repo.read_to_string(p));
+    }
+    let results = join_all(futs).await;
+    let mut parts = Vec::new();
+    for r in results {
+        let s = r?;
+        parts.push(s.trim().to_string());
+    }
+    println!("joined={}", parts.join(","));
+    Ok(())
+}
+"#;
+    let report = run_differential_sim(src, tmp.path(), SimFixture::default())
+        .expect("b5_ten_repo_read_futures_join_all_and_replay");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(
+        report.vm.stdout,
+        "joined=val-0,val-1,val-2,val-3,val-4,val-5,val-6,val-7,val-8,val-9\n"
+    );
+    assert_eq!(report.vm.host_log.records.len(), 10);
+
+    // Also verify bit-exact VM replay via ReplayHost.
+    let checked = tine_check::check_source(src, Default::default());
+    assert!(!checked.has_errors(), "{}", checked.render("<b5>"));
+    let module = tine_bc::compile_program(&checked.program).unwrap();
+    let mut vm = tine_vm::Vm::new(module, false, tine_vm::VmLimits::default()).unwrap();
+    let replay_host = tine_std::host::ReplayHost::new(report.vm.host_log.clone());
+    let outcome = vm.run_with_backend(&replay_host);
+    assert!(matches!(outcome, tine_vm::VmOutcome::Finished(_)));
+    assert_eq!(vm.stdout, report.vm.stdout);
+    assert!(replay_host.is_exhausted());
+}
+
+#[test]
+fn b5_async_blocks_closures_interleaving_join_any_and_agent_await() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for i in 0..5 {
+        std::fs::write(
+            tmp.path().join(format!("p{i}.txt")),
+            format!("item-{i}:{}", "x".repeat(i + 1)),
+        )
+        .unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+async fn nested_pair(repo: &Dir, idx: usize) -> Result<String> {
+    let mut inner = Vec::new();
+    for k in 0..2 {
+        let p = format!("p{}.txt", (idx + k) % 5);
+        inner.push(async move { repo.read_to_string(&p).await });
+    }
+    let vals = join_all(inner).await;
+    Ok(format!("{}|{}", vals[0].as_ref().unwrap(), vals[1].as_ref().unwrap()))
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    // 1. Plain async {} block + async move {} multi-await interleaving (read_to_string then metadata)
+    let inline_fut = async {
+        let first = cx.repo.read_to_string("p0.txt").await?;
+        Ok::<String, TineError>(format!("blk:{first}"))
+    };
+    let inline_res = inline_fut.await?;
+
+    let mut multi = Vec::new();
+    for i in 0..4 {
+        let repo = &cx.repo;
+        let path = format!("p{i}.txt");
+        multi.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let meta = repo.metadata(&path).await?;
+            Ok::<String, TineError>(format!("{txt}:{}", meta.len))
+        });
+    }
+    let multi_res = join_all(multi).await;
+    let mut multi_strs = Vec::new();
+    for r in multi_res {
+        multi_strs.push(r?);
+    }
+
+    // 2. async || and async move || closures, plus || async move { ... } returning futures
+    let ac = async |i: usize| -> Result<String> {
+        let txt = cx.repo.read_to_string(&format!("p{i}.txt")).await?;
+        let now = cx.clock.now().await?;
+        Ok(format!("ac({i})={txt}@{now}"))
+    };
+    let mut ac_futs = Vec::new();
+    for i in 0..3 {
+        ac_futs.push(ac(i));
+    }
+    let ac_res = join_all(ac_futs).await;
+    let mut ac_strs = Vec::new();
+    for r in ac_res {
+        ac_strs.push(r?);
+    }
+
+    let seed = String::from("mv");
+    let repo_mv = &cx.repo;
+    let ac_move = async move |tag: usize| -> Result<String> {
+        let r = repo_mv.read_to_string(&format!("p{tag}.txt")).await?;
+        Ok(format!("{seed}-{tag}:{r}"))
+    };
+    let ac_move_out = ac_move(4).await?;
+
+    let ret_blk = |i: usize| {
+        let repo = &cx.repo;
+        async move {
+            repo.exists(&format!("p{i}.txt")).await
+        }
+    };
+    let exists_0 = ret_blk(0).await?;
+
+    // 3. join_any over mixed pure + I/O futures, then join_all(remaining)
+    let mut race_futs = Vec::new();
+    for i in 0..4 {
+        let repo = &cx.repo;
+        race_futs.push(async move {
+            if i == 2 {
+                Ok::<String, TineError>(format!("pure-{i}"))
+            } else {
+                let s = repo.read_to_string(&format!("p{i}.txt")).await?;
+                Ok::<String, TineError>(format!("io-{i}:{s}"))
+            }
+        });
+    }
+    let (win_idx, win_res, remaining) = join_any(race_futs).await?;
+    let rest_res = join_all(remaining).await;
+    let mut rest_strs = Vec::new();
+    for r in rest_res {
+        rest_strs.push(r?);
+    }
+
+    // 4. Nested join_all
+    let mut outer = Vec::new();
+    for i in 0..2 {
+        let repo = &cx.repo;
+        outer.push(async move { nested_pair(repo, i).await });
+    }
+    let outer_res = join_all(outer).await;
+    let mut outer_strs = Vec::new();
+    for r in outer_res {
+        outer_strs.push(r?);
+    }
+
+    // 5. AgentHandle.await via IntoFuture
+    let handle = cx.agents.spawn(Task::new("check-b5")).await?;
+    let rep = handle.await?;
+
+    println!(
+        "{inline_res}#{}#{}#{ac_move_out}#{exists_0}#win={win_idx}:{},rest={}#{}#{}",
+        multi_strs.join(","),
+        ac_strs.join(","),
+        win_res?,
+        rest_strs.join(","),
+        outer_strs.join(";"),
+        rep.summary()
+    );
+    Ok(())
+}
+"#;
+    let sim = SimFixture {
+        clock_seed: 1_700_000_000_000,
+        agents: vec![AgentReplyRule {
+            prompt_contains: "check-b5".to_string(),
+            found: true,
+            summary: "agent-awaited".to_string(),
+            text: "done".to_string(),
+            status: "ok".to_string(),
+            ok: true,
+            data: JsonValue::Int(7),
+        }],
+        ..SimFixture::default()
+    };
+
+    let report = run_differential_sim(src, tmp.path(), sim)
+        .expect("b5_async_blocks_closures_interleaving_join_any_and_agent_await");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert!(report.vm.stdout.contains("win=2:pure-2"));
+    assert!(report.vm.stdout.contains("agent-awaited"));
+    // Verify multi-await host-call interleaving was round-robin 0..4 read_to_string before 0..4 metadata:
+    let read_positions: Vec<_> = report
+        .vm
+        .host_log
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.capability == "repo" && (r.method == "read_to_string" || r.method == "metadata"))
+        .map(|(_, r)| (r.method.as_str(), r.args["path"].as_str().unwrap_or("")))
+        .collect();
+    assert!(read_positions.windows(2).any(|w| {
+        w == [("read_to_string", "p0.txt"), ("read_to_string", "p1.txt")]
+    }));
+}

@@ -1889,3 +1889,212 @@ pub async fn run(_cx: Cx) -> Result<()> {
     );
     assert!(elapsed.as_secs() < 5, "native timeout took too long: {elapsed:?}");
 }
+
+#[test]
+fn b5_cross_worker_host_server_snapshot_mid_join_all() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    for i in 0..10 {
+        std::fs::write(repo_dir.join(format!("item_{i}.txt")), format!("doc-{i}")).unwrap();
+    }
+
+    // Each of the 10 futures reads its local file, then suspends on brain `judge.ask`
+    // (producing 10 interleaved local read_to_string calls followed by 10 brain judge.ask calls),
+    // allowing us to snapshot after 3 brain replies while 3 futures completed/suspended mid-join
+    // and the 4th brain call is pending, then restore and finish on worker 2.
+    let source = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut futs = Vec::new();
+    for i in 0..10 {
+        let repo = &cx.repo;
+        let judge = &cx.judge;
+        let path = format!("item_{i}.txt");
+        futs.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let verdict = judge.ask(&txt, vec![format!("ok:{i}?")]).await?;
+            let after = repo.read_to_string(&path).await?;
+            Ok::<String, TineError>(format!("{i}:{txt}:{}={after}", verdict.all_yes()))
+        });
+    }
+    let out = join_all(futs).await;
+    let mut rows = Vec::new();
+    for r in out {
+        rows.push(r?);
+    }
+    println!("joined={}", rows.join("|"));
+    Ok(())
+}
+"#;
+
+    // 1. Worker 1 runs to the 4th brain `judge.ask` host call (3 brain replies processed ->
+    // 3 futures have completed their brain await and suspended before their trailing local read),
+    // then snapshots.
+    let mut worker1 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp1")));
+    let start_frames = worker1.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "w1-sess",
+        "source": source,
+        "grant": {
+            "repo_dir": &repo_dir,
+            "work_dir": &work_dir,
+            "allow_exec": false
+        },
+        "limits": {},
+        "clock_seed": 42,
+        "rand_seed": 99
+    })));
+    assert_eq!(start_frames.len(), 1);
+    let mut cur = start_frames.into_iter().next().unwrap();
+
+    for i in 0..3 {
+        assert_eq!(cur.op(), Some("host_call"), "expected brain host_call {i}");
+        assert_eq!(cur.header["capability"], "judge");
+        assert_eq!(cur.header["method"], "ask");
+        assert_eq!(cur.header["args"]["state"], format!("doc-{i}"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        let next = worker1.handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "w1-sess",
+            "reply": reply
+        })));
+        assert_eq!(next.len(), 1);
+        cur = next.into_iter().next().unwrap();
+    }
+
+    // Now on the 4th brain `host_call` (future 3), snapshot worker 1.
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["args"]["state"], "doc-3");
+    let snap_frames = worker1.handle_frame(&RawFrame::json(json!({
+        "op": "snapshot",
+        "session_id": "w1-sess"
+    })));
+    assert_eq!(snap_frames.len(), 1);
+    let snap = &snap_frames[0];
+    assert_eq!(snap.op(), Some("snapshot"));
+    assert_eq!(snap.header["version"], 3);
+
+    // 2. Restore on an independent Worker 2 and resume the remaining 7 brain calls (3..10).
+    let mut worker2 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp2")));
+    let rest_frames = worker2.handle_frame(&RawFrame {
+        header: json!({
+            "op": "restore",
+            "session_id": "w2-sess",
+            "source": source,
+            "grant": {
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": false
+            },
+            "limits": {},
+            "clock_ms": snap.header["clock_ms"],
+            "rng_state": snap.header["rng_state"],
+            "replay_log": snap.header["replay_log"],
+        }),
+        payload: snap.payload.clone(),
+    });
+    assert_eq!(rest_frames.len(), 1);
+    let mut w2_cur = rest_frames.into_iter().next().unwrap();
+
+    for i in 3..10 {
+        assert_eq!(w2_cur.op(), Some("host_call"), "expected restored host_call {i}");
+        assert_eq!(w2_cur.header["capability"], "judge");
+        assert_eq!(w2_cur.header["method"], "ask");
+        assert_eq!(w2_cur.header["args"]["state"], format!("doc-{i}"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        let next = worker2.handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "w2-sess",
+            "reply": reply
+        })));
+        assert_eq!(next.len(), 1);
+        w2_cur = next.into_iter().next().unwrap();
+    }
+
+    assert_eq!(w2_cur.op(), Some("done"), "expected done frame, got {:?}", w2_cur.header);
+    let stdout = w2_cur.header["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        "joined=0:doc-0:true=doc-0|1:doc-1:false=doc-1|2:doc-2:true=doc-2|3:doc-3:false=doc-3|4:doc-4:true=doc-4|5:doc-5:false=doc-5|6:doc-6:true=doc-6|7:doc-7:false=doc-7|8:doc-8:true=doc-8|9:doc-9:false=doc-9\n"
+    );
+
+    // 3. Verify uninterrupted Worker 3 produces bit-exact stdout & replay_log, and ReplayHost replays cleanly!
+    let mut worker3 = HostServer::new(make_fastpath_disabled_config(tmp.path().join("fp3")));
+    let mut w3_cur = worker3
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "w3-sess",
+            "source": source,
+            "grant": {
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": false
+            },
+            "limits": {},
+            "clock_seed": 42,
+            "rand_seed": 99
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for i in 0..10 {
+        assert_eq!(w3_cur.op(), Some("host_call"));
+        let reply = json!({
+            "ok": true,
+            "value": {
+                "verdicts": [{
+                    "question": format!("ok:{i}?"),
+                    "answer": i % 2 == 0,
+                    "reason": "checked"
+                }]
+            }
+        });
+        w3_cur = worker3
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "w3-sess",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(w3_cur.op(), Some("done"));
+    assert_eq!(w3_cur.header["stdout"], w2_cur.header["stdout"]);
+    assert_eq!(w3_cur.header["replay_log"], w2_cur.header["replay_log"]);
+
+    let replay_log: tine_std::host::HostCallLog =
+        serde_json::from_value(w2_cur.header["replay_log"].clone()).unwrap();
+    // 10 initial local reads + 10 brain judge asks + 10 trailing local reads = 30 host calls.
+    assert_eq!(replay_log.records.len(), 30);
+    let checked = tine_check::check_source(source, Default::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let mut replay_vm = Vm::new(bc, false, VmLimits::default()).unwrap();
+    let replay_host = ReplayHost::new(replay_log);
+    let outcome = replay_vm.run_with_backend(&replay_host);
+    assert!(matches!(outcome, VmOutcome::Finished(_)));
+    assert_eq!(replay_vm.stdout, stdout);
+    assert!(replay_host.is_exhausted());
+}

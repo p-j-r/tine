@@ -2198,6 +2198,48 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             e.u32(*field_idx);
             e.opt(dyn_idx, |e, r| e.u16(*r));
         }
+        Op::MakeFuture {
+            dst,
+            fn_idx,
+            captures,
+            args,
+        } => {
+            e.u8(76);
+            e.u16(*dst);
+            e.u32(*fn_idx);
+            e.vec(captures, |e, (r, m)| {
+                e.u16(*r);
+                encode_capture_mode(e, *m);
+            });
+            encode_regs(e, args);
+        }
+        Op::MakeCapFuture {
+            dst,
+            receiver,
+            cap_type,
+            method,
+            host_method,
+            args,
+        } => {
+            e.u8(77);
+            e.u16(*dst);
+            e.opt(receiver, |e, r| e.u16(*r));
+            e.str(cap_type);
+            e.str(method);
+            e.opt(host_method, |e, s| e.str(s));
+            encode_regs(e, args);
+        }
+        Op::AwaitFuture { dst, future } => {
+            e.u8(78);
+            e.u16(*dst);
+            e.u16(*future);
+        }
+        Op::JoinFutures { dst, items, is_any } => {
+            e.u8(79);
+            e.u16(*dst);
+            e.u16(*items);
+            e.bool(*is_any);
+        }
     }
 }
 
@@ -2576,6 +2618,29 @@ fn decode_op(d: &mut Decoder<'_>) -> Result<Op, CodecError> {
             field_idx: d.u32()?,
             dyn_idx: d.opt(Decoder::u16)?,
         }),
+        76 => Ok(Op::MakeFuture {
+            dst: d.u16()?,
+            fn_idx: d.u32()?,
+            captures: d.vec(|d| Ok((d.u16()?, decode_capture_mode(d)?)))?,
+            args: decode_regs(d)?,
+        }),
+        77 => Ok(Op::MakeCapFuture {
+            dst: d.u16()?,
+            receiver: d.opt(Decoder::u16)?,
+            cap_type: d.string()?,
+            method: d.string()?,
+            host_method: d.opt(Decoder::string)?,
+            args: decode_regs(d)?,
+        }),
+        78 => Ok(Op::AwaitFuture {
+            dst: d.u16()?,
+            future: d.u16()?,
+        }),
+        79 => Ok(Op::JoinFutures {
+            dst: d.u16()?,
+            items: d.u16()?,
+            is_any: d.bool()?,
+        }),
         tag => Err(CodecError::InvalidTag { kind: "Op", tag }),
     }
 }
@@ -2936,6 +3001,26 @@ mod tests {
                 base: 0,
                 field_idx: 2,
                 dyn_idx: Some(1),
+            },
+            Op::MakeFuture {
+                dst: 2,
+                fn_idx: 0,
+                captures: vec![(0, CaptureMode::ByValue)],
+                args: vec![1],
+            },
+            Op::MakeCapFuture {
+                dst: 2,
+                receiver: Some(0),
+                cap_type: "Dir".to_owned(),
+                method: "read_to_string".to_owned(),
+                host_method: Some("read_to_string".to_owned()),
+                args: vec![1],
+            },
+            Op::AwaitFuture { dst: 0, future: 2 },
+            Op::JoinFutures {
+                dst: 0,
+                items: 1,
+                is_any: true,
             },
         ];
 

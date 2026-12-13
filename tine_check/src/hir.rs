@@ -601,6 +601,7 @@ pub struct CheckedClosure {
     pub id: ClosureId,
     pub kind: ClosureKind,
     pub is_move: bool,
+    pub is_async: bool,
     pub captures: Vec<CheckedCapture>,
     pub params: Vec<CheckedParam>,
     pub ret_ty: CheckedTy,
@@ -899,6 +900,7 @@ pub enum CheckedExprKind {
         args: Vec<CheckedExpr>,
     },
     Closure(ClosureId),
+    AsyncBlock(ClosureId),
     Range {
         start: Option<Box<CheckedExpr>>,
         end: Option<Box<CheckedExpr>>,

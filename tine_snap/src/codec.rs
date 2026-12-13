@@ -40,8 +40,8 @@ use tine_vm::format_and_traits::{
     FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, MutSliceTarget,
 };
 use tine_vm::heap::{
-    ClosureCapture, CompiledRegex, DebugBuilderKind, DebugBuilderState, FmtState, GrantVal,
-    HeapObj, HeapSlot, JsonRepr, MeteredHeap,
+    ClosureCapture, CompiledRegex, DebugBuilderKind, DebugBuilderState, FmtState, FutureState,
+    GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
 };
 use tine_vm::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, MapIntoKind, MapIterKind,
@@ -50,7 +50,9 @@ use tine_vm::iter::{
 use tine_vm::value::{
     CapId, DiffTagVal, HeapId, OrderingVal, Place, PlaceRoot, Projection, Value, ValueKey,
 };
-use tine_vm::vm::{CallFrame, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm};
+use tine_vm::vm::{
+    CallFrame, JoinEvalState, ReturnTarget, SortByPhase, SortByState, SortKeyState, Vm,
+};
 
 use crate::error::SnapError;
 
@@ -1063,7 +1065,7 @@ fn encode_pending_host_call(e: &mut Encoder, p: &PendingHostCall) -> Result<(), 
     e.str(&p.request.method)?;
     encode_json_value(e, &p.request.args, 0)?;
     e.opt_u32(p.cap_id.map(|c| c.0));
-    encode_pending_host_call_kind(e, &p.kind)
+    encode_pending_host_call_kind(e, &p.kind, 0)
 }
 
 fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, SnapError> {
@@ -1072,7 +1074,7 @@ fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, Snap
     let method = d.read_string()?;
     let args = decode_json_value(d, 0)?;
     let cap_id = d.read_opt_u32()?.map(CapId);
-    let kind = decode_pending_host_call_kind(d)?;
+    let kind = decode_pending_host_call_kind(d, 0)?;
     Ok(PendingHostCall {
         dst,
         request: HostCallRequest {
@@ -1088,7 +1090,11 @@ fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, Snap
 fn encode_pending_host_call_kind(
     e: &mut Encoder,
     kind: &PendingHostCallKind,
+    depth: usize,
 ) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     match kind {
         PendingHostCallKind::DirGlob => e.u8(0),
         PendingHostCallKind::DirReadToString => e.u8(1),
@@ -1203,11 +1209,28 @@ fn encode_pending_host_call_kind(
         PendingHostCallKind::VcCommit => e.u8(35),
         PendingHostCallKind::VcCheck => e.u8(36),
         PendingHostCallKind::VcSubmit => e.u8(37),
+        PendingHostCallKind::JoinCapReply {
+            future_id,
+            join_frame_idx,
+            inner,
+        } => {
+            e.require_v3()?;
+            e.u8(38);
+            e.u32(future_id.0);
+            e.usize_u64(*join_frame_idx);
+            encode_pending_host_call_kind(e, inner, depth + 1)?;
+        }
     }
     Ok(())
 }
 
-fn decode_pending_host_call_kind(d: &mut Decoder<'_>) -> Result<PendingHostCallKind, SnapError> {
+fn decode_pending_host_call_kind(
+    d: &mut Decoder<'_>,
+    depth: usize,
+) -> Result<PendingHostCallKind, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     match d.read_u8()? {
         0 => Ok(PendingHostCallKind::DirGlob),
         1 => Ok(PendingHostCallKind::DirReadToString),
@@ -1281,6 +1304,14 @@ fn decode_pending_host_call_kind(d: &mut Decoder<'_>) -> Result<PendingHostCallK
         35 => Ok(PendingHostCallKind::VcCommit),
         36 => Ok(PendingHostCallKind::VcCheck),
         37 => Ok(PendingHostCallKind::VcSubmit),
+        38 => {
+            d.require_v3()?;
+            Ok(PendingHostCallKind::JoinCapReply {
+                future_id: HeapId(d.read_u32()?),
+                join_frame_idx: d.read_usize_u64()?,
+                inner: Box::new(decode_pending_host_call_kind(d, depth + 1)?),
+            })
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "PendingHostCallKind",
             tag,
@@ -2370,16 +2401,7 @@ fn encode_heap_obj(e: &mut Encoder, obj: &HeapObj) -> Result<(), SnapError> {
         HeapObj::Closure { fn_idx, captures } => {
             e.u8(24);
             e.u32(*fn_idx);
-            e.vec(captures, |e, cap| match cap {
-                ClosureCapture::Owned(v) => {
-                    e.u8(0);
-                    encode_value(e, v, 0)
-                }
-                ClosureCapture::Ref(p) => {
-                    e.u8(1);
-                    encode_place(e, p, 0)
-                }
-            })?;
+            e.vec(captures, encode_closure_capture)?;
         }
         HeapObj::Iter(node) => {
             e.u8(25);
@@ -2437,8 +2459,120 @@ fn encode_heap_obj(e: &mut Encoder, obj: &HeapObj) -> Result<(), SnapError> {
             e.require_v3()?;
             e.u8(34);
         }
+        HeapObj::Future(state) => {
+            e.require_v3()?;
+            e.u8(35);
+            encode_future_state(e, state, 0)?;
+        }
     }
     Ok(())
+}
+
+fn encode_closure_capture(e: &mut Encoder, c: &ClosureCapture) -> Result<(), SnapError> {
+    match c {
+        ClosureCapture::Owned(v) => {
+            e.u8(0);
+            encode_value(e, v, 0)?;
+        }
+        ClosureCapture::Ref(p) => {
+            e.u8(1);
+            encode_place(e, p, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_closure_capture(d: &mut Decoder<'_>) -> Result<ClosureCapture, SnapError> {
+    match d.read_u8()? {
+        0 => Ok(ClosureCapture::Owned(decode_value(d, 0)?)),
+        1 => Ok(ClosureCapture::Ref(decode_place(d, 0)?)),
+        tag => Err(SnapError::InvalidTag {
+            kind: "ClosureCapture",
+            tag,
+        }),
+    }
+}
+
+fn encode_future_state(
+    e: &mut Encoder,
+    state: &FutureState,
+    depth: usize,
+) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
+    match state {
+        FutureState::PendingFn {
+            fn_idx,
+            captures,
+            args,
+        } => {
+            e.u8(0);
+            e.u32(*fn_idx);
+            e.vec(captures, encode_closure_capture)?;
+            e.vec(args, |e, v| encode_value(e, v, 0))?;
+        }
+        FutureState::PendingCapCall {
+            receiver,
+            cap_type,
+            method,
+            host_method,
+            args,
+        } => {
+            e.u8(1);
+            e.opt(receiver, |e, v| encode_value(e, v, 0))?;
+            e.str(cap_type)?;
+            e.str(method)?;
+            e.opt(host_method, |e, s| e.str(s))?;
+            e.vec(args, |e, v| encode_value(e, v, 0))?;
+        }
+        FutureState::Suspended {
+            base_frame_idx,
+            frames,
+        } => {
+            e.u8(2);
+            e.usize_u64(*base_frame_idx);
+            e.vec(frames, |e, f| encode_call_frame_depth(e, f, depth + 1))?;
+        }
+        FutureState::AwaitingCapReply => e.u8(3),
+        FutureState::Ready(v) => {
+            e.u8(4);
+            encode_value(e, v, 0)?;
+        }
+        FutureState::Completed => e.u8(5),
+    }
+    Ok(())
+}
+
+fn decode_future_state(d: &mut Decoder<'_>, depth: usize) -> Result<FutureState, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
+    match d.read_u8()? {
+        0 => Ok(FutureState::PendingFn {
+            fn_idx: d.read_u32()?,
+            captures: d.read_vec(decode_closure_capture)?,
+            args: d.read_vec(|d| decode_value(d, 0))?,
+        }),
+        1 => Ok(FutureState::PendingCapCall {
+            receiver: d.read_opt(|d| decode_value(d, 0))?,
+            cap_type: d.read_string()?,
+            method: d.read_string()?,
+            host_method: d.read_opt(Decoder::read_string)?,
+            args: d.read_vec(|d| decode_value(d, 0))?,
+        }),
+        2 => Ok(FutureState::Suspended {
+            base_frame_idx: d.read_usize_u64()?,
+            frames: d.read_vec(|d| decode_call_frame_depth(d, depth + 1))?,
+        }),
+        3 => Ok(FutureState::AwaitingCapReply),
+        4 => Ok(FutureState::Ready(decode_value(d, 0)?)),
+        5 => Ok(FutureState::Completed),
+        tag => Err(SnapError::InvalidTag {
+            kind: "FutureState",
+            tag,
+        }),
+    }
 }
 
 fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
@@ -2589,14 +2723,7 @@ fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
         }),
         24 => Ok(HeapObj::Closure {
             fn_idx: d.read_u32()?,
-            captures: d.read_vec(|d| match d.read_u8()? {
-                0 => Ok(ClosureCapture::Owned(decode_value(d, 0)?)),
-                1 => Ok(ClosureCapture::Ref(decode_place(d, 0)?)),
-                tag => Err(SnapError::InvalidTag {
-                    kind: "ClosureCapture",
-                    tag,
-                }),
-            })?,
+            captures: d.read_vec(decode_closure_capture)?,
         }),
         25 => Ok(HeapObj::Iter(decode_iter_node(d)?)),
         26 => {
@@ -2645,6 +2772,10 @@ fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
         34 => {
             d.require_v3()?;
             Ok(HeapObj::BorrowMutError)
+        }
+        35 => {
+            d.require_v3()?;
+            Ok(HeapObj::Future(decode_future_state(d, 0)?))
         }
         tag => Err(SnapError::InvalidTag {
             kind: "HeapObj",
@@ -3600,6 +3731,15 @@ fn encode_return_target(e: &mut Encoder, rt: &ReturnTarget) -> Result<(), SnapEr
             e.require_v3()?;
             e.u8(8);
         }
+        ReturnTarget::JoinSlot {
+            join_frame_idx,
+            slot_idx,
+        } => {
+            e.require_v3()?;
+            e.u8(9);
+            e.usize_u64(*join_frame_idx);
+            e.usize_u64(*slot_idx);
+        }
     }
     Ok(())
 }
@@ -3631,6 +3771,13 @@ fn decode_return_target(d: &mut Decoder<'_>) -> Result<ReturnTarget, SnapError> 
         8 => {
             d.require_v3()?;
             Ok(ReturnTarget::FmtAdvance)
+        }
+        9 => {
+            d.require_v3()?;
+            Ok(ReturnTarget::JoinSlot {
+                join_frame_idx: d.read_usize_u64()?,
+                slot_idx: d.read_usize_u64()?,
+            })
         }
         tag => Err(SnapError::InvalidTag {
             kind: "ReturnTarget",
@@ -4129,7 +4276,40 @@ fn decode_format_eval_state(d: &mut Decoder<'_>) -> Result<FormatEvalState, Snap
     })
 }
 
+fn encode_join_eval_state(e: &mut Encoder, j: &JoinEvalState) -> Result<(), SnapError> {
+    e.u16(j.dst);
+    e.bool(j.is_any);
+    e.vec(&j.slots, |e, h| {
+        e.u32(h.0);
+        Ok(())
+    })?;
+    e.vec(&j.results, |e, opt| e.opt(opt, |e, v| encode_value(e, v, 0)))?;
+    e.usize_u64(j.cursor);
+    Ok(())
+}
+
+fn decode_join_eval_state(d: &mut Decoder<'_>) -> Result<JoinEvalState, SnapError> {
+    Ok(JoinEvalState {
+        dst: d.read_u16()?,
+        is_any: d.read_bool()?,
+        slots: d.read_vec(|d| Ok(HeapId(d.read_u32()?)))?,
+        results: d.read_vec(|d| d.read_opt(|d| decode_value(d, 0)))?,
+        cursor: d.read_usize_u64()?,
+    })
+}
+
 fn encode_call_frame(e: &mut Encoder, f: &CallFrame) -> Result<(), SnapError> {
+    encode_call_frame_depth(e, f, 0)
+}
+
+fn encode_call_frame_depth(
+    e: &mut Encoder,
+    f: &CallFrame,
+    depth: usize,
+) -> Result<(), SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     e.u32(f.fn_idx);
     e.usize_u64(f.pc);
     e.vec(&f.regs, |e, v| encode_value(e, v, 0))?;
@@ -4143,13 +4323,21 @@ fn encode_call_frame(e: &mut Encoder, f: &CallFrame) -> Result<(), SnapError> {
     e.opt(&f.active_sort_key, encode_sort_key_state)?;
     if e.version >= VERSION_V3 {
         e.opt(&f.active_fmt, encode_format_eval_state)?;
-    } else if f.active_fmt.is_some() {
+        e.opt(&f.active_join, encode_join_eval_state)?;
+    } else if f.active_fmt.is_some() || f.active_join.is_some() {
         return Err(SnapError::UnsupportedVersion(e.version));
     }
     Ok(())
 }
 
 fn decode_call_frame(d: &mut Decoder<'_>) -> Result<CallFrame, SnapError> {
+    decode_call_frame_depth(d, 0)
+}
+
+fn decode_call_frame_depth(d: &mut Decoder<'_>, depth: usize) -> Result<CallFrame, SnapError> {
+    if depth > MAX_DEPTH {
+        return Err(SnapError::DepthLimitExceeded);
+    }
     let fn_idx = d.read_u32()?;
     let pc = d.read_usize_u64()?;
     let regs = d.read_vec(|d| decode_value(d, 0))?;
@@ -4159,10 +4347,13 @@ fn decode_call_frame(d: &mut Decoder<'_>) -> Result<CallFrame, SnapError> {
     let active_iter = d.read_opt(decode_iter_eval_state)?;
     let active_sort_by = d.read_opt(decode_sort_by_state)?;
     let active_sort_key = d.read_opt(decode_sort_key_state)?;
-    let active_fmt = if d.version >= VERSION_V3 {
-        d.read_opt(decode_format_eval_state)?
+    let (active_fmt, active_join) = if d.version >= VERSION_V3 {
+        (
+            d.read_opt(decode_format_eval_state)?,
+            d.read_opt(decode_join_eval_state)?,
+        )
     } else {
-        None
+        (None, None)
     };
     Ok(CallFrame {
         fn_idx,
@@ -4175,6 +4366,7 @@ fn decode_call_frame(d: &mut Decoder<'_>) -> Result<CallFrame, SnapError> {
         active_fmt,
         active_sort_by,
         active_sort_key,
+        active_join,
     })
 }
 

@@ -901,3 +901,111 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
     assert_eq!(vm_ref.stdout, "2|1|2|true|true|104|root\n");
 }
+
+#[test]
+fn b5_v3_snapshot_mid_join_all_ten_futures_restore_and_replay() {
+    let repo_dir = TempDir::new().expect("temp repo");
+    for i in 0..10 {
+        fs::write(
+            repo_dir.path().join(format!("f{i}.txt")),
+            format!("payload-{i}-abc"),
+        )
+        .unwrap();
+    }
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut futs = Vec::new();
+    for i in 0..10 {
+        let repo = &cx.repo;
+        let path = format!("f{i}.txt");
+        futs.push(async move {
+            let txt = repo.read_to_string(&path).await?;
+            let meta = repo.metadata(&path).await?;
+            Ok::<String, TineError>(format!("{txt}:{}", meta.len))
+        });
+    }
+    let out = join_all(futs).await;
+    let mut parts = Vec::new();
+    for r in out {
+        parts.push(r?);
+    }
+    println!("results={}", parts.join("|"));
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let fixture = SimFixture {
+        id: "b5_snap_10".to_string(),
+        category: "snapshot_test".to_string(),
+        ..SimFixture::default()
+    };
+    let host = SimHost::new(repo_dir.path(), fixture).expect("SimHost::new");
+
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let mut outcome = vm_ref.run();
+    // Complete first 3 host calls (`f0.txt`, `f1.txt`, `f2.txt` read_to_string) so 3 futures are suspended
+    // mid-flight while the 4th host call (`f3.txt`) is awaiting its reply.
+    for _ in 0..3 {
+        let req = match outcome {
+            VmOutcome::HostCall(req) => req,
+            other => panic!("expected HostCall, got {other:?}"),
+        };
+        let reply = host.call(req.to_host_request());
+        outcome = vm_ref.resume(reply);
+    }
+    assert!(
+        matches!(outcome, VmOutcome::HostCall(_)),
+        "expected 4th HostCall pending, got {outcome:?}"
+    );
+
+    // Snapshot while 3 futures are suspended (`Suspended`) and remaining futures are pending/awaiting.
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3 mid-join");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+    let data = decode_latest(&v3_bytes).expect("decode V3");
+    assert!(data.frames[0].active_join.is_some());
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+
+    let mut vm_res = restore_vm(&v3_bytes, module.clone()).expect("restore_vm V3");
+
+    // Finish both reference VM and restored VM using the remaining replies from SimHost.
+    let mut cur_req = match outcome {
+        VmOutcome::HostCall(req) => req,
+        _ => unreachable!(),
+    };
+    let mut total_after = 0usize;
+    loop {
+        let reply = host.call(cur_req.to_host_request());
+        total_after += 1;
+        let o_ref = vm_ref.resume(reply.clone());
+        let o_res = vm_res.resume(reply);
+        match (o_ref, o_res) {
+            (VmOutcome::Finished(v1), VmOutcome::Finished(v2)) => {
+                assert_ok_unit(&vm_ref, VmOutcome::Finished(v1));
+                assert_ok_unit(&vm_res, VmOutcome::Finished(v2));
+                break;
+            }
+            (VmOutcome::HostCall(r1), VmOutcome::HostCall(r2)) => {
+                assert_eq!(r1, r2, "divergent HostCallRequest after restore");
+                cur_req = r1;
+            }
+            other => panic!("divergent VM outcomes after restore: {other:?}"),
+        }
+    }
+    // 10 read_to_string + 10 metadata = 20 total host calls; 3 ran before snapshot -> 17 after.
+    assert_eq!(total_after, 17);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+
+    // Exact replay from HostCallLog recorded by SimHost.
+    let recorded_log = host.take_log();
+    assert_eq!(recorded_log.records.len(), 20);
+    let replay_host = ReplayHost::new(recorded_log);
+    let mut vm_rep = Vm::new(module, false, VmLimits::default()).expect("Vm::new replay");
+    let rep_out = vm_rep.run_with_backend(&replay_host);
+    assert_ok_unit(&vm_rep, rep_out);
+    assert_eq!(vm_rep.stdout, vm_ref.stdout);
+    assert!(replay_host.is_exhausted());
+}

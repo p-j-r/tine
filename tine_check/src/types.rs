@@ -71,6 +71,8 @@ pub enum BuiltinTrait {
     Deref,
     DerefMut,
     Error,
+    Future,
+    IntoFuture,
 }
 
 impl BuiltinTrait {
@@ -125,6 +127,8 @@ impl BuiltinTrait {
             "Deref" => Some(Self::Deref),
             "DerefMut" => Some(Self::DerefMut),
             "Error" => Some(Self::Error),
+            "Future" => Some(Self::Future),
+            "IntoFuture" => Some(Self::IntoFuture),
             _ => None,
         }
     }
@@ -193,6 +197,8 @@ impl BuiltinTrait {
             Self::Deref => "Deref",
             Self::DerefMut => "DerefMut",
             Self::Error => "Error",
+            Self::Future => "Future",
+            Self::IntoFuture => "IntoFuture",
         }
     }
 }
