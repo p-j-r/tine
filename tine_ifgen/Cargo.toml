@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 syn.workspace = true
 serde.workspace = true
+tine_proto.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

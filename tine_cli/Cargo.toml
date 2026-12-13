@@ -9,16 +9,19 @@ rust-version.workspace = true
 name = "tine"
 path = "src/main.rs"
 
+[features]
+default = ["sim"]
+sim = ["tine_std/sim"]
+wasm-fastpath = ["tine_host/wasm-fastpath"]
+
 [dependencies]
-tine_std.workspace = true
+tine_std = { workspace = true, default-features = false }
+tine_proto.workspace = true
 tine_syntax.workspace = true
-tine_ifgen.workspace = true
 tine_check.workspace = true
 tine_bc.workspace = true
 tine_vm.workspace = true
 tine_snap.workspace = true
 tine_host.workspace = true
-tine_oracle.workspace = true
-tine_bench.workspace = true
 clap.workspace = true
 serde_json.workspace = true

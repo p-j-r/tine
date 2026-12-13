@@ -6,19 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["wasm-fastpath"]
+default = []
 wasm-fastpath = ["dep:wasmtime"]
 
 [dependencies]
+tine_proto.workspace = true
 tine_syntax.workspace = true
 tine_check.workspace = true
 tine_bc.workspace = true
 tine_vm.workspace = true
 tine_snap.workspace = true
-tine_std.workspace = true
+tine_std = { workspace = true, default-features = false }
 blake3.workspace = true
 globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 wasmtime = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tine_std = { workspace = true, features = ["sim"] }

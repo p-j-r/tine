@@ -1,40 +1,42 @@
 #![forbid(unsafe_code)]
 
 //! `tine_cli` — Command-line interface for checking, running, replaying, inspecting snapshots,
-//! serving `eh-tine` protocol streams, generating interface artifacts, differential oracle
-//! testing, and running the §7 benchmark suite.
+//! and serving `eh-tine` protocol streams.
 
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value as JsonValue, json};
 use tine_bc::BcModule;
 use tine_check::{
     CheckOptions, Diagnostic, MemoryModuleProvider, NoopModuleProvider, check_source_with_provider,
-    lint_program, render_diagnostics, sort_diagnostics,
+    lint_program_with_profile, render_diagnostics, sort_diagnostics,
+};
+#[cfg(not(feature = "sim"))]
+use tine_host::{
+    DEFAULT_CLOCK_SEED, DEFAULT_RAND_SEED, LocalCaps, LocalCapsConfig, is_local_capability,
 };
 use tine_host::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES,
-    FastPathManager, FsBlobStore, HostServer, HostServerConfig, MemoryBlobStore, ModuleRegistry,
-    OverlayBlobStore, OverlayFs, serve_stdio,
+    FastPathManager, FsBlobStore, HostFastPathHandler, HostServer, HostServerConfig,
+    MemoryBlobStore, ModuleRegistry, OverlayBlobStore, OverlayDiffEntry, OverlayFs,
+    OverlayManifest, serve_nouse_stdio, serve_stdio,
 };
-use tine_oracle::{
-    DifferentialReport, OracleOptions, run_differential_sim_with_options,
-    run_differential_with_options,
-};
+use tine_proto::CapProfile;
 use tine_snap::{
     ReplaySession, decode_and_migrate, inspect, migrate_to_latest, read_replay_jsonl,
     sign_snapshot, verify_snapshot, write_replay_jsonl,
 };
-use tine_std::host::{HostBackend, HostCallLog, HostCallRecord, HostRequest, SimFixture, SimHost};
+use tine_std::host::{HostBackend, HostCallLog, HostRequest};
+#[cfg(feature = "sim")]
+use tine_std::host::{HostCallRecord, SimFixture, SimHost};
 use tine_syntax::SourceMap;
-use tine_vm::{HeapObj, MeteredHeap, Value, Vm, VmLimits, VmOutcome};
+use tine_vm::{HeapObj, MeteredHeap, PathTable, Value, Vm, VmLimits, VmOutcome};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +57,7 @@ pub struct Cli {
 pub enum Command {
     /// Parse, lint, typecheck, and borrow-check a Tine program.
     Check(CheckArgs),
-    /// Execute a Tine program in `tine_vm` backed by `SimHost`.
+    /// Execute a Tine program in `tine_vm`.
     Run(RunArgs),
     /// Deterministically replay a recorded `HostCallLog` in `tine_vm`.
     Replay(ReplayArgs),
@@ -64,21 +66,15 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SnapCommand,
     },
-    /// Serve the §2.2 / Appendix A.4 `eh-tine` protocol over stdin/stdout.
+    /// Serve the §2.2 / Appendix A.4 `eh-tine` protocol over stdio or `--nouse-stdio` fds 3 & 4.
     Serve(ServeArgs),
-    /// Check or regenerate `tine_ifgen` interface artifacts from `cx.rs`.
-    Ifgen(IfgenArgs),
-    /// Run differential parity checks between `tine_vm` and `rustc`.
-    Oracle(OracleArgs),
-    /// Run the §7 benchmark suite across task fixtures.
-    Bench(BenchArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Path to the Tine source file.
     pub file: PathBuf,
-    /// Run `tine_check::lint_program` only (T1 subset checks).
+    /// Run `tine_check::lint_program_with_profile` only (T1 subset checks).
     #[arg(long)]
     pub lint_only: bool,
     /// Allow library modules without `pub async fn run(cx: Cx) -> Result<()>`.
@@ -87,6 +83,12 @@ pub struct CheckArgs {
     /// Directory containing `lib::<name>` modules (`<DIR>/<name>.rs`).
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
+    /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
+    /// Local `cx.repo` directory (auto-enables `CapProfile::REPO`).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
     /// Output JSON `{ ok, diagnostics, bytecode_hash }` to stdout.
     #[arg(long)]
     pub json: bool,
@@ -96,15 +98,18 @@ pub struct CheckArgs {
 pub struct RunArgs {
     /// Path to the Tine source file.
     pub file: PathBuf,
-    /// Fixture directory containing `fixture.json` and optional `repo/`.
+    /// Fixture directory containing `fixture.json` and optional `repo/` (requires `sim` feature).
     #[arg(long, value_name = "DIR")]
     pub fixture: Option<PathBuf>,
-    /// Explicit read-only `cx.repo` root (defaults to `<fixture>/repo` or temp empty dir).
+    /// Explicit read-only `cx.repo` root (auto-enables `CapProfile::REPO`).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
     /// Copy `cx.work` output directory here after execution.
     #[arg(long, value_name = "DIR")]
     pub work: Option<PathBuf>,
+    /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
     /// Maximum VM fuel budget.
     #[arg(long)]
     pub fuel: Option<u64>,
@@ -153,9 +158,9 @@ pub struct ReplayArgs {
     /// Path to the recorded JSONL `HostCallLog`.
     #[arg(long, value_name = "LOG.JSONL")]
     pub log: PathBuf,
-    /// Verify bit-exact parity against `rustc` via `tine_oracle::run_differential`.
-    #[arg(long)]
-    pub oracle: bool,
+    /// Capability profile preset (`wot`, `wot-ro`, `local`, `all`, `pure`, `none`) or comma-separated tokens.
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
     /// Directory containing `lib::<name>` modules (`<DIR>/<name>.rs`).
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
@@ -177,7 +182,7 @@ pub struct ReplayArgs {
 pub enum SnapCommand {
     /// Inspect snapshot metadata and counters without restoring a VM.
     Inspect(SnapInspectArgs),
-    /// Migrate a snapshot (V1 -> V2) to the latest format.
+    /// Migrate a snapshot (V1 -> V2 -> V3) to the latest format.
     Migrate(SnapMigrateArgs),
     /// Sign a snapshot file with HMAC-SHA256 (`hmac-sha256:...`).
     Sign(SnapSignArgs),
@@ -249,65 +254,9 @@ pub struct ServeArgs {
     /// Custom private cache directory for compiled fast-path artifacts.
     #[arg(long, value_name = "DIR")]
     pub fast_path_cache: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct IfgenArgs {
-    /// Workspace root directory containing `tine_std/src/cx.rs`.
-    #[arg(long, value_name = "DIR", default_value = ".")]
-    pub workspace: PathBuf,
-    /// Check whether all generated artifacts are up to date (exits 1 if stale).
-    #[arg(long, conflicts_with = "write")]
-    pub check: bool,
-    /// Regenerate all interface artifacts (default when `--check` is omitted).
-    #[arg(long, conflicts_with = "check")]
-    pub write: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct OracleArgs {
-    /// Path to the Tine source file.
-    pub file: PathBuf,
-    /// Fixture directory containing `fixture.json` and optional `repo/`.
-    #[arg(long, value_name = "DIR", conflicts_with = "log")]
-    pub fixture: Option<PathBuf>,
-    /// Recorded JSONL `HostCallLog` file to replay differentially.
-    #[arg(long, value_name = "LOG.JSONL", conflicts_with = "fixture")]
-    pub log: Option<PathBuf>,
-    /// Explicit read-only `cx.repo` root (defaults to `<fixture>/repo` or temp empty dir).
-    #[arg(long, value_name = "DIR", conflicts_with = "log")]
-    pub repo: Option<PathBuf>,
-    /// Maximum VM fuel budget.
+    /// Serve framed protocol over Erlang Port `--nouse-stdio` file descriptors (fds 3 & 4).
     #[arg(long)]
-    pub fuel: Option<u64>,
-    /// Maximum VM heap memory in bytes.
-    #[arg(long)]
-    pub mem: Option<usize>,
-    /// Grant `cx.exec.run(...)` capability.
-    #[arg(long)]
-    pub allow_exec: bool,
-    /// Output JSON summary to stdout.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BenchArgs {
-    /// Directory containing task fixture subdirectories.
-    #[arg(long, value_name = "DIR", default_value = "fixtures")]
-    pub fixtures: PathBuf,
-    /// Optional output path for the Markdown benchmark report.
-    #[arg(long, value_name = "MD_FILE")]
-    pub out: Option<PathBuf>,
-    /// Optional output path for the JSON benchmark report.
-    #[arg(long, value_name = "JSON_FILE")]
-    pub json_out: Option<PathBuf>,
-    /// Skip the `rustc` + `SimHost` baseline runner.
-    #[arg(long)]
-    pub skip_rustc: bool,
-    /// Exit non-zero if any enabled runner fails a task or §7 targets fail.
-    #[arg(long)]
-    pub strict: bool,
+    pub nouse_stdio: bool,
 }
 
 /// Runs the CLI from process environment arguments (`std::env::args_os`).
@@ -352,15 +301,24 @@ pub fn execute_cli(cli: Cli) -> Result<u8, String> {
             SnapCommand::Verify(args) => cmd_snap_verify(args),
         },
         Command::Serve(args) => cmd_serve(args),
-        Command::Ifgen(args) => cmd_ifgen(args),
-        Command::Oracle(args) => cmd_oracle(args),
-        Command::Bench(args) => cmd_bench(args),
     }
 }
 
 // ── Command Implementations ──────────────────────────────────────────────
 
+fn parse_profile_arg(arg: Option<&str>) -> Result<CapProfile, String> {
+    match arg {
+        Some(name) => CapProfile::from_name(name),
+        None => Ok(CapProfile::default()),
+    }
+}
+
 fn cmd_check(args: CheckArgs) -> Result<u8, String> {
+    let mut profile = parse_profile_arg(args.profile.as_deref())?;
+    if args.repo.is_some() {
+        profile = profile.with(CapProfile::REPO);
+    }
+
     let src = read_utf8_file(&args.file)?;
     let file_display = args.file.display().to_string();
 
@@ -370,7 +328,7 @@ fn cmd_check(args: CheckArgs) -> Result<u8, String> {
         for err in &parsed.errors {
             diagnostics.push(Diagnostic::new("T0000", err.message.clone(), err.span));
         }
-        lint_program(&parsed.program, &mut diagnostics);
+        lint_program_with_profile(&parsed.program, profile, &mut diagnostics);
         sort_diagnostics(&mut diagnostics);
         return emit_check_result(
             &file_display,
@@ -381,24 +339,16 @@ fn cmd_check(args: CheckArgs) -> Result<u8, String> {
         );
     }
 
+    let opts = CheckOptions {
+        require_entrypoint: !args.no_entrypoint,
+        profile,
+    };
     let check_out = match args.lib_dir.as_deref() {
         Some(dir) => {
             let provider = load_lib_dir_provider(dir)?;
-            check_source_with_provider(
-                &src,
-                &provider,
-                CheckOptions {
-                    require_entrypoint: !args.no_entrypoint,
-                },
-            )
+            check_source_with_provider(&src, &provider, opts)
         }
-        None => check_source_with_provider(
-            &src,
-            &NoopModuleProvider,
-            CheckOptions {
-                require_entrypoint: !args.no_entrypoint,
-            },
-        ),
+        None => check_source_with_provider(&src, &NoopModuleProvider, opts),
     };
 
     if check_out.has_errors() {
@@ -488,12 +438,14 @@ fn line_or_span_snippet(source_map: &SourceMap, span: tine_syntax::Span, line: u
     source_map.line_text(line).unwrap_or(raw).to_string()
 }
 
+#[cfg(feature = "sim")]
 struct OverlaySimBackend {
     sim: SimHost,
     overlay: Mutex<OverlayFs>,
     log: Mutex<Vec<HostCallRecord>>,
 }
 
+#[cfg(feature = "sim")]
 impl OverlaySimBackend {
     fn take_log(&self) -> HostCallLog {
         HostCallLog {
@@ -502,6 +454,7 @@ impl OverlaySimBackend {
     }
 }
 
+#[cfg(feature = "sim")]
 impl HostBackend for OverlaySimBackend {
     fn call(&self, req: HostRequest) -> tine_std::error::Result<tine_std::json::Value> {
         let res = if req.capability == "work" {
@@ -512,30 +465,82 @@ impl HostBackend for OverlaySimBackend {
         } else {
             self.sim.call(req.clone())
         };
-        self.log.lock().expect("overlay sim log lock").push(HostCallRecord {
-            capability: req.capability,
-            method: req.method,
-            args: req.args,
-            result: res.clone(),
-        });
+        self.log
+            .lock()
+            .expect("overlay sim log lock")
+            .push(HostCallRecord {
+                capability: req.capability,
+                method: req.method,
+                args: req.args,
+                result: res.clone(),
+            });
         res
     }
 }
 
+#[cfg(not(feature = "sim"))]
+struct LocalCapsBackend {
+    caps: Mutex<LocalCaps>,
+    overlay: Mutex<Option<OverlayFs>>,
+    record_log: bool,
+}
+
+#[cfg(not(feature = "sim"))]
+impl HostBackend for LocalCapsBackend {
+    fn call(&self, req: HostRequest) -> tine_std::error::Result<tine_std::json::Value> {
+        if req.capability == "work" {
+            let mut overlay_guard = self.overlay.lock().expect("overlay lock");
+            if let Some(ref mut overlay) = *overlay_guard {
+                let res = overlay.handle_fs(&req.method, &req.args);
+                drop(overlay_guard);
+                if self.record_log {
+                    self.caps
+                        .lock()
+                        .expect("local caps lock")
+                        .record_external(req, res.clone());
+                }
+                return res;
+            }
+        }
+
+        let mut caps = self.caps.lock().expect("local caps lock");
+        if is_local_capability(&req.capability) {
+            caps.dispatch(&req)
+        } else {
+            let err = Err(tine_std::TineError::PermissionDenied(format!(
+                "capability `cx.{}` is unavailable in local `tine run` (use `tine serve` or `--features sim`)",
+                req.capability
+            )));
+            if self.record_log {
+                caps.record_external(req, err.clone());
+            }
+            err
+        }
+    }
+}
+
 fn cmd_run(args: RunArgs) -> Result<u8, String> {
+    let mut profile = parse_profile_arg(args.profile.as_deref())?;
+    if args.repo.is_some() || args.fixture.is_some() {
+        profile = profile.with(CapProfile::REPO);
+    }
+
+    #[cfg(not(feature = "sim"))]
+    if args.fixture.is_some() {
+        return Err(
+            "--fixture requires `tine` built with the `sim` feature (rebuild with `--features sim`)"
+                .to_string(),
+        );
+    }
+
     let src = read_utf8_file(&args.file)?;
-    let module = check_and_compile(&args.file, &src, args.lib_dir.as_deref())?;
+    let module = Arc::new(check_and_compile(
+        &args.file,
+        &src,
+        args.lib_dir.as_deref(),
+        profile,
+    )?);
 
-    let (sim_fixture, repo_dir, _temp_repo) = load_sim_fixture_and_repo(
-        args.fixture.as_deref(),
-        args.repo.as_deref(),
-        args.allow_exec,
-        false,
-    )?;
-    let allow_exec = sim_fixture.allow_exec;
-
-    let sim_host = SimHost::new(&repo_dir, sim_fixture)
-        .map_err(|e| format!("failed to initialize SimHost: {e}"))?;
     let limits = build_vm_limits(args.fuel, args.mem);
     let mut fp_cfg = tine_host::FastPathConfig::default();
     if args.fast_path {
@@ -549,7 +554,7 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
     }
     let fp_mgr = FastPathManager::new(fp_cfg);
     let mut fp_bundle = tine_host::SourceBundle {
-        main_source: src.clone(),
+        main_source: src,
         lib_sources: std::collections::BTreeMap::new(),
     };
     if let Some(dir) = args.lib_dir.as_deref() {
@@ -558,24 +563,140 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
         fp_bundle.lib_sources = reg.source_map();
     }
     let (pt, fn_keys) = fp_mgr.build_path_table(&module, &fp_bundle);
-    let mut fp_handler = fp_mgr.handler_for_session(module.clone(), fn_keys, limits.clone());
-
-    let mut vm = Vm::new(module, allow_exec, limits).map_err(|e| format!("Vm::new failed: {e}"))?;
-    vm.set_path_table(pt);
-    if fp_mgr.config().enabled {
-        vm.set_fastpath_handler(&mut fp_handler);
-    }
+    let mut fp_handler = fp_mgr.handler_for_session(Arc::clone(&module), fn_keys, limits.clone());
+    let fastpath_enabled = fp_mgr.config().enabled;
 
     let use_overlay = args.overlay
         || args.overlay_store.is_some()
         || args.overlay_manifest.is_some()
         || args.overlay_max_bytes.is_some();
 
+    #[cfg(feature = "sim")]
+    {
+        run_with_sim(
+            &args,
+            profile,
+            module,
+            limits,
+            pt,
+            fastpath_enabled,
+            &mut fp_handler,
+            use_overlay,
+        )
+    }
+
+    #[cfg(not(feature = "sim"))]
+    {
+        run_with_local_caps(
+            &args,
+            profile,
+            module,
+            limits,
+            pt,
+            fastpath_enabled,
+            &mut fp_handler,
+            use_overlay,
+        )
+    }
+}
+
+fn build_vm_with_fastpath<'h>(
+    module: Arc<BcModule>,
+    profile: CapProfile,
+    allow_exec: bool,
+    limits: VmLimits,
+    path_table: PathTable,
+    fastpath_enabled: bool,
+    fp_handler: &'h mut HostFastPathHandler,
+) -> Result<Vm<'h>, String> {
+    let mut vm = Vm::new_with_profile(module, profile, allow_exec, limits)
+        .map_err(|e| format!("Vm::new failed: {e}"))?;
+    vm.set_path_table(path_table);
+    if fastpath_enabled {
+        vm.set_fastpath_handler(fp_handler);
+    }
+    Ok(vm)
+}
+
+fn build_overlay_blob_store(overlay_store: Option<&Path>) -> Arc<dyn OverlayBlobStore> {
+    match overlay_store {
+        Some(dir) => Arc::new(FsBlobStore::new(dir.to_path_buf())),
+        None => Arc::new(MemoryBlobStore::new()),
+    }
+}
+
+fn write_record_log(record_path: &Path, log: &HostCallLog) -> Result<(), String> {
+    let jsonl =
+        write_replay_jsonl(log).map_err(|e| format!("failed to serialize replay log: {e}"))?;
+    ensure_parent_dir(record_path)?;
+    fs::write(record_path, jsonl)
+        .map_err(|e| format!("failed to write {}: {e}", record_path.display()))
+}
+
+fn write_overlay_manifest_file(
+    manifest_path: &Path,
+    manifest: &OverlayManifest,
+    diff: &[OverlayDiffEntry],
+) -> Result<(), String> {
+    let payload = json!({
+        "manifest": manifest,
+        "diff": diff,
+    });
+    let rendered = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize overlay manifest: {e}"))?;
+    ensure_parent_dir(manifest_path)?;
+    fs::write(manifest_path, rendered)
+        .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))
+}
+
+fn report_vm_run_result(vm: &Vm<'_>, outcome: VmOutcome, verbose: bool) -> Result<u8, String> {
+    print!("{}", vm.stdout);
+    eprint!("{}", vm.stderr);
+
+    let summary = classify_vm_outcome(outcome, &vm.heap);
+    if verbose || !summary.is_ok {
+        eprintln!(
+            "tine run: status={} fuel={} peak_memory_bytes={}",
+            summary.status_label, vm.fuel_used, vm.heap.peak_bytes
+        );
+    }
+    Ok(if summary.is_ok { 0 } else { 1 })
+}
+
+#[cfg(feature = "sim")]
+#[allow(clippy::too_many_arguments)]
+fn run_with_sim(
+    args: &RunArgs,
+    profile: CapProfile,
+    module: Arc<BcModule>,
+    limits: VmLimits,
+    path_table: PathTable,
+    fastpath_enabled: bool,
+    fp_handler: &mut HostFastPathHandler,
+    use_overlay: bool,
+) -> Result<u8, String> {
+    let (sim_fixture, repo_dir, _temp_repo) = load_sim_fixture_and_repo(
+        args.fixture.as_deref(),
+        args.repo.as_deref(),
+        args.allow_exec,
+        false,
+    )?;
+    let allow_exec = sim_fixture.allow_exec;
+
+    let sim_host = SimHost::new(&repo_dir, sim_fixture)
+        .map_err(|e| format!("failed to initialize SimHost: {e}"))?;
+    let mut vm = build_vm_with_fastpath(
+        module,
+        profile,
+        allow_exec,
+        limits,
+        path_table,
+        fastpath_enabled,
+        fp_handler,
+    )?;
+
     let outcome = if use_overlay {
-        let store: Arc<dyn OverlayBlobStore> = match args.overlay_store.as_deref() {
-            Some(dir) => Arc::new(FsBlobStore::new(dir.to_path_buf())),
-            None => Arc::new(MemoryBlobStore::new()),
-        };
+        let store = build_overlay_blob_store(args.overlay_store.as_deref());
         let max_bytes = args.overlay_max_bytes.unwrap_or(DEFAULT_MAX_OVERLAY_BYTES);
         let overlay = OverlayFs::new(
             &repo_dir,
@@ -593,12 +714,7 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
         let outcome = vm.run_with_backend(&backend);
 
         if let Some(record_path) = args.record.as_deref() {
-            let log = backend.take_log();
-            let jsonl = write_replay_jsonl(&log)
-                .map_err(|e| format!("failed to serialize replay log: {e}"))?;
-            ensure_parent_dir(record_path)?;
-            fs::write(record_path, jsonl)
-                .map_err(|e| format!("failed to write {}: {e}", record_path.display()))?;
+            write_record_log(record_path, &backend.take_log())?;
         }
 
         let overlay_guard = backend.overlay.lock().expect("overlay lock");
@@ -607,15 +723,7 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
             let diff = overlay_guard
                 .diff()
                 .map_err(|e| format!("failed to compute overlay diff: {e}"))?;
-            let payload = json!({
-                "manifest": manifest,
-                "diff": diff,
-            });
-            let rendered = serde_json::to_string_pretty(&payload)
-                .map_err(|e| format!("failed to serialize overlay manifest: {e}"))?;
-            ensure_parent_dir(manifest_path)?;
-            fs::write(manifest_path, rendered)
-                .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+            write_overlay_manifest_file(manifest_path, &manifest, &diff)?;
         }
 
         if let Some(work_out) = args.work.as_deref() {
@@ -630,12 +738,7 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
         let outcome = vm.run_with_backend(&sim_host);
 
         if let Some(record_path) = args.record.as_deref() {
-            let log = sim_host.take_log();
-            let jsonl = write_replay_jsonl(&log)
-                .map_err(|e| format!("failed to serialize replay log: {e}"))?;
-            ensure_parent_dir(record_path)?;
-            fs::write(record_path, jsonl)
-                .map_err(|e| format!("failed to write {}: {e}", record_path.display()))?;
+            write_record_log(record_path, &sim_host.take_log())?;
         }
 
         if let Some(work_out) = args.work.as_deref() {
@@ -644,17 +747,121 @@ fn cmd_run(args: RunArgs) -> Result<u8, String> {
         outcome
     };
 
-    print!("{}", vm.stdout);
-    eprint!("{}", vm.stderr);
+    report_vm_run_result(&vm, outcome, args.verbose)
+}
 
-    let summary = classify_vm_outcome(outcome, &vm.heap);
-    if args.verbose || !summary.is_ok {
-        eprintln!(
-            "tine run: status={} fuel={} peak_memory_bytes={}",
-            summary.status_label, vm.fuel_used, vm.heap.peak_bytes
-        );
+#[cfg(not(feature = "sim"))]
+#[allow(clippy::too_many_arguments)]
+fn run_with_local_caps(
+    args: &RunArgs,
+    profile: CapProfile,
+    module: Arc<BcModule>,
+    limits: VmLimits,
+    path_table: PathTable,
+    fastpath_enabled: bool,
+    fp_handler: &mut HostFastPathHandler,
+    use_overlay: bool,
+) -> Result<u8, String> {
+    if let Some(repo) = args.repo.as_deref()
+        && !repo.is_dir()
+    {
+        return Err(format!(
+            "repo directory does not exist or is not a directory: {}",
+            repo.display()
+        ));
     }
-    Ok(if summary.is_ok { 0 } else { 1 })
+
+    let work_tmp = if !use_overlay {
+        Some(TempDirGuard::new("tine_cli_work")?)
+    } else {
+        None
+    };
+
+    let local_caps = LocalCaps::new(LocalCapsConfig {
+        repo_root: args.repo.clone(),
+        work_root: work_tmp.as_ref().map(|d| d.path().to_path_buf()),
+        clock_seed: DEFAULT_CLOCK_SEED,
+        rand_seed: DEFAULT_RAND_SEED,
+        allow_clock: profile.has(CapProfile::CLOCK),
+        allow_rand: profile.has(CapProfile::RAND),
+        record_replay_log: args.record.is_some(),
+    })
+    .map_err(|e| format!("failed to initialize LocalCaps: {e}"))?;
+
+    let mut _temp_overlay_base: Option<TempDirGuard> = None;
+    let overlay_opt = if use_overlay {
+        let base_dir = match args.repo.as_deref() {
+            Some(repo) => repo.to_path_buf(),
+            None => {
+                let tmp = TempDirGuard::new("tine_cli_overlay_base")?;
+                let path = tmp.path().to_path_buf();
+                _temp_overlay_base = Some(tmp);
+                path
+            }
+        };
+        let store = build_overlay_blob_store(args.overlay_store.as_deref());
+        let max_bytes = args.overlay_max_bytes.unwrap_or(DEFAULT_MAX_OVERLAY_BYTES);
+        let overlay = OverlayFs::new(
+            &base_dir,
+            store,
+            max_bytes,
+            DEFAULT_MAX_OVERLAY_ENTRIES,
+            true,
+        )
+        .map_err(|e| format!("failed to initialize CoW overlay: {e}"))?;
+        Some(overlay)
+    } else {
+        None
+    };
+
+    let mut vm = build_vm_with_fastpath(
+        module,
+        profile,
+        args.allow_exec,
+        limits,
+        path_table,
+        fastpath_enabled,
+        fp_handler,
+    )?;
+
+    let backend = LocalCapsBackend {
+        caps: Mutex::new(local_caps),
+        overlay: Mutex::new(overlay_opt),
+        record_log: args.record.is_some(),
+    };
+    let outcome = vm.run_with_backend(&backend);
+
+    if let Some(record_path) = args.record.as_deref() {
+        let caps_guard = backend.caps.lock().expect("local caps lock");
+        write_record_log(record_path, caps_guard.log())?;
+    }
+
+    if use_overlay {
+        let overlay_guard = backend.overlay.lock().expect("overlay lock");
+        let overlay = overlay_guard
+            .as_ref()
+            .ok_or_else(|| "missing CoW overlay".to_string())?;
+        if let Some(manifest_path) = args.overlay_manifest.as_deref() {
+            let manifest = overlay.manifest();
+            let diff = overlay
+                .diff()
+                .map_err(|e| format!("failed to compute overlay diff: {e}"))?;
+            write_overlay_manifest_file(manifest_path, &manifest, &diff)?;
+        }
+        if let Some(work_out) = args.work.as_deref() {
+            fs::create_dir_all(work_out)
+                .map_err(|e| format!("failed to create {}: {e}", work_out.display()))?;
+            overlay
+                .commit_to(work_out)
+                .map_err(|e| format!("failed to commit overlay to {}: {e}", work_out.display()))?;
+        }
+    } else if let Some(work_out) = args.work.as_deref()
+        && let Some(ref tmp) = work_tmp
+    {
+        copy_dir_recursive(tmp.path(), work_out)?;
+    }
+
+    report_vm_run_result(&vm, outcome, args.verbose)
 }
 
 fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
@@ -663,46 +870,22 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
     let log = read_replay_jsonl(&log_raw)
         .map_err(|e| format!("failed to parse {}: {e}", args.log.display()))?;
 
+    let mut profile = parse_profile_arg(args.profile.as_deref())?;
+    if args.profile.is_none() && log.records.iter().any(|r| r.capability == "repo") {
+        profile = profile.with(CapProfile::REPO);
+    }
+
     let allow_exec = args.allow_exec || log.records.iter().any(|r| r.capability == "exec");
     let limits = build_vm_limits(args.fuel, args.mem);
 
-    if args.oracle {
-        if args.lib_dir.is_some() {
-            return Err(
-                "`tine replay --oracle` does not support `--lib-dir` (oracle compiles standalone source)"
-                    .to_string(),
-            );
-        }
-        let report = run_differential_with_options(
-            &src,
-            log,
-            OracleOptions {
-                allow_exec,
-                vm_limits: limits,
-            },
-        )
-        .map_err(|e| format!("oracle differential replay failed: {e}"))?;
-
-        print!("{}", report.vm.stdout);
-        eprint!("{}", report.vm.stderr);
-
-        let is_ok = matches!(report.vm.outcome, tine_oracle::ExecutionOutcome::Ok);
-        if args.verbose || !is_ok {
-            eprintln!(
-                "tine replay (oracle): parity=OK outcome={:?} fuel={} peak_memory_bytes={}",
-                report.vm.outcome, report.vm.fuel_used, report.vm.peak_memory
-            );
-        } else {
-            eprintln!(
-                "oracle parity: OK (fuel={}, peak_memory_bytes={})",
-                report.vm.fuel_used, report.vm.peak_memory
-            );
-        }
-        return Ok(if is_ok { 0 } else { 1 });
-    }
-
-    let module = check_and_compile(&args.file, &src, args.lib_dir.as_deref())?;
-    let mut vm = Vm::new(module, allow_exec, limits).map_err(|e| format!("Vm::new failed: {e}"))?;
+    let module = Arc::new(check_and_compile(
+        &args.file,
+        &src,
+        args.lib_dir.as_deref(),
+        profile,
+    )?);
+    let mut vm = Vm::new_with_profile(module, profile, allow_exec, limits)
+        .map_err(|e| format!("Vm::new failed: {e}"))?;
     let session = ReplaySession::new(log);
     let outcome = session
         .run_vm(&mut vm)
@@ -732,8 +915,7 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
 fn cmd_snap_inspect(args: SnapInspectArgs) -> Result<u8, String> {
     let bytes = read_bytes_file(&args.file)?;
     let meta = inspect(&bytes).map_err(|e| format!("snapshot inspect failed: {e}"))?;
-    let data = decode_and_migrate(&bytes, 0)
-        .map_err(|e| format!("snapshot decode failed: {e}"))?;
+    let data = decode_and_migrate(&bytes, 0).map_err(|e| format!("snapshot decode failed: {e}"))?;
 
     if args.json {
         let payload = json!({
@@ -761,7 +943,10 @@ fn cmd_snap_inspect(args: SnapInspectArgs) -> Result<u8, String> {
         println!("finished: {}", meta.finished);
         match meta.pending_host_call {
             Some(pending) => {
-                println!("pending_host_call: {}.{}", pending.capability, pending.method);
+                println!(
+                    "pending_host_call: {}.{}",
+                    pending.capability, pending.method
+                );
             }
             None => println!("pending_host_call: none"),
         }
@@ -836,143 +1021,12 @@ fn cmd_serve(args: ServeArgs) -> Result<u8, String> {
     let fastpath = FastPathManager::new(config.fastpath.clone());
     let mut server = HostServer::with_modules_and_fastpath(config, registry, fastpath);
 
-    serve_stdio(&mut server).map_err(|e| format!("serve error: {e}"))?;
-    Ok(0)
-}
-
-fn cmd_ifgen(args: IfgenArgs) -> Result<u8, String> {
-    if args.check {
-        let stale = tine_ifgen::check_up_to_date(&args.workspace)
-            .map_err(|e| format!("ifgen check failed: {e}"))?;
-        if stale.is_empty() {
-            println!("ifgen: all generated artifacts are up to date");
-            Ok(0)
-        } else {
-            for path in stale {
-                eprintln!("stale or missing: {}", path.display());
-            }
-            Ok(1)
-        }
+    let res = if args.nouse_stdio {
+        serve_nouse_stdio(&mut server)
     } else {
-        let generated = tine_ifgen::generate_all(&args.workspace)
-            .map_err(|e| format!("ifgen write failed: {e}"))?;
-        for path in generated {
-            println!("generated: {}", path.display());
-        }
-        Ok(0)
-    }
-}
-
-fn cmd_oracle(args: OracleArgs) -> Result<u8, String> {
-    let src = read_utf8_file(&args.file)?;
-    let limits = build_vm_limits(args.fuel, args.mem);
-
-    let report: DifferentialReport = if let Some(log_path) = args.log.as_deref() {
-        let raw_log = read_utf8_file(log_path)?;
-        let log = read_replay_jsonl(&raw_log)
-            .map_err(|e| format!("failed to parse {}: {e}", log_path.display()))?;
-        let allow_exec = args.allow_exec || log.records.iter().any(|r| r.capability == "exec");
-        run_differential_with_options(
-            &src,
-            log,
-            OracleOptions {
-                allow_exec,
-                vm_limits: limits,
-            },
-        )
-        .map_err(|e| format!("oracle parity failed: {e}"))?
-    } else {
-        let (sim_fixture, repo_dir, _temp_repo) = load_sim_fixture_and_repo(
-            args.fixture.as_deref(),
-            args.repo.as_deref(),
-            args.allow_exec,
-            true,
-        )?;
-        let allow_exec = sim_fixture.allow_exec;
-        run_differential_sim_with_options(
-            &src,
-            &repo_dir,
-            sim_fixture,
-            OracleOptions {
-                allow_exec,
-                vm_limits: limits,
-            },
-        )
-        .map_err(|e| format!("oracle parity failed: {e}"))?
+        serve_stdio(&mut server)
     };
-
-    if args.json {
-        let payload = json!({
-            "parity": true,
-            "outcome": format!("{:?}", report.vm.outcome),
-            "fuel_used": report.vm.fuel_used,
-            "peak_memory_bytes": report.vm.peak_memory,
-            "host_calls": report.vm.host_log.records.len(),
-            "stdout": report.vm.stdout,
-            "stderr": report.vm.stderr,
-            "work_file_count": report.work_files.len(),
-        });
-        let rendered = serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize oracle JSON: {e}"))?;
-        println!("{rendered}");
-    } else {
-        println!(
-            "parity: OK (outcome={:?}, fuel={}, peak_memory_bytes={}, host_calls={}, work_files={})",
-            report.vm.outcome,
-            report.vm.fuel_used,
-            report.vm.peak_memory,
-            report.vm.host_log.records.len(),
-            report.work_files.len()
-        );
-        if !report.vm.stdout.is_empty() {
-            print!("{}", report.vm.stdout);
-        }
-        if !report.vm.stderr.is_empty() {
-            eprint!("{}", report.vm.stderr);
-        }
-    }
-    Ok(0)
-}
-
-fn cmd_bench(args: BenchArgs) -> Result<u8, String> {
-    let report = tine_bench::run_suite(&args.fixtures, !args.skip_rustc)
-        .map_err(|e| format!("benchmark suite failed: {e}"))?;
-    let markdown = tine_bench::render_markdown(&report);
-
-    if let Some(md_path) = args.out.as_deref() {
-        ensure_parent_dir(md_path)?;
-        fs::write(md_path, &markdown)
-            .map_err(|e| format!("failed to write {}: {e}", md_path.display()))?;
-    }
-
-    if let Some(json_path) = args.json_out.as_deref() {
-        let json_str = serde_json::to_string_pretty(&report)
-            .map_err(|e| format!("failed to serialize benchmark JSON: {e}"))?;
-        ensure_parent_dir(json_path)?;
-        fs::write(json_path, json_str)
-            .map_err(|e| format!("failed to write {}: {e}", json_path.display()))?;
-    }
-
-    print!("{markdown}");
-
-    let failed_runners: Vec<String> = report
-        .runner_summaries
-        .iter()
-        .filter(|r| r.passed < r.total)
-        .map(|r| format!("{} ({}/{})", r.runner_name, r.passed, r.total))
-        .collect();
-
-    if !failed_runners.is_empty() {
-        eprintln!(
-            "bench warning: runner(s) failed tasks: {}",
-            failed_runners.join(", ")
-        );
-    }
-
-    if args.strict && (!failed_runners.is_empty() || !report.section7_target.overall_passed) {
-        return Ok(1);
-    }
-
+    res.map_err(|e| format!("serve error: {e}"))?;
     Ok(0)
 }
 
@@ -1019,6 +1073,13 @@ fn classify_vm_outcome(outcome: VmOutcome, heap: &MeteredHeap) -> VmOutcomeSumma
                 status_label: format!("vm_error({e})"),
             }
         }
+        VmOutcome::Cancelled => {
+            eprintln!("error: VM execution cancelled");
+            VmOutcomeSummary {
+                is_ok: false,
+                status_label: "cancelled".to_string(),
+            }
+        }
         VmOutcome::HostCall(req) => {
             eprintln!(
                 "error: unexpected unresolved host call: {}.{}",
@@ -1059,17 +1120,18 @@ fn check_and_compile(
     file: &Path,
     src: &str,
     lib_dir: Option<&Path>,
+    profile: CapProfile,
 ) -> Result<BcModule, String> {
+    let opts = CheckOptions {
+        require_entrypoint: true,
+        profile,
+    };
     let check_out = match lib_dir {
         Some(dir) => {
             let provider = load_lib_dir_provider(dir)?;
-            check_source_with_provider(src, &provider, CheckOptions { require_entrypoint: true })
+            check_source_with_provider(src, &provider, opts)
         }
-        None => check_source_with_provider(
-            src,
-            &NoopModuleProvider,
-            CheckOptions { require_entrypoint: true },
-        ),
+        None => check_source_with_provider(src, &NoopModuleProvider, opts),
     };
 
     if check_out.has_errors() {
@@ -1124,6 +1186,7 @@ fn load_lib_dir_into_registry(dir: &Path, registry: &ModuleRegistry) -> Result<u
     Ok(count)
 }
 
+#[cfg(feature = "sim")]
 fn load_sim_fixture_and_repo(
     fixture_dir: Option<&Path>,
     explicit_repo: Option<&Path>,
@@ -1303,6 +1366,10 @@ mod tests {
             "--no-entrypoint",
             "--lib-dir",
             "libs",
+            "--profile",
+            "local",
+            "--repo",
+            "repo_dir",
             "--json",
         ])
         .unwrap();
@@ -1311,6 +1378,8 @@ mod tests {
             Command::Check(CheckArgs {
                 lint_only: true,
                 no_entrypoint: true,
+                profile: Some(_),
+                repo: Some(_),
                 json: true,
                 ..
             })
@@ -1326,6 +1395,8 @@ mod tests {
             "r",
             "--work",
             "w",
+            "--profile",
+            "wot-ro",
             "--fuel",
             "5000",
             "--mem",
@@ -1341,6 +1412,7 @@ mod tests {
         assert!(matches!(
             c2.command,
             Command::Run(RunArgs {
+                profile: Some(_),
                 fuel: Some(5000),
                 mem: Some(1024),
                 allow_exec: true,
@@ -1355,15 +1427,23 @@ mod tests {
             "sol.rs",
             "--log",
             "log.jsonl",
-            "--oracle",
+            "--profile",
+            "local",
             "--lib-dir",
             "libs",
         ])
         .unwrap();
         assert!(matches!(
             c3.command,
-            Command::Replay(ReplayArgs { oracle: true, .. })
+            Command::Replay(ReplayArgs {
+                profile: Some(_),
+                ..
+            })
         ));
+        assert!(
+            Cli::try_parse_from(["tine", "replay", "sol.rs", "--log", "log.jsonl", "--oracle"])
+                .is_err()
+        );
 
         let c4 = Cli::try_parse_from(["tine", "snap", "inspect", "a.snap", "--json"]).unwrap();
         assert!(matches!(
@@ -1390,8 +1470,8 @@ mod tests {
             }
         ));
 
-        let c6 = Cli::try_parse_from(["tine", "snap", "sign", "a.snap", "--key-hex", "abcd"])
-            .unwrap();
+        let c6 =
+            Cli::try_parse_from(["tine", "snap", "sign", "a.snap", "--key-hex", "abcd"]).unwrap();
         assert!(matches!(
             c6.command,
             Command::Snap {
@@ -1424,58 +1504,32 @@ mod tests {
             "8192",
             "--lib-dir",
             "libs",
+            "--nouse-stdio",
         ])
         .unwrap();
         assert!(matches!(
             c8.command,
             Command::Serve(ServeArgs {
                 max_frame_bytes: 8192,
+                nouse_stdio: true,
                 ..
             })
         ));
 
-        let c9 = Cli::try_parse_from(["tine", "ifgen", "--workspace", ".", "--check"]).unwrap();
-        assert!(matches!(
-            c9.command,
-            Command::Ifgen(IfgenArgs {
-                check: true,
-                write: false,
-                ..
-            })
-        ));
+        assert!(Cli::try_parse_from(["tine", "ifgen", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["tine", "oracle", "sol.rs"]).is_err());
+        assert!(Cli::try_parse_from(["tine", "bench"]).is_err());
+    }
 
-        let c10 =
-            Cli::try_parse_from(["tine", "oracle", "sol.rs", "--fixture", "fx"]).unwrap();
-        assert!(matches!(
-            c10.command,
-            Command::Oracle(OracleArgs {
-                fixture: Some(_),
-                log: None,
-                ..
-            })
-        ));
-
-        let c11 = Cli::try_parse_from([
-            "tine",
-            "bench",
-            "--fixtures",
-            "fixtures",
-            "--out",
-            "r.md",
-            "--json-out",
-            "r.json",
-            "--skip-rustc",
-            "--strict",
-        ])
-        .unwrap();
-        assert!(matches!(
-            c11.command,
-            Command::Bench(BenchArgs {
-                skip_rustc: true,
-                strict: true,
-                ..
-            })
-        ));
+    #[test]
+    fn profile_arg_defaults_to_wot_and_parses_presets() {
+        assert_eq!(parse_profile_arg(None).unwrap(), CapProfile::WOT);
+        assert_eq!(
+            parse_profile_arg(Some("wot-ro")).unwrap(),
+            CapProfile::WOT_RO
+        );
+        assert_eq!(parse_profile_arg(Some("local")).unwrap(), CapProfile::LOCAL);
+        assert!(parse_profile_arg(Some("bogus-profile")).is_err());
     }
 
     #[test]

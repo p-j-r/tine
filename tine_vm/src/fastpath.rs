@@ -55,7 +55,7 @@ pub enum FastPathError {
 }
 
 /// T7 compiled fast-path execution hook invoked when [`PathTable`] routes a call to `Compiled`.
-pub trait FastPathHandler {
+pub trait FastPathHandler: Send {
     fn call_compiled(
         &mut self,
         fn_idx: FnIdx,

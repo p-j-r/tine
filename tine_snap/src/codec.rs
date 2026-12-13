@@ -26,6 +26,7 @@
 //! 15. Integrity trailer: 32-byte raw BLAKE3 checksum of all preceding bytes
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcModule, ScalarTy};
@@ -156,7 +157,11 @@ pub fn snapshot_vm(vm: &Vm<'_>) -> Result<Vec<u8>, SnapError> {
 }
 
 /// Restores a [`Vm`] from a V1, V2, or V3 binary snapshot, validating bytecode hash, hasher ID, and limits.
-pub fn restore_vm<'h>(bytes: &[u8], module: BcModule) -> Result<Vm<'h>, SnapError> {
+pub fn restore_vm<'h>(
+    bytes: &[u8],
+    module: impl Into<Arc<BcModule>>,
+) -> Result<Vm<'h>, SnapError> {
+    let module = module.into();
     let data = decode_and_migrate(bytes, module.functions.len())?;
     data.into_vm(module).map_err(SnapError::Vm)
 }
@@ -1081,6 +1086,7 @@ fn decode_pending_host_call(d: &mut Decoder<'_>) -> Result<PendingHostCall, Snap
             capability,
             method,
             args,
+            payload: Vec::new(),
         },
         cap_id,
         kind,

@@ -27,6 +27,8 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) -> Result<()>`.
 
+Note: **Wot (`cx.vc`) is the default repository interface** (`cx.repo` is available in local/fixture mode).
+
 | Field | Type | Routing | Description |
 | --- | --- | --- | --- |
 | `cx.repo` | `Dir` | `local` | Capability handle granting access to a directory tree (`cx.repo` or `cx.work`). |
@@ -37,7 +39,7 @@ Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) 
 | `cx.transcript` | `Transcript` | `brain` | Transcript inspection and proposal capability (`cx.transcript`). |
 | `cx.clock` | `Clock` | `local` | Deterministic, recorded clock capability (`cx.clock`). |
 | `cx.rand` | `Rand` | `local` | Deterministic, recorded PRNG capability (`cx.rand`). |
-| `cx.vc` | `Vc` | `brain` | Server-side Grove version-control root capability (`cx.vc`). |
+| `cx.vc` | `Vc` | `brain` | Server-side Wot version-control root capability (`cx.vc`). |
 
 ## Free Async Functions
 
@@ -169,12 +171,12 @@ Methods:
 
 ### `Vc` (`brain`)
 
-Server-side Grove version-control root capability (`cx.vc`).
+Server-side Wot version-control root capability (`cx.vc`).
 
 Methods:
 
 - `pub async fn repo(&self, repo: &str) -> Result<VcRepo>`
-  Select a Grove repository handle.
+  Select a Wot repository handle.
 
 ### `VcRepo` (`brain`)
 
@@ -187,7 +189,7 @@ Methods:
 - `pub fn read_only(&self) -> VcRepo`
   Narrow this repository handle to read-only.
 - `pub async fn at(&self, rev: &str) -> Result<VcTree>`
-  Bind this repository handle to a Grove revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).
+  Bind this repository handle to a Wot revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).
 
 ### `VcTree` (`brain`)
 
@@ -204,7 +206,7 @@ Methods:
 - `pub fn read_only(&self) -> VcTree`
   Narrow this VC handle to drop `commit` and `submit` permissions.
 - `pub async fn read(&self, p: &str) -> Result<Vec<u8>>`
-  Read raw bytes of file `p` at this revision on the Grove server.
+  Read raw bytes of file `p` at this revision on the Wot server.
 - `pub async fn list(&self, dir: &str) -> Result<Vec<VcDirEntry>>`
   List entries of directory `dir` at this revision.
 - `pub async fn stat(&self, p: &str) -> Result<VcMetadata>`
@@ -468,7 +470,7 @@ Fields:
 
 ### `ChangeStatus`
 
-Current status of a Grove change returned by [`VcTree::status`].
+Current status of a Wot change returned by [`VcTree::status`].
 
 Fields:
 

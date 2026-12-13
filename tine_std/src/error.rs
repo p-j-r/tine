@@ -25,19 +25,17 @@ pub enum TineError {
 pub type Result<T> = std::result::Result<T, TineError>;
 
 impl TineError {
-    /// Maps a Grove server error code onto a [`TineError`] variant per `cx.vc` §5.
-    pub fn from_grove_code(code: &str, message: impl Into<String>) -> Self {
+    /// Maps a Wot server error code onto a [`TineError`] variant per `cx.vc` §5.
+    pub fn from_wot_code(code: &str, message: impl Into<String>) -> Self {
         let msg = message.into();
-        match code {
-            "not_found" | "purged" => Self::NotFound(msg),
-            "acl_denied" | "grant_denied" => Self::PermissionDenied(msg),
-            "cas_mismatch" | "ambiguous_prefix" => Self::Conflict(msg),
-            "check_failed" | "owners_approval_missing" | "waiting_on_parent" => {
-                Self::Rejected(msg)
-            }
-            "size_limit_exceeded" => Self::TooLarge(msg),
-            "brain_unreachable" => Self::Unavailable(msg),
-            _ => Self::Other(msg),
+        match tine_proto::map_wot_error_code(code) {
+            tine_proto::WotErrorKind::NotFound => Self::NotFound(msg),
+            tine_proto::WotErrorKind::PermissionDenied => Self::PermissionDenied(msg),
+            tine_proto::WotErrorKind::Conflict => Self::Conflict(msg),
+            tine_proto::WotErrorKind::Rejected => Self::Rejected(msg),
+            tine_proto::WotErrorKind::TooLarge => Self::TooLarge(msg),
+            tine_proto::WotErrorKind::Unavailable => Self::Unavailable(msg),
+            tine_proto::WotErrorKind::Other => Self::Other(msg),
         }
     }
 }

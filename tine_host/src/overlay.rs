@@ -19,28 +19,15 @@ use crate::local_caps::{
     LocalCaps, collect_files_confined, validate_relative_path, verify_path_chain,
 };
 
-/// Current manifest schema version emitted by [`OverlayFs::manifest`].
-pub const OVERLAY_MANIFEST_VERSION: u16 = 1;
-/// Default maximum total dirty payload bytes held in an overlay (`16 MiB`).
-pub const DEFAULT_MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024;
-/// Default maximum number of dirty/tombstone entries tracked in an overlay.
-pub const DEFAULT_MAX_OVERLAY_ENTRIES: usize = 4_096;
+pub use tine_proto::{
+    DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES, OVERLAY_MANIFEST_VERSION,
+    OverlayEntry, OverlayGrantConfig, OverlayManifest,
+};
+
 /// Prefix used for all content-addressed BLAKE3 digests in manifests and stores.
 pub const BLAKE3_PREFIX: &str = "blake3:";
 
 static TEMP_BLOB_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn default_max_overlay_bytes() -> u64 {
-    DEFAULT_MAX_OVERLAY_BYTES
-}
-
-fn default_max_overlay_entries() -> usize {
-    DEFAULT_MAX_OVERLAY_ENTRIES
-}
-
-fn default_true() -> bool {
-    true
-}
 
 /// Content-addressed blob storage backing [`OverlayFs`] dirty file writes.
 pub trait OverlayBlobStore: Send + Sync + fmt::Debug {
@@ -244,24 +231,6 @@ fn canonicalize_dir(path: &Path, label: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
-/// Single path entry recorded in an [`OverlayManifest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum OverlayEntry {
-    File { hash: String, len: u64 },
-    Dir,
-    Tombstone,
-}
-
-/// Compact, host-side overlay manifest referencing external content-addressed blobs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OverlayManifest {
-    pub version: u16,
-    pub base_tree_hash: String,
-    pub total_bytes: u64,
-    pub entries: BTreeMap<String, OverlayEntry>,
-}
-
 /// Semantic change summary entry returned by [`OverlayFs::diff`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -270,30 +239,6 @@ pub enum OverlayDiffEntry {
     Modified { path: String, hash: String, len: u64 },
     Deleted { path: String },
     CreatedDir { path: String },
-}
-
-/// Host grant configuration enabling CoW overlay backing for `cx.work`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OverlayGrantConfig {
-    #[serde(default)]
-    pub base_dir: Option<PathBuf>,
-    #[serde(default = "default_max_overlay_bytes")]
-    pub max_bytes: u64,
-    #[serde(default = "default_max_overlay_entries")]
-    pub max_entries: usize,
-    #[serde(default = "default_true")]
-    pub verify_base_hash: bool,
-}
-
-impl Default for OverlayGrantConfig {
-    fn default() -> Self {
-        Self {
-            base_dir: None,
-            max_bytes: DEFAULT_MAX_OVERLAY_BYTES,
-            max_entries: DEFAULT_MAX_OVERLAY_ENTRIES,
-            verify_base_hash: true,
-        }
-    }
 }
 
 /// Result counts returned by [`OverlayFs::commit_to`] and [`commit_manifest_to`].

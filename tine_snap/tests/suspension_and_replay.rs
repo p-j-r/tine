@@ -1,16 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use tempfile::TempDir;
 use tine_bc::{BcModule, compile_program};
-use tine_check::{CheckOptions, check_source};
+use tine_check::{CapProfile, CheckOptions, check_source};
 use tine_std::TineError;
 use tine_std::host::{
     AgentReplyRule, HostBackend, HostCallLog, ReplayHost, SimFixture, SimHost,
 };
 use tine_std::json::Value as JsonValue;
-use tine_vm::{HeapObj, Value, Vm, VmLimits, VmOutcome, VmSnapshotData};
+use tine_vm::{
+    CapEntry, CapId, HeapObj, Value, Vm, VmError, VmLimits, VmOutcome, VmSnapshotData,
+};
 
 use tine_snap::{
     LATEST_VERSION, ReplaySession, SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_latest,
@@ -24,6 +27,7 @@ fn compile_tine(src: &str) -> BcModule {
         src,
         CheckOptions {
             require_entrypoint: true,
+            ..CheckOptions::all()
         },
     );
     assert!(
@@ -1043,4 +1047,44 @@ fn b4_task54_v3_snapshot_at_every_step_preserves_live_tree() {
     assert!(steps >= 3, "expected tree.csv, scale.txt, and tree_rollup.json calls");
     assert_ok_unit(&vm, outcome);
     assert_eq!(vm.stdout, "nodes=4 root_total=160 leaf_parent=api\n");
+}
+
+#[test]
+fn phase2_wot_profile_and_arc_module_survive_v3_snapshot_restore() {
+    let src = r#"
+    use tine_std::prelude::*;
+    pub async fn run(cx: Cx) -> Result<()> {
+        let t = cx.clock.now().await?;
+        let s = cx.repo.read_to_string("secret.txt").await?;
+        println!("{t}:{s}");
+        Ok(())
+    }
+    "#;
+    let module = Arc::new(compile_tine(src));
+    let mut vm = Vm::new_with_profile(
+        Arc::clone(&module),
+        CapProfile::WOT,
+        false,
+        VmLimits::default(),
+    )
+    .expect("Vm::new_with_profile WOT");
+
+    assert!(matches!(vm.run(), VmOutcome::HostCall(ref r) if r.capability == "clock"));
+    let snap_bytes = snapshot_vm(&vm).expect("snapshot_vm WOT");
+    let snap_data = decode_latest(&snap_bytes).expect("decode_latest WOT");
+    match snap_data.caps.get(snap_data.caps.root_cx).expect("root_cx") {
+        CapEntry::Cx { repo, .. } => assert_eq!(*repo, CapId::DISABLED),
+        other => panic!("expected CapEntry::Cx, got {other:?}"),
+    }
+
+    let mut restored = restore_vm(&snap_bytes, Arc::clone(&module)).expect("restore_vm with Arc");
+    let out = restored.resume(Ok(JsonValue::Int(42)));
+    assert!(
+        matches!(
+            &out,
+            VmOutcome::Error(VmError::InvalidBytecode(msg))
+                if msg.contains("cx.repo") && msg.contains("disabled")
+        ),
+        "expected disabled cx.repo error after restore, got {out:?}"
+    );
 }

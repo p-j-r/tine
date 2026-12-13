@@ -1,16 +1,24 @@
 use std::time::Instant;
-use tine_check::{CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider};
+use tine_check::{
+    CapProfile, CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider,
+};
 
 fn lib_opts() -> CheckOptions {
     CheckOptions {
         require_entrypoint: false,
+        ..CheckOptions::default()
+    }
+}
+
+fn local_lib_opts() -> CheckOptions {
+    CheckOptions {
+        require_entrypoint: false,
+        ..CheckOptions::local()
     }
 }
 
 fn entry_opts() -> CheckOptions {
-    CheckOptions {
-        require_entrypoint: true,
-    }
+    CheckOptions::default()
 }
 
 fn assert_has_code(src: &str, expected_code: &str) {
@@ -54,11 +62,41 @@ fn t1_lint_rules_t0001_through_t0015() {
     assert_has_code("fn f() { let x = 1; let _p = &raw const x; }", "T0004");
     assert_has_code("fn f() { let mut x = 1; let _p = &raw mut x; }", "T0004");
 
-    // T0005: forbidden std & tine_std::fs paths with helpful replacements
-    let fs_out = check_source("fn f() { let _ = std::fs::read_to_string(\"x\"); }", lib_opts());
-    assert!(fs_out.diagnostics.iter().any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.repo")));
-    assert_has_code("fn f() { let _ = tine_std::fs::read_to_string(\"x\"); }", "T0005");
-    assert_has_code("use std::env;", "T0005");
+    // T0005: forbidden std & tine_std::fs paths with helpful profile-aware replacements
+    for (src, wot_needle, local_needle) in [
+        (
+            "fn f() { let _ = std::fs::read_to_string(\"x\"); }",
+            "cx.vc.repo(...).at(...).read(...)",
+            "cx.repo",
+        ),
+        (
+            "fn f() { let _ = tine_std::fs::read_to_string(\"x\"); }",
+            "cx.vc",
+            "cx.repo",
+        ),
+        ("use tine_std::host;", "cx.vc", "cx.repo"),
+        ("use std::env;", "cx.vc", "cx.repo"),
+        ("use std::io;", "cx.vc", "cx.repo"),
+    ] {
+        let wot_out = check_source(src, lib_opts());
+        assert!(
+            wot_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains(wot_needle)),
+            "expected T0005 help containing `{wot_needle}` under WOT for `{src}`, got:\n{}",
+            wot_out.render("wot.rs")
+        );
+        let local_out = check_source(src, local_lib_opts());
+        assert!(
+            local_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains(local_needle)),
+            "expected T0005 help containing `{local_needle}` under LOCAL for `{src}`, got:\n{}",
+            local_out.render("local.rs")
+        );
+    }
     assert_has_code("use std::time::Instant;", "T0005");
     assert_has_code("use std::net::TcpStream;", "T0005");
     assert_has_code("use std::process::Command;", "T0005");
@@ -554,13 +592,13 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(src.lines().count() >= 200, "test program must be >= 200 lines");
 
     // Warm up OnceLock builtin registry once (simulating persistent checker/CLI process)
-    let warm = check_source(&src, entry_opts());
+    let warm = check_source(&src, CheckOptions::all());
     assert!(!warm.has_errors(), "{}", warm.render("perf.rs"));
 
     let runs = 5;
     let start = Instant::now();
     for _ in 0..runs {
-        let out = check_source(&src, entry_opts());
+        let out = check_source(&src, CheckOptions::all());
         assert!(!out.has_errors());
         assert!(!out.program.functions.is_empty());
     }
@@ -607,4 +645,224 @@ fn rust_195_to_1100_excluded_features_and_rejections() {
     // Non-chain `let` expression outside `if`/`while`/match-guard `&&` chains
     assert_has_error("fn f(x: Option<i32>) -> bool { let _ = (let Some(v) = x); v > 0 }");
     assert_has_error("fn f(x: Option<i32>) -> bool { if true || let Some(v) = x { v > 0 } else { false } }");
+}
+
+fn assert_t0110_only(src: &str, opts: CheckOptions, msg_needle: &str, help_needle: &str) {
+    let out = check_source(src, opts);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "T0110"),
+        "expected T0110 under profile {:?}, got:\n{}",
+        opts.profile,
+        out.render("cap.rs")
+    );
+    assert_eq!(
+        out.diagnostics.len(),
+        1,
+        "expected single T0110 without cascading errors under profile {:?}, got:\n{}",
+        opts.profile,
+        out.render("cap.rs")
+    );
+    let d = &out.diagnostics[0];
+    assert!(
+        d.message.contains(msg_needle),
+        "expected T0110 message containing `{msg_needle}`, got: {}",
+        d.message
+    );
+    assert!(
+        d.help.as_deref().unwrap_or("").contains(help_needle),
+        "expected T0110 help containing `{help_needle}`, got: {:?}",
+        d.help
+    );
+}
+
+#[test]
+fn capability_profile_rejections_t0110_and_profile_threaded_lint() {
+    // Default (`WOT`): rejects `cx.repo` with `T0110` (and via auto-deref `&cx.repo` / closure).
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _s = cx.repo.read_to_string("a.txt").await?;
+    Ok(())
+}
+"#,
+        CheckOptions::default(),
+        "cx.repo",
+        "--profile local",
+    );
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let f = || (&cx).repo.read_only();
+    let _ = f();
+    Ok(())
+}
+"#,
+        CheckOptions::default(),
+        "cx.repo",
+        "cx.vc",
+    );
+
+    // Unknown field on `Cx` still yields `T0101`, never `T0110`.
+    let unknown_cx = check_source(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.nonexistent;
+    Ok(())
+}
+"#,
+        CheckOptions::default(),
+    );
+    assert!(unknown_cx.diagnostics.iter().any(|d| d.code == "T0101"));
+    assert!(!unknown_cx.diagnostics.iter().any(|d| d.code == "T0110"));
+
+    // `WOT_RO`: rejects `cx.repo`, `VcTree::commit`, and `VcTree::submit` with `T0110`.
+    let wot_ro = CheckOptions::with_profile(CapProfile::WOT_RO);
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _s = cx.repo.read_to_string("a.txt").await?;
+    Ok(())
+}
+"#,
+        wot_ro,
+        "cx.repo",
+        "--profile local",
+    );
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let req = CommitReq {
+        base_rev: String::from("r0"),
+        change_id: String::from("c1"),
+        expected_change_rev: String::from("r0"),
+        edits: vec![],
+        description: String::from("d"),
+    };
+    let _rev = tree.commit(req).await?;
+    Ok(())
+}
+"#,
+        wot_ro,
+        "VcTree::commit",
+        "wot-ro",
+    );
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let _sub = tree.submit("c1", "r1", false).await?;
+    Ok(())
+}
+"#,
+        wot_ro,
+        "VcTree::submit",
+        "wot-ro",
+    );
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+async fn helper(tree: &VcTree) -> Result<SubmitStatus> {
+    tree.submit("c1", "r1", false).await
+}
+pub async fn run(_cx: Cx) -> Result<()> {
+    Ok(())
+}
+"#,
+        wot_ro,
+        "VcTree::submit",
+        "wot",
+    );
+
+    // `LOCAL`: rejects `cx.vc` with `T0110`.
+    assert_t0110_only(
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _r = cx.vc.repo("acme/app").await?;
+    Ok(())
+}
+"#,
+        CheckOptions::local(),
+        "cx.vc",
+        "--profile wot",
+    );
+
+    // `PURE`: rejects `cx.vc`, `cx.repo`, `cx.work`, `cx.agents`.
+    let pure = CheckOptions::with_profile(CapProfile::PURE);
+    for (field, snippet) in [
+        ("cx.vc", "let _ = cx.vc.repo(\"r\").await?;"),
+        ("cx.repo", "let _ = cx.repo.read_to_string(\"a\").await?;"),
+        ("cx.work", "cx.work.write(\"a\", \"b\").await?;"),
+        ("cx.agents", "let _ = cx.agents.spawn(Task::new(\"t\")).await?;"),
+    ] {
+        let src = format!(
+            "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> {{\n    {snippet}\n    Ok(())\n}}\n"
+        );
+        assert_t0110_only(&src, pure, field, "");
+    }
+
+    // `NONE`: rejects `cx.clock` and `cx.rand` with `T0110`.
+    let none = CheckOptions::with_profile(CapProfile::NONE);
+    assert_t0110_only(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.clock.now().await?; Ok(()) }",
+        none,
+        "cx.clock",
+        "clock",
+    );
+    assert_t0110_only(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.rand.u64().await?; Ok(()) }",
+        none,
+        "cx.rand",
+        "rand",
+    );
+
+    // Verify profile threads through `lint_program_with_profile` on early parse errors
+    // and through `resolve::load_and_resolve_with_profile` for `lib::*` modules.
+    let parse_err_src = "fn broken( { let _ = std::fs::read_to_string(\"x\"); }";
+    let parse_wot = check_source(parse_err_src, lib_opts());
+    assert!(
+        parse_wot
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.vc"))
+    );
+    let parse_local = check_source(parse_err_src, local_lib_opts());
+    assert!(
+        parse_local
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.repo"))
+    );
+
+    let provider = MemoryModuleProvider::new()
+        .with_module("badfs", "pub fn r() { let _ = std::fs::read_to_string(\"x\"); }");
+    let lib_wot = check_source_with_provider(
+        "use lib::badfs::r; fn main_like() { r(); }",
+        &provider,
+        lib_opts(),
+    );
+    assert!(
+        lib_wot
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.vc"))
+    );
+    let lib_local = check_source_with_provider(
+        "use lib::badfs::r; fn main_like() { r(); }",
+        &provider,
+        local_lib_opts(),
+    );
+    assert!(
+        lib_local
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("cx.repo"))
+    );
 }

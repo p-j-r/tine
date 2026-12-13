@@ -1,37 +1,17 @@
 use crate::error::{Result, TineError};
 use globset::Glob;
+pub use tine_proto::{DEFAULT_PROTECTED_VC_PATHS, is_protected_vc_path_with};
 
 /// Normalize a POSIX-style relative path deterministically (collapsing `.` and redundant `/`).
 /// Rejects paths attempting to escape root (`..`) or containing NUL bytes.
 pub fn normalize(path: &str) -> Result<String> {
-    if path.contains('\0') {
-        return Err(TineError::InvalidInput("path contains NUL byte".into()));
-    }
-    let replaced = path.replace('\\', "/");
-    if replaced.starts_with('/') {
-        return Err(TineError::PermissionDenied(
-            "absolute paths are forbidden; paths must be relative to the capability root".into(),
-        ));
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in replaced.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    return Err(TineError::PermissionDenied(format!(
-                        "path escapes capability root: {path}"
-                    )));
-                }
-            }
-            other => parts.push(other),
+    tine_proto::normalize_relative_path(path).map_err(|msg| {
+        if msg.contains("NUL") {
+            TineError::InvalidInput(msg)
+        } else {
+            TineError::PermissionDenied(msg)
         }
-    }
-    if parts.is_empty() {
-        Ok(".".to_string())
-    } else {
-        Ok(parts.join("/"))
-    }
+    })
 }
 
 pub fn join(base: &str, child: &str) -> Result<String> {
@@ -56,12 +36,9 @@ pub fn parent_dir(path: &str) -> String {
         .to_string()
 }
 
-/// Returns `true` for Grove/harness protected paths (`.grove/`, `.eh/`, `OWNERS`, `protected_paths`).
+/// Returns `true` for Wot/harness protected paths (`.wot/`, `.eh/`, `OWNERS`, `protected_paths`).
 pub fn is_protected_vc_path(norm_path: &str) -> bool {
-    let trimmed = norm_path.trim_start_matches("./");
-    trimmed
-        .split('/')
-        .any(|seg| matches!(seg, ".grove" | ".eh" | "OWNERS" | "protected_paths"))
+    tine_proto::is_protected_vc_path(norm_path)
 }
 
 pub fn file_name(path: &str) -> Option<&str> {

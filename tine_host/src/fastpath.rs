@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -306,16 +307,35 @@ pub trait CompiledHelperRunner: Send + Sync {
 
 #[cfg(unix)]
 fn current_effective_uid() -> Result<u32, String> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     static UID: OnceLock<Result<u32, String>> = OnceLock::new();
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     UID.get_or_init(|| {
-        let tmp = tempfile::NamedTempFile::new()
-            .map_err(|e| format!("failed probing effective uid: {e}"))?;
-        let meta = tmp
-            .as_file()
-            .metadata()
-            .map_err(|e| format!("failed reading uid metadata: {e}"))?;
-        Ok(meta.uid())
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let probe_path = tmp_dir.join(format!(".tine_uid_probe_{pid}_{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe_path)
+            {
+                Ok(file) => {
+                    let uid_res = file
+                        .metadata()
+                        .map(|m| m.uid())
+                        .map_err(|e| format!("failed reading uid metadata: {e}"));
+                    drop(file);
+                    let _ = fs::remove_file(&probe_path);
+                    return uid_res;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed probing effective uid: {e}")),
+            }
+        }
+        Err("failed probing effective uid: exhausted unique probe names".to_string())
     })
     .clone()
 }
@@ -517,6 +537,7 @@ fn record_index_entry(
     cache_key: &str,
     digest: String,
 ) -> Result<(), FastPathError> {
+    static INDEX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     validate_or_create_private_cache_dir(cache_dir).map_err(FastPathError::Runtime)?;
     let _guard = index_lock().lock().expect("index lock");
     let mut map = load_index_unlocked(cache_dir).unwrap_or_default();
@@ -524,18 +545,56 @@ fn record_index_entry(
 
     let json = serde_json::to_string_pretty(&map)
         .map_err(|e| FastPathError::Runtime(format!("serialize index.json: {e}")))?;
-    let tmp = tempfile::NamedTempFile::new_in(cache_dir)
-        .map_err(|e| FastPathError::Runtime(format!("create temp index.json: {e}")))?;
+
+    let pid = std::process::id();
+    let mut tmp_opt = None;
+    for _ in 0..64 {
+        let seq = INDEX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = cache_dir.join(format!(".index.json.tmp.{pid}.{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_opt = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(FastPathError::Runtime(format!("create temp index.json: {e}")));
+            }
+        }
+    }
+    let (tmp_path, mut tmp_file) = tmp_opt.ok_or_else(|| {
+        FastPathError::Runtime("create temp index.json: exhausted temp names".to_string())
+    })?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-            .map_err(|e| FastPathError::Runtime(format!("chmod index.json: {e}")))?;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(FastPathError::Runtime(format!("chmod index.json: {e}")));
+        }
     }
-    fs::write(tmp.path(), json.as_bytes())
-        .map_err(|e| FastPathError::Runtime(format!("write index.json: {e}")))?;
-    tmp.persist(cache_dir.join("index.json"))
-        .map_err(|e| FastPathError::Runtime(format!("persist index.json: {e}")))?;
+    if let Err(e) = tmp_file
+        .write_all(json.as_bytes())
+        .and_then(|()| tmp_file.flush())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(FastPathError::Runtime(format!("write index.json: {e}")));
+    }
+    drop(tmp_file);
+    if let Err(e) = fs::rename(&tmp_path, cache_dir.join("index.json")) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(FastPathError::Runtime(format!("persist index.json: {e}")));
+    }
     Ok(())
 }
 
@@ -3224,6 +3283,15 @@ pub fn run_fn_in_vm(
     args: &[TineJsonValue],
     limits: &VmLimits,
 ) -> Result<TineJsonValue, FastPathError> {
+    run_fn_in_vm_arc(Arc::new(module.clone()), fn_idx, args, limits)
+}
+
+fn run_fn_in_vm_arc(
+    module: Arc<BcModule>,
+    fn_idx: FnIdx,
+    args: &[TineJsonValue],
+    limits: &VmLimits,
+) -> Result<TineJsonValue, FastPathError> {
     let fdesc = module
         .functions
         .get(fn_idx as usize)
@@ -3239,7 +3307,7 @@ pub fn run_fn_in_vm(
     let param_tys = fdesc.param_tys.clone();
     let ret_ty = fdesc.ret_ty.clone();
 
-    let mut vm = Vm::new_at_fn(module.clone(), fn_idx, Vec::new(), false, limits.clone(), false)
+    let mut vm = Vm::new_at_fn(module, fn_idx, Vec::new(), false, limits.clone(), false)
         .map_err(|e| FastPathError::Runtime(e.to_string()))?;
 
     for (i, (jarg, pty)) in args.iter().zip(param_tys.iter()).enumerate() {
@@ -3259,6 +3327,7 @@ pub fn run_fn_in_vm(
             "impure host call `{}.{}` inside shadow VM",
             req.capability, req.method
         ))),
+        VmOutcome::Cancelled => Err(FastPathError::Runtime("shadow VM execution cancelled".into())),
         VmOutcome::Error(e) => Err(FastPathError::Runtime(e.to_string())),
     }
 }
@@ -3611,12 +3680,12 @@ impl FastPathManager {
     /// Constructs a [`HostFastPathHandler`] bound to a specific session's module and cache keys.
     pub fn handler_for_session(
         &self,
-        module: BcModule,
+        module: impl Into<Arc<BcModule>>,
         fn_keys: HashMap<FnIdx, String>,
         vm_limits: VmLimits,
     ) -> HostFastPathHandler {
         HostFastPathHandler {
-            module,
+            module: module.into(),
             fn_keys,
             vm_limits,
             runner: Arc::clone(&self.runner),
@@ -3627,7 +3696,7 @@ impl FastPathManager {
 
 /// [`tine_vm::FastPathHandler`] implementation wiring [`CompiledHelperRunner`] + [`ShadowVerifier`].
 pub struct HostFastPathHandler {
-    module: BcModule,
+    module: Arc<BcModule>,
     fn_keys: HashMap<FnIdx, String>,
     vm_limits: VmLimits,
     runner: Arc<dyn CompiledHelperRunner>,
@@ -3657,7 +3726,8 @@ impl FastPathHandler for HostFastPathHandler {
         remaining_memory_bytes: u64,
     ) -> Result<(TineJsonValue, u64), FastPathError> {
         let Some(cache_key) = self.fn_keys.get(&fn_idx).cloned() else {
-            return run_fn_in_vm(&self.module, fn_idx, args, &self.vm_limits).map(|v| (v, 1));
+            return run_fn_in_vm_arc(Arc::clone(&self.module), fn_idx, args, &self.vm_limits)
+                .map(|v| (v, 1));
         };
 
         let mut verifier = self.verifier.lock().expect("verifier lock");

@@ -193,6 +193,22 @@ impl ModuleRegistry {
             .collect()
     }
 
+    /// Computes a deterministic BLAKE3 fingerprint over sorted `(name, blake3_hash)` entries,
+    /// invalidating cached bytecode whenever any `lib::*` module is registered or updated.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let guard = self.inner.read().expect("module registry lock");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tine-module-registry-v1\0");
+        hasher.update(&(guard.modules.len() as u64).to_be_bytes());
+        for (name, entry) in &guard.modules {
+            hasher.update(&(name.len() as u64).to_be_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(&(entry.blake3_hash.len() as u64).to_be_bytes());
+            hasher.update(entry.blake3_hash.as_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+
     /// Resolves a module from the local registry or a provided fallback fetcher, caching hits.
     pub fn resolve_with_fetcher(
         &self,

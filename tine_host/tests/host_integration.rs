@@ -94,6 +94,7 @@ fn make_fastpath_disabled_config(cache_dir: PathBuf) -> HostServerConfig {
         auto_promote_fastpath: false,
         wait_fastpath_on_done: false,
         vc_replay_by_object_id: false,
+        ..HostServerConfig::default()
     }
 }
 
@@ -265,6 +266,7 @@ fn local_caps_strict_confinement_and_symlinks() {
         rand_seed: 42,
         allow_clock: true,
         allow_rand: true,
+        record_replay_log: true,
     })
     .unwrap();
 
@@ -448,11 +450,11 @@ pub async fn run(cx: Cx) -> Result<()> {
     let codec = FrameCodec::default();
     codec.client_handshake(&mut c_r, &mut c_w).unwrap();
 
-    // 1. Check
+    // 1. Check (with `"profile": "all"` since `source` accesses `cx.repo`)
     codec
         .write_frame(
             &mut c_w,
-            &json!({"op": "check", "id": "chk-1", "source": source}),
+            &json!({"op": "check", "id": "chk-1", "source": source, "profile": "all"}),
             &[],
         )
         .unwrap();
@@ -471,6 +473,7 @@ pub async fn run(cx: Cx) -> Result<()> {
                 "op": "start",
                 "session_id": "sess-1",
                 "source": source,
+                "record_replay_log": true,
                 "grant": {
                     "repo_dir": repo_dir,
                     "work_dir": work_dir,
@@ -603,7 +606,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     // Replay the recorded log inside a fresh VM to confirm exact deterministic stdout!
     let replay_log: tine_std::host::HostCallLog =
         serde_json::from_value(done.header["replay_log"].clone()).unwrap();
-    let checked_prog = tine_check::check_source(source, Default::default());
+    let checked_prog = tine_check::check_source(source, tine_check::CheckOptions::all());
     let bc = tine_bc::compile_program(&checked_prog.program).unwrap();
     let mut replay_vm = Vm::new(bc, false, VmLimits::default()).unwrap();
     let replay_host = ReplayHost::new(replay_log);
@@ -910,6 +913,7 @@ fn t7_rustc_fastpath_promotion_shadow_verification_and_execution() {
         auto_promote_fastpath: true,
         wait_fastpath_on_done: true,
         vc_replay_by_object_id: false,
+        ..HostServerConfig::default()
     };
 
     let source = r#"
@@ -1222,6 +1226,7 @@ fn local_caps_full_fs_ops_and_not_a_dir() {
         rand_seed: 200,
         allow_clock: true,
         allow_rand: true,
+        ..LocalCapsConfig::default()
     })
     .unwrap();
 
@@ -1492,6 +1497,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         auto_promote_fastpath: true,
         wait_fastpath_on_done: true,
         vc_replay_by_object_id: false,
+        ..HostServerConfig::default()
     };
     let fp_mgr = FastPathManager::new(fp_cfg);
     let mut srv = HostServer::with_modules_and_fastpath(srv_cfg, reg, fp_mgr);
@@ -1559,6 +1565,8 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(mget.header["name"], "geom2");
 
     // Send an unrelated `check` frame BEFORE answering `module_reply`!
+    // Because `HostServer::serve` runs a non-blocking worker pool, `checked` arrives
+    // immediately BEFORE `module_reply` is even sent!
     codec
         .write_frame(
             &mut c_w,
@@ -1570,6 +1578,11 @@ pub async fn run(_cx: Cx) -> Result<()> {
             &[],
         )
         .unwrap();
+    let checked_before_reply = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(checked_before_reply.op(), Some("checked"));
+    assert_eq!(checked_before_reply.header["id"], "interleaved-chk");
+    assert_eq!(checked_before_reply.header["ok"], true);
+
     codec
         .write_frame(
             &mut c_w,
@@ -1585,13 +1598,9 @@ pub async fn run(_cx: Cx) -> Result<()> {
         )
         .unwrap();
 
-    let f1 = codec.read_frame(&mut c_r).unwrap();
-    let f2 = codec.read_frame(&mut c_r).unwrap();
-    assert_eq!(f1.op(), Some("done"));
-    assert_eq!(f1.header["stdout"], "42\n");
-    assert_eq!(f2.op(), Some("checked"));
-    assert_eq!(f2.header["id"], "interleaved-chk");
-    assert_eq!(f2.header["ok"], true);
+    let done_frame = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(done_frame.op(), Some("done"));
+    assert_eq!(done_frame.header["stdout"], "42\n");
 
     drop(c_w);
     drop(c_r);
@@ -1600,6 +1609,22 @@ pub async fn run(_cx: Cx) -> Result<()> {
 
 // ── 6. A3 Security Hardening & Wasmtime Fast Path Tests ──────────────────
 
+#[cfg(not(feature = "wasm-fastpath"))]
+#[test]
+fn t7_fastpath_default_disabled_config_check() {
+    let cfg = HostServerConfig::default();
+    assert!(!cfg.fastpath.enabled);
+    assert!(!cfg.fastpath.allow_native_runner);
+    assert!(!cfg.auto_promote_fastpath);
+
+    let default_dir = tine_host::default_fastpath_cache_dir();
+    #[cfg(target_os = "macos")]
+    assert!(default_dir.to_string_lossy().ends_with("Library/Caches/tine/fastpath"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    assert!(default_dir.to_string_lossy().ends_with("tine/fastpath"));
+}
+
+#[cfg(feature = "wasm-fastpath")]
 #[test]
 fn t7_fastpath_default_disabled_and_wasmtime_default_runner() {
     let tmp = TempDir::new().unwrap();
@@ -1763,6 +1788,7 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert!(runner.mismatches().len() >= 2);
 }
 
+#[cfg(feature = "wasm-fastpath")]
 #[test]
 fn t7_wasm_fastpath_execution_overflow_and_infinite_loop_limits() {
     let tmp = TempDir::new().unwrap();
@@ -1939,6 +1965,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         "op": "start",
         "session_id": "w1-sess",
         "source": source,
+        "record_replay_log": true,
         "grant": {
             "repo_dir": &repo_dir,
             "work_dir": &work_dir,
@@ -2047,6 +2074,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             "op": "start",
             "session_id": "w3-sess",
             "source": source,
+            "record_replay_log": true,
             "grant": {
                 "repo_dir": &repo_dir,
                 "work_dir": &work_dir,
@@ -2089,7 +2117,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         serde_json::from_value(w2_cur.header["replay_log"].clone()).unwrap();
     // 10 initial local reads + 10 brain judge asks + 10 trailing local reads = 30 host calls.
     assert_eq!(replay_log.records.len(), 30);
-    let checked = tine_check::check_source(source, Default::default());
+    let checked = tine_check::check_source(source, tine_check::CheckOptions::all());
     let bc = tine_bc::compile_program(&checked.program).unwrap();
     let mut replay_vm = Vm::new(bc, false, VmLimits::default()).unwrap();
     let replay_host = ReplayHost::new(replay_log);

@@ -792,7 +792,7 @@ mod sim_impl {
                 .ok_or_else(|| TineError::InvalidInput("missing vc repo".into()))?;
             let mut vc = self.vc_state.lock().expect("vc lock");
             let Some(repo_data) = vc.repos.get_mut(repo_name) else {
-                return Err(TineError::from_grove_code(
+                return Err(TineError::from_wot_code(
                     "not_found",
                     format!("repository not found: {repo_name}"),
                 ));
@@ -810,7 +810,7 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing vc rev".into()))?;
                     if !repo_data.revisions.contains_key(rev) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found in `{repo_name}`"),
                         ));
@@ -824,7 +824,7 @@ mod sim_impl {
                 "subdir" => {
                     let rev = args["rev"].as_str().unwrap_or("main@tip");
                     let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found in `{repo_name}`"),
                         )
@@ -832,7 +832,7 @@ mod sim_impl {
                     let p = args["path"].as_str().unwrap_or(".");
                     let norm = path::normalize(p)?;
                     if vc_path_denied(&repo_data.deny_paths, &norm) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to directory `{norm}`"),
                         ));
@@ -840,7 +840,7 @@ mod sim_impl {
                     if norm != "." {
                         let prefix = format!("{norm}/");
                         if !files.keys().any(|k| k.starts_with(&prefix)) {
-                            return Err(TineError::from_grove_code(
+                            return Err(TineError::from_wot_code(
                                 "not_found",
                                 format!("directory not found: {norm}"),
                             ));
@@ -860,19 +860,19 @@ mod sim_impl {
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
                     if vc_path_denied(&repo_data.deny_paths, &norm) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
                     let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
                         )
                     })?;
                     let content = files.get(&norm).ok_or_else(|| {
-                        TineError::from_grove_code("not_found", format!("file not found: {norm}"))
+                        TineError::from_wot_code("not_found", format!("file not found: {norm}"))
                     })?;
                     Ok(Value::Array(
                         content.as_bytes().iter().map(|b| Value::Int(*b as i64)).collect(),
@@ -884,13 +884,13 @@ mod sim_impl {
                     let p = args["path"].as_str().unwrap_or(".");
                     let norm = vc_confine_path(&root, p)?;
                     if vc_path_denied(&repo_data.deny_paths, &norm) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
                     let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
                         )
@@ -914,7 +914,7 @@ mod sim_impl {
                         }
                     }
                     if norm != "." && children.is_empty() {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "not_found",
                             format!("directory not found: {norm}"),
                         ));
@@ -939,13 +939,13 @@ mod sim_impl {
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
                     if vc_path_denied(&repo_data.deny_paths, &norm) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
                     let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
                         )
@@ -964,7 +964,7 @@ mod sim_impl {
                         obj.insert("executable".to_string(), Value::Bool(false));
                         Ok(Value::Object(obj))
                     } else {
-                        Err(TineError::from_grove_code(
+                        Err(TineError::from_wot_code(
                             "not_found",
                             format!("path not found: {norm}"),
                         ))
@@ -979,10 +979,10 @@ mod sim_impl {
                         .ok_or_else(|| TineError::InvalidInput("missing rev b".into()))?;
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                     let tree_a = repo_data.revisions.get(a).ok_or_else(|| {
-                        TineError::from_grove_code("not_found", format!("revision `{a}` not found"))
+                        TineError::from_wot_code("not_found", format!("revision `{a}` not found"))
                     })?;
                     let tree_b = repo_data.revisions.get(b).ok_or_else(|| {
-                        TineError::from_grove_code("not_found", format!("revision `{b}` not found"))
+                        TineError::from_wot_code("not_found", format!("revision `{b}` not found"))
                     })?;
                     let mut all_paths: std::collections::BTreeSet<&str> =
                         std::collections::BTreeSet::new();
@@ -1024,7 +1024,7 @@ mod sim_impl {
                                 })?;
                                 let norm = vc_confine_path(&root, raw)?;
                                 if vc_path_denied(&repo_data.deny_paths, &norm) {
-                                    return Err(TineError::from_grove_code(
+                                    return Err(TineError::from_wot_code(
                                         "acl_denied",
                                         format!("access denied to `{norm}`"),
                                     ));
@@ -1038,7 +1038,7 @@ mod sim_impl {
                         }
                     };
                     let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("revision `{rev}` not found"),
                         )
@@ -1075,7 +1075,7 @@ mod sim_impl {
                     if let Some(raw_p) = args["path"].as_str() {
                         let norm = vc_confine_path(&root, raw_p)?;
                         if vc_path_denied(&repo_data.deny_paths, &norm) {
-                            return Err(TineError::from_grove_code(
+                            return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("access denied to `{norm}`"),
                             ));
@@ -1106,7 +1106,7 @@ mod sim_impl {
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
                     if vc_path_denied(&repo_data.deny_paths, &norm) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
@@ -1125,13 +1125,13 @@ mod sim_impl {
                             .collect()
                     } else {
                         let files = repo_data.revisions.get(rev).ok_or_else(|| {
-                            TineError::from_grove_code(
+                            TineError::from_wot_code(
                                 "not_found",
                                 format!("revision `{rev}` not found"),
                             )
                         })?;
                         let content = files.get(&norm).ok_or_else(|| {
-                            TineError::from_grove_code(
+                            TineError::from_wot_code(
                                 "not_found",
                                 format!("file not found: {norm}"),
                             )
@@ -1196,7 +1196,7 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
                     let st = repo_data.statuses.get(change_id).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("change `{change_id}` not found"),
                         )
@@ -1212,7 +1212,7 @@ mod sim_impl {
                 }
                 "commit" => {
                     if !args["writable"].as_bool().unwrap_or(false) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "grant_denied",
                             "cannot commit using a read-only vc handle",
                         ));
@@ -1224,13 +1224,13 @@ mod sim_impl {
                     let desc = args["description"].as_str().unwrap_or("").to_string();
                     if !expected_change_rev.is_empty() && !change_id_in.is_empty() {
                         let existing = repo_data.statuses.get(change_id_in).ok_or_else(|| {
-                            TineError::from_grove_code(
+                            TineError::from_wot_code(
                                 "not_found",
                                 format!("change `{change_id_in}` not found"),
                             )
                         })?;
                         if existing.rev_id != expected_change_rev {
-                            return Err(TineError::from_grove_code(
+                            return Err(TineError::from_wot_code(
                                 "cas_mismatch",
                                 format!(
                                     "expected change rev `{expected_change_rev}`, current is `{}`",
@@ -1244,7 +1244,7 @@ mod sim_impl {
                         .get(base_rev)
                         .cloned()
                         .ok_or_else(|| {
-                            TineError::from_grove_code(
+                            TineError::from_wot_code(
                                 "not_found",
                                 format!("base revision `{base_rev}` not found"),
                             )
@@ -1260,7 +1260,7 @@ mod sim_impl {
                         if path::is_protected_vc_path(&norm)
                             || vc_path_denied(&repo_data.deny_paths, &norm)
                         {
-                            return Err(TineError::from_grove_code(
+                            return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("cannot modify protected or denied path `{norm}`"),
                             ));
@@ -1326,7 +1326,7 @@ mod sim_impl {
                             action_result_ids: vec!["chk-sim-1".to_string()],
                         }
                     } else {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "not_found",
                             format!("change `{change_id}` not found"),
                         ));
@@ -1346,7 +1346,7 @@ mod sim_impl {
                 }
                 "submit" => {
                     if !args["writable"].as_bool().unwrap_or(false) {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "grant_denied",
                             "cannot submit using a read-only vc handle",
                         ));
@@ -1356,13 +1356,13 @@ mod sim_impl {
                         .ok_or_else(|| TineError::InvalidInput("missing change_id".into()))?;
                     let expected_rev = args["expected_rev"].as_str().unwrap_or("");
                     let status = repo_data.statuses.get(change_id).ok_or_else(|| {
-                        TineError::from_grove_code(
+                        TineError::from_wot_code(
                             "not_found",
                             format!("change `{change_id}` not found"),
                         )
                     })?;
                     if !expected_rev.is_empty() && status.rev_id != expected_rev {
-                        return Err(TineError::from_grove_code(
+                        return Err(TineError::from_wot_code(
                             "cas_mismatch",
                             format!(
                                 "expected change rev `{expected_rev}`, current is `{}`",

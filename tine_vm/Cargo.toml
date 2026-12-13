@@ -8,8 +8,9 @@ rust-version.workspace = true
 [dependencies]
 tine_bc.workspace = true
 tine_check.workspace = true
+tine_proto.workspace = true
 tine_syntax.workspace = true
-tine_std.workspace = true
+tine_std = { workspace = true, default-features = false }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,3 +20,6 @@ csv.workspace = true
 globset.workspace = true
 sha2.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+tine_std = { workspace = true, features = ["sim"] }

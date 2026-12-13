@@ -8,7 +8,13 @@ use tine_bc::{
 use tine_check::{CheckOptions, check_source};
 
 fn check_and_compile(src: &str, require_entrypoint: bool) -> BcModule {
-    let out = check_source(src, CheckOptions { require_entrypoint });
+    let out = check_source(
+        src,
+        CheckOptions {
+            require_entrypoint,
+            ..CheckOptions::all()
+        },
+    );
     assert!(
         !out.has_errors(),
         "tine_check failed:\n{}",

@@ -1490,7 +1490,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
     },
     CapTypeSpec {
         name: "ChangeStatus",
-        doc: "Current status of a Grove change returned by [`VcTree::status`].",
+        doc: "Current status of a Wot change returned by [`VcTree::status`].",
         is_capability: false,
         is_enum: false,
         routing: None,
@@ -1519,7 +1519,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
     },
     CapTypeSpec {
         name: "Vc",
-        doc: "Server-side Grove version-control root capability (`cx.vc`).",
+        doc: "Server-side Wot version-control root capability (`cx.vc`).",
         is_capability: true,
         is_enum: false,
         routing: Some(CapRouting::Brain),
@@ -1528,7 +1528,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
         methods: &[
             MethodSpec {
                 name: "repo",
-                doc: "Select a Grove repository handle.",
+                doc: "Select a Wot repository handle.",
                 is_async: true,
                 receiver: ReceiverKind::Ref,
                 generics: &[],
@@ -1581,7 +1581,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
             },
             MethodSpec {
                 name: "at",
-                doc: "Bind this repository handle to a Grove revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).",
+                doc: "Bind this repository handle to a Wot revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).",
                 is_async: true,
                 receiver: ReceiverKind::Ref,
                 generics: &[],
@@ -1666,7 +1666,7 @@ pub static CAP_TYPES: &[CapTypeSpec] = &[
             },
             MethodSpec {
                 name: "read",
-                doc: "Read raw bytes of file `p` at this revision on the Grove server.",
+                doc: "Read raw bytes of file `p` at this revision on the Wot server.",
                 is_async: true,
                 receiver: ReceiverKind::Ref,
                 generics: &[],

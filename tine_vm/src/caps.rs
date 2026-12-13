@@ -110,56 +110,98 @@ pub struct CapTable {
 }
 
 impl CapTable {
-    pub fn new(allow_exec: bool, limits: &VmLimits) -> Self {
+    /// Allocates root capability handles enabled by `profile`, storing [`CapId::DISABLED`]
+    /// for omitted slots inside [`CapEntry::Cx`].
+    pub fn new_with_profile(
+        profile: tine_proto::CapProfile,
+        allow_exec: bool,
+        limits: &VmLimits,
+    ) -> Self {
         let mut table = Self {
             entries: Vec::with_capacity(10),
             root_cx: CapId(0),
             calls_by_capability: BTreeMap::new(),
         };
         let cap_limit = |name: &str| limits.max_host_calls_per_cap.get(name).copied();
-        let repo = table.alloc(CapEntry::Dir {
-            capability: "repo".to_string(),
-            root: ".".to_string(),
-            writable: false,
-            max_host_calls: cap_limit("repo"),
-            host_calls_used: 0,
-        });
-        let work = table.alloc(CapEntry::Dir {
-            capability: "work".to_string(),
-            root: ".".to_string(),
-            writable: true,
-            max_host_calls: cap_limit("work"),
-            host_calls_used: 0,
-        });
-        let agents = table.alloc(CapEntry::Agents {
-            max_host_calls: cap_limit("agents"),
-            host_calls_used: 0,
-        });
-        let judge = table.alloc(CapEntry::Judge {
-            max_host_calls: cap_limit("judge"),
-            host_calls_used: 0,
-        });
-        let exec = table.alloc(CapEntry::Exec {
-            allowed: allow_exec,
-            max_host_calls: cap_limit("exec"),
-            host_calls_used: 0,
-        });
-        let transcript = table.alloc(CapEntry::Transcript {
-            max_host_calls: cap_limit("transcript"),
-            host_calls_used: 0,
-        });
-        let clock = table.alloc(CapEntry::Clock {
-            max_host_calls: cap_limit("clock"),
-            host_calls_used: 0,
-        });
-        let rand = table.alloc(CapEntry::Rand {
-            max_host_calls: cap_limit("rand"),
-            host_calls_used: 0,
-        });
-        let vc = table.alloc(CapEntry::Vc {
-            max_host_calls: cap_limit("vc"),
-            host_calls_used: 0,
-        });
+        let repo = if profile.has(tine_proto::CapProfile::REPO) {
+            table.alloc(CapEntry::Dir {
+                capability: "repo".to_string(),
+                root: ".".to_string(),
+                writable: false,
+                max_host_calls: cap_limit("repo"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let work = if profile.has(tine_proto::CapProfile::WORK) {
+            table.alloc(CapEntry::Dir {
+                capability: "work".to_string(),
+                root: ".".to_string(),
+                writable: true,
+                max_host_calls: cap_limit("work"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let agents = if profile.has(tine_proto::CapProfile::AGENTS) {
+            table.alloc(CapEntry::Agents {
+                max_host_calls: cap_limit("agents"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let judge = if profile.has(tine_proto::CapProfile::JUDGE) {
+            table.alloc(CapEntry::Judge {
+                max_host_calls: cap_limit("judge"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let exec = if profile.has(tine_proto::CapProfile::EXEC) {
+            table.alloc(CapEntry::Exec {
+                allowed: allow_exec,
+                max_host_calls: cap_limit("exec"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let transcript = if profile.has(tine_proto::CapProfile::TRANSCRIPT) {
+            table.alloc(CapEntry::Transcript {
+                max_host_calls: cap_limit("transcript"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let clock = if profile.has(tine_proto::CapProfile::CLOCK) {
+            table.alloc(CapEntry::Clock {
+                max_host_calls: cap_limit("clock"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let rand = if profile.has(tine_proto::CapProfile::RAND) {
+            table.alloc(CapEntry::Rand {
+                max_host_calls: cap_limit("rand"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
+        let vc = if profile.has(tine_proto::CapProfile::VC) {
+            table.alloc(CapEntry::Vc {
+                max_host_calls: cap_limit("vc"),
+                host_calls_used: 0,
+            })
+        } else {
+            CapId::DISABLED
+        };
         let root_cx = table.alloc(CapEntry::Cx {
             repo,
             work,
@@ -173,6 +215,10 @@ impl CapTable {
         });
         table.root_cx = root_cx;
         table
+    }
+
+    pub fn new(allow_exec: bool, limits: &VmLimits) -> Self {
+        Self::new_with_profile(tine_proto::CapProfile::ALL, allow_exec, limits)
     }
 
     pub fn alloc(&mut self, entry: CapEntry) -> CapId {
@@ -228,6 +274,11 @@ impl CapTable {
                 )));
             }
         };
+        if child == CapId::DISABLED {
+            return Err(VmError::InvalidBytecode(format!(
+                "capability `cx.{field}` is disabled in this VM profile"
+            )));
+        }
         Ok(Value::Cap(child))
     }
 

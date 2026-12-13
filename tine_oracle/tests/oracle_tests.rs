@@ -1154,7 +1154,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             base_rev: "main@tip".to_string(),
             change_id: "chg-1".to_string(),
             expected_change_rev: "".to_string(),
-            edits: vec![VcEdit { path: ".grove/rules".to_string(), content: Some(b"no".to_vec()) }],
+            edits: vec![VcEdit { path: ".wot/rules".to_string(), content: Some(b"no".to_vec()) }],
             description: "protected".to_string(),
         }).await,
         Err(TineError::PermissionDenied(_))
@@ -2360,7 +2360,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(report.vm.host_log.records.len(), 10);
 
     // Also verify bit-exact VM replay via ReplayHost.
-    let checked = tine_check::check_source(src, Default::default());
+    let checked = tine_check::check_source(src, tine_check::CheckOptions::all());
     assert!(!checked.has_errors(), "{}", checked.render("<b5>"));
     let module = tine_bc::compile_program(&checked.program).unwrap();
     let mut vm = tine_vm::Vm::new(module, false, tine_vm::VmLimits::default()).unwrap();

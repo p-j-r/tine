@@ -1,16 +1,17 @@
 use std::fs;
 use std::path::PathBuf;
-use tine_check::{CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider};
+use tine_check::{
+    CapProfile, CheckOptions, MemoryModuleProvider, check_source, check_source_with_provider,
+};
 
 fn ok_opts() -> CheckOptions {
-    CheckOptions {
-        require_entrypoint: true,
-    }
+    CheckOptions::default()
 }
 
 fn lib_opts() -> CheckOptions {
     CheckOptions {
         require_entrypoint: false,
+        ..CheckOptions::default()
     }
 }
 
@@ -44,7 +45,7 @@ fn check_all_55_fixture_solutions() {
             continue;
         }
         let src = fs::read_to_string(&sol_path).unwrap();
-        let out = check_source(&src, ok_opts());
+        let out = check_source(&src, CheckOptions::all());
         assert!(
             !out.has_errors(),
             "fixture {} failed tine_check:\n{}",
@@ -406,7 +407,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 "#;
 
-    let out = check_source_with_provider(main_src, &provider, ok_opts());
+    let out = check_source_with_provider(main_src, &provider, CheckOptions::all());
     assert!(
         !out.has_errors(),
         "unexpected errors:\n{}",
@@ -547,4 +548,138 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 "#;
     assert_ok(src, ok_opts());
+}
+
+#[test]
+fn cap_profile_positive_wot_wot_ro_local_all_pure() {
+    assert_eq!(CheckOptions::default().profile, CapProfile::WOT);
+    assert!(CheckOptions::default().require_entrypoint);
+    assert_eq!(
+        CheckOptions::with_profile(CapProfile::WOT_RO),
+        CheckOptions {
+            require_entrypoint: true,
+            profile: CapProfile::WOT_RO,
+        }
+    );
+    assert_eq!(CheckOptions::local().profile, CapProfile::LOCAL);
+    assert_eq!(CheckOptions::all().profile, CapProfile::ALL);
+
+    // Default (`WOT`): allows `cx.vc` (including commit/submit), `work`, `agents`, `judge`,
+    // `exec`, `transcript`, `clock`, `rand`.
+    let wot_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let repo = cx.vc.repo("acme/app").await?;
+    let tree = repo.at("main@tip").await?;
+    let bytes = tree.read("src/main.rs").await?;
+    let _entries = tree.list("src").await?;
+    let _meta = tree.stat("src/main.rs").await?;
+    let _diff = tree.diff("main@1", "main@2").await?;
+    let _hits = tree.search("fn run", None).await?;
+    let _log = tree.log(Some("src/main.rs"), 5).await?;
+    let _blame = tree.blame("src/main.rs").await?;
+    let _findings = tree.findings("chg-1").await?;
+    let _status = tree.status("chg-1").await?;
+    let _chk = tree.check("chg-1", true).await?;
+    let _ro_tree = tree.read_only();
+    let _sub = tree.subdir("src").await?;
+
+    let req = CommitReq {
+        base_rev: String::from("rev:0"),
+        change_id: String::from("chg-1"),
+        expected_change_rev: String::from("rev:0"),
+        edits: vec![VcEdit {
+            path: String::from("src/main.rs"),
+            content: Some(bytes),
+        }],
+        description: String::from("update"),
+    };
+    let rev = tree.commit(req).await?;
+    let _sub_res = tree.submit(&rev.change_id, &rev.rev_id, false).await?;
+
+    let _t = Task::new("inspect").grant(Grant::Vc {
+        repo: String::from("acme/app"),
+        rev: Some(String::from("main@tip")),
+        root: String::from("src"),
+        writable: false,
+    });
+    cx.work.write("out.txt", "ok").await?;
+    let _h = cx.agents.spawn(Task::new("sub")).await?;
+    let _v = cx.judge.ask("s", vec![String::from("ok?")]).await?;
+    let _e = cx.exec.run("echo ok", 5).await?;
+    let _tr = cx.transcript.read().await?;
+    let _now = cx.clock.now().await?;
+    let _r = cx.rand.range(0, 10).await?;
+    Ok(())
+}
+"#;
+    assert_ok(wot_src, CheckOptions::default());
+
+    // `WOT_RO`: allows `cx.vc.repo(...).at(...).read(...)` and read-only VC queries + standard caps.
+    let wot_ro_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let bytes = tree.read("README.md").await?;
+    let _list = tree.list("").await?;
+    let _stat = tree.stat("README.md").await?;
+    let _diff = tree.diff("main@1", "main@2").await?;
+    let _search = tree.search("TODO", None).await?;
+    let _log = tree.log(None, 10).await?;
+    let _blame = tree.blame("README.md").await?;
+    let _findings = tree.findings("chg-1").await?;
+    let _status = tree.status("chg-1").await?;
+    let _chk = tree.check("chg-1", false).await?;
+    cx.work.write("len.txt", &format!("{}", bytes.len())).await?;
+    let _h = cx.agents.spawn(Task::new("sub")).await?;
+    let _now = cx.clock.now().await?;
+    let _r = cx.rand.u64().await?;
+    Ok(())
+}
+"#;
+    assert_ok(wot_ro_src, CheckOptions::with_profile(CapProfile::WOT_RO));
+
+    // `LOCAL`: allows `cx.repo` and standard caps.
+    let local_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let txt = cx.repo.read_to_string("README.md").await?;
+    cx.work.write("copy.md", &txt).await?;
+    let _h = cx.agents.spawn(Task::new("sub")).await?;
+    let _now = cx.clock.now().await?;
+    let _r = cx.rand.u64().await?;
+    Ok(())
+}
+"#;
+    assert_ok(local_src, CheckOptions::local());
+
+    // `ALL`: allows both `cx.vc` and `cx.repo`.
+    let all_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let local_txt = cx.repo.read_to_string("README.md").await?;
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let _vc_bytes = tree.read("README.md").await?;
+    cx.work.write("local.md", &local_txt).await?;
+    Ok(())
+}
+"#;
+    assert_ok(all_src, CheckOptions::all());
+
+    // `PURE`: allows `cx.clock` and `cx.rand`.
+    let pure_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let now = cx.clock.now().await?;
+    let pick = cx.rand.range(0, 5).await?;
+    println!("{now} {pick}");
+    Ok(())
+}
+"#;
+    assert_ok(pure_src, CheckOptions::with_profile(CapProfile::PURE));
 }

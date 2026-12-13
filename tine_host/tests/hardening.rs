@@ -51,6 +51,7 @@ fn make_server_cfg(cache_dir: PathBuf) -> HostServerConfig {
         auto_promote_fastpath: false,
         wait_fastpath_on_done: false,
         vc_replay_by_object_id: false,
+        ..HostServerConfig::default()
     }
 }
 
@@ -888,21 +889,6 @@ pub async fn run(cx: Cx) -> Result<()> {
     let r6 = cx.exec.run("echo pwn", 5).await;
     assert!(matches!(r6, Err(TineError::PermissionDenied(_))));
 
-    let r7 = cx.clock.now().await;
-    assert!(matches!(r7, Err(TineError::PermissionDenied(_))));
-
-    let r8 = cx.rand.u64().await;
-    assert!(matches!(r8, Err(TineError::PermissionDenied(_))));
-
-    let r9 = cx.agents.spawn(Task::new("denied")).await;
-    assert!(matches!(r9, Err(TineError::PermissionDenied(_))));
-
-    let r10 = cx.judge.ask("q", vec!["ok?".to_string()]).await;
-    assert!(matches!(r10, Err(TineError::PermissionDenied(_))));
-
-    let r11 = cx.transcript.read().await;
-    assert!(matches!(r11, Err(TineError::PermissionDenied(_))));
-
     println!("attenuation_verified");
     Ok(())
 }
@@ -915,12 +901,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         json!({
             "repo_dir": repo_dir,
             "work_dir": work_dir,
-            "allow_exec": false,
-            "allow_clock": false,
-            "allow_rand": false,
-            "allow_agents": false,
-            "allow_judge": false,
-            "allow_transcript": false
+            "allow_exec": false
         }),
         json!({}),
     ));
@@ -932,6 +913,59 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(!work_dir.join("ro_dir").exists());
     assert!(!work_dir.join("sub/sub_pwn.txt").exists());
     assert!(!repo_dir.join("repo_pwn.txt").exists());
+
+    // Disabled profile capabilities (`allow_clock: false`, etc.) are rejected both
+    // statically by `tine_check` (`T0110`) AND at VM runtime if precompiled bytecode is passed.
+    let cap_cases = [
+        ("allow_clock", "let _ = cx.clock.now().await;"),
+        ("allow_rand", "let _ = cx.rand.u64().await;"),
+        (
+            "allow_agents",
+            "let _ = cx.agents.spawn(Task::new(\"denied\")).await;",
+        ),
+        (
+            "allow_judge",
+            "let _ = cx.judge.ask(\"q\", vec![\"ok?\".to_string()]).await;",
+        ),
+        ("allow_transcript", "let _ = cx.transcript.read().await;"),
+    ];
+    for (idx, &(flag, stmt)) in cap_cases.iter().enumerate() {
+        let src = format!(
+            "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> {{\n    {stmt}\n    Ok(())\n}}"
+        );
+        let grant = json!({
+            "repo_dir": repo_dir,
+            "work_dir": work_dir,
+            flag: false
+        });
+        let compile_deny = srv.handle_frame(&start_frame(
+            &format!("cap_static_{idx}"),
+            &src,
+            grant.clone(),
+            json!({}),
+        ));
+        assert_eq!(compile_deny[0].op(), Some("error"));
+        assert_eq!(compile_deny[0].header["kind"], "compile");
+
+        // Even if compiled under `CapProfile::ALL`, `Vm::new_with_profile` refuses disabled caps.
+        let checked_all = check_source(&src, CheckOptions::all());
+        assert!(!checked_all.has_errors());
+        let bc_bytes = tine_bc::compile_program(&checked_all.program)
+            .unwrap()
+            .encode();
+        let vm_deny = srv.handle_frame(&RawFrame::new(
+            json!({
+                "op": "start",
+                "session_id": format!("cap_vm_{idx}"),
+                "bytecode_in_payload": true,
+                "grant": grant,
+                "limits": {}
+            }),
+            bc_bytes,
+        ));
+        assert_eq!(vm_deny[0].op(), Some("error"));
+        assert_eq!(vm_deny[0].header["kind"], "vm_error");
+    }
 
     // Capability forgery via struct construction must fail typechecking
     let forge_attempts = [
@@ -1109,6 +1143,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             &src,
             CheckOptions {
                 require_entrypoint: i % 3 != 0,
+                ..CheckOptions::default()
             },
         );
         if !checked.has_errors()
@@ -1284,6 +1319,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             "op": "start",
             "session_id": sid,
             "source": source,
+            "record_replay_log": true,
             "grant": {},
             "limits": {},
             "clock_seed": 1_700_123_456_000u64,
@@ -1402,7 +1438,13 @@ pub async fn run(cx: Cx) -> Result<()> {
     let bc = compile_tine(source);
     let run_vm_with_snapshots = |log: HostCallLog| {
         let replay = ReplayHost::new(log);
-        let mut vm = Vm::new(bc.clone(), false, VmLimits::default()).unwrap();
+        let mut vm = Vm::new_with_profile(
+            bc.clone(),
+            tine_host::CapProfile::WOT,
+            false,
+            VmLimits::default(),
+        )
+        .unwrap();
         let mut pause_snaps: Vec<Vec<u8>> = Vec::new();
         let mut outcome = vm.run();
         loop {

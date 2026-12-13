@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use tine_bc::BcModule;
 use tine_std::collections::HASHER_ID;
@@ -7,7 +9,7 @@ use crate::error::{FnFuelStats, VmError, VmLimits};
 use crate::fastpath::PathTable;
 use crate::heap::MeteredHeap;
 use crate::value::Value;
-use crate::vm::{CallFrame, Vm};
+use crate::vm::{CallFrame, PREEMPT_CHECK_INTERVAL, Vm};
 
 /// Complete deterministic VM execution state for serialization and cross-step resumption (V2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,7 +58,8 @@ impl VmSnapshotData {
     }
 
     /// Validates snapshot invariants (`bytecode_hash`, `HASHER_ID`, `PathTable`, limits) and restores a runnable [`Vm`].
-    pub fn into_vm<'h>(self, module: BcModule) -> Result<Vm<'h>, VmError> {
+    pub fn into_vm<'h>(self, module: impl Into<Arc<BcModule>>) -> Result<Vm<'h>, VmError> {
+        let module = module.into();
         let actual_hash = module.blake3_hash();
         if self.bytecode_hash != actual_hash {
             return Err(VmError::SnapshotMismatch(format!(
@@ -115,6 +118,10 @@ impl VmSnapshotData {
             fn_fuel_stats: self.fn_fuel_stats,
             finished: self.finished,
             fastpath_handler: None,
+            binary_vc_payload: false,
+            cancel_flag: None,
+            deadline: None,
+            preempt_check_countdown: PREEMPT_CHECK_INTERVAL,
         })
     }
 }

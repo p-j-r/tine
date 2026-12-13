@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use tine_proto::CapProfile;
 use tine_syntax::Span;
 use tine_syntax::ast::*;
 
@@ -80,7 +81,17 @@ const FORBIDDEN_SYNC_CONCURRENCY_TYPES: &[&str] = &[
 /// Runs the T1 subset linter (§2.3) over `program`, pushing `T0001`–`T0016`
 /// diagnostics into `diags`.
 pub fn lint_program(program: &Program, diags: &mut Vec<Diagnostic>) {
-    lint_program_with_lib_exports(program, &BTreeMap::new(), diags);
+    lint_program_with_profile(program, CapProfile::default(), diags);
+}
+
+/// Runs the T1 subset linter (§2.3) over `program` under `profile`, pushing
+/// `T0001`–`T0016` diagnostics into `diags`.
+pub fn lint_program_with_profile(
+    program: &Program,
+    profile: CapProfile,
+    diags: &mut Vec<Diagnostic>,
+) {
+    lint_program_with_lib_exports_and_profile(program, &BTreeMap::new(), profile, diags);
 }
 
 /// Runs the T1 subset linter with known exported item names from loaded `lib::<mod>` modules.
@@ -89,7 +100,18 @@ pub fn lint_program_with_lib_exports(
     lib_exports: &BTreeMap<String, Vec<String>>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut linter = Linter::new(diags, lib_exports);
+    lint_program_with_lib_exports_and_profile(program, lib_exports, CapProfile::default(), diags);
+}
+
+/// Runs the T1 subset linter with known exported item names from loaded `lib::<mod>` modules
+/// under the given capability `profile`.
+pub fn lint_program_with_lib_exports_and_profile(
+    program: &Program,
+    lib_exports: &BTreeMap<String, Vec<String>>,
+    profile: CapProfile,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut linter = Linter::new(diags, lib_exports, profile);
     linter.check_attrs(&program.attrs, AttrTarget::Other);
     linter.push_module_items(&program.items);
     for item in &program.items {
@@ -115,6 +137,7 @@ enum TyPos {
 struct Linter<'a> {
     diags: &'a mut Vec<Diagnostic>,
     lib_exports: &'a BTreeMap<String, Vec<String>>,
+    profile: CapProfile,
     scopes: Vec<BTreeSet<String>>,
     in_async_ctx: bool,
 }
@@ -123,6 +146,7 @@ impl<'a> Linter<'a> {
     fn new(
         diags: &'a mut Vec<Diagnostic>,
         lib_exports: &'a BTreeMap<String, Vec<String>>,
+        profile: CapProfile,
     ) -> Self {
         let mut root = BTreeSet::new();
         for name in [
@@ -207,6 +231,7 @@ impl<'a> Linter<'a> {
         Self {
             diags,
             lib_exports,
+            profile,
             scopes: vec![root],
             in_async_ctx: false,
         }
@@ -1312,23 +1337,34 @@ impl<'a> Linter<'a> {
             return false;
         }
         let root = segs[0];
+        let has_repo = self.profile.has(CapProfile::REPO);
         if root == "tine_std" {
             if let Some(&sub) = segs.get(1) {
                 if sub == "fs" {
+                    let help = if has_repo {
+                        "use `cx.repo.read_to_string(...)` or `cx.work.write(...)` capability handles"
+                    } else {
+                        "use `cx.vc` (Wot) or `cx.work` capability handles instead of `tine_std::fs`"
+                    };
                     self.emit(
                         "T0005",
                         "`tine_std::fs` is forbidden in Tine (no ambient filesystem I/O)",
                         span,
-                        "use `cx.repo.read_to_string(...)` or `cx.work.write(...)` capability handles",
+                        help,
                     );
                     return true;
                 }
                 if sub == "host" {
+                    let help = if has_repo {
+                        "use `cx` capability handles (`cx.repo`, `cx.work`, `cx.agents`, etc.)"
+                    } else {
+                        "use `cx` capability handles (`cx.vc`, `cx.work`, `cx.agents`, etc.)"
+                    };
                     self.emit(
                         "T0005",
                         "`tine_std::host` is host-internal and forbidden in Tine guest code",
                         span,
-                        "use `cx` capability handles (`cx.repo`, `cx.work`, `cx.agents`, etc.)",
+                        help,
                     );
                     return true;
                 }
@@ -1345,8 +1381,16 @@ impl<'a> Linter<'a> {
         };
 
         let help = match sub {
-            "fs" => Some("use `cx.repo.read_to_string(...)` or `cx.work.write(...)` instead of `std::fs`"),
-            "env" => Some("ambient environment access is forbidden; pass inputs through `cx.repo` files or task prompts"),
+            "fs" => Some(if has_repo {
+                "use `cx.repo.read_to_string(...)` or `cx.work.write(...)` instead of `std::fs`"
+            } else {
+                "use `cx.vc.repo(...).at(...).read(...)` (Wot) or `cx.work.write(...)` instead of `std::fs` (or pass `--profile local` / `--repo` for `cx.repo`)"
+            }),
+            "env" => Some(if has_repo {
+                "ambient environment access is forbidden; pass inputs through `cx.repo` files or task prompts"
+            } else {
+                "ambient environment access is forbidden; pass inputs through `cx.vc` files or task prompts"
+            }),
             "time" => Some("use `cx.clock.now().await` for deterministic recorded timestamps instead of `std::time`"),
             "net" => Some("direct network access is forbidden; use `cx.agents` or `cx.exec` capabilities"),
             "process" => Some("use `cx.exec.run(cmd, timeout_s).await` instead of `std::process`"),
@@ -1381,7 +1425,11 @@ impl<'a> Linter<'a> {
             {
                 Some("low-level `std::mem` functions are forbidden in Tine; use `std::mem::drop` and safe Rust types")
             }
-            "io" => Some("use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"),
+            "io" => Some(if has_repo {
+                "use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"
+            } else {
+                "use `cx.vc`/`cx.work` for file I/O or `println!`/`format!` for text"
+            }),
             "future"
                 if segs.get(2).is_some_and(|s| !matches!(*s, "Future" | "IntoFuture")) =>
             {

@@ -34,6 +34,7 @@ fn compile_tine(src: &str) -> BcModule {
         src,
         CheckOptions {
             require_entrypoint: true,
+            ..CheckOptions::all()
         },
     );
     assert!(
@@ -735,6 +736,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
                     ("high".to_string(), JsonValue::String("5".to_string())),
                     ("low".to_string(), JsonValue::String("0".to_string())),
                 ])),
+                payload: Vec::new(),
             },
             cap_id: Some(CapId(7)),
             kind: PendingHostCallKind::RandShuffle {

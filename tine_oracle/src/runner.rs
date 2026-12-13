@@ -179,12 +179,7 @@ fn execute_vm(
     allow_exec: bool,
     limits: VmLimits,
 ) -> Result<VmRunReport, OracleError> {
-    let check_out = check_source(
-        program_src,
-        CheckOptions {
-            require_entrypoint: true,
-        },
-    );
+    let check_out = check_source(program_src, CheckOptions::all());
     if check_out.has_errors() {
         return Err(OracleError::TineCheckFailed(check_out.render("<oracle>")));
     }
@@ -200,6 +195,9 @@ fn execute_vm(
         VmOutcome::Panic(p) => ExecutionOutcome::Panic(p.message),
         VmOutcome::LimitExceeded(k) => return Err(OracleError::VmLimitExceeded(k)),
         VmOutcome::Error(e) => return Err(OracleError::VmInternalError(e.to_string())),
+        VmOutcome::Cancelled => {
+            return Err(OracleError::VmInternalError("execution cancelled".into()));
+        }
         VmOutcome::HostCall(req) => {
             return Err(OracleError::VmInternalError(format!(
                 "unexpected unresolved host call: {}.{}",
@@ -863,7 +861,13 @@ pub(crate) fn verify_rejection_parity_impl(
     }
     let rustc_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    let check_out = check_source(invalid_src, CheckOptions { require_entrypoint });
+    let check_out = check_source(
+        invalid_src,
+        CheckOptions {
+            require_entrypoint,
+            ..CheckOptions::all()
+        },
+    );
     if !check_out.has_errors() {
         return Err(OracleError::MissingTineRejection { rustc_stderr });
     }

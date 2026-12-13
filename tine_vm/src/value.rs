@@ -15,6 +15,11 @@ pub struct HeapId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CapId(pub u32);
 
+impl CapId {
+    /// Sentinel capability ID representing a capability disabled in the VM's [`tine_proto::CapProfile`].
+    pub const DISABLED: Self = Self(u32::MAX);
+}
+
 /// Ordering value mirroring `std::cmp::Ordering`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OrderingVal {

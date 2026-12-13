@@ -28,11 +28,38 @@ jobs:
           jq --version
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run tine_host wasm-fastpath tests
+        run: cargo test -p tine_host --features wasm-fastpath
+      - name: Run tine_cli no-default-features tests
+        run: cargo test -p tine_cli --no-default-features
+      - name: Check slim runtime dependencies
+        run: |
+          set -euo pipefail
+          check_absent() {
+            local label="$1"
+            local pattern="$2"
+            local tree="$3"
+            if printf '%s\n' "$tree" | grep -Eq "(^|[[:space:]])(${pattern}) v"; then
+              echo "::error::forbidden dependency found in ${label}:"
+              printf '%s\n' "$tree" | grep -E "(^|[[:space:]])(${pattern}) v"
+              exit 1
+            fi
+          }
+          cli_tree="$(cargo tree -e normal -p tine_cli)"
+          check_absent "tine_cli (default)" "tine_oracle|tine_bench|tine_ifgen|wasmtime" "$cli_tree"
+          cli_min_tree="$(cargo tree -e normal -p tine_cli --no-default-features)"
+          check_absent "tine_cli (--no-default-features)" "tine_oracle|tine_bench|tine_ifgen|wasmtime|tempfile" "$cli_min_tree"
+          host_tree="$(cargo tree -e normal -p tine_host)"
+          check_absent "tine_host (default)" "wasmtime|tempfile" "$host_tree"
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tine_host wasm-fastpath clippy
+        run: cargo clippy -p tine_host --features wasm-fastpath --all-targets -- -D warnings
+      - name: Run tine_cli no-default-features clippy
+        run: cargo clippy -p tine_cli --no-default-features --all-targets -- -D warnings
       - name: Check fuzz package
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Clippy fuzz package
         run: cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
       - name: Check generated interface artifacts
-        run: cargo run -p tine_cli -- ifgen --check
+        run: cargo run -p tine_dev -- ifgen --check

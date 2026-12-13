@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcModule, CapStructKind, FnIdx, Op, Reg, ScalarTy, UnsizeRefKind};
@@ -262,9 +265,11 @@ fn vm_panic(msg: impl Into<String>) -> VmError {
     })
 }
 
+pub(crate) const PREEMPT_CHECK_INTERVAL: u32 = 1024;
+
 /// Deterministic, non-recursive Tine bytecode VM with metered heap, capabilities, fuel profiling, and T7 fastpath hook.
 pub struct Vm<'h> {
-    pub module: BcModule,
+    pub module: Arc<BcModule>,
     pub path_table: PathTable,
     pub limits: VmLimits,
     pub allow_exec: bool,
@@ -281,29 +286,70 @@ pub struct Vm<'h> {
     pub fn_fuel_stats: Vec<FnFuelStats>,
     pub finished: bool,
     pub(crate) fastpath_handler: Option<&'h mut dyn FastPathHandler>,
+    pub binary_vc_payload: bool,
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) preempt_check_countdown: u32,
 }
 
 impl<'h> Vm<'h> {
     /// Creates a VM initialized at `module.entry_fn`.
-    pub fn new(module: BcModule, allow_exec: bool, limits: VmLimits) -> Result<Self, VmError> {
+    pub fn new(
+        module: impl Into<Arc<BcModule>>,
+        allow_exec: bool,
+        limits: VmLimits,
+    ) -> Result<Self, VmError> {
+        Self::new_with_profile(module, tine_proto::CapProfile::ALL, allow_exec, limits)
+    }
+
+    /// Creates a VM initialized at `module.entry_fn` under an explicit [`tine_proto::CapProfile`].
+    pub fn new_with_profile(
+        module: impl Into<Arc<BcModule>>,
+        profile: tine_proto::CapProfile,
+        allow_exec: bool,
+        limits: VmLimits,
+    ) -> Result<Self, VmError> {
+        let module = module.into();
         let entry = module
             .entry_fn
             .ok_or_else(|| VmError::InvalidBytecode("module has no entry_fn".into()))?;
-        Self::new_at_fn(module, entry, Vec::new(), allow_exec, limits, true)
+        Self::new_at_fn_with_profile(module, profile, entry, Vec::new(), allow_exec, limits, true)
     }
 
     /// Creates a VM initialized at an explicit function index and argument list.
     pub fn new_at_fn(
-        module: BcModule,
+        module: impl Into<Arc<BcModule>>,
+        fn_idx: FnIdx,
+        args: Vec<Value>,
+        allow_exec: bool,
+        limits: VmLimits,
+        pass_cx_if_needed: bool,
+    ) -> Result<Self, VmError> {
+        Self::new_at_fn_with_profile(
+            module,
+            tine_proto::CapProfile::ALL,
+            fn_idx,
+            args,
+            allow_exec,
+            limits,
+            pass_cx_if_needed,
+        )
+    }
+
+    /// Creates a VM initialized at an explicit function index and argument list under `profile`.
+    pub fn new_at_fn_with_profile(
+        module: impl Into<Arc<BcModule>>,
+        profile: tine_proto::CapProfile,
         fn_idx: FnIdx,
         mut args: Vec<Value>,
         allow_exec: bool,
         limits: VmLimits,
         pass_cx_if_needed: bool,
     ) -> Result<Self, VmError> {
+        let module = module.into();
         let fn_count = module.functions.len();
         let path_table = PathTable::all_vm(fn_count);
-        let caps = CapTable::new(allow_exec, &limits);
+        let caps = CapTable::new_with_profile(profile, allow_exec, &limits);
         let heap = MeteredHeap::new(limits.max_memory_bytes);
         let mut fn_fuel_stats: Vec<FnFuelStats> = module
             .functions
@@ -367,6 +413,10 @@ impl<'h> Vm<'h> {
             fn_fuel_stats,
             finished: false,
             fastpath_handler: None,
+            binary_vc_payload: false,
+            cancel_flag: None,
+            deadline: None,
+            preempt_check_countdown: PREEMPT_CHECK_INTERVAL,
         })
     }
 
@@ -378,22 +428,47 @@ impl<'h> Vm<'h> {
         self.fastpath_handler = Some(handler);
     }
 
+    pub fn set_binary_vc_payload(&mut self, enabled: bool) {
+        self.binary_vc_payload = enabled;
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    fn check_preemption(&self) -> Result<(), VmError> {
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+        {
+            return Err(VmError::Cancelled);
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(VmError::Limit(LimitKind::Time));
+        }
+        Ok(())
+    }
+
+    fn finish_with_error(&mut self, err: VmError) -> VmOutcome {
+        self.finished = true;
+        match err {
+            VmError::Panic(p) => VmOutcome::Panic(p),
+            VmError::Limit(k) => VmOutcome::LimitExceeded(k),
+            VmError::Cancelled => VmOutcome::Cancelled,
+            other => VmOutcome::Error(other),
+        }
+    }
+
     /// Runs the VM until completion, panic, resource limit, or next host call suspension.
     pub fn run(&mut self) -> VmOutcome {
         match self.run_inner() {
             Ok(outcome) => outcome,
-            Err(VmError::Panic(p)) => {
-                self.finished = true;
-                VmOutcome::Panic(p)
-            }
-            Err(VmError::Limit(k)) => {
-                self.finished = true;
-                VmOutcome::LimitExceeded(k)
-            }
-            Err(e) => {
-                self.finished = true;
-                VmOutcome::Error(e)
-            }
+            Err(err) => self.finish_with_error(err),
         }
     }
 
@@ -403,13 +478,8 @@ impl<'h> Vm<'h> {
             match self.run() {
                 VmOutcome::HostCall(req) => {
                     let reply = backend.call(req.to_host_request());
-                    if let Err(err) = self.resume_inner(reply) {
-                        self.finished = true;
-                        return match err {
-                            VmError::Panic(p) => VmOutcome::Panic(p),
-                            VmError::Limit(k) => VmOutcome::LimitExceeded(k),
-                            other => VmOutcome::Error(other),
-                        };
+                    if let Err(err) = self.resume_inner(reply, None) {
+                        return self.finish_with_error(err);
                     }
                 }
                 other => return other,
@@ -419,13 +489,18 @@ impl<'h> Vm<'h> {
 
     /// Supplies the host's reply for a suspended `HostCall`, then continues execution.
     pub fn resume(&mut self, reply: HostCallReply) -> VmOutcome {
-        if let Err(err) = self.resume_inner(reply) {
-            self.finished = true;
-            return match err {
-                VmError::Panic(p) => VmOutcome::Panic(p),
-                VmError::Limit(k) => VmOutcome::LimitExceeded(k),
-                other => VmOutcome::Error(other),
-            };
+        self.resume_with_payload(reply, None)
+    }
+
+    /// Supplies the host's reply and optional raw binary payload for a suspended `HostCall`,
+    /// then continues execution.
+    pub fn resume_with_payload(
+        &mut self,
+        reply: HostCallReply,
+        payload: Option<Vec<u8>>,
+    ) -> VmOutcome {
+        if let Err(err) = self.resume_inner(reply, payload) {
+            return self.finish_with_error(err);
         }
         if let Some(ref p) = self.pending_host_call {
             return VmOutcome::HostCall(p.request.clone());
@@ -433,7 +508,11 @@ impl<'h> Vm<'h> {
         self.run()
     }
 
-    fn resume_inner(&mut self, reply: HostCallReply) -> Result<(), VmError> {
+    fn resume_inner(
+        &mut self,
+        reply: HostCallReply,
+        payload: Option<Vec<u8>>,
+    ) -> Result<(), VmError> {
         let Some(pending) = self.pending_host_call.take() else {
             return Err(VmError::NotSuspended);
         };
@@ -447,7 +526,7 @@ impl<'h> Vm<'h> {
             inner,
         } = pending.kind
         {
-            let val = self.decode_pending_reply(&inner, reply)?;
+            let val = self.decode_pending_reply(&inner, reply, payload)?;
             if let HeapObj::Future(st) = self.heap.get_mut(future_id)? {
                 *st = FutureState::Ready(val);
             }
@@ -532,6 +611,7 @@ impl<'h> Vm<'h> {
                                 capability: "rand".to_string(),
                                 method: "range".to_string(),
                                 args: JsonValue::Object(args),
+                                payload: Vec::new(),
                             },
                             cap_id: Some(rand_cap_id),
                             kind: PendingHostCallKind::RandShuffle {
@@ -551,7 +631,7 @@ impl<'h> Vm<'h> {
             }
         }
 
-        let result_val = self.decode_pending_reply(&pending.kind, reply)?;
+        let result_val = self.decode_pending_reply(&pending.kind, reply, payload)?;
         self.write_current_reg(pending.dst, result_val)?;
         self.yield_join_slot_after_host_call()?;
         Ok(())
@@ -561,6 +641,7 @@ impl<'h> Vm<'h> {
         &mut self,
         kind: &PendingHostCallKind,
         reply: HostCallReply,
+        payload: Option<Vec<u8>>,
     ) -> Result<Value, VmError> {
         if let PendingHostCallKind::AgentsJoinAll { count } = kind {
             let items = match reply {
@@ -897,21 +978,27 @@ impl<'h> Vm<'h> {
                 Ok(Value::Cap(cid))
             }
             PendingHostCallKind::VcRead => {
-                let bytes_val = if jval.is_object() && !jval["bytes"].is_null() {
-                    &jval["bytes"]
+                if let Some(bytes) = payload {
+                    let _ = self.heap.precheck_array_bytes(bytes.len(), SLOT_BYTES)?;
+                    let vals: Vec<Value> = bytes.into_iter().map(Value::U8).collect();
+                    Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(vals))?))
                 } else {
-                    &jval
-                };
-                if let Some(arr) = bytes_val.as_array() {
-                    let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
-                }
-                match decode_host_bytes(bytes_val) {
-                    Ok(bytes) => {
-                        let _ = self.heap.precheck_array_bytes(bytes.len(), SLOT_BYTES)?;
-                        let vals: Vec<Value> = bytes.into_iter().map(Value::U8).collect();
-                        Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(vals))?))
+                    let bytes_val = if jval.is_object() && !jval["bytes"].is_null() {
+                        &jval["bytes"]
+                    } else {
+                        &jval
+                    };
+                    if let Some(arr) = bytes_val.as_array() {
+                        let _ = self.heap.precheck_array_bytes(arr.len(), SLOT_BYTES)?;
                     }
-                    Err(e) => Err(e),
+                    match decode_host_bytes(bytes_val) {
+                        Ok(bytes) => {
+                            let _ = self.heap.precheck_array_bytes(bytes.len(), SLOT_BYTES)?;
+                            let vals: Vec<Value> = bytes.into_iter().map(Value::U8).collect();
+                            Ok(Value::Heap(self.heap.alloc(HeapObj::Vec(vals))?))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             }
             PendingHostCallKind::VcList => match jval.as_array() {
@@ -1184,6 +1271,7 @@ impl<'h> Vm<'h> {
         if self.finished {
             return Err(VmError::AlreadyFinished);
         }
+        self.check_preemption()?;
         if let Some(ref p) = self.pending_host_call {
             return Ok(VmOutcome::HostCall(p.request.clone()));
         }
@@ -1281,6 +1369,12 @@ impl<'h> Vm<'h> {
                     stats.max_single_call_fuel = frame.fn_fuel;
                 }
             }
+        }
+        if self.preempt_check_countdown == 0 {
+            self.preempt_check_countdown = PREEMPT_CHECK_INTERVAL;
+            self.check_preemption()?;
+        } else {
+            self.preempt_check_countdown -= 1;
         }
         Ok(())
     }
@@ -2967,6 +3061,7 @@ impl<'h> Vm<'h> {
                                 capability: "agents".to_string(),
                                 method: "wait".to_string(),
                                 args: JsonValue::Object(req_args),
+                                payload: Vec::new(),
                             },
                             cap_id: None,
                             kind: PendingHostCallKind::AgentsWait,
@@ -4123,6 +4218,7 @@ impl<'h> Vm<'h> {
                         capability: "agents".to_string(),
                         method: "spawn".to_string(),
                         args: task_json,
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::AgentsSpawn,
@@ -4148,6 +4244,7 @@ impl<'h> Vm<'h> {
                         capability: "agents".to_string(),
                         method: "send".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::Unit,
@@ -4166,6 +4263,7 @@ impl<'h> Vm<'h> {
                         capability: "agents".to_string(),
                         method: "wait".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::AgentsWait,
@@ -4196,6 +4294,7 @@ impl<'h> Vm<'h> {
                         capability: "agents".to_string(),
                         method: "join_all".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: None,
                     kind: PendingHostCallKind::AgentsJoinAll {
@@ -4231,6 +4330,7 @@ impl<'h> Vm<'h> {
                         capability: "agents".to_string(),
                         method: "join_any".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: None,
                     kind: PendingHostCallKind::AgentsJoinAny {
@@ -4265,6 +4365,7 @@ impl<'h> Vm<'h> {
                         capability: "judge".to_string(),
                         method: "ask".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::JudgeAsk,
@@ -4300,6 +4401,7 @@ impl<'h> Vm<'h> {
                         capability: "exec".to_string(),
                         method: "run".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::ExecRun,
@@ -4315,6 +4417,7 @@ impl<'h> Vm<'h> {
                         capability: "transcript".to_string(),
                         method: "read".to_string(),
                         args: JsonValue::Object(BTreeMap::new()),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::TranscriptRead,
@@ -4338,6 +4441,7 @@ impl<'h> Vm<'h> {
                         capability: "transcript".to_string(),
                         method: "propose".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::TranscriptPropose,
@@ -4353,6 +4457,7 @@ impl<'h> Vm<'h> {
                         capability: "clock".to_string(),
                         method: "now".to_string(),
                         args: JsonValue::Object(BTreeMap::new()),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::ClockNow,
@@ -4368,6 +4473,7 @@ impl<'h> Vm<'h> {
                         capability: "rand".to_string(),
                         method: "u64".to_string(),
                         args: JsonValue::Object(BTreeMap::new()),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::RandU64,
@@ -4397,6 +4503,7 @@ impl<'h> Vm<'h> {
                         capability: "rand".to_string(),
                         method: "range".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::RandRange,
@@ -4435,6 +4542,7 @@ impl<'h> Vm<'h> {
                         capability: "rand".to_string(),
                         method: "range".to_string(),
                         args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::RandShuffle {
@@ -4630,6 +4738,7 @@ impl<'h> Vm<'h> {
                 capability,
                 method: host_method.unwrap_or(method).to_string(),
                 args: JsonValue::Object(req_args),
+                payload: Vec::new(),
             },
             cap_id: Some(cap_id),
             kind,
@@ -4678,6 +4787,7 @@ impl<'h> Vm<'h> {
                 capability,
                 method: host_method.unwrap_or(method).to_string(),
                 args: JsonValue::Object(req_args),
+                payload: Vec::new(),
             },
             cap_id: Some(cap_id),
             kind,
@@ -4715,6 +4825,7 @@ impl<'h> Vm<'h> {
                 capability: "vc".to_string(),
                 method: "repo".to_string(),
                 args: JsonValue::Object(req_args),
+                payload: Vec::new(),
             },
             cap_id: Some(cap_id),
             kind: PendingHostCallKind::VcRepo {
@@ -4762,6 +4873,7 @@ impl<'h> Vm<'h> {
                 capability: "vc".to_string(),
                 method: "at".to_string(),
                 args: JsonValue::Object(req_args),
+                payload: Vec::new(),
             },
             cap_id: Some(cap_id),
             kind: PendingHostCallKind::VcAt {
@@ -4819,6 +4931,7 @@ impl<'h> Vm<'h> {
         req_args.insert("rev".to_string(), JsonValue::String(rev.clone()));
         req_args.insert("root".to_string(), JsonValue::String(root.clone()));
         req_args.insert("writable".to_string(), JsonValue::Bool(writable));
+        let mut req_payload: Vec<u8> = Vec::new();
 
         let kind = match method {
             "subdir" | "read" | "list" | "stat" | "blame" => {
@@ -5045,10 +5158,14 @@ impl<'h> Vm<'h> {
                         let res = alloc_result_err(&mut self.heap, &err)?;
                         return self.write_current_reg(dst, res);
                     }
+                    let mut em = BTreeMap::new();
+                    em.insert("path".to_string(), JsonValue::String(resolved));
                     let c_peeled = peel_val_ref(&self.module, &self.heap, &self.frames, &content_val)?;
-                    let content_json = match c_peeled {
+                    match c_peeled {
                         Value::Heap(ohid) => match self.heap.get(ohid)? {
-                            HeapObj::Option(None) => JsonValue::Null,
+                            HeapObj::Option(None) => {
+                                em.insert("content".to_string(), JsonValue::Null);
+                            }
                             HeapObj::Option(Some(bv)) => {
                                 let b_peeled =
                                     peel_val_ref(&self.module, &self.heap, &self.frames, bv)?;
@@ -5062,19 +5179,41 @@ impl<'h> Vm<'h> {
                                         "VcEdit.content expected Vec<u8>".into(),
                                     ));
                                 };
-                                let mut arr = Vec::with_capacity(bytes.len());
-                                for b in bytes {
-                                    let byte = match b {
-                                        Value::U8(u) => *u as i64,
-                                        other => {
+                                if self.binary_vc_payload {
+                                    let offset = req_payload.len();
+                                    let len = bytes.len();
+                                    req_payload.reserve(len);
+                                    for b in bytes {
+                                        let Value::U8(u) = b else {
                                             return Err(VmError::InvalidBytecode(format!(
-                                                "expected u8 in VcEdit.content, got {other:?}"
+                                                "expected u8 in VcEdit.content, got {b:?}"
                                             )));
-                                        }
-                                    };
-                                    arr.push(JsonValue::Int(byte));
+                                        };
+                                        req_payload.push(*u);
+                                    }
+                                    em.insert(
+                                        "content_offset".to_string(),
+                                        JsonValue::Int(offset as i64),
+                                    );
+                                    em.insert(
+                                        "content_len".to_string(),
+                                        JsonValue::Int(len as i64),
+                                    );
+                                } else {
+                                    let mut arr = Vec::with_capacity(bytes.len());
+                                    for b in bytes {
+                                        let byte = match b {
+                                            Value::U8(u) => *u as i64,
+                                            other => {
+                                                return Err(VmError::InvalidBytecode(format!(
+                                                    "expected u8 in VcEdit.content, got {other:?}"
+                                                )));
+                                            }
+                                        };
+                                        arr.push(JsonValue::Int(byte));
+                                    }
+                                    em.insert("content".to_string(), JsonValue::Array(arr));
                                 }
-                                JsonValue::Array(arr)
                             }
                             other => {
                                 return Err(VmError::InvalidBytecode(format!(
@@ -5087,10 +5226,7 @@ impl<'h> Vm<'h> {
                                 "expected Option in VcEdit.content, got {other:?}"
                             )));
                         }
-                    };
-                    let mut em = BTreeMap::new();
-                    em.insert("path".to_string(), JsonValue::String(resolved));
-                    em.insert("content".to_string(), content_json);
+                    }
                     edits_json.push(JsonValue::Object(em));
                 }
                 req_args.insert("base_rev".to_string(), JsonValue::String(base_rev));
@@ -5146,6 +5282,7 @@ impl<'h> Vm<'h> {
                 capability: "vc".to_string(),
                 method: method.to_string(),
                 args: JsonValue::Object(req_args),
+                payload: req_payload,
             },
             cap_id: Some(cap_id),
             kind,

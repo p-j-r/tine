@@ -29,20 +29,45 @@ pub use hir::{
     IndexKind, IterKind, MethodReceiverKind, MethodTarget, PanicKind, StructId, TraitId, TryKind,
     UnsizeKind, VarId, VtableId,
 };
-pub use lint::lint_program;
+pub use lint::{lint_program, lint_program_with_profile};
 pub use modules::{MemoryModuleProvider, ModuleProvider, NoopModuleProvider};
+pub use tine_proto::CapProfile;
 
 /// Configuration options for [`check_source`] and [`check_program`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckOptions {
     /// Require `pub async fn run(cx: Cx) -> Result<()>` at crate root (default: `true`).
     pub require_entrypoint: bool,
+    /// Capability profile governing allowed `cx` fields and VC write methods (default: `CapProfile::WOT`).
+    #[serde(default)]
+    pub profile: CapProfile,
+}
+
+impl CheckOptions {
+    /// Creates options requiring an entrypoint under the given capability `profile`.
+    pub const fn with_profile(profile: CapProfile) -> Self {
+        Self {
+            require_entrypoint: true,
+            profile,
+        }
+    }
+
+    /// Creates options for the local-repo profile (`cx.repo` enabled, `cx.vc` disabled).
+    pub const fn local() -> Self {
+        Self::with_profile(CapProfile::LOCAL)
+    }
+
+    /// Creates options with all capabilities enabled (both `cx.vc` and `cx.repo`).
+    pub const fn all() -> Self {
+        Self::with_profile(CapProfile::ALL)
+    }
 }
 
 impl Default for CheckOptions {
     fn default() -> Self {
         Self {
             require_entrypoint: true,
+            profile: CapProfile::default(),
         }
     }
 }
@@ -86,7 +111,7 @@ pub fn check_source_with_provider(
     }
 
     if !parsed.errors.is_empty() {
-        lint_program(&parsed.program, &mut diagnostics);
+        lint::lint_program_with_profile(&parsed.program, options.profile, &mut diagnostics);
         sort_diagnostics(&mut diagnostics);
         return CheckOutput {
             program: empty_checked_program(),
@@ -117,8 +142,9 @@ pub fn check_program_with_provider(
     options: CheckOptions,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
-    let resolved = resolve::load_and_resolve(program, provider, &mut diagnostics);
-    let inferred = infer::infer_program(resolved, &mut diagnostics);
+    let resolved =
+        resolve::load_and_resolve_with_profile(program, provider, options.profile, &mut diagnostics);
+    let inferred = infer::infer_program_with_profile(resolved, options.profile, &mut diagnostics);
     let checked = mono::monomorphize_and_verify(inferred, options.require_entrypoint, &mut diagnostics);
     sort_diagnostics(&mut diagnostics);
     CheckOutput {

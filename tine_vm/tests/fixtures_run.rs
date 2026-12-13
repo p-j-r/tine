@@ -75,6 +75,7 @@ fn run_all_55_fixtures_end_to_end() {
             &src,
             CheckOptions {
                 require_entrypoint: true,
+                ..CheckOptions::all()
             },
         );
         assert!(

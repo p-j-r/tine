@@ -5,7 +5,9 @@ use tempfile::TempDir;
 use tine_ifgen::{
     CX_SOURCE_REL_PATH, CapRouting, GENERATED_CAPS_REL_PATH, GENERATED_ERLANG_REL_PATH,
     GENERATED_TOOL_DOC_REL_PATH, ReceiverKind, check_up_to_date, generate_all, parse_cx_file,
+    render_doc::{render_rust_tool_doc, render_rust_tool_doc_for_profile},
 };
+use tine_proto::CapProfile;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -431,8 +433,247 @@ fn generated_erlang_and_doc_cover_all_capabilities() {
         "### `AgentHandle`",
         "### `Grant`",
         "pub async fn shuffle<T>(&self, items: &mut [T]) -> Result<()>",
+        "Wot (`cx.vc`) is the default repository interface",
     ] {
         assert!(doc.contains(snippet), "tool doc missing `{snippet}`");
+    }
+    assert!(!doc.to_ascii_lowercase().contains("grove"));
+    assert!(!erl.to_ascii_lowercase().contains("grove"));
+}
+
+#[test]
+fn render_tool_doc_for_profile_all_matches_full_doc() {
+    let cx_path = workspace_root().join(CX_SOURCE_REL_PATH);
+    let iface = parse_cx_file(&cx_path).expect("parse cx.rs");
+
+    let full = render_rust_tool_doc(&iface);
+    let all = render_rust_tool_doc_for_profile(&iface, CapProfile::ALL);
+    assert_eq!(full, all);
+    assert!(!all.contains("\nProfile: `"));
+    assert!(all.contains("Wot (`cx.vc`) is the default repository interface"));
+}
+
+#[test]
+fn render_tool_doc_for_profile_wot_and_wot_without_work() {
+    let cx_path = workspace_root().join(CX_SOURCE_REL_PATH);
+    let iface = parse_cx_file(&cx_path).expect("parse cx.rs");
+
+    let wot_doc = render_rust_tool_doc_for_profile(&iface, CapProfile::WOT);
+    assert!(wot_doc.contains("Profile: `wot`"));
+    for snippet in [
+        "`cx.vc`",
+        "`cx.work`",
+        "### `Vc`",
+        "### `VcRepo`",
+        "### `VcTree`",
+        "### `Dir`",
+        "### `FileCap`",
+        "pub async fn commit(",
+        "pub async fn submit(",
+        "### `VcEdit`",
+        "### `CommitReq`",
+        "### `RevisionRef`",
+        "### `SubmitStatus`",
+    ] {
+        assert!(wot_doc.contains(snippet), "wot doc missing `{snippet}`");
+    }
+    assert!(!wot_doc.contains("| `cx.repo` |"));
+    assert!(!wot_doc.to_ascii_lowercase().contains("grove"));
+
+    let wot_no_work =
+        render_rust_tool_doc_for_profile(&iface, CapProfile::WOT.without(CapProfile::WORK));
+    for snippet in ["`cx.vc`", "### `Vc`", "### `VcRepo`", "### `VcTree`"] {
+        assert!(
+            wot_no_work.contains(snippet),
+            "wot-no-work doc missing `{snippet}`"
+        );
+    }
+    for omitted in [
+        "`cx.repo`",
+        "`cx.work`",
+        "### `Dir`",
+        "### `FileCap`",
+        "### `Metadata`",
+        "### `DirEntry`",
+    ] {
+        assert!(
+            !wot_no_work.contains(omitted),
+            "wot-no-work doc unexpectedly contained `{omitted}`"
+        );
+    }
+}
+
+#[test]
+fn render_tool_doc_for_profile_wot_ro_omits_write_methods_and_types() {
+    let cx_path = workspace_root().join(CX_SOURCE_REL_PATH);
+    let iface = parse_cx_file(&cx_path).expect("parse cx.rs");
+
+    let wot_ro = render_rust_tool_doc_for_profile(&iface, CapProfile::WOT_RO);
+    assert!(wot_ro.contains("Profile: `wot-ro`"));
+    for snippet in [
+        "`cx.vc`",
+        "### `VcTree`",
+        "pub async fn read(&self, p: &str) -> Result<Vec<u8>>",
+        "### `VcDirEntry`",
+        "### `VcMetadata`",
+        "### `SearchHit`",
+        "### `LogEntry`",
+        "### `BlameLine`",
+        "### `Diagnostic`",
+        "### `CheckRun`",
+        "### `ChangeStatus`",
+    ] {
+        assert!(wot_ro.contains(snippet), "wot-ro doc missing `{snippet}`");
+    }
+    for omitted in [
+        "| `cx.repo` |",
+        "pub async fn commit(",
+        "pub async fn submit(",
+        "VcEdit",
+        "CommitReq",
+        "RevisionRef",
+        "SubmitStatus",
+    ] {
+        assert!(
+            !wot_ro.contains(omitted),
+            "wot-ro doc unexpectedly contained `{omitted}`"
+        );
+    }
+}
+
+#[test]
+fn render_tool_doc_for_profile_local_omits_vc_surface() {
+    let cx_path = workspace_root().join(CX_SOURCE_REL_PATH);
+    let iface = parse_cx_file(&cx_path).expect("parse cx.rs");
+
+    let local = render_rust_tool_doc_for_profile(&iface, CapProfile::LOCAL);
+    assert!(local.contains("Profile: `local`"));
+    for snippet in [
+        "`cx.repo`",
+        "`cx.work`",
+        "### `Dir`",
+        "### `FileCap`",
+        "### `Metadata`",
+        "### `DirEntry`",
+        "### `Agents`",
+        "### `Task`",
+        "### `Grant`",
+        "### `AgentHandle`",
+        "### `Report`",
+        "### `Judge`",
+        "### `Verdicts`",
+        "### `Verdict`",
+        "### `Exec`",
+        "### `ExecResult`",
+        "### `Transcript`",
+        "### `Clock`",
+        "### `Rand`",
+    ] {
+        assert!(local.contains(snippet), "local doc missing `{snippet}`");
+    }
+    for omitted in [
+        "`cx.vc`",
+        "### `Vc`",
+        "`Vc`",
+        "VcRepo",
+        "VcTree",
+        "VcDirEntry",
+        "VcMetadata",
+        "SearchHit",
+        "LogEntry",
+        "BlameLine",
+        "Diagnostic",
+        "VcEdit",
+        "CommitReq",
+        "RevisionRef",
+        "CheckRun",
+        "SubmitStatus",
+        "ChangeStatus",
+    ] {
+        assert!(
+            !local.contains(omitted),
+            "local doc unexpectedly contained `{omitted}`"
+        );
+    }
+}
+
+#[test]
+fn render_tool_doc_for_profile_pure_and_none() {
+    let cx_path = workspace_root().join(CX_SOURCE_REL_PATH);
+    let iface = parse_cx_file(&cx_path).expect("parse cx.rs");
+
+    let all = render_rust_tool_doc_for_profile(&iface, CapProfile::ALL);
+    let wot = render_rust_tool_doc_for_profile(&iface, CapProfile::WOT);
+    let pure = render_rust_tool_doc_for_profile(&iface, CapProfile::PURE);
+
+    assert!(pure.contains("Profile: `pure`"));
+    assert!(pure.len() < wot.len());
+    assert!(pure.len() < all.len());
+
+    for snippet in [
+        "`cx.clock`",
+        "`cx.rand`",
+        "### `Clock`",
+        "### `Rand`",
+        "pub async fn join_all",
+        "pub async fn join_any",
+    ] {
+        assert!(pure.contains(snippet), "pure doc missing `{snippet}`");
+    }
+    for omitted in [
+        "`cx.vc`",
+        "`cx.repo`",
+        "`cx.work`",
+        "`cx.agents`",
+        "`cx.judge`",
+        "`cx.exec`",
+        "`cx.transcript`",
+        "Dispatches `agents.join_all`",
+        "Dispatches `agents.join_any`",
+        "## Companion Types",
+        "### `Dir`",
+        "### `FileCap`",
+        "### `Agents`",
+        "### `AgentHandle`",
+        "### `Report`",
+        "### `Task`",
+        "### `Grant`",
+        "### `Judge`",
+        "### `Verdict`",
+        "### `Verdicts`",
+        "### `Exec`",
+        "### `ExecResult`",
+        "### `Transcript`",
+        "### `Vc`",
+        "### `VcRepo`",
+        "### `VcTree`",
+        "### `Metadata`",
+        "### `DirEntry`",
+        "### `VcDirEntry`",
+        "### `VcEdit`",
+        "### `CommitReq`",
+    ] {
+        assert!(
+            !pure.contains(omitted),
+            "pure doc unexpectedly contained `{omitted}`"
+        );
+    }
+
+    let none = render_rust_tool_doc_for_profile(&iface, CapProfile::NONE);
+    assert!(none.contains("Profile: `none`"));
+    assert!(none.contains("_No `Cx` root capabilities are enabled in this profile._"));
+    assert!(none.len() < pure.len());
+    for omitted in [
+        "## Free Async Functions",
+        "## Capability Types",
+        "## Companion Types",
+        "`cx.clock`",
+        "`cx.rand`",
+    ] {
+        assert!(
+            !none.contains(omitted),
+            "none doc unexpectedly contained `{omitted}`"
+        );
     }
 }
 

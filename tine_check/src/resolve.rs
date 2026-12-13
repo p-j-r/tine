@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use tine_proto::CapProfile;
 use tine_syntax::ast::*;
 use tine_syntax::{SourceMap, Span};
 
 use crate::diag::Diagnostic;
 use crate::generated_caps::ReceiverKind;
 use crate::hir::{CapTyKind, DeriveKind};
-use crate::lint::lint_program_with_lib_exports;
+use crate::lint::lint_program_with_lib_exports_and_profile;
 use crate::modules::ModuleProvider;
 use crate::types::{
     BuiltinTrait, InferTy, RawEnumId, RawFnId, RawStructId, RawTraitId, builtins,
@@ -353,6 +354,15 @@ pub fn load_and_resolve(
     provider: &dyn ModuleProvider,
     diags: &mut Vec<Diagnostic>,
 ) -> ResolvedProgram {
+    load_and_resolve_with_profile(main_program, provider, CapProfile::default(), diags)
+}
+
+pub fn load_and_resolve_with_profile(
+    main_program: &Program,
+    provider: &dyn ModuleProvider,
+    profile: CapProfile,
+    diags: &mut Vec<Diagnostic>,
+) -> ResolvedProgram {
     // 1. Recursively discover and load `lib::<mod>` modules.
     let mut lib_requests: Vec<(String, Span)> = Vec::new();
     collect_lib_refs_in_items(&main_program.items, &mut lib_requests);
@@ -438,7 +448,7 @@ pub fn load_and_resolve(
     // Run T1 lint on every loaded `lib::<mod>` and the main program.
     for lib in loaded_libs.values() {
         let mut lib_diags = Vec::new();
-        lint_program_with_lib_exports(&lib.program, &lib_exports, &mut lib_diags);
+        lint_program_with_lib_exports_and_profile(&lib.program, &lib_exports, profile, &mut lib_diags);
         for d in lib_diags {
             let lc = lib.source_map.line_col(d.span.start);
             let mut mapped = Diagnostic::new(
@@ -452,7 +462,7 @@ pub fn load_and_resolve(
             diags.push(mapped);
         }
     }
-    lint_program_with_lib_exports(main_program, &lib_exports, diags);
+    lint_program_with_lib_exports_and_profile(main_program, &lib_exports, profile, diags);
 
     // 2. Build module hierarchy and allocate raw item IDs.
     let mut res = ResolvedProgram {

@@ -12,6 +12,7 @@ test-host = []
 vm = []
 
 [dependencies]
+tine_proto.workspace = true
 blake3.workspace = true
 sha2.workspace = true
 hex.workspace = true

@@ -6,5 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tine_proto.workspace = true
 tine_syntax.workspace = true
 serde.workspace = true

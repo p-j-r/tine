@@ -32,6 +32,7 @@ fn make_server_cfg(cache_dir: PathBuf, blob_store_dir: Option<PathBuf>) -> HostS
         auto_promote_fastpath: false,
         wait_fastpath_on_done: false,
         vc_replay_by_object_id: false,
+        ..HostServerConfig::default()
     }
 }
 
@@ -573,6 +574,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         "op": "start",
         "session_id": "s-ov-1",
         "source": source,
+        "record_replay_log": true,
         "grant": {
             "repo_dir": repo_dir,
             "work_overlay": {

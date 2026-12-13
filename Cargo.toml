@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "tine_proto",
     "tine_std",
     "tine_syntax",
     "tine_ifgen",
@@ -12,7 +13,9 @@ members = [
     "tine_host",
     "tine_bench",
     "tine_cli",
+    "tine_dev",
 ]
+default-members = ["tine_cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -22,6 +25,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
+tine_proto = { path = "tine_proto" }
 tine_std = { path = "tine_std" }
 tine_syntax = { path = "tine_syntax" }
 tine_ifgen = { path = "tine_ifgen" }

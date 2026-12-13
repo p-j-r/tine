@@ -24,7 +24,8 @@ pub use fastpath::{
 pub use fastpath::WasmFastPathRunner;
 pub use frame::{
     DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_JSON_DEPTH, FrameCodec,
-    FrameError, FrameLimits, PROTOCOL_NAME, PROTOCOL_VERSION, RawFrame, check_json_depth,
+    FrameError, FrameLimits, PROTOCOL_NAME, PROTOCOL_VERSION, RawFrame, WireEncoding,
+    check_json_depth,
 };
 pub use local_caps::{
     DEFAULT_CLOCK_SEED, DEFAULT_RAND_SEED, LocalCaps, LocalCapsConfig, is_local_capability,
@@ -38,6 +39,6 @@ pub use overlay::{
     commit_manifest_to, compute_tree_hash, hydrate_vc_replay_log, validate_blake3_hash,
 };
 pub use server::{
-    CheckDiagnostic, GrantConfig, HostLimits, HostServer, HostServerConfig, VcGrantConfig,
-    serve_stdio, serve_stdio_default,
+    CapProfile, CheckDiagnostic, GrantConfig, HostLimits, HostServer, HostServerConfig,
+    VcGrantConfig, serve_nouse_stdio, serve_stdio, serve_stdio_default,
 };

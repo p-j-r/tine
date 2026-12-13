@@ -10,6 +10,8 @@ use serde_json::{Value as JsonValue, json};
 use tine_bc::compile_program;
 use tine_check::{CheckOptions, check_source};
 use tine_host::{FrameCodec, PROTOCOL_NAME, PROTOCOL_VERSION};
+#[cfg(unix)]
+use tine_host::{FrameLimits, WireEncoding};
 use tine_snap::{encode_v1, restore_vm};
 use tine_std::json::Value as TineJsonValue;
 use tine_vm::{Vm, VmLimits, VmOutcome, VmSnapshotData};
@@ -72,28 +74,14 @@ fn stderr_str(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir_all(&src_path, &dst_path);
-        } else {
-            fs::copy(&src_path, &dst_path).unwrap();
-        }
-    }
-}
-
 #[test]
 fn cli_check_valid_json_invalid_lint_only_no_entrypoint_and_lib_dir() {
     let ws = workspace_root();
     let sol = ws.join("fixtures/task_01_sql_audit/solution.rs");
     let sol_str = sol.to_str().unwrap();
 
-    // 1. Valid fixture solution -> exit 0
-    let ok_out = run_tine(&["check", sol_str]);
+    // 1. Valid local-repo fixture solution under `--profile local` -> exit 0
+    let ok_out = run_tine(&["check", sol_str, "--profile", "local"]);
     assert!(
         ok_out.status.success(),
         "expected exit 0, stderr: {}",
@@ -101,8 +89,8 @@ fn cli_check_valid_json_invalid_lint_only_no_entrypoint_and_lib_dir() {
     );
     assert!(stdout_str(&ok_out).contains("blake3:"));
 
-    // 2. Valid fixture solution with --json -> { ok: true, diagnostics: [], bytecode_hash: "blake3:..." }
-    let json_out = run_tine(&["check", sol_str, "--json"]);
+    // 2. Valid local-repo fixture solution with --json -> { ok: true, diagnostics: [], bytecode_hash: "blake3:..." }
+    let json_out = run_tine(&["check", sol_str, "--profile", "local", "--json"]);
     assert!(json_out.status.success());
     let parsed: JsonValue = serde_json::from_str(&stdout_str(&json_out)).unwrap();
     assert_eq!(parsed["ok"], true);
@@ -114,8 +102,31 @@ fn cli_check_valid_json_invalid_lint_only_no_entrypoint_and_lib_dir() {
             .starts_with("blake3:")
     );
 
-    // 3. Invalid `unsafe` program -> exit 1 with T0001 on stderr and in --json
     let tmp = TestDir::new("check");
+
+    // 2b. Default `tine check` (Wot profile) accepts `cx.vc` without `--profile`
+    let vc_file = tmp.path().join("wot_vc.rs");
+    fs::write(
+        &vc_file,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let _bytes = tree.read("src/main.rs").await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let vc_out = run_tine(&["check", vc_file.to_str().unwrap()]);
+    assert!(
+        vc_out.status.success(),
+        "expected Wot default to accept cx.vc, stderr: {}",
+        stderr_str(&vc_out)
+    );
+    assert!(stdout_str(&vc_out).contains("blake3:"));
+
+    // 3. Invalid `unsafe` program -> exit 1 with T0001 on stderr and in --json
     let unsafe_file = tmp.path().join("bad_unsafe.rs");
     fs::write(
         &unsafe_file,
@@ -146,9 +157,15 @@ fn cli_check_valid_json_invalid_lint_only_no_entrypoint_and_lib_dir() {
     .unwrap();
     let type_err_str = type_err_file.to_str().unwrap();
     assert_eq!(run_tine(&["check", type_err_str]).status.code(), Some(1));
-    assert!(run_tine(&["check", type_err_str, "--lint-only"]).status.success());
+    assert!(
+        run_tine(&["check", type_err_str, "--lint-only"])
+            .status
+            .success()
+    );
     assert_eq!(
-        run_tine(&["check", unsafe_str, "--lint-only"]).status.code(),
+        run_tine(&["check", unsafe_str, "--lint-only"])
+            .status
+            .code(),
         Some(1)
     );
 
@@ -187,7 +204,150 @@ fn cli_check_valid_json_invalid_lint_only_no_entrypoint_and_lib_dir() {
 }
 
 #[test]
-fn cli_run_and_replay_with_record_work_and_oracle() {
+fn cli_check_capability_profiles_and_wot_default() {
+    let tmp = TestDir::new("profiles");
+
+    let vc_rw_file = tmp.path().join("vc_rw.rs");
+    fs::write(
+        &vc_rw_file,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let bytes = tree.read("src/main.rs").await?;
+    let req = CommitReq {
+        base_rev: String::from("r0"),
+        change_id: String::from("c1"),
+        expected_change_rev: String::from("r0"),
+        edits: vec![VcEdit {
+            path: String::from("src/main.rs"),
+            content: Some(bytes),
+        }],
+        description: String::from("d"),
+    };
+    let rev = tree.commit(req).await?;
+    let _sub = tree.submit(&rev.change_id, &rev.rev_id, false).await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let vc_rw_str = vc_rw_file.to_str().unwrap();
+
+    let vc_ro_file = tmp.path().join("vc_ro.rs");
+    fs::write(
+        &vc_ro_file,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    let _bytes = tree.read("src/main.rs").await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let vc_ro_str = vc_ro_file.to_str().unwrap();
+
+    let repo_file = tmp.path().join("repo_only.rs");
+    fs::write(
+        &repo_file,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _s = cx.repo.read_to_string("README.md").await?;
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let repo_str = repo_file.to_str().unwrap();
+
+    let std_fs_file = tmp.path().join("std_fs.rs");
+    fs::write(
+        &std_fs_file,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let _ = std::fs::read_to_string("x");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let std_fs_str = std_fs_file.to_str().unwrap();
+
+    // 1. Default `tine check` (Wot) accepts `cx.vc` read+commit+submit and rejects `cx.repo` (`T0110`)
+    let vc_default_ok = run_tine(&["check", vc_rw_str]);
+    assert!(
+        vc_default_ok.status.success(),
+        "default Wot should accept cx.vc read+commit+submit: {}",
+        stderr_str(&vc_default_ok)
+    );
+
+    let repo_default_err = run_tine(&["check", repo_str, "--json"]);
+    assert_eq!(repo_default_err.status.code(), Some(1));
+    let repo_default_json: JsonValue =
+        serde_json::from_str(&stdout_str(&repo_default_err)).unwrap();
+    let repo_diags = repo_default_json["diagnostics"].as_array().unwrap();
+    assert!(repo_diags.iter().any(|d| d["code"] == "T0110"));
+
+    // Default `tine check` shows Wot (`cx.vc`) in `std::fs` T0005 help text
+    let fs_wot = run_tine(&["check", std_fs_str, "--lint-only", "--json"]);
+    assert_eq!(fs_wot.status.code(), Some(1));
+    let fs_wot_json: JsonValue = serde_json::from_str(&stdout_str(&fs_wot)).unwrap();
+    let fs_wot_help = fs_wot_json["diagnostics"][0]["help"].as_str().unwrap();
+    assert!(
+        fs_wot_help.contains("cx.vc"),
+        "expected Wot help mentioning cx.vc, got: {fs_wot_help}"
+    );
+
+    // 2. `--profile wot-ro` accepts read-only `cx.vc` and rejects `commit` & `submit` (`T0110`)
+    let wot_ro_read = run_tine(&["check", vc_ro_str, "--profile", "wot-ro"]);
+    assert!(
+        wot_ro_read.status.success(),
+        "wot-ro should allow vc.read: {}",
+        stderr_str(&wot_ro_read)
+    );
+
+    let wot_ro_write = run_tine(&["check", vc_rw_str, "--profile", "wot-ro", "--json"]);
+    assert_eq!(wot_ro_write.status.code(), Some(1));
+    let wot_ro_json: JsonValue = serde_json::from_str(&stdout_str(&wot_ro_write)).unwrap();
+    let wot_ro_diags = wot_ro_json["diagnostics"].as_array().unwrap();
+    assert!(wot_ro_diags.len() >= 2);
+    assert!(wot_ro_diags.iter().all(|d| d["code"] == "T0110"));
+
+    // 3. `--profile local` and `--repo .` accept `cx.repo` and show `cx.repo` in T0005 help text
+    let local_ok = run_tine(&["check", repo_str, "--profile", "local"]);
+    assert!(
+        local_ok.status.success(),
+        "--profile local should accept cx.repo: {}",
+        stderr_str(&local_ok)
+    );
+    let repo_flag_ok = run_tine(&["check", repo_str, "--repo", "."]);
+    assert!(
+        repo_flag_ok.status.success(),
+        "--repo . should accept cx.repo: {}",
+        stderr_str(&repo_flag_ok)
+    );
+
+    for extra_args in [&["--profile", "local"][..], &["--repo", "."][..]] {
+        let mut args = vec!["check", std_fs_str, "--lint-only", "--json"];
+        args.extend_from_slice(extra_args);
+        let fs_local = run_tine(&args);
+        assert_eq!(fs_local.status.code(), Some(1));
+        let fs_local_json: JsonValue = serde_json::from_str(&stdout_str(&fs_local)).unwrap();
+        let help = fs_local_json["diagnostics"][0]["help"].as_str().unwrap();
+        assert!(
+            help.contains("cx.repo"),
+            "expected local help mentioning cx.repo, got: {help}"
+        );
+    }
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_and_replay_with_record_and_work() {
     let ws = workspace_root();
     let fixture_dir = ws.join("fixtures/task_01_sql_audit");
     let solution = fixture_dir.join("solution.rs");
@@ -229,7 +389,7 @@ fn cli_run_and_replay_with_record_work_and_oracle() {
     let summary = fs::read_to_string(&summary_path).unwrap();
     assert!(summary.contains("FLAGGED src/orders.rs"));
 
-    // 2. `tine replay` without --oracle
+    // 2. `tine replay` reproduces identical stdout (auto-enabling REPO for repo logs)
     let replay_out = run_tine(&[
         "replay",
         solution.to_str().unwrap(),
@@ -243,24 +403,11 @@ fn cli_run_and_replay_with_record_work_and_oracle() {
         stderr_str(&replay_out)
     );
     assert_eq!(stdout_str(&replay_out), out_txt);
+}
 
-    // 3. `tine replay --oracle` verifies bit-exact parity against rustc
-    let oracle_replay = run_tine(&[
-        "replay",
-        solution.to_str().unwrap(),
-        "--log",
-        log_path.to_str().unwrap(),
-        "--oracle",
-    ]);
-    assert!(
-        oracle_replay.status.success(),
-        "tine replay --oracle failed, stderr:\n{}",
-        stderr_str(&oracle_replay)
-    );
-    assert_eq!(stdout_str(&oracle_replay), out_txt);
-    assert!(stderr_str(&oracle_replay).contains("oracle parity: OK"));
-
-    // 4. `tine run` with --lib-dir and tight --fuel limit rejection
+#[test]
+fn cli_run_lib_dir_replay_and_fuel_limit() {
+    let tmp = TestDir::new("run_lib_fuel");
     let lib_dir = tmp.path().join("libs");
     fs::create_dir_all(&lib_dir).unwrap();
     fs::write(
@@ -319,12 +466,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     Ok(())
 }
 "#;
-    let checked = check_source(
-        src,
-        CheckOptions {
-            require_entrypoint: true,
-        },
-    );
+    let checked = check_source(src, CheckOptions::default());
     assert!(!checked.has_errors(), "{}", checked.render("snap.rs"));
     let module = compile_program(&checked.program).unwrap();
     let fn_count = module.functions.len();
@@ -386,7 +528,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(v2_meta["pending_host_call"]["capability"], "clock");
     assert_eq!(v2_meta["pending_host_call"]["method"], "now");
 
-    // Verify migrated V2 bytes restore into VM and run to completion
+    // Verify migrated V3 bytes restore into VM and run to completion
     let v2_bytes = fs::read(&v2_path).unwrap();
     let mut restored_vm = restore_vm(&v2_bytes, module).unwrap();
     let final_outcome = restored_vm.resume(Ok(TineJsonValue::Int(9876)));
@@ -395,7 +537,13 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     // 4. `snap sign` & `snap verify`
     let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    let sign_out = run_tine(&["snap", "sign", v2_path.to_str().unwrap(), "--key-hex", key_hex]);
+    let sign_out = run_tine(&[
+        "snap",
+        "sign",
+        v2_path.to_str().unwrap(),
+        "--key-hex",
+        key_hex,
+    ]);
     assert!(
         sign_out.status.success(),
         "sign failed: {}",
@@ -439,140 +587,6 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn cli_ifgen_check_and_write() {
-    let ws = workspace_root();
-
-    // 1. Live workspace must be up to date
-    let check_ok = run_tine(&["ifgen", "--workspace", ws.to_str().unwrap(), "--check"]);
-    assert!(
-        check_ok.status.success(),
-        "ifgen --check failed:\n{}",
-        stderr_str(&check_ok)
-    );
-
-    // 2. Temp workspace copy: stale artifact -> --check exits 1, --write fixes it -> --check exits 0
-    let tmp = TestDir::new("ifgen");
-    let fake_ws = tmp.path();
-    fs::create_dir_all(fake_ws.join("tine_std/src")).unwrap();
-    fs::create_dir_all(fake_ws.join("tine_check/src")).unwrap();
-    fs::create_dir_all(fake_ws.join("docs/generated")).unwrap();
-    fs::copy(
-        ws.join("tine_std/src/cx.rs"),
-        fake_ws.join("tine_std/src/cx.rs"),
-    )
-    .unwrap();
-    fs::write(fake_ws.join("tine_check/src/generated_caps.rs"), "// stale\n").unwrap();
-
-    let stale_check = run_tine(&["ifgen", "--workspace", fake_ws.to_str().unwrap(), "--check"]);
-    assert_eq!(stale_check.status.code(), Some(1));
-
-    let write_out = run_tine(&["ifgen", "--workspace", fake_ws.to_str().unwrap(), "--write"]);
-    assert!(
-        write_out.status.success(),
-        "ifgen --write failed: {}",
-        stderr_str(&write_out)
-    );
-
-    let recheck = run_tine(&["ifgen", "--workspace", fake_ws.to_str().unwrap(), "--check"]);
-    assert!(
-        recheck.status.success(),
-        "ifgen recheck failed: {}",
-        stderr_str(&recheck)
-    );
-}
-
-#[test]
-fn cli_oracle_on_fixture_and_log() {
-    let ws = workspace_root();
-    let fixture_dir = ws.join("fixtures/task_01_sql_audit");
-    let solution = fixture_dir.join("solution.rs");
-
-    let sim_out = run_tine(&[
-        "oracle",
-        solution.to_str().unwrap(),
-        "--fixture",
-        fixture_dir.to_str().unwrap(),
-    ]);
-    assert!(
-        sim_out.status.success(),
-        "oracle --fixture failed:\n{}",
-        stderr_str(&sim_out)
-    );
-    let out_txt = stdout_str(&sim_out);
-    assert!(out_txt.contains("parity: OK"));
-    assert!(out_txt.contains("2 of 4 modules flagged"));
-
-    // Also test `tine oracle --log` with a recorded log
-    let tmp = TestDir::new("oracle_log");
-    let log_path = tmp.path().join("oracle.jsonl");
-    let rec = run_tine(&[
-        "run",
-        solution.to_str().unwrap(),
-        "--fixture",
-        fixture_dir.to_str().unwrap(),
-        "--record",
-        log_path.to_str().unwrap(),
-    ]);
-    assert!(rec.status.success());
-
-    let log_out = run_tine(&[
-        "oracle",
-        solution.to_str().unwrap(),
-        "--log",
-        log_path.to_str().unwrap(),
-        "--json",
-    ]);
-    assert!(
-        log_out.status.success(),
-        "oracle --log failed:\n{}",
-        stderr_str(&log_out)
-    );
-    let parsed: JsonValue = serde_json::from_str(&stdout_str(&log_out)).unwrap();
-    assert_eq!(parsed["parity"], true);
-    assert_eq!(parsed["outcome"], "Ok");
-}
-
-#[test]
-fn cli_bench_on_fixture_dir_writes_reports() {
-    let ws = workspace_root();
-    let tmp = TestDir::new("bench");
-    let suite_dir = tmp.path().join("fixtures");
-    copy_dir_all(
-        &ws.join("fixtures/task_01_sql_audit"),
-        &suite_dir.join("task_01_sql_audit"),
-    );
-
-    let md_out = tmp.path().join("report.md");
-    let json_out = tmp.path().join("report.json");
-
-    let bench_out = run_tine(&[
-        "bench",
-        "--fixtures",
-        suite_dir.to_str().unwrap(),
-        "--skip-rustc",
-        "--out",
-        md_out.to_str().unwrap(),
-        "--json-out",
-        json_out.to_str().unwrap(),
-    ]);
-    assert!(
-        bench_out.status.success(),
-        "tine bench failed:\n{}",
-        stderr_str(&bench_out)
-    );
-    let stdout_md = stdout_str(&bench_out);
-    assert!(stdout_md.contains("## Runner Summary"));
-    assert!(stdout_md.contains("task_01_sql_audit"));
-
-    let written_md = fs::read_to_string(&md_out).unwrap();
-    assert_eq!(written_md, stdout_md);
-
-    let written_json: JsonValue = serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
-    assert_eq!(written_json["total_tasks"], 1);
-    assert_eq!(written_json["include_rustc"], false);
-}
-
-#[test]
 fn cli_serve_framed_protocol_over_stdio_pipes() {
     let ws = workspace_root();
     let fixture_dir = ws.join("fixtures/task_01_sql_audit");
@@ -610,11 +624,11 @@ fn cli_serve_framed_protocol_over_stdio_pipes() {
     assert_eq!(welcome.header["vsn"], PROTOCOL_VERSION);
     assert_eq!(welcome.header["protocol"], PROTOCOL_NAME);
 
-    // 2. `check` -> assert `checked`
+    // 2. `check` -> assert `checked` (passing `"profile": "local"` since solution.rs uses `cx.repo`)
     codec
         .write_frame(
             &mut writer,
-            &json!({"op": "check", "id": "chk-e2e", "source": source}),
+            &json!({"op": "check", "id": "chk-e2e", "source": source, "profile": "local"}),
             &[],
         )
         .unwrap();
@@ -672,11 +686,8 @@ fn cli_serve_framed_protocol_over_stdio_pipes() {
                         let mut reports = Vec::with_capacity(ids.len());
                         for id_val in ids {
                             let id = id_val.as_str().unwrap();
-                            let prompt = &spawn_prompts
-                                .iter()
-                                .find(|(aid, _)| aid == id)
-                                .unwrap()
-                                .1;
+                            let prompt =
+                                &spawn_prompts.iter().find(|(aid, _)| aid == id).unwrap().1;
                             let flagged = prompt.contains("billing") || prompt.contains("orders");
                             let summary = if flagged {
                                 "unsafe SQL detected"
@@ -726,6 +737,204 @@ fn cli_serve_framed_protocol_over_stdio_pipes() {
     drop(reader);
     let status = child.wait().unwrap();
     assert!(status.success(), "tine serve exited with {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_nouse_stdio_fds_3_and_4() {
+    let tmp = TestDir::new("nouse_stdio");
+    let wot_source = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _tree = cx.vc.repo("acme/app").await?.at("main@tip").await?;
+    Ok(())
+}
+"#;
+    let pure_source = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("nouse-stdio-ok");
+    Ok(())
+}
+"#;
+
+    let py_bridge = r#"
+import fcntl, os, struct, subprocess, sys
+
+tine_bin, out_path = sys.argv[1:3]
+frame_hexes = sys.argv[3:]
+frames_in = [bytes.fromhex(h) for h in frame_hexes]
+
+r_in, w_in = os.pipe()
+r_out, w_out = os.pipe()
+
+def preexec():
+    tmp_in = fcntl.fcntl(r_in, fcntl.F_DUPFD, 10)
+    tmp_out = fcntl.fcntl(w_out, fcntl.F_DUPFD, 10)
+    os.dup2(tmp_in, 3)
+    os.dup2(tmp_out, 4)
+    os.close(tmp_in)
+    os.close(tmp_out)
+    os.set_inheritable(3, True)
+    os.set_inheritable(4, True)
+    for fd in (r_in, w_in, r_out, w_out):
+        if fd not in (3, 4):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+def read_exact(fd, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            raise EOFError(f"unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+def write_all(fd, data):
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        off += os.write(fd, view[off:])
+
+proc = subprocess.Popen(
+    [tine_bin, "serve", "--nouse-stdio"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    pass_fds=(3, 4),
+    preexec_fn=preexec,
+)
+os.close(r_in)
+os.close(w_out)
+
+frames_out = bytearray()
+for req in frames_in:
+    write_all(w_in, req)
+    len_prefix = read_exact(r_out, 4)
+    (body_len,) = struct.unpack(">I", len_prefix)
+    body = read_exact(r_out, body_len)
+    frames_out.extend(len_prefix)
+    frames_out.extend(body)
+
+# Closing fd 3 sends EOF; verify clean fd 4 EOF and process exit 0.
+os.close(w_in)
+trailing = os.read(r_out, 4096)
+os.close(r_out)
+if trailing:
+    sys.stderr.write(f"unexpected trailing bytes on fd 4: {trailing!r}\n")
+    sys.exit(3)
+
+out_stdout = proc.stdout.read()
+out_stderr = proc.stderr.read()
+rc = proc.wait()
+with open(out_path, "wb") as f:
+    f.write(frames_out)
+
+if rc != 0:
+    sys.stderr.write(f"child exited {rc}: {out_stderr.decode('utf-8', 'replace')}\n")
+    sys.exit(rc)
+if out_stdout != b"":
+    sys.stderr.write(f"expected empty process stdout, got {out_stdout!r}\n")
+    sys.exit(2)
+"#;
+    let py_path = tmp.path().join("bridge.py");
+    fs::write(&py_path, py_bridge).unwrap();
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    for encoding in [WireEncoding::Json, WireEncoding::Etf] {
+        let label = encoding.as_str();
+        let out_path = tmp.path().join(format!("out_{label}.bin"));
+
+        let json_codec = FrameCodec::new(FrameLimits::default());
+        let negotiated_codec = FrameCodec::with_encoding(FrameLimits::default(), encoding);
+
+        let hello_wire = json_codec
+            .encode_frame(
+                &json!({"op": "hello", "vsn": PROTOCOL_VERSION, "encoding": label}),
+                &[],
+            )
+            .unwrap();
+        let check_wire = negotiated_codec
+            .encode_frame(
+                &json!({"op": "check", "id": format!("chk-{label}"), "source": wot_source}),
+                &[],
+            )
+            .unwrap();
+        let start_wire = negotiated_codec
+            .encode_frame(
+                &json!({
+                    "op": "start",
+                    "session_id": format!("sess-{label}"),
+                    "source": pure_source,
+                    "grant": {},
+                    "limits": {}
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let py_out = Command::new("python3")
+            .args([
+                py_path.to_str().unwrap(),
+                tine_bin(),
+                out_path.to_str().unwrap(),
+                &to_hex(&hello_wire),
+                &to_hex(&check_wire),
+                &to_hex(&start_wire),
+            ])
+            .output()
+            .expect("invoke python3 nouse-stdio harness");
+        assert!(
+            py_out.status.success(),
+            "nouse-stdio ({label}) failed:\nstdout: {}\nstderr: {}",
+            stdout_str(&py_out),
+            stderr_str(&py_out)
+        );
+
+        let out_bytes = fs::read(&out_path).unwrap();
+        let mut cursor = std::io::Cursor::new(&out_bytes);
+
+        let welcome = json_codec.read_frame(&mut cursor).unwrap();
+        assert_eq!(welcome.op(), Some("welcome"));
+        assert_eq!(welcome.header["vsn"], PROTOCOL_VERSION);
+        assert_eq!(welcome.header["protocol"], PROTOCOL_NAME);
+        assert_eq!(welcome.header["encoding"], label);
+
+        let checked = negotiated_codec.read_frame(&mut cursor).unwrap();
+        assert_eq!(checked.op(), Some("checked"));
+        assert_eq!(checked.header["id"], format!("chk-{label}"));
+        assert_eq!(checked.header["ok"], true);
+        assert!(
+            checked.header["bytecode_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("blake3:")
+        );
+
+        let done = negotiated_codec.read_frame(&mut cursor).unwrap();
+        assert_eq!(done.op(), Some("done"));
+        assert_eq!(done.header["session_id"], format!("sess-{label}"));
+        assert_eq!(done.header["stdout"], "nouse-stdio-ok\n");
+
+        assert!(
+            negotiated_codec
+                .read_frame_opt(&mut cursor)
+                .unwrap()
+                .is_none(),
+            "unexpected trailing frame in {label} output"
+        );
+    }
 }
 
 #[test]
@@ -786,13 +995,13 @@ pub async fn run(_cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn cli_run_repo_mem_limit_exec_and_error_metrics() {
+fn cli_run_repo_mem_limit_and_error_metrics() {
     let tmp = TestDir::new("run_edges");
     let repo_dir = tmp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
     fs::write(repo_dir.join("msg.txt"), "hello-repo").unwrap();
 
-    // 1. Explicit `--repo` without `--fixture`
+    // 1. Explicit `--repo` without `--fixture` auto-enables `CapProfile::REPO`
     let prog = tmp.path().join("read_repo.rs");
     fs::write(
         &prog,
@@ -812,8 +1021,17 @@ pub async fn run(cx: Cx) -> Result<()> {
         "--repo",
         repo_dir.to_str().unwrap(),
     ]);
-    assert!(repo_run.status.success());
+    assert!(
+        repo_run.status.success(),
+        "stderr: {}",
+        stderr_str(&repo_run)
+    );
     assert_eq!(stdout_str(&repo_run), "hello-repo\n");
+
+    // 1b. Running `cx.repo` without `--repo`/`--fixture`/`--profile` rejects under default Wot profile
+    let missing_repo = run_tine(&["run", prog.to_str().unwrap()]);
+    assert_eq!(missing_repo.status.code(), Some(1));
+    assert!(stderr_str(&missing_repo).contains("T0110"));
 
     // 2. Tight `--mem` limit causes exit 1 and prints VM metrics even without --verbose
     let alloc_prog = tmp.path().join("alloc.rs");
@@ -837,11 +1055,71 @@ pub async fn run(_cx: Cx) -> Result<()> {
     let mem_run = run_tine(&["run", alloc_prog.to_str().unwrap(), "--mem", "256"]);
     assert_eq!(mem_run.status.code(), Some(1));
     let mem_err = stderr_str(&mem_run);
-    assert!(mem_err.contains("memory limit exceeded"), "stderr: {mem_err}");
+    assert!(
+        mem_err.contains("memory limit exceeded"),
+        "stderr: {mem_err}"
+    );
     assert!(mem_err.contains("fuel="), "stderr: {mem_err}");
     assert!(mem_err.contains("peak_memory_bytes="), "stderr: {mem_err}");
 
-    // 3. `--allow-exec` vs default denied exec
+    // 3. Deterministic `cx.clock.now()` + `cx.rand.u64()` work in local `tine run` (with & without `sim`)
+    let local_prog = tmp.path().join("local_clock_rand.rs");
+    fs::write(
+        &local_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    let r = cx.rand.range(10, 20).await?;
+    println!("t={t} r={r}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let local_run = run_tine(&["run", local_prog.to_str().unwrap()]);
+    assert!(
+        local_run.status.success(),
+        "stderr: {}",
+        stderr_str(&local_run)
+    );
+    assert!(stdout_str(&local_run).starts_with("t=1700000000000 r="));
+
+    #[cfg(not(feature = "sim"))]
+    {
+        // `--fixture` is cleanly rejected when built without `sim`
+        let fx_err = run_tine(&[
+            "run",
+            local_prog.to_str().unwrap(),
+            "--fixture",
+            tmp.path().to_str().unwrap(),
+        ]);
+        assert_eq!(fx_err.status.code(), Some(1));
+        assert!(stderr_str(&fx_err).contains("sim"));
+
+        // Non-local `cx.vc` returns a clear PermissionDenied error in local `tine run`
+        let vc_prog = tmp.path().join("vc_local_denied.rs");
+        fs::write(
+            &vc_prog,
+            r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.vc.repo("acme/app").await?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+        let vc_err = run_tine(&["run", vc_prog.to_str().unwrap()]);
+        assert_eq!(vc_err.status.code(), Some(1));
+        assert!(stderr_str(&vc_err).contains("PermissionDenied"));
+    }
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_fixture_allow_exec_vs_denied_exec() {
+    let tmp = TestDir::new("run_exec_fx");
     let exec_fx_dir = tmp.path().join("exec_fx");
     fs::create_dir_all(exec_fx_dir.join("repo")).unwrap();
     fs::write(
@@ -925,12 +1203,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(stderr_str(&bad_replay).contains("replay"));
 
     // Snapshot file tampering fails `snap verify`
-    let checked = check_source(
-        &fs::read_to_string(&prog).unwrap(),
-        CheckOptions {
-            require_entrypoint: true,
-        },
-    );
+    let checked = check_source(&fs::read_to_string(&prog).unwrap(), CheckOptions::default());
     let module = compile_program(&checked.program).unwrap();
     let mut vm = Vm::new(module, false, VmLimits::default()).unwrap();
     assert!(matches!(vm.run(), VmOutcome::HostCall(_)));
@@ -939,7 +1212,13 @@ pub async fn run(cx: Cx) -> Result<()> {
     fs::write(&snap_path, &snap_bytes).unwrap();
 
     let key_hex = "deadbeefcafebabe";
-    let sign_out = run_tine(&["snap", "sign", snap_path.to_str().unwrap(), "--key-hex", key_hex]);
+    let sign_out = run_tine(&[
+        "snap",
+        "sign",
+        snap_path.to_str().unwrap(),
+        "--key-hex",
+        key_hex,
+    ]);
     assert!(sign_out.status.success());
     let tag = stdout_str(&sign_out).trim().to_string();
 
@@ -959,66 +1238,9 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn cli_oracle_standalone_and_bench_strict_failure_exit_code() {
-    let tmp = TestDir::new("oracle_bench_edges");
-
-    // 1. Standalone `tine oracle` (neither --fixture nor --log)
-    let standalone = tmp.path().join("standalone.rs");
-    fs::write(
-        &standalone,
-        r#"
-use tine_std::prelude::*;
-pub async fn run(cx: Cx) -> Result<()> {
-    let t = cx.clock.now().await?;
-    let r = cx.rand.range(1, 100).await?;
-    println!("t={t} r={r}");
-    Ok(())
-}
-"#,
-    )
-    .unwrap();
-    let oracle_out = run_tine(&["oracle", standalone.to_str().unwrap()]);
-    assert!(
-        oracle_out.status.success(),
-        "standalone oracle failed: {}",
-        stderr_str(&oracle_out)
-    );
-    assert!(stdout_str(&oracle_out).contains("parity: OK"));
-
-    // 2. Failing task in `tine bench`: non-strict exits 0 with warning, `--strict` exits 1
-    let ws = workspace_root();
-    let bad_suite = tmp.path().join("bad_suite");
-    let task_dir = bad_suite.join("task_01_sql_audit");
-    copy_dir_all(&ws.join("fixtures/task_01_sql_audit"), &task_dir);
-    fs::write(
-        task_dir.join("solution.rs"),
-        "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { println!(\"wrong\"); Ok(()) }\n",
-    )
-    .unwrap();
-
-    let non_strict = run_tine(&[
-        "bench",
-        "--fixtures",
-        bad_suite.to_str().unwrap(),
-        "--skip-rustc",
-    ]);
-    assert!(non_strict.status.success());
-    assert!(stderr_str(&non_strict).contains("bench warning"));
-
-    let strict = run_tine(&[
-        "bench",
-        "--fixtures",
-        bad_suite.to_str().unwrap(),
-        "--skip-rustc",
-        "--strict",
-    ]);
-    assert_eq!(strict.status.code(), Some(1));
-}
-
-#[test]
 fn cli_serve_enforces_max_frame_bytes() {
     let mut child = Command::new(tine_bin())
-        .args(["serve", "--max-frame-bytes", "64"])
+        .args(["serve", "--max-frame-bytes", "128"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1032,7 +1254,7 @@ fn cli_serve_enforces_max_frame_bytes() {
     let codec = FrameCodec::default();
 
     codec.client_handshake(&mut reader, &mut writer).unwrap();
-    // Send a frame larger than 64 bytes -> server drops connection & exits non-zero
+    // Send a frame larger than 128 bytes -> server drops connection & exits non-zero
     codec
         .write_frame(
             &mut writer,
@@ -1052,10 +1274,15 @@ fn cli_run_with_cow_overlay_store_manifest_and_work_commit() {
     let store_dir = tmp.path().join("blob_store");
     let work_out = tmp.path().join("work_out");
     let manifest_path = tmp.path().join("overlay_manifest.json");
+    let log_path = tmp.path().join("overlay_calls.jsonl");
     let prog = tmp.path().join("prog.rs");
 
     fs::create_dir_all(repo_dir.join("src")).unwrap();
-    fs::write(repo_dir.join("src/app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    fs::write(
+        repo_dir.join("src/app.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
     fs::write(repo_dir.join("stale.txt"), "remove me").unwrap();
 
     fs::write(
@@ -1085,6 +1312,8 @@ pub async fn run(cx: Cx) -> Result<()> {
         store_dir.to_str().unwrap(),
         "--overlay-manifest",
         manifest_path.to_str().unwrap(),
+        "--record",
+        log_path.to_str().unwrap(),
         "--work",
         work_out.to_str().unwrap(),
     ]);
@@ -1094,6 +1323,19 @@ pub async fn run(cx: Cx) -> Result<()> {
         stderr_str(&out)
     );
     assert_eq!(stdout_str(&out), "overlay-ok\n");
+
+    let replay_out = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+    ]);
+    assert!(
+        replay_out.status.success(),
+        "replay of overlay log failed:\n{}",
+        stderr_str(&replay_out)
+    );
+    assert_eq!(stdout_str(&replay_out), "overlay-ok\n");
 
     // Original repo directory MUST remain completely untouched!
     assert_eq!(
@@ -1123,10 +1365,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             .unwrap()
             .starts_with("blake3:")
     );
-    assert_eq!(
-        manifest_json["diff"].as_array().unwrap().len(),
-        4
-    );
+    assert_eq!(manifest_json["diff"].as_array().unwrap().len(), 4);
     assert!(store_dir.is_dir());
 }
 
@@ -1190,7 +1429,12 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(done.op(), Some("done"));
     assert_eq!(done.header["stdout"], "serve-overlay-done\n");
     let manifest = done.header["work_overlay"].clone();
-    assert!(manifest["base_tree_hash"].as_str().unwrap().starts_with("blake3:"));
+    assert!(
+        manifest["base_tree_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("blake3:")
+    );
 
     codec
         .write_frame(
@@ -1212,7 +1456,10 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(status.success());
 
     // Original repo untouched; target updated.
-    assert_eq!(fs::read_to_string(repo_dir.join("seed.txt")).unwrap(), "seed-v1");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("seed.txt")).unwrap(),
+        "seed-v1"
+    );
     assert!(!repo_dir.join("added.txt").exists());
     assert_eq!(
         fs::read_to_string(target_dir.join("seed.txt")).unwrap(),
@@ -1223,4 +1470,3 @@ pub async fn run(cx: Cx) -> Result<()> {
         "brand-new"
     );
 }
-

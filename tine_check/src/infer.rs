@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use tine_proto::CapProfile;
 use tine_syntax::Span;
 use tine_syntax::ast::{
     self, ArrayKind, BinOp, Block, Expr, FormatArg, GenericArg, Lit, MacroArgs, MacroCall, Pat,
@@ -531,6 +532,14 @@ struct ClosureScopeState {
 }
 
 pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> InferredProgram {
+    infer_program_with_profile(raw, CapProfile::default(), diags)
+}
+
+pub fn infer_program_with_profile(
+    raw: ResolvedProgram,
+    profile: CapProfile,
+    diags: &mut Vec<Diagnostic>,
+) -> InferredProgram {
     let mut tcx = TypeCtx::new();
     let mut fn_bodies = BTreeMap::new();
     let mut closures = Vec::new();
@@ -549,6 +558,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
             &mut tcx,
             &mut closures,
             diags,
+            profile,
             c_mod_id,
             RawFnId(0),
             Vec::new(),
@@ -587,6 +597,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
             &mut tcx,
             &mut closures,
             diags,
+            profile,
             f_mod_id,
             f_id,
             f_generics,
@@ -668,6 +679,7 @@ struct BodyChecker<'a> {
     tcx: &'a mut TypeCtx,
     closures: &'a mut Vec<InferredClosure>,
     diags: &'a mut Vec<Diagnostic>,
+    profile: CapProfile,
     mod_id: ModuleId,
     fn_id: RawFnId,
     generic_params: Vec<RawGenericParam>,
@@ -691,6 +703,7 @@ impl<'a> BodyChecker<'a> {
         tcx: &'a mut TypeCtx,
         closures: &'a mut Vec<InferredClosure>,
         diags: &'a mut Vec<Diagnostic>,
+        profile: CapProfile,
         mod_id: ModuleId,
         fn_id: RawFnId,
         generic_params: Vec<RawGenericParam>,
@@ -704,6 +717,7 @@ impl<'a> BodyChecker<'a> {
             tcx,
             closures,
             diags,
+            profile,
             mod_id,
             fn_id,
             generic_params,
@@ -2164,30 +2178,23 @@ impl<'a> BodyChecker<'a> {
             Expr::Try { expr: inner, .. } => self.check_try(inner, span),
             Expr::Await { expr: inner, .. } => {
                 let inner_out = self.check_expr_expect(inner, None);
-                let out_ty = self.tcx.fresh_var();
                 let resolved_inner = self.tcx.resolve_shallow(&inner_out.ty);
-                match resolved_inner {
-                    InferTy::Future(inner_t) => {
-                        self.unify(&out_ty, &inner_t, span);
-                    }
-                    InferTy::Cap(CapTyKind::AgentHandle) => {
-                        let rep_res = InferTy::Result {
-                            ok: Box::new(InferTy::Cap(CapTyKind::Report)),
-                            err: Box::new(InferTy::TineError),
-                        };
-                        self.unify(&out_ty, &rep_res, span);
-                    }
-                    InferTy::Error => {
-                        self.unify(&out_ty, &InferTy::Error, span);
-                    }
+                let out_ty = match resolved_inner {
+                    InferTy::Future(inner_t) => *inner_t,
+                    InferTy::Cap(CapTyKind::AgentHandle) => InferTy::Result {
+                        ok: Box::new(InferTy::Cap(CapTyKind::Report)),
+                        err: Box::new(InferTy::TineError),
+                    },
+                    InferTy::Error => InferTy::Error,
                     other => {
                         self.emit(
                             "T0105",
                             format!("`{}` is not a future and cannot be `.await`ed", format_infer_ty(&other)),
                             span,
                         );
+                        InferTy::Error
                     }
-                }
+                };
                 InferredExpr {
                     kind: InferredExprKind::Await(Box::new(inner_out)),
                     ty: out_ty,
@@ -4424,6 +4431,28 @@ impl<'a> BodyChecker<'a> {
             }
             InferTy::Cap(CapTyKind::Cx) => {
                 if let Some(fty) = builtins().cx_fields.get(field) {
+                    if !self.profile.allows_cx_field(field) {
+                        self.diags.push(
+                            Diagnostic::new(
+                                "T0110",
+                                format!(
+                                    "capability `cx.{field}` is disabled in the active profile (`{}`)",
+                                    self.profile
+                                ),
+                                field_span,
+                            )
+                            .with_help(cx_field_disabled_help(field)),
+                        );
+                        return InferredExpr {
+                            kind: InferredExprKind::Field {
+                                base: Box::new(cur),
+                                field_name: field.to_string(),
+                                field_idx: None,
+                            },
+                            ty: InferTy::Error,
+                            span,
+                        };
+                    }
                     return InferredExpr {
                         kind: InferredExprKind::Field {
                             base: Box::new(cur),
@@ -5633,6 +5662,29 @@ impl<'a> BodyChecker<'a> {
             && let Some(msig) = info.methods.get(method)
             && msig.receiver != ReceiverKind::None
         {
+            if matches!(cap, CapTyKind::VcTree)
+                && matches!(method, "commit" | "submit")
+                && !self.profile.allows_vc_write()
+            {
+                self.diags.push(
+                    Diagnostic::new(
+                        "T0110",
+                        format!(
+                            "VC write method `VcTree::{method}` is disabled in the active profile (`{}`)",
+                            self.profile
+                        ),
+                        span,
+                    )
+                    .with_help(
+                        "use a read-write Wot profile (`wot`) instead of read-only (`wot-ro`) to call commit/submit",
+                    ),
+                );
+                return Some(InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                });
+            }
             let m_targs: Vec<InferTy> = if !targs.is_empty() {
                 targs.to_vec()
             } else {
@@ -10717,6 +10769,23 @@ fn lookup_numeric_assoc_fn(bpath: &str) -> Option<(Vec<InferTy>, InferTy)> {
     }
 }
 
+fn cx_field_disabled_help(field: &str) -> &'static str {
+    match field {
+        "repo" => {
+            "Wot (`cx.vc`) is the default profile; enable local `cx.repo` via `--profile local`, `--repo`, or `grant.repo_dir`"
+        }
+        "vc" => "enable server-side VC (`cx.vc`) with `--profile wot` (the default) or `grant.vc`",
+        "work" => "enable workspace access (`cx.work`) in the active capability profile or `grant.work_dir`",
+        "agents" => "enable child agent spawning (`cx.agents`) in the active capability profile",
+        "judge" => "enable judge evaluation (`cx.judge`) in the active capability profile",
+        "exec" => "enable command execution (`cx.exec`) in the active capability profile or `grant.exec`",
+        "transcript" => "enable transcript access (`cx.transcript`) in the active capability profile",
+        "clock" => "enable clock access (`cx.clock`) in the active capability profile",
+        "rand" => "enable PRNG access (`cx.rand`) in the active capability profile",
+        _ => "enable this capability in the active capability profile or host grant configuration",
+    }
+}
+
 // Keep unused RawFnDef import used cleanly
 fn _unused_raw_fn_def(_f: &RawFnDef) {}
 
@@ -10739,6 +10808,7 @@ fn validate_derive_field_bounds(
             tcx,
             &mut dummy_closures,
             diags,
+            CapProfile::default(),
             mod_id,
             RawFnId(0),
             Vec::new(),
@@ -10860,6 +10930,7 @@ fn validate_trait_impl_supertraits(
             tcx,
             &mut closures_clone,
             &mut bc_diags,
+            CapProfile::default(),
             imp.module_id,
             RawFnId(0),
             imp.generic_params.clone(),

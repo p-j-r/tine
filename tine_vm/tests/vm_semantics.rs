@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use tine_bc::{
     BcFunction, BcModule, FORMAT_VERSION, FnIdx, Op, ScalarTy, compile_program,
 };
 use tine_check::hir::{BuiltinVariantKind, CheckedTy, IterKind, MethodReceiverKind};
-use tine_check::{CheckOptions, check_source};
+use tine_check::{CapProfile, CheckOptions, check_source};
+use tine_std::TineError;
 use tine_std::collections::{HASHER_ID, HashMap as StdHashMap, HashSet as StdHashSet};
 use tine_std::json::Value as JsonValue;
 use tine_syntax::Span;
@@ -13,8 +17,8 @@ use tine_vm::builtins::make_source_iter;
 use tine_vm::format_and_traits::{ResolvedSlice, resolve_slice};
 use tine_vm::iter::IterNode;
 use tine_vm::{
-    FastPathError, FastPathHandler, FnExecMode, HeapObj, LimitKind, MeteredHeap, PathTable, Place,
-    Value, Vm, VmLimits, VmOutcome, VmSnapshotData,
+    CapEntry, CapId, CapTable, FastPathError, FastPathHandler, FnExecMode, HeapObj, LimitKind,
+    MeteredHeap, PathTable, Place, Value, Vm, VmError, VmLimits, VmOutcome, VmSnapshotData,
 };
 
 fn compile(src: &str) -> BcModule {
@@ -22,6 +26,7 @@ fn compile(src: &str) -> BcModule {
         src,
         CheckOptions {
             require_entrypoint: true,
+            ..CheckOptions::all()
         },
     );
     assert!(
@@ -1448,4 +1453,470 @@ fn box_array_source_and_flatten_iteration() {
     );
     assert_ok_unit(&vm, out);
     assert_eq!(vm.stdout, "ok");
+}
+
+#[test]
+fn cap_profile_disabled_slots_and_arc_module_sharing() {
+    // Compile-time guarantee that `Vm<'static>` is `Send` (thanks to `FastPathHandler: Send` + `Arc<BcModule>`).
+    fn assert_send<T: Send>() {}
+    assert_send::<Vm<'static>>();
+
+    let limits = VmLimits::default();
+    let wot_caps = CapTable::new_with_profile(CapProfile::WOT, false, &limits);
+    assert_eq!(wot_caps.entries.len(), 9);
+    let CapEntry::Cx {
+        repo,
+        work,
+        agents,
+        judge,
+        exec,
+        transcript,
+        clock,
+        rand,
+        vc,
+    } = wot_caps.get(wot_caps.root_cx).expect("root_cx")
+    else {
+        panic!("expected CapEntry::Cx");
+    };
+    assert_eq!(*repo, CapId::DISABLED);
+    assert_ne!(*work, CapId::DISABLED);
+    assert_ne!(*agents, CapId::DISABLED);
+    assert_ne!(*judge, CapId::DISABLED);
+    assert_ne!(*exec, CapId::DISABLED);
+    assert_ne!(*transcript, CapId::DISABLED);
+    assert_ne!(*clock, CapId::DISABLED);
+    assert_ne!(*rand, CapId::DISABLED);
+    assert_ne!(*vc, CapId::DISABLED);
+
+    let err = wot_caps
+        .get_cx_field(wot_caps.root_cx, "repo")
+        .expect_err("cx.repo must be disabled in WOT profile");
+    assert!(
+        matches!(&err, VmError::InvalidBytecode(msg) if msg.contains("cx.repo") && msg.contains("disabled")),
+        "unexpected error: {err:?}"
+    );
+    assert!(wot_caps.get_cx_field(wot_caps.root_cx, "work").is_ok());
+    assert!(wot_caps.get_cx_field(wot_caps.root_cx, "vc").is_ok());
+
+    // Compile bytecode with `CheckOptions::all()` that accesses `cx.repo`, then run under
+    // `CapProfile::WOT` vs `CapProfile::ALL` sharing a single `Arc<BcModule>`.
+    let repo_src = r#"
+    use tine_std::prelude::*;
+    pub async fn run(cx: Cx) -> Result<()> {
+        let s = cx.repo.read_to_string("a.txt").await?;
+        print!("{s}");
+        Ok(())
+    }
+    "#;
+    let shared_repo_mod = Arc::new(compile(repo_src));
+
+    let mut vm_wot = Vm::new_with_profile(
+        Arc::clone(&shared_repo_mod),
+        CapProfile::WOT,
+        false,
+        VmLimits::default(),
+    )
+    .expect("Vm::new_with_profile WOT");
+    let out_wot = vm_wot.run();
+    assert!(
+        matches!(
+            &out_wot,
+            VmOutcome::Error(VmError::InvalidBytecode(msg))
+                if msg.contains("cx.repo") && msg.contains("disabled")
+        ),
+        "expected InvalidBytecode for disabled cx.repo, got {out_wot:?}"
+    );
+
+    let mut vm_all = Vm::new_with_profile(
+        Arc::clone(&shared_repo_mod),
+        CapProfile::ALL,
+        false,
+        VmLimits::default(),
+    )
+    .expect("Vm::new_with_profile ALL");
+    assert!(matches!(
+        vm_all.run(),
+        VmOutcome::HostCall(ref req) if req.capability == "repo" && req.method == "read_to_string"
+    ));
+    let out_all = vm_all.resume(Ok(JsonValue::String("ok-repo".to_string())));
+    assert_ok_unit(&vm_all, out_all);
+    assert_eq!(vm_all.stdout, "ok-repo");
+    assert_eq!(Arc::strong_count(&shared_repo_mod), 3);
+
+    // PURE profile omits everything except clock & rand; share another `Arc<BcModule>` across two VMs.
+    let pure_src = r#"
+    use tine_std::prelude::*;
+    pub async fn run(cx: Cx) -> Result<()> {
+        let t = cx.clock.now().await?;
+        let r = cx.rand.u64().await?;
+        print!("{t}:{r}");
+        Ok(())
+    }
+    "#;
+    let shared_pure = Arc::new(compile(pure_src));
+    let mut vm_p1 = Vm::new_with_profile(
+        Arc::clone(&shared_pure),
+        CapProfile::PURE,
+        false,
+        VmLimits::default(),
+    )
+    .unwrap();
+    let mut vm_p2 = Vm::new_with_profile(
+        Arc::clone(&shared_pure),
+        CapProfile::PURE,
+        false,
+        VmLimits::default(),
+    )
+    .unwrap();
+    assert!(matches!(vm_p1.run(), VmOutcome::HostCall(ref r) if r.capability == "clock"));
+    assert!(matches!(vm_p2.run(), VmOutcome::HostCall(ref r) if r.capability == "clock"));
+    assert!(matches!(
+        vm_p1.resume(Ok(JsonValue::Int(10))),
+        VmOutcome::HostCall(ref r) if r.capability == "rand"
+    ));
+    assert!(matches!(
+        vm_p2.resume(Ok(JsonValue::Int(20))),
+        VmOutcome::HostCall(ref r) if r.capability == "rand"
+    ));
+    let out_p1 = vm_p1.resume(Ok(JsonValue::String("1".to_string())));
+    let out_p2 = vm_p2.resume(Ok(JsonValue::String("2".to_string())));
+    assert_ok_unit(&vm_p1, out_p1);
+    assert_ok_unit(&vm_p2, out_p2);
+    assert_eq!(vm_p1.stdout, "10:1");
+    assert_eq!(vm_p2.stdout, "20:2");
+}
+
+#[test]
+fn binary_vc_payload_commit_and_large_read_roundtrip() {
+    let vc_src = r#"
+    use tine_std::prelude::*;
+    pub async fn run(cx: Cx) -> Result<()> {
+        let repo = cx.vc.repo("acme/app").await?;
+        let tree = repo.at("main@tip").await?;
+        let bytes = tree.read("big.bin").await?;
+        let req = CommitReq {
+            base_rev: String::from("rev:0"),
+            change_id: String::from("chg-1"),
+            expected_change_rev: String::from("rev:0"),
+            edits: vec![
+                VcEdit {
+                    path: String::from("a.txt"),
+                    content: Some(b"hello-world".to_vec()),
+                },
+                VcEdit {
+                    path: String::from("del.txt"),
+                    content: None,
+                },
+                VcEdit {
+                    path: String::from("bin.dat"),
+                    content: Some(vec![0u8, 1, 2, 255, 128]),
+                },
+                VcEdit {
+                    path: String::from("empty.dat"),
+                    content: Some(Vec::new()),
+                },
+            ],
+            description: String::from("binary payload commit"),
+        };
+        let rev = tree.commit(req).await?;
+
+        // Also exercise JoinCapReply path with `join_all` calling `tree.read`.
+        let joined = join_all(vec![tree.read("joined.bin")]).await;
+        let joined_bytes = joined[0].clone()?;
+        print!("{}|{}|{}|{}|{}", bytes.len(), bytes[0], bytes[65572], rev.rev_id, joined_bytes.len());
+        Ok(())
+    }
+    "#;
+
+    let module = Arc::new(compile(vc_src));
+
+    // 1. Binary VC payload enabled
+    let mut vm = Vm::new_with_profile(
+        Arc::clone(&module),
+        CapProfile::WOT,
+        false,
+        VmLimits::default(),
+    )
+    .expect("Vm::new_with_profile");
+    vm.set_binary_vc_payload(true);
+
+    // Step 1: vc.repo("acme/app")
+    match vm.run() {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "vc");
+            assert_eq!(req.method, "repo");
+            assert!(req.payload.is_empty());
+        }
+        other => panic!("expected vc.repo, got {other:?}"),
+    }
+
+    // Step 2: vc.at("main@tip")
+    let repo_reply = JsonValue::Object(BTreeMap::from([(
+        "writable".to_string(),
+        JsonValue::Bool(true),
+    )]));
+    match vm.resume_with_payload(Ok(repo_reply), None) {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "vc");
+            assert_eq!(req.method, "at");
+            assert!(req.payload.is_empty());
+        }
+        other => panic!("expected vc.at, got {other:?}"),
+    }
+
+    // Step 3: vc.read("big.bin") -> supply 65,573 raw bytes (> 64 KiB) via payload!
+    let at_reply = JsonValue::Object(BTreeMap::from([
+        ("rev".to_string(), JsonValue::String("rev:10".to_string())),
+        ("writable".to_string(), JsonValue::Bool(true)),
+    ]));
+    match vm.resume_with_payload(Ok(at_reply), None) {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "vc");
+            assert_eq!(req.method, "read");
+            assert_eq!(req.args["path"], JsonValue::String("big.bin".to_string()));
+        }
+        other => panic!("expected vc.read big.bin, got {other:?}"),
+    }
+
+    let large_payload: Vec<u8> = (0..65_573usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let expected_first = large_payload[0];
+    let expected_last = large_payload[65_572];
+
+    // Step 4: vc.commit -> verify raw binary payload and content_offset/content_len schema!
+    let commit_req = match vm.resume_with_payload(Ok(JsonValue::Null), Some(large_payload)) {
+        VmOutcome::HostCall(req) => req,
+        other => panic!("expected vc.commit, got {other:?}"),
+    };
+    assert_eq!(commit_req.capability, "vc");
+    assert_eq!(commit_req.method, "commit");
+    let mut expected_commit_payload = Vec::new();
+    expected_commit_payload.extend_from_slice(b"hello-world");
+    expected_commit_payload.extend_from_slice(&[0u8, 1, 2, 255, 128]);
+    assert_eq!(commit_req.payload, expected_commit_payload);
+
+    let edits = commit_req.args["edits"].as_array().expect("edits array");
+    assert_eq!(edits.len(), 4);
+    assert_eq!(edits[0]["path"], JsonValue::String("a.txt".to_string()));
+    assert_eq!(edits[0]["content_offset"], JsonValue::Int(0));
+    assert_eq!(edits[0]["content_len"], JsonValue::Int(11));
+    assert!(edits[0].as_object().unwrap().get("content").is_none());
+
+    assert_eq!(edits[1]["path"], JsonValue::String("del.txt".to_string()));
+    assert_eq!(edits[1]["content"], JsonValue::Null);
+    assert!(edits[1].as_object().unwrap().get("content_offset").is_none());
+
+    assert_eq!(edits[2]["path"], JsonValue::String("bin.dat".to_string()));
+    assert_eq!(edits[2]["content_offset"], JsonValue::Int(11));
+    assert_eq!(edits[2]["content_len"], JsonValue::Int(5));
+
+    assert_eq!(edits[3]["path"], JsonValue::String("empty.dat".to_string()));
+    assert_eq!(edits[3]["content_offset"], JsonValue::Int(16));
+    assert_eq!(edits[3]["content_len"], JsonValue::Int(0));
+
+    let commit_reply = JsonValue::Object(BTreeMap::from([
+        ("change_id".to_string(), JsonValue::String("chg-1".to_string())),
+        ("rev_id".to_string(), JsonValue::String("rev:11".to_string())),
+    ]));
+
+    // Step 5: JoinCapReply vc.read("joined.bin") with binary payload
+    match vm.resume_with_payload(Ok(commit_reply), None) {
+        VmOutcome::HostCall(req) => {
+            assert_eq!(req.capability, "vc");
+            assert_eq!(req.method, "read");
+            assert_eq!(req.args["path"], JsonValue::String("joined.bin".to_string()));
+        }
+        other => panic!("expected joined vc.read, got {other:?}"),
+    }
+    let out = vm.resume_with_payload(Ok(JsonValue::Null), Some(vec![42u8; 256]));
+    assert_ok_unit(&vm, out);
+    assert_eq!(
+        vm.stdout,
+        format!("65573|{expected_first}|{expected_last}|rev:11|256")
+    );
+
+    // 2. When binary_vc_payload is false (default), vc.commit still uses JSON byte arrays and empty payload.
+    let mut vm_json = Vm::new_with_profile(
+        Arc::clone(&module),
+        CapProfile::WOT,
+        false,
+        VmLimits::default(),
+    )
+    .unwrap();
+    assert!(matches!(vm_json.run(), VmOutcome::HostCall(_)));
+    assert!(matches!(
+        vm_json.resume(Ok(JsonValue::Object(BTreeMap::from([(
+            "writable".to_string(),
+            JsonValue::Bool(true)
+        )])))),
+        VmOutcome::HostCall(_)
+    ));
+    assert!(matches!(
+        vm_json.resume(Ok(JsonValue::Object(BTreeMap::from([
+            ("rev".to_string(), JsonValue::String("rev:10".to_string())),
+            ("writable".to_string(), JsonValue::Bool(true)),
+        ])))),
+        VmOutcome::HostCall(_)
+    ));
+    let json_commit_req = match vm_json.resume(Ok(JsonValue::Array(vec![JsonValue::Int(9)]))) {
+        VmOutcome::HostCall(req) => req,
+        other => panic!("expected vc.commit, got {other:?}"),
+    };
+    assert!(json_commit_req.payload.is_empty());
+    let json_edits = json_commit_req.args["edits"].as_array().unwrap();
+    assert!(json_edits[0]["content"].as_array().is_some());
+    assert!(json_edits[0].as_object().unwrap().get("content_offset").is_none());
+
+    // 3. Oversized payload on vc.read triggers LimitKind::Memory before allocating Vec<Value>
+    let mut vm_oom = Vm::new_with_profile(
+        Arc::clone(&module),
+        CapProfile::WOT,
+        false,
+        VmLimits {
+            max_memory_bytes: 16 * 1024,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    vm_oom.set_binary_vc_payload(true);
+    assert!(matches!(vm_oom.run(), VmOutcome::HostCall(_)));
+    assert!(matches!(
+        vm_oom.resume(Ok(JsonValue::Object(BTreeMap::from([(
+            "writable".to_string(),
+            JsonValue::Bool(true)
+        )])))),
+        VmOutcome::HostCall(_)
+    ));
+    assert!(matches!(
+        vm_oom.resume(Ok(JsonValue::Object(BTreeMap::from([
+            ("rev".to_string(), JsonValue::String("rev:10".to_string())),
+            ("writable".to_string(), JsonValue::Bool(true)),
+        ])))),
+        VmOutcome::HostCall(_)
+    ));
+    let oom_out = vm_oom.resume_with_payload(Ok(JsonValue::Null), Some(vec![1u8; 65_536]));
+    assert_eq!(oom_out, VmOutcome::LimitExceeded(LimitKind::Memory));
+
+    // 4. Error reply ignores payload and yields guest Result::Err
+    let mut vm_err = Vm::new_with_profile(
+        module,
+        CapProfile::WOT,
+        false,
+        VmLimits::default(),
+    )
+    .unwrap();
+    assert!(matches!(vm_err.run(), VmOutcome::HostCall(_)));
+    assert!(matches!(
+        vm_err.resume(Ok(JsonValue::Object(BTreeMap::from([(
+            "writable".to_string(),
+            JsonValue::Bool(true)
+        )])))),
+        VmOutcome::HostCall(_)
+    ));
+    assert!(matches!(
+        vm_err.resume(Ok(JsonValue::Object(BTreeMap::from([
+            ("rev".to_string(), JsonValue::String("rev:10".to_string())),
+            ("writable".to_string(), JsonValue::Bool(true)),
+        ])))),
+        VmOutcome::HostCall(_)
+    ));
+    let err_out = vm_err.resume_with_payload(
+        Err(TineError::NotFound("missing big.bin".into())),
+        Some(vec![1, 2, 3]),
+    );
+    match err_out {
+        VmOutcome::Finished(Value::Heap(hid)) => {
+            assert!(matches!(vm_err.heap.get(hid).unwrap(), HeapObj::Result(Err(_))));
+        }
+        other => panic!("expected Finished(Err(...)), got {other:?}"),
+    }
+}
+
+#[test]
+fn preemption_cancel_flag_stops_infinite_loop_before_fuel_limit() {
+    let module = Arc::new(compile(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx; loop {} }",
+    ));
+
+    // 1. Pre-cancelled flag stops immediately at start of `run_inner()` with 0 fuel used.
+    let pre_flag = Arc::new(AtomicBool::new(true));
+    let mut vm_pre = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    vm_pre.set_cancel_flag(Some(Arc::clone(&pre_flag)));
+    assert_eq!(vm_pre.run(), VmOutcome::Cancelled);
+    assert!(vm_pre.finished);
+    assert_eq!(vm_pre.fuel_used, 0);
+    assert_eq!(vm_pre.run(), VmOutcome::Error(VmError::AlreadyFinished));
+
+    // 2. Background thread flips cancel flag while `loop {}` is executing.
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_setter = Arc::clone(&flag);
+    let max_fuel = 100_000_000;
+    let mut vm = Vm::new(
+        module,
+        false,
+        VmLimits {
+            max_fuel,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    vm.set_cancel_flag(Some(flag));
+
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        flag_setter.store(true, Ordering::Relaxed);
+    });
+
+    let out = vm.run();
+    handle.join().unwrap();
+    assert_eq!(out, VmOutcome::Cancelled);
+    assert!(vm.finished);
+    assert!(
+        vm.fuel_used < max_fuel,
+        "expected cancellation well before max_fuel ({} < {})",
+        vm.fuel_used,
+        max_fuel
+    );
+}
+
+#[test]
+fn preemption_deadline_stops_infinite_loop_near_deadline() {
+    let module = Arc::new(compile(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx; loop {} }",
+    ));
+
+    // 1. Already-expired deadline stops immediately at start of `run_inner()`.
+    let mut vm_past = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    vm_past.set_deadline(Some(Instant::now() - Duration::from_millis(1)));
+    assert_eq!(vm_past.run(), VmOutcome::LimitExceeded(LimitKind::Time));
+    assert!(vm_past.finished);
+    assert_eq!(vm_past.fuel_used, 0);
+
+    // 2. Future deadline (40 ms) stops infinite loop cleanly near configured deadline.
+    let max_fuel = 100_000_000;
+    let mut vm = Vm::new(
+        module,
+        false,
+        VmLimits {
+            max_fuel,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    let start = Instant::now();
+    vm.set_deadline(Some(start + Duration::from_millis(40)));
+    let out = vm.run();
+    let elapsed = start.elapsed();
+
+    assert_eq!(out, VmOutcome::LimitExceeded(LimitKind::Time));
+    assert!(vm.finished);
+    assert!(
+        vm.fuel_used < max_fuel,
+        "expected deadline preemption well before max_fuel ({} < {})",
+        vm.fuel_used,
+        max_fuel
+    );
+    assert!(
+        elapsed >= Duration::from_millis(35) && elapsed < Duration::from_secs(2),
+        "expected elapsed near 40ms deadline, got {elapsed:?}"
+    );
 }

@@ -13,10 +13,7 @@ use tine_std::json::Value;
 
 use crate::overlay::{CommitStats, OverlayDiffEntry, OverlayFs, OverlayManifest};
 
-/// Default deterministic clock seed (epoch milliseconds) when none is configured.
-pub const DEFAULT_CLOCK_SEED: u64 = 1_700_000_000_000;
-/// Default deterministic PRNG seed when none is configured.
-pub const DEFAULT_RAND_SEED: u64 = 0x7469_6e65_7261_6e64;
+pub use tine_proto::{DEFAULT_CLOCK_SEED, DEFAULT_RAND_SEED};
 
 /// Returns `true` for capabilities handled locally in `tine_host` (Appendix A.4).
 pub fn is_local_capability(capability: &str) -> bool {
@@ -32,6 +29,7 @@ pub struct LocalCapsConfig {
     pub rand_seed: u64,
     pub allow_clock: bool,
     pub allow_rand: bool,
+    pub record_replay_log: bool,
 }
 
 impl Default for LocalCapsConfig {
@@ -43,6 +41,7 @@ impl Default for LocalCapsConfig {
             rand_seed: DEFAULT_RAND_SEED,
             allow_clock: true,
             allow_rand: true,
+            record_replay_log: false,
         }
     }
 }
@@ -57,6 +56,7 @@ pub struct LocalCaps {
     rng_state: u64,
     allow_clock: bool,
     allow_rand: bool,
+    record_replay_log: bool,
     log: HostCallLog,
 }
 
@@ -79,6 +79,7 @@ impl LocalCaps {
             rng_state: config.rand_seed,
             allow_clock: config.allow_clock,
             allow_rand: config.allow_rand,
+            record_replay_log: config.record_replay_log,
             log: HostCallLog::default(),
         })
     }
@@ -93,6 +94,31 @@ impl LocalCaps {
         allow_rand: bool,
         log: HostCallLog,
     ) -> Result<Self> {
+        let record = !log.records.is_empty();
+        Self::from_restored_with_recording(
+            repo_root,
+            work_root,
+            clock_ms,
+            rng_state,
+            allow_clock,
+            allow_rand,
+            log,
+            record,
+        )
+    }
+
+    /// Reconstructs a [`LocalCaps`] sandbox from restored session state with explicit replay-log recording flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_restored_with_recording(
+        repo_root: Option<PathBuf>,
+        work_root: Option<PathBuf>,
+        clock_ms: u64,
+        rng_state: u64,
+        allow_clock: bool,
+        allow_rand: bool,
+        log: HostCallLog,
+        record_replay_log: bool,
+    ) -> Result<Self> {
         let mut caps = Self::new(LocalCapsConfig {
             repo_root,
             work_root,
@@ -100,9 +126,21 @@ impl LocalCaps {
             rand_seed: rng_state,
             allow_clock,
             allow_rand,
+            record_replay_log,
         })?;
         caps.log = log;
         Ok(caps)
+    }
+
+    /// Returns `true` when host-call replay recording is enabled for this session.
+    pub fn is_recording(&self) -> bool {
+        self.record_replay_log
+    }
+
+    /// Sets whether host-call replay recording is enabled for this session.
+    pub fn with_record_replay_log(mut self, enabled: bool) -> Self {
+        self.record_replay_log = enabled;
+        self
     }
 
     /// Attaches a CoW [`OverlayFs`] backing `cx.work` for this session.
@@ -159,25 +197,29 @@ impl LocalCaps {
         &self.log
     }
 
-    /// Appends an external (brain-handled) host call record to the session replay log.
+    /// Appends an external (brain-handled) host call record to the session replay log when recording is active.
     pub fn record_external(&mut self, req: HostRequest, result: Result<Value>) {
-        self.log.records.push(HostCallRecord {
-            capability: req.capability,
-            method: req.method,
-            args: req.args,
-            result,
-        });
+        if self.record_replay_log {
+            self.log.records.push(HostCallRecord {
+                capability: req.capability,
+                method: req.method,
+                args: req.args,
+                result,
+            });
+        }
     }
 
-    /// Dispatches a local capability request (`repo`, `work`, `clock`, `rand`) and records it.
+    /// Dispatches a local capability request (`repo`, `work`, `clock`, `rand`) and records it when recording is active.
     pub fn dispatch(&mut self, req: &HostRequest) -> Result<Value> {
         let res = self.dispatch_inner(req);
-        self.log.records.push(HostCallRecord {
-            capability: req.capability.clone(),
-            method: req.method.clone(),
-            args: req.args.clone(),
-            result: res.clone(),
-        });
+        if self.record_replay_log {
+            self.log.records.push(HostCallRecord {
+                capability: req.capability.clone(),
+                method: req.method.clone(),
+                args: req.args.clone(),
+                result: res.clone(),
+            });
+        }
         res
     }
 

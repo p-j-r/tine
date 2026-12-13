@@ -17,6 +17,7 @@ pub enum LimitKind {
     RecursionDepth,
     Output,
     HostCalls,
+    Time,
 }
 
 impl fmt::Display for LimitKind {
@@ -27,6 +28,7 @@ impl fmt::Display for LimitKind {
             Self::RecursionDepth => write!(f, "recursion depth limit exceeded"),
             Self::Output => write!(f, "output byte limit exceeded"),
             Self::HostCalls => write!(f, "host call limit exceeded"),
+            Self::Time => write!(f, "wall-clock time limit exceeded"),
         }
     }
 }
@@ -55,6 +57,7 @@ pub enum VmError {
     Limit(LimitKind),
     Panic(VmPanic),
     FastPath(String),
+    Cancelled,
 }
 
 impl fmt::Display for VmError {
@@ -67,6 +70,7 @@ impl fmt::Display for VmError {
             Self::Limit(k) => write!(f, "{k}"),
             Self::Panic(p) => write!(f, "{p}"),
             Self::FastPath(m) => write!(f, "fast-path error: {m}"),
+            Self::Cancelled => write!(f, "execution cancelled"),
         }
     }
 }
@@ -103,6 +107,8 @@ pub struct HostCallRequest {
     pub capability: String,
     pub method: String,
     pub args: JsonValue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload: Vec<u8>,
 }
 
 impl HostCallRequest {
@@ -122,6 +128,7 @@ impl From<HostRequest> for HostCallRequest {
             capability: req.capability,
             method: req.method,
             args: req.args,
+            payload: Vec::new(),
         }
     }
 }
@@ -137,6 +144,7 @@ pub enum VmOutcome {
     Panic(VmPanic),
     LimitExceeded(LimitKind),
     Error(VmError),
+    Cancelled,
 }
 
 /// Per-function deterministic fuel profile collected during VM execution (T7).

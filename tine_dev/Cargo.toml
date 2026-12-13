@@ -1,0 +1,24 @@
+[package]
+name = "tine_dev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tine-dev"
+path = "src/main.rs"
+
+[dependencies]
+tine_std.workspace = true
+tine_syntax.workspace = true
+tine_ifgen.workspace = true
+tine_check.workspace = true
+tine_bc.workspace = true
+tine_vm.workspace = true
+tine_snap.workspace = true
+tine_oracle.workspace = true
+tine_bench.workspace = true
+tine_proto.workspace = true
+clap.workspace = true
+serde_json.workspace = true

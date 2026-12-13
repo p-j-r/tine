@@ -1298,7 +1298,7 @@ pub struct SubmitStatus {
     pub main_seq: Option<u64>,
 }
 
-/// Current status of a Grove change returned by [`VcTree::status`].
+/// Current status of a Wot change returned by [`VcTree::status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeStatus {
     pub status: String,
@@ -1306,7 +1306,7 @@ pub struct ChangeStatus {
     pub conflicts: Vec<String>,
 }
 
-/// Server-side Grove version-control root capability (`cx.vc`).
+/// Server-side Wot version-control root capability (`cx.vc`).
 pub struct Vc {
     backend: Arc<dyn HostBackend>,
 }
@@ -1324,7 +1324,7 @@ impl Vc {
         .await
     }
 
-    /// Select a Grove repository handle.
+    /// Select a Wot repository handle.
     pub async fn repo(&self, repo: &str) -> Result<VcRepo> {
         let mut args = BTreeMap::new();
         args.insert("repo".to_string(), Value::String(repo.to_string()));
@@ -1375,7 +1375,7 @@ impl VcRepo {
         .await
     }
 
-    /// Bind this repository handle to a Grove revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).
+    /// Bind this repository handle to a Wot revision selector (`main@tip`, `main@<n>`, `rev:<blake3>`, `change:<uuid>`).
     pub async fn at(&self, rev: &str) -> Result<VcTree> {
         let mut args = BTreeMap::new();
         args.insert("repo".to_string(), Value::String(self.repo.clone()));
@@ -1467,7 +1467,7 @@ impl VcTree {
         .await
     }
 
-    /// Read raw bytes of file `p` at this revision on the Grove server.
+    /// Read raw bytes of file `p` at this revision on the Wot server.
     pub async fn read(&self, p: &str) -> Result<Vec<u8>> {
         let resolved = self.resolve(p)?;
         let mut args = BTreeMap::new();

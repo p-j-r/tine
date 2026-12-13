@@ -31,6 +31,7 @@ fn make_vc_server_cfg(
         auto_promote_fastpath: false,
         wait_fastpath_on_done: false,
         vc_replay_by_object_id,
+        ..HostServerConfig::default()
     }
 }
 
@@ -237,6 +238,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         "op": "start",
         "session_id": "vc-phase1-all",
         "source": phase1_src,
+        "record_replay_log": true,
         "grant": {
             "repo_dir": null,
             "work_dir": null
@@ -300,6 +302,7 @@ fn vc_double_check_enforcement_handle_and_harness_grant() {
         ro: vec!["src/billing".into()],
         rw: vec!["src/billing/fixes".into()],
         deny: vec!["src/billing/secrets".into()],
+        ..Default::default()
     };
     let narrowed = parent
         .attenuate(&VcGrantConfig {
@@ -307,6 +310,7 @@ fn vc_double_check_enforcement_handle_and_harness_grant() {
             ro: vec!["src/billing/fixes".into()],
             rw: vec!["src/billing/fixes/sub".into()],
             deny: vec!["src/billing/fixes/sub/private".into()],
+            ..Default::default()
         })
         .expect("narrowing attenuation should succeed");
     assert_eq!(narrowed.repos, vec!["billing"]);
@@ -341,7 +345,7 @@ fn vc_double_check_enforcement_handle_and_harness_grant() {
     assert!(
         parent
             .attenuate(&VcGrantConfig {
-                rw: vec!["src/billing/fixes/.grove".into()],
+                rw: vec!["src/billing/fixes/.wot".into()],
                 ..Default::default()
             })
             .is_err()
@@ -394,7 +398,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     );
 
     // Harness VcGrantConfig refuses reading outside `ro` or inside `deny`, and refuses
-    // writing to `ro`-only path or protected paths (`.grove/`, `.eh/`, `OWNERS`, `protected_paths`).
+    // writing to `ro`-only path or protected paths (`.wot/`, `.eh/`, `OWNERS`, `protected_paths`).
     let e_outside_ro = matches!(tree.read("other/file.rs").await, Err(TineError::PermissionDenied(_)));
     let e_subdir_out = matches!(tree.subdir("other").await, Err(TineError::PermissionDenied(_)));
     let e_denied = matches!(tree.read("src/billing/secrets/key.rs").await, Err(TineError::PermissionDenied(_)));
@@ -408,13 +412,13 @@ pub async fn run(cx: Cx) -> Result<()> {
         }).await,
         Err(TineError::PermissionDenied(_))
     );
-    let e_prot_grove = matches!(
+    let e_prot_wot = matches!(
         tree.commit(CommitReq {
             base_rev: "main@tip".to_string(),
             change_id: "chg-1".to_string(),
             expected_change_rev: "".to_string(),
-            edits: vec![VcEdit { path: ".grove/config".to_string(), content: Some(b"no".to_vec()) }],
-            description: "protected grove".to_string(),
+            edits: vec![VcEdit { path: ".wot/config".to_string(), content: Some(b"no".to_vec()) }],
+            description: "protected wot".to_string(),
         }).await,
         Err(TineError::PermissionDenied(_))
     );
@@ -459,7 +463,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         e_subdir_out,
         e_denied,
         e_write_ro_only,
-        e_prot_grove,
+        e_prot_wot,
         e_prot_owners,
         e_prot_eh,
         ascii(&ok_bytes),
@@ -515,7 +519,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn vc_grove_acl_denied_even_when_harness_grant_allows() {
+fn vc_wot_acl_denied_even_when_harness_grant_allows() {
     let tmp = TempDir::new().unwrap();
     let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
 
@@ -536,7 +540,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     let first = srv.handle_frame(&RawFrame::json(json!({
         "op": "start",
-        "session_id": "vc-grove-acl",
+        "session_id": "vc-wot-acl",
         "source": src,
         "grant": {
             "vc": {
@@ -553,7 +557,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             "at" => json!({ "ok": true, "value": { "rev": "main@5", "writable": false } }),
             "read" => {
                 assert_eq!(args["path"], "src/billing/payroll.rs");
-                // Harness grant allowed `src/billing/payroll.rs`, so Grove's ACL check rejects it.
+                // Harness grant allowed `src/billing/payroll.rs`, so Wot's ACL check rejects it.
                 json!({
                     "ok": false,
                     "error": {
@@ -661,7 +665,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     drop(srv1);
 
     // Brain restarts on a new HostServer, verifies HMAC tag, restores session, and delivers
-    // Grove's `change_landed` event (`main_seq: 42`).
+    // Wot's `change_landed` event (`main_seq: 42`).
     assert!(verify_snapshot(secret_key, &snap.payload, &hmac_tag));
     let mut tampered = snap.payload.clone();
     tampered[0] ^= 0xff;
@@ -779,7 +783,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(replay_vm.stdout, done.header["stdout"].as_str().unwrap());
     assert!(replay_host.is_exhausted());
 
-    // Simulate Grove object purge: delete blob shard from FsBlobStore -> hydration returns NotFound.
+    // Simulate Wot object purge: delete blob shard from FsBlobStore -> hydration returns NotFound.
     for entry in fs::read_dir(&blob_dir).unwrap() {
         let p = entry.unwrap().path();
         if p.is_dir() {
@@ -793,7 +797,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn vc_memory_limits_and_all_grove_error_codes() {
+fn vc_memory_limits_and_all_wot_error_codes() {
     let tmp = TempDir::new().unwrap();
     let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
 
@@ -854,7 +858,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(lim_s.op(), Some("limit"));
     assert_eq!(lim_s.header["kind"], "memory");
 
-    // 2. All 12 §5 Grove error codes map to exact TineError variants preserving Grove's message.
+    // 2. All 12 §5 Wot error codes map to exact TineError variants preserving Wot's message.
     let err_cases: &[(&str, &str)] = &[
         ("not_found", "NotFound"),
         ("purged", "NotFound"),
@@ -909,7 +913,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     let first_e = srv.handle_frame(&RawFrame::json(json!({
         "op": "start",
-        "session_id": "vc-grove-errors",
+        "session_id": "vc-wot-errors",
         "source": err_src,
         "grant": {},
         "limits": {}
@@ -925,7 +929,7 @@ pub async fn run(cx: Cx) -> Result<()> {
                     "ok": false,
                     "error": {
                         "code": code,
-                        "message": format!("grove-{code}-msg")
+                        "message": format!("wot-{code}-msg")
                     }
                 })
             }
@@ -936,7 +940,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     let expected_lines: Vec<String> = err_cases
         .iter()
         .enumerate()
-        .map(|(i, (code, variant))| format!("{i:02}=>{variant}:grove-{code}-msg"))
+        .map(|(i, (code, variant))| format!("{i:02}=>{variant}:wot-{code}-msg"))
         .collect();
     assert_eq!(
         done_e.header["stdout"],

@@ -35,12 +35,7 @@ pub struct VmRunnerOutput {
 /// Runs a loaded fixture through `tine_check`, `tine_bc`, and `tine_vm` backed by `SimHost`.
 pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError> {
     let t_check = Instant::now();
-    let check_out = check_source(
-        &fixture.solution_rs,
-        CheckOptions {
-            require_entrypoint: true,
-        },
-    );
+    let check_out = check_source(&fixture.solution_rs, CheckOptions::all());
     let check_us = t_check.elapsed().as_micros() as u64;
 
     if check_out.has_errors() {
@@ -107,6 +102,7 @@ pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError
         VmOutcome::Panic(p) => Some(format!("VM panicked: {}", p.message)),
         VmOutcome::LimitExceeded(k) => Some(format!("VM limit exceeded: {k}")),
         VmOutcome::Error(e) => Some(format!("VM error: {e}")),
+        VmOutcome::Cancelled => Some("VM cancelled".to_string()),
         VmOutcome::HostCall(req) => Some(format!(
             "unexpected unresolved host call: {}.{}",
             req.capability, req.method

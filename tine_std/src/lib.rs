@@ -20,3 +20,4 @@ pub mod prelude;
 pub mod regex;
 
 pub use error::{Result, TineError};
+pub use tine_proto::CapProfile;
