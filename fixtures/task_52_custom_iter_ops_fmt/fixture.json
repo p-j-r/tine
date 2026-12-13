@@ -1,0 +1,28 @@
+{
+  "id": "task_52_custom_iter_ops_fmt",
+  "category": "collect_summarize",
+  "prompt": "Read `vectors.txt`, collect into a custom `RingLog` implementing `FromIterator`, `IntoIterator` (by value and by `&RingLog`), `Iterator`, `DoubleEndedIterator`, and `ExactSizeIterator`, aggregate a `Vec2` implementing `std::ops::{Add, AddAssign, Sub, Neg, Index}` and `std::fmt::{Display, Debug}` (with `f.pad` and `f.debug_struct`), write `vec_report.txt` in `cx.work`, and print `count=<n> sum=<vec> rev_first=<vec>`.",
+  "clock_seed": 1700000000000,
+  "rand_seed": 152,
+  "allow_exec": false,
+  "transcript_initial": "{}",
+  "transcript_accept_propose": true,
+  "agents": [],
+  "judge": [],
+  "exec": [],
+  "checker": {
+    "stdout_contains": [
+      "count=3 sum=(12,43) rev_first=(-3,8)"
+    ],
+    "stdout_not_contains": [
+      "ERROR",
+      "panic"
+    ],
+    "work_files_exist": [
+      "vec_report.txt"
+    ],
+    "work_file_contains": {
+      "vec_report.txt": "Vec2 { x: 12, y: 43 }"
+    }
+  }
+}

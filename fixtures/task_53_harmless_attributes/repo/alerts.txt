@@ -1,0 +1,4 @@
+WARN disk usage 82%
+CRIT db pool exhausted
+INFO health check ok
+CRIT auth timeout

@@ -1224,15 +1224,18 @@ impl<'a> Linter<'a> {
                             match arg {
                                 GenericArg::Type(t) => self.check_ty(t, nested_pos),
                                 GenericArg::Lifetime { name, span } => {
-                                    let allow_fmt_anon = name == "_"
+                                    let allow_fmt_anon = matches!(name.as_str(), "_" | "'_")
                                         && path
                                             .segments
                                             .last()
                                             .is_some_and(|s| s.ident == "Formatter");
                                     if !allow_fmt_anon {
+                                        let display_name = name.trim_start_matches('\'');
                                         self.emit(
                                             "T0002",
-                                            format!("explicit lifetime argument `'{name}` is forbidden in Tine"),
+                                            format!(
+                                                "explicit lifetime argument `'{display_name}` is forbidden in Tine"
+                                            ),
                                             *span,
                                             "remove explicit lifetime arguments",
                                         );

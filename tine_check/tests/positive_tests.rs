@@ -25,7 +25,7 @@ fn assert_ok(src: &str, opts: CheckOptions) -> tine_check::CheckOutput {
 }
 
 #[test]
-fn check_all_50_fixture_solutions() {
+fn check_all_55_fixture_solutions() {
     let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -36,7 +36,7 @@ fn check_all_50_fixture_solutions() {
         .filter(|e| e.path().is_dir())
         .collect();
     entries.sort_by_key(|e| e.file_name());
-    assert_eq!(entries.len(), 50, "expected 50 fixture directories");
+    assert_eq!(entries.len(), 55, "expected 55 fixture directories");
 
     for entry in entries {
         let sol_path = entry.path().join("solution.rs");

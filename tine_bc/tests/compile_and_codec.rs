@@ -414,7 +414,7 @@ fn verify_codec_roundtrip_and_hash(module: &BcModule) {
 }
 
 #[test]
-fn compile_and_roundtrip_all_50_fixtures() {
+fn compile_and_roundtrip_all_55_fixtures() {
     let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
@@ -434,8 +434,8 @@ fn compile_and_roundtrip_all_50_fixtures() {
     solution_paths.sort();
     assert_eq!(
         solution_paths.len(),
-        50,
-        "expected exactly 50 fixture solution.rs files"
+        55,
+        "expected exactly 55 fixture solution.rs files"
     );
 
     for sol_path in solution_paths {

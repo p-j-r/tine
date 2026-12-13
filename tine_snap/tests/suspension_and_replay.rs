@@ -1009,3 +1009,38 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(vm_rep.stdout, vm_ref.stdout);
     assert!(replay_host.is_exhausted());
 }
+
+#[test]
+fn b4_task54_v3_snapshot_at_every_step_preserves_live_tree() {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("fixtures/task_54_rc_refcell_weak_tree");
+    let src = fs::read_to_string(fixture_dir.join("solution.rs")).expect("read task_54 solution");
+    let module = compile_tine(&src);
+    let sim = SimHost::new(
+        fixture_dir.join("repo"),
+        SimFixture {
+            id: "task_54_snap".to_string(),
+            category: "collect_summarize".to_string(),
+            ..SimFixture::default()
+        },
+    )
+    .expect("SimHost task_54");
+
+    let mut vm = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    let mut outcome = vm.run();
+    let mut steps = 0usize;
+    while let VmOutcome::HostCall(req) = outcome {
+        steps += 1;
+        let bytes = snapshot_vm(&vm).expect("snapshot task_54");
+        assert_eq!(inspect(&bytes).expect("inspect").version, VERSION_V3);
+        let mut restored = restore_vm(&bytes, module.clone()).expect("restore task_54");
+        let reply = sim.call(req.to_host_request());
+        outcome = restored.resume(reply);
+        vm = restored;
+    }
+    assert!(steps >= 3, "expected tree.csv, scale.txt, and tree_rollup.json calls");
+    assert_ok_unit(&vm, outcome);
+    assert_eq!(vm.stdout, "nodes=4 root_total=160 leaf_parent=api\n");
+}

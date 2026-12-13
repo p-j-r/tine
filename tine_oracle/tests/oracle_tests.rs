@@ -950,7 +950,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 fn verify_fixture_range(start: usize, end: usize) {
     let root = fixtures_dir();
     let dirs = collect_task_dirs(&root);
-    assert_eq!(dirs.len(), 50, "expected 50 fixtures in {root:?}");
+    assert_eq!(dirs.len(), 55, "expected 55 fixtures in {root:?}");
 
     for dir in &dirs[start..end] {
         let name = dir
@@ -1047,6 +1047,11 @@ fn fixtures_37_to_44_coordination_differential() {
 #[test]
 fn fixtures_45_to_50_pure_compute_differential() {
     verify_fixture_range(44, 50);
+}
+
+#[test]
+fn fixtures_51_to_55_new_features_differential() {
+    verify_fixture_range(50, 55);
 }
 
 #[test]

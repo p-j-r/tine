@@ -39,7 +39,8 @@ pub fn parse_cx_file(path: &Path) -> Result<CxInterface, IfgenError> {
     let mut cx_fields: Vec<FieldSpec> = Vec::new();
     let mut cap_types: Vec<CapTypeSpec> = Vec::new();
     let mut methods_by_type: BTreeMap<String, Vec<MethodSpec>> = BTreeMap::new();
-    let mut free_fns: Vec<FreeFnSpec> = Vec::new();
+    let mut trait_impl_host_calls: BTreeMap<String, HostCallInfo> = BTreeMap::new();
+    let mut pending_free_fns: Vec<(FreeFnSpec, Option<String>)> = Vec::new();
 
     for item in &syntax.items {
         match item {
@@ -97,6 +98,15 @@ pub fn parse_cx_file(path: &Path) -> Result<CxInterface, IfgenError> {
             }
             Item::Impl(item_impl) => {
                 if item_impl.trait_.is_some() {
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item
+                            && let Some(hc) = extract_host_call_in_block(&method.block)
+                        {
+                            trait_impl_host_calls
+                                .entry(method.sig.ident.to_string())
+                                .or_insert(hc);
+                        }
+                    }
                     continue;
                 }
                 let Some(type_name) = impl_target_name(&item_impl.self_ty) else {
@@ -119,11 +129,27 @@ pub fn parse_cx_file(path: &Path) -> Result<CxInterface, IfgenError> {
                 if !is_public(&item_fn.vis) {
                     continue;
                 }
-                free_fns.push(parse_free_fn(item_fn)?);
+                let spec = parse_free_fn(item_fn)?;
+                let delegate = extract_delegated_trait_method_in_block(&item_fn.block);
+                pending_free_fns.push((spec, delegate));
             }
             _ => {}
         }
     }
+
+    let mut free_fns: Vec<FreeFnSpec> = pending_free_fns
+        .into_iter()
+        .map(|(mut spec, delegate)| {
+            if spec.host_method.is_none()
+                && let Some(method_ident) = delegate
+                && let Some(hc) = trait_impl_host_calls.get(&method_ident)
+            {
+                spec.host_capability = hc.capability.clone();
+                spec.host_method = hc.method.clone();
+            }
+            spec
+        })
+        .collect();
 
     let cx_doc = cx_doc.ok_or_else(|| {
         IfgenError::Schema(format!("`pub struct Cx` not found in {}", path.display()))
@@ -693,7 +719,7 @@ fn extract_host_call_in_expr(expr: &Expr) -> Option<HostCallInfo> {
             None
         }
         Expr::MethodCall(mc) => {
-            if mc.method == "call_sync"
+            if (mc.method == "call_sync" || mc.method == "call_async")
                 && let Some(first_arg) = mc.args.first()
                 && let Some(method) = extract_string_literal_expr(first_arg)
             {
@@ -723,6 +749,7 @@ fn extract_host_call_in_expr(expr: &Expr) -> Option<HostCallInfo> {
             }
             None
         }
+        Expr::Await(ea) => extract_host_call_in_expr(&ea.base),
         Expr::Try(et) => extract_host_call_in_expr(&et.expr),
         Expr::Paren(ep) => extract_host_call_in_expr(&ep.expr),
         Expr::Reference(er) => extract_host_call_in_expr(&er.expr),
@@ -775,6 +802,41 @@ fn extract_host_call_in_expr(expr: &Expr) -> Option<HostCallInfo> {
         Expr::Index(ei) => extract_host_call_in_expr(&ei.expr)
             .or_else(|| extract_host_call_in_expr(&ei.index)),
         Expr::Cast(ec) => extract_host_call_in_expr(&ec.expr),
+        _ => None,
+    }
+}
+
+fn extract_delegated_trait_method_in_block(block: &Block) -> Option<String> {
+    for stmt in &block.stmts {
+        let expr = match stmt {
+            Stmt::Local(local) => local.init.as_ref().map(|i| &*i.expr),
+            Stmt::Expr(expr, _) => Some(expr),
+            Stmt::Item(_) | Stmt::Macro(_) => None,
+        };
+        if let Some(expr) = expr
+            && let Some(name) = extract_delegated_trait_method_in_expr(expr)
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_delegated_trait_method_in_expr(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Await(ea) => extract_delegated_trait_method_in_expr(&ea.base),
+        Expr::Try(et) => extract_delegated_trait_method_in_expr(&et.expr),
+        Expr::Paren(ep) => extract_delegated_trait_method_in_expr(&ep.expr),
+        Expr::Block(eb) => extract_delegated_trait_method_in_block(&eb.block),
+        Expr::Async(ea) => extract_delegated_trait_method_in_block(&ea.block),
+        Expr::Call(ec) => {
+            if let Expr::Path(ep) = &*ec.func
+                && let Some(seg) = ep.path.segments.last()
+            {
+                return Some(seg.ident.to_string());
+            }
+            extract_delegated_trait_method_in_expr(&ec.func)
+        }
         _ => None,
     }
 }
