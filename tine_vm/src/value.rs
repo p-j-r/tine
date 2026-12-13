@@ -116,6 +116,8 @@ pub enum Projection {
     Deref,
     IterPendingItem,
     IterPeekedItem,
+    UserIterState,
+    SuccessorsCurItem,
 }
 
 /// Concrete memory/register location backing `&T`, `&mut T`, `&[T]`, `&str`, and Q2 field getters.
@@ -200,6 +202,8 @@ pub enum Value {
     F64(f64),
     Ordering(OrderingVal),
     DiffTag(DiffTagVal),
+    FmtAlignment(u8),
+    FmtError,
     FnPtr(FnIdx),
     Cap(CapId),
     Heap(HeapId),
@@ -334,6 +338,8 @@ pub enum ValueKey {
     String(String),
     Ordering(OrderingVal),
     DiffTag(DiffTagVal),
+    FmtAlignment(u8),
+    FmtError,
     Tuple(Vec<ValueKey>),
     Array(Vec<ValueKey>),
     Vec(Vec<ValueKey>),
@@ -384,6 +390,8 @@ impl Hash for ValueKey {
             Self::String(v) => v.hash(state),
             Self::Ordering(v) => Ordering::from(*v).hash(state),
             Self::DiffTag(v) => v.discriminant().hash(state),
+            Self::FmtAlignment(v) => v.hash(state),
+            Self::FmtError => 1_u8.hash(state),
             Self::Tuple(elems) | Self::Array(elems) => {
                 for e in elems {
                     e.hash(state);

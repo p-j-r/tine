@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tine_bc::{BcModule, CapStructKind, FnIdx, Op, Reg, ScalarTy, UnsizeRefKind};
 use tine_check::hir::{
-    BuiltinVariantKind, CapTyKind, CaptureMode, CheckedLit, CheckedTy, FormatSpec, IndexKind,
-    MethodReceiverKind, PanicKind,
+    BuiltinVariantKind, CapTyKind, CaptureMode, CheckedLit, CheckedTy, FormatMode, FormatSegment,
+    FormatSpec, IndexKind, MethodReceiverKind, PanicKind,
 };
 use tine_std::TineError;
 use tine_std::host::HostBackend;
@@ -26,13 +26,16 @@ use crate::fastpath::{
     FastPathError, FastPathHandler, FnExecMode, PathTable, json_to_typed_value, value_to_json,
 };
 use crate::format_and_traits::{
-    LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err, alloc_result_ok,
-    append_place_proj, borrow_resolved_str, format_debug, format_template, read_place_value,
-    read_slice_elem_at, read_str, resolve_mut_slice, resolve_slice, resolve_str, val_eq,
-    val_partial_cmp, write_place_value,
+    FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, LocalReader,
+    LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err, alloc_result_ok,
+    append_place_proj, apply_spec_alignment_if_needed, borrow_resolved_str, fmt_state_from_spec,
+    format_debug, format_template, format_value_with_spec, peel_for_cmp, read_place_value,
+    read_slice_elem_at, read_slice_elems, read_str, render_debug_builder, resolve_mut_slice,
+    resolve_slice, resolve_str, val_eq, val_partial_cmp, value_needs_vm_format, write_place_value,
 };
 use crate::heap::{
-    ClosureCapture, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
+    ClosureCapture, DebugBuilderKind, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap,
+    SLOT_BYTES,
 };
 use crate::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, StrPat, StrSliceRef,
@@ -57,6 +60,7 @@ pub enum ReturnTarget {
         key: ValueKey,
         is_btree: bool,
     },
+    FmtAdvance,
 }
 
 /// Phase of non-recursive bottom-up iterative merge sort for `Slice::sort_by`.
@@ -109,6 +113,7 @@ pub struct CallFrame {
     pub return_target: ReturnTarget,
     pub fn_fuel: u64,
     pub active_iter: Option<IterEvalState>,
+    pub active_fmt: Option<FormatEvalState>,
     pub active_sort_by: Option<SortByState>,
     pub active_sort_key: Option<SortKeyState>,
 }
@@ -323,6 +328,7 @@ impl<'h> Vm<'h> {
             return_target: ReturnTarget::TopLevel,
             fn_fuel: 0,
             active_iter: None,
+            active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
         };
@@ -1155,6 +1161,10 @@ impl<'h> Vm<'h> {
                 self.drive_active_iter()?;
                 continue;
             }
+            if self.frames[top_idx].active_fmt.is_some() {
+                self.drive_active_fmt()?;
+                continue;
+            }
             if self.frames[top_idx].active_sort_by.is_some() {
                 self.drive_active_sort_by()?;
                 continue;
@@ -1327,6 +1337,7 @@ impl<'h> Vm<'h> {
             return_target,
             fn_fuel: 0,
             active_iter: None,
+            active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
         });
@@ -1501,6 +1512,16 @@ impl<'h> Vm<'h> {
                         is_mut: true,
                     }),
                 )
+            }
+            ReturnTarget::FmtAdvance => {
+                if let Some(fmt_state) = self.frames[top_idx].active_fmt.as_mut() {
+                    fmt_state.pending_user_ret = Some(ret_val);
+                    Ok(())
+                } else {
+                    Err(VmError::InvalidBytecode(
+                        "ReturnTarget::FmtAdvance without active_fmt".into(),
+                    ))
+                }
             }
             ReturnTarget::TopLevel => Err(VmError::InvalidBytecode(
                 "unexpected inline TopLevel return".into(),
@@ -2484,6 +2505,50 @@ impl<'h> Vm<'h> {
                         self.charge_fuel(fuel)?;
                         self.init_sort_by_key(dst, target, closure)?;
                     }
+                    MethodAction::StartFormatSingle {
+                        mut finish,
+                        val,
+                        spec,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        match &mut finish {
+                            FormatFinishTarget::WriteStringReg { dst: d }
+                            | FormatFinishTarget::WriteBuilderRef { dst: d, .. }
+                            | FormatFinishTarget::DebugStructField { dst: d, .. }
+                            | FormatFinishTarget::DebugTupleField { dst: d, .. }
+                            | FormatFinishTarget::DebugListOrSetEntry { dst: d, .. }
+                            | FormatFinishTarget::DebugMapKey { dst: d, .. }
+                            | FormatFinishTarget::DebugMapValue { dst: d, .. }
+                            | FormatFinishTarget::DebugMapEntry { dst: d, .. } => *d = dst,
+                        }
+                        self.frames[top_idx].active_fmt =
+                            Some(FormatEvalState::for_single(finish, val, spec));
+                    }
+                    MethodAction::StartDebugEntries {
+                        builder_hid,
+                        iter_hid,
+                        is_map,
+                        alternate,
+                        ret_ref,
+                        fuel,
+                    } => {
+                        self.charge_fuel(fuel)?;
+                        self.frames[top_idx].active_fmt = Some(
+                            FormatEvalState::for_debug_entries(
+                                builder_hid,
+                                iter_hid,
+                                is_map,
+                                alternate,
+                                ret_ref,
+                                dst,
+                            ),
+                        );
+                    }
+                    MethodAction::CallUserFn { fn_idx, args, fuel } => {
+                        self.charge_fuel(fuel)?;
+                        self.invoke_fn(dst, fn_idx, args, ReturnTarget::WriteReg { dst })?;
+                    }
                 }
             }
             Op::CapCall {
@@ -2518,6 +2583,34 @@ impl<'h> Vm<'h> {
                 let mut pairs: Vec<(Value, FormatSpec)> = Vec::with_capacity(args.len());
                 for (r, spec) in args {
                     pairs.push((self.read_current_reg(r)?, spec));
+                }
+                let needs_vm = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    let mut needed = false;
+                    for (val, spec) in &pairs {
+                        if value_needs_vm_format(
+                            &self.module,
+                            &self.heap,
+                            &locals,
+                            val,
+                            matches!(spec.mode, FormatMode::Display),
+                            0,
+                        )? {
+                            needed = true;
+                            break;
+                        }
+                    }
+                    needed
+                };
+                if needs_vm {
+                    self.frames[top_idx].active_fmt = Some(FormatEvalState::for_template(
+                        dst,
+                        template.segments,
+                        pairs,
+                    ));
+                    return Ok(None);
                 }
                 let formatted = {
                     let locals = ReadonlyLocals {
@@ -3278,6 +3371,10 @@ impl<'h> Vm<'h> {
             BuiltinVariantKind::OrderingLess => Value::Ordering(OrderingVal::Less),
             BuiltinVariantKind::OrderingEqual => Value::Ordering(OrderingVal::Equal),
             BuiltinVariantKind::OrderingGreater => Value::Ordering(OrderingVal::Greater),
+            BuiltinVariantKind::FmtAlignmentLeft => Value::FmtAlignment(0),
+            BuiltinVariantKind::FmtAlignmentRight => Value::FmtAlignment(1),
+            BuiltinVariantKind::FmtAlignmentCenter => Value::FmtAlignment(2),
+            BuiltinVariantKind::FmtError => Value::FmtError,
             BuiltinVariantKind::TineError(variant) => {
                 let msg = {
                     let locals = ReadonlyLocals {
@@ -3308,6 +3405,10 @@ impl<'h> Vm<'h> {
             (Value::Ordering(o), BuiltinVariantKind::OrderingGreater) => {
                 Ok(*o == OrderingVal::Greater)
             }
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentLeft) => Ok(*a == 0),
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentRight) => Ok(*a == 1),
+            (Value::FmtAlignment(a), BuiltinVariantKind::FmtAlignmentCenter) => Ok(*a == 2),
+            (Value::FmtError, BuiltinVariantKind::FmtError) => Ok(true),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagEqual) => Ok(*t == DiffTagVal::Equal),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagDelete) => Ok(*t == DiffTagVal::Delete),
             (Value::DiffTag(t), BuiltinVariantKind::DiffTagInsert) => Ok(*t == DiffTagVal::Insert),
@@ -5130,6 +5231,700 @@ impl<'h> Vm<'h> {
         }
     }
 
+    // ── Non-Recursive Active Formatter Pipeline ───────────────────────────────
+
+    fn drive_active_fmt(&mut self) -> Result<(), VmError> {
+        let top_idx = self.frames.len() - 1;
+        let mut state = self.frames[top_idx].active_fmt.take().ok_or_else(|| {
+            VmError::InvalidBytecode("drive_active_fmt called without active_fmt".into())
+        })?;
+        loop {
+            self.charge_fuel(1)?;
+            if state.stack.is_empty() {
+                let final_str = state.last_str.take().unwrap_or_default();
+                match state.finish {
+                    FormatFinishTarget::WriteStringReg { dst } => {
+                        self.charge_fuel(4 + (final_str.len() as u64) / 16)?;
+                        let shid = self.heap.alloc_string(final_str)?;
+                        return self.write_current_reg(dst, Value::Heap(shid));
+                    }
+                    FormatFinishTarget::WriteBuilderRef { ret_ref, dst } => {
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugStructField {
+                        builder_hid,
+                        field_name,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        let add = (field_name.len() + final_str.len() + 32) as u64;
+                        self.heap.ensure_growth(builder_hid, add)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => {
+                                st.entries.push((Some(field_name), final_str));
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugTupleField {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    }
+                    | FormatFinishTarget::DebugListOrSetEntry {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((None, final_str)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapKey {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 16) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.pending_key = Some(final_str),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapValue {
+                        builder_hid,
+                        ret_ref,
+                        dst,
+                    } => {
+                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => {
+                                let k = st.pending_key.take();
+                                st.entries.push((k, final_str));
+                            }
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                    FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: None,
+                        val_v,
+                        alternate,
+                        ret_ref,
+                        dst,
+                    } => {
+                        let spec = fmt_debug_spec(alternate);
+                        state.finish = FormatFinishTarget::DebugMapEntry {
+                            builder_hid,
+                            key_str: Some(final_str),
+                            val_v: val_v.clone(),
+                            alternate,
+                            ret_ref,
+                            dst,
+                        };
+                        state.stack.push(FmtFrame::Value {
+                            val: val_v,
+                            spec,
+                            apply_outer_pad: true,
+                            phase: FmtValuePhase::Start,
+                        });
+                        continue;
+                    }
+                    FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: Some(k),
+                        ret_ref,
+                        dst,
+                        ..
+                    } => {
+                        self.charge_fuel(3 + ((k.len() + final_str.len()) as u64) / 16)?;
+                        self.heap
+                            .ensure_growth(builder_hid, (k.len() + final_str.len() + 32) as u64)?;
+                        match self.heap.get_mut(builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((Some(k), final_str)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(builder_hid)?;
+                        return self.write_current_reg(dst, ret_ref);
+                    }
+                }
+            }
+
+            let frame_idx = state.stack.len() - 1;
+            enum StepAction {
+                Continue,
+                InvokeUserFmt {
+                    fn_idx: FnIdx,
+                    self_ref: Value,
+                    fmt_ref: Value,
+                },
+                PullIter {
+                    iter_hid: HeapId,
+                },
+            }
+            let action = match &mut state.stack[frame_idx] {
+                FmtFrame::Template {
+                    segments,
+                    args,
+                    seg_idx,
+                    waiting_child,
+                    buf,
+                } => {
+                    if *waiting_child {
+                        buf.push_str(&state.last_str.take().unwrap_or_default());
+                        *waiting_child = false;
+                        *seg_idx += 1;
+                        StepAction::Continue
+                    } else if *seg_idx >= segments.len() {
+                        let out = std::mem::take(buf);
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    } else {
+                        match segments[*seg_idx].clone() {
+                            FormatSegment::Literal(lit) => {
+                                buf.push_str(&lit);
+                                *seg_idx += 1;
+                                StepAction::Continue
+                            }
+                            FormatSegment::Placeholder { arg_index, spec } => {
+                                let (val, _) = args[arg_index].clone();
+                                let is_display = matches!(spec.mode, FormatMode::Display);
+                                let needs = {
+                                    let locals = ReadonlyLocals {
+                                        frames: &self.frames,
+                                    };
+                                    value_needs_vm_format(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        &val,
+                                        is_display,
+                                        0,
+                                    )?
+                                };
+                                if needs {
+                                    *waiting_child = true;
+                                    state.stack.push(FmtFrame::Value {
+                                        val,
+                                        spec,
+                                        apply_outer_pad: true,
+                                        phase: FmtValuePhase::Start,
+                                    });
+                                    StepAction::Continue
+                                } else {
+                                    let locals = ReadonlyLocals {
+                                        frames: &self.frames,
+                                    };
+                                    let s = format_value_with_spec(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        &val,
+                                        &spec,
+                                    )?;
+                                    buf.push_str(&s);
+                                    *seg_idx += 1;
+                                    StepAction::Continue
+                                }
+                            }
+                        }
+                    }
+                }
+                FmtFrame::Value {
+                    val,
+                    spec,
+                    apply_outer_pad,
+                    phase,
+                } => match *phase {
+                    FmtValuePhase::WaitUserFmt { fmt_hid } => {
+                        let ret_val = state.pending_user_ret.take().ok_or_else(|| {
+                            VmError::InvalidBytecode("WaitUserFmt missing return value".into())
+                        })?;
+                        let is_err = matches!(
+                            peel_val_ref(&self.module, &self.heap, &self.frames, &ret_val)?,
+                            Value::Heap(rhid) if matches!(self.heap.get(rhid)?, HeapObj::Result(Err(_)))
+                        );
+                        if is_err {
+                            return Err(VmError::Panic(VmPanic {
+                                message: "a formatting trait implementation returned an error when the underlying stream did not: Error"
+                                    .to_string(),
+                                fn_idx: Some(self.frames[top_idx].fn_idx),
+                                pc: Some(self.frames[top_idx].pc as u32),
+                            }));
+                        }
+                        let out = match self.heap.get(fmt_hid)? {
+                            HeapObj::Formatter(fs) => fs.buf.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected Formatter, got {other:?}"
+                                )));
+                            }
+                        };
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    }
+                    FmtValuePhase::WaitChild => {
+                        let mut s = state.last_str.take().unwrap_or_default();
+                        if *apply_outer_pad {
+                            s = apply_spec_alignment_if_needed(&s, spec);
+                        }
+                        state.stack.pop();
+                        state.last_str = Some(s);
+                        StepAction::Continue
+                    }
+                    FmtValuePhase::Start => {
+                        let is_display = matches!(spec.mode, FormatMode::Display);
+                        let needs = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            value_needs_vm_format(
+                                &self.module,
+                                &self.heap,
+                                &locals,
+                                val,
+                                is_display,
+                                0,
+                            )?
+                        };
+                        if !needs {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            let s = format_value_with_spec(
+                                &self.module,
+                                &self.heap,
+                                &locals,
+                                val,
+                                spec,
+                            )?;
+                            state.stack.pop();
+                            state.last_str = Some(s);
+                            StepAction::Continue
+                        } else {
+                            let mut cur = val.clone();
+                            let mut resolved_fn: Option<(FnIdx, HeapId)> = None;
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            for _ in 0..32 {
+                                cur = peel_for_cmp(&self.module, &self.heap, &locals, &cur)?;
+                                if let Value::Heap(hid) = cur {
+                                    match self.heap.get(hid)? {
+                                        HeapObj::Box(inner) | HeapObj::DynError(inner) => {
+                                            cur = inner.clone();
+                                        }
+                                        HeapObj::DynTrait { box_hid, .. } => {
+                                            cur = Value::Heap(*box_hid);
+                                        }
+                                        HeapObj::Struct { struct_id, .. } => {
+                                            if let Some(d) =
+                                                self.module.structs.get(*struct_id as usize)
+                                            {
+                                                let fopt = if is_display {
+                                                    d.display_fn
+                                                } else {
+                                                    d.debug_fn
+                                                };
+                                                if let Some(fn_idx) = fopt {
+                                                    resolved_fn = Some((fn_idx, hid));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        HeapObj::Enum { enum_id, .. } => {
+                                            if let Some(d) =
+                                                self.module.enums.get(*enum_id as usize)
+                                            {
+                                                let fopt = if is_display {
+                                                    d.display_fn
+                                                } else {
+                                                    d.debug_fn
+                                                };
+                                                if let Some(fn_idx) = fopt {
+                                                    resolved_fn = Some((fn_idx, hid));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        _ => break,
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some((fn_idx, target_hid)) = resolved_fn {
+                                let fmt_st = fmt_state_from_spec(spec);
+                                let fmt_hid = self.heap.alloc(HeapObj::Formatter(fmt_st))?;
+                                *phase = FmtValuePhase::WaitUserFmt { fmt_hid };
+                                StepAction::InvokeUserFmt {
+                                    fn_idx,
+                                    self_ref: Value::Ref(Place::heap(target_hid, false)),
+                                    fmt_ref: Value::Ref(Place::heap(fmt_hid, true)),
+                                }
+                            } else if !is_display {
+                                let alternate = fmt_state_from_spec(spec).alternate;
+                                let container_opt = match &cur {
+                                    Value::Ref(p) => {
+                                        if let Ok(rs) =
+                                            resolve_slice(&self.module, &self.heap, &locals, &cur)
+                                            && (p.proj.iter().any(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Projection::SliceRange { .. }
+                                                        | Projection::AsBytes
+                                                )
+                                            }) || matches!(p.root, PlaceRoot::StaticBytes(_)))
+                                        {
+                                            let elems =
+                                                read_slice_elems(&self.module, &self.heap, &rs)?;
+                                            Some((FmtContainerKind::List, elems))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Value::Heap(hid) => match self.heap.get(*hid)? {
+                                        HeapObj::Vec(v) | HeapObj::Array(v) => {
+                                            Some((FmtContainerKind::List, v.clone()))
+                                        }
+                                        HeapObj::Tuple(elems) => {
+                                            Some((FmtContainerKind::Tuple, elems.clone()))
+                                        }
+                                        HeapObj::Option(Some(v)) => {
+                                            Some((FmtContainerKind::OptionSome, vec![v.clone()]))
+                                        }
+                                        HeapObj::Result(Ok(v)) => Some((
+                                            FmtContainerKind::ResultVariant(true),
+                                            vec![v.clone()],
+                                        )),
+                                        HeapObj::Result(Err(v)) => Some((
+                                            FmtContainerKind::ResultVariant(false),
+                                            vec![v.clone()],
+                                        )),
+                                        HeapObj::BTreeSet(s) => Some((
+                                            FmtContainerKind::Set,
+                                            s.values().cloned().collect(),
+                                        )),
+                                        HeapObj::HashSet(s) => Some((
+                                            FmtContainerKind::Set,
+                                            s.values().cloned().collect(),
+                                        )),
+                                        HeapObj::BTreeMap(m) => Some((
+                                            FmtContainerKind::Map,
+                                            m.values()
+                                                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                                                .collect(),
+                                        )),
+                                        HeapObj::HashMap(m) => Some((
+                                            FmtContainerKind::Map,
+                                            m.values()
+                                                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                                                .collect(),
+                                        )),
+                                        HeapObj::Struct { struct_id, fields } => {
+                                            let desc = &self.module.structs[*struct_id as usize];
+                                            if desc.is_tuple {
+                                                Some((
+                                                    FmtContainerKind::TupleStruct {
+                                                        name: desc.name.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            } else {
+                                                Some((
+                                                    FmtContainerKind::Struct {
+                                                        name: desc.name.clone(),
+                                                        field_names: desc.field_names.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            }
+                                        }
+                                        HeapObj::Enum {
+                                            enum_id,
+                                            variant_idx,
+                                            fields,
+                                        } => {
+                                            let vdesc = &self.module.enums[*enum_id as usize]
+                                                .variants[*variant_idx];
+                                            if vdesc.is_tuple {
+                                                Some((
+                                                    FmtContainerKind::TupleStruct {
+                                                        name: vdesc.name.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            } else {
+                                                Some((
+                                                    FmtContainerKind::Struct {
+                                                        name: vdesc.name.clone(),
+                                                        field_names: vdesc.field_names.clone(),
+                                                    },
+                                                    fields.clone(),
+                                                ))
+                                            }
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some((kind, items)) = container_opt {
+                                    *phase = FmtValuePhase::WaitChild;
+                                    state.stack.push(FmtFrame::Container {
+                                        kind,
+                                        items,
+                                        next_idx: 0,
+                                        rendered: Vec::new(),
+                                        alternate,
+                                    });
+                                    StepAction::Continue
+                                } else {
+                                    let s = format_value_with_spec(
+                                        &self.module,
+                                        &self.heap,
+                                        &locals,
+                                        val,
+                                        spec,
+                                    )?;
+                                    state.stack.pop();
+                                    state.last_str = Some(s);
+                                    StepAction::Continue
+                                }
+                            } else {
+                                let s = format_value_with_spec(
+                                    &self.module,
+                                    &self.heap,
+                                    &locals,
+                                    val,
+                                    spec,
+                                )?;
+                                state.stack.pop();
+                                state.last_str = Some(s);
+                                StepAction::Continue
+                            }
+                        }
+                    }
+                },
+                FmtFrame::Container {
+                    kind,
+                    items,
+                    next_idx,
+                    rendered,
+                    alternate,
+                } => {
+                    if rendered.len() < *next_idx {
+                        rendered.push(state.last_str.take().unwrap_or_default());
+                    }
+                    if *next_idx < items.len() {
+                        let child = items[*next_idx].clone();
+                        *next_idx += 1;
+                        let child_spec = fmt_debug_spec(*alternate);
+                        state.stack.push(FmtFrame::Value {
+                            val: child,
+                            spec: child_spec,
+                            apply_outer_pad: false,
+                            phase: FmtValuePhase::Start,
+                        });
+                        StepAction::Continue
+                    } else {
+                        let out = render_container_debug(kind, rendered, *alternate);
+                        state.stack.pop();
+                        state.last_str = Some(out);
+                        StepAction::Continue
+                    }
+                }
+                FmtFrame::DebugEntries {
+                    builder_hid,
+                    iter_hid,
+                    is_map,
+                    alternate,
+                    step,
+                    pending_key,
+                    pending_val,
+                } => match *step {
+                    0 => {
+                        if let Some(opt_item) = state.pending_iter_item.take() {
+                            match opt_item {
+                                None => {
+                                    state.stack.pop();
+                                    state.last_str = Some(String::new());
+                                    StepAction::Continue
+                                }
+                                Some(item) => {
+                                    let spec = fmt_debug_spec(*alternate);
+                                    if !*is_map {
+                                        *step = 1;
+                                        state.stack.push(FmtFrame::Value {
+                                            val: item,
+                                            spec,
+                                            apply_outer_pad: true,
+                                            phase: FmtValuePhase::Start,
+                                        });
+                                        StepAction::Continue
+                                    } else {
+                                        let peeled = peel_val_ref(
+                                            &self.module,
+                                            &self.heap,
+                                            &self.frames,
+                                            &item,
+                                        )?;
+                                        let (k, v) = match peeled {
+                                            Value::Heap(thid) => match self.heap.get(thid)? {
+                                                HeapObj::Tuple(kv) if kv.len() >= 2 => {
+                                                    (kv[0].clone(), kv[1].clone())
+                                                }
+                                                other => {
+                                                    return Err(VmError::InvalidBytecode(
+                                                        format!(
+                                                            "DebugMap::entries expects tuple, got {other:?}"
+                                                        ),
+                                                    ));
+                                                }
+                                            },
+                                            other => {
+                                                return Err(VmError::InvalidBytecode(format!(
+                                                    "DebugMap::entries expects tuple, got {other:?}"
+                                                )));
+                                            }
+                                        };
+                                        *pending_val = Some(v);
+                                        *step = 1;
+                                        state.stack.push(FmtFrame::Value {
+                                            val: k,
+                                            spec,
+                                            apply_outer_pad: true,
+                                            phase: FmtValuePhase::Start,
+                                        });
+                                        StepAction::Continue
+                                    }
+                                }
+                            }
+                        } else {
+                            StepAction::PullIter {
+                                iter_hid: *iter_hid,
+                            }
+                        }
+                    }
+                    1 => {
+                        let s = state.last_str.take().unwrap_or_default();
+                        if !*is_map {
+                            self.heap
+                                .ensure_growth(*builder_hid, (s.len() + 32) as u64)?;
+                            match self.heap.get_mut(*builder_hid)? {
+                                HeapObj::DebugBuilder(st) => st.entries.push((None, s)),
+                                other => {
+                                    return Err(VmError::InvalidBytecode(format!(
+                                        "expected DebugBuilder, got {other:?}"
+                                    )));
+                                }
+                            }
+                            self.heap.sync_slot_cost(*builder_hid)?;
+                            *step = 0;
+                            StepAction::Continue
+                        } else {
+                            *pending_key = Some(s);
+                            let v = pending_val.take().ok_or_else(|| {
+                                VmError::InvalidBytecode("DebugEntries missing map value".into())
+                            })?;
+                            *step = 2;
+                            let val_spec = fmt_debug_spec(*alternate);
+                            state.stack.push(FmtFrame::Value {
+                                val: v,
+                                spec: val_spec,
+                                apply_outer_pad: true,
+                                phase: FmtValuePhase::Start,
+                            });
+                            StepAction::Continue
+                        }
+                    }
+                    2 => {
+                        let vs = state.last_str.take().unwrap_or_default();
+                        let ks = pending_key.take();
+                        let add = ks.as_ref().map_or(0, |k| k.len()) + vs.len() + 32;
+                        self.heap.ensure_growth(*builder_hid, add as u64)?;
+                        match self.heap.get_mut(*builder_hid)? {
+                            HeapObj::DebugBuilder(st) => st.entries.push((ks, vs)),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "expected DebugBuilder, got {other:?}"
+                                )));
+                            }
+                        }
+                        self.heap.sync_slot_cost(*builder_hid)?;
+                        *step = 0;
+                        StepAction::Continue
+                    }
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "invalid DebugEntries step {other}"
+                        )));
+                    }
+                },
+            };
+
+            match action {
+                StepAction::Continue => continue,
+                StepAction::InvokeUserFmt {
+                    fn_idx,
+                    self_ref,
+                    fmt_ref,
+                } => {
+                    self.frames[top_idx].active_fmt = Some(state);
+                    return self.invoke_fn(
+                        0,
+                        fn_idx,
+                        vec![self_ref, fmt_ref],
+                        ReturnTarget::FmtAdvance,
+                    );
+                }
+                StepAction::PullIter { iter_hid } => {
+                    self.frames[top_idx].active_fmt = Some(state);
+                    self.frames[top_idx].active_iter = Some(IterEvalState::for_fmt(iter_hid));
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // ── Non-Recursive Iterator Pipeline State Machine ────────────────────────
 
     fn start_iterator_peek(&mut self, dst_opt: Reg, recv: &Value) -> Result<(), VmError> {
@@ -5205,6 +6000,16 @@ impl<'h> Vm<'h> {
                         let ohid = self.heap.alloc(HeapObj::Option(opt))?;
                         self.write_current_reg(dst_opt, Value::Heap(ohid))?;
                     }
+                    IterFinishTarget::FeedFormat => {
+                        if let Some(fmt_state) = self.frames[top_idx].active_fmt.as_mut() {
+                            fmt_state.pending_iter_item = Some(res_opt);
+                        } else {
+                            return Err(VmError::InvalidBytecode(
+                                "IterFinishTarget::FeedFormat without active_fmt".into(),
+                            ));
+                        }
+                        return Ok(());
+                    }
                 }
                 return Ok(());
             };
@@ -5240,7 +6045,10 @@ impl<'h> Vm<'h> {
                         | IterNode::SetIntoIter { .. }
                         | IterNode::OptionIter { .. }
                         | IterNode::OptionIntoIter { .. }
-                        | IterNode::Range { .. } => {
+                        | IterNode::Range { .. }
+                        | IterNode::Once { .. }
+                        | IterNode::Repeat { .. }
+                        | IterNode::Empty => {
                             let v = self.step_source_iter(iter_id, reverse)?;
                             state.stack.pop();
                             state.pending_value = Some(v);
@@ -5480,6 +6288,75 @@ impl<'h> Vm<'h> {
                                 });
                             }
                             self.frames[top_idx].active_iter = Some(state);
+                        }
+                        IterNode::FromFn { closure } => {
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::FromFnWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                closure,
+                                Vec::new(),
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                        IterNode::Successors { mut next, func, .. } => {
+                            let Some(item) = next.take() else {
+                                state.pending_value = Some(None);
+                                state.stack.pop();
+                                self.frames[top_idx].active_iter = Some(state);
+                                continue;
+                            };
+                            if let HeapObj::Iter(IterNode::Successors {
+                                next: ns,
+                                cur_item: cs,
+                                ..
+                            }) = self.heap.get_mut(iter_id)?
+                            {
+                                *ns = None;
+                                *cs = Some(item);
+                            }
+                            let item_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::SuccessorsCurItem],
+                                is_mut: false,
+                            });
+                            state.stack.last_mut().unwrap().phase =
+                                IterFramePhase::SuccessorsWaitClosure;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_closure_val(
+                                func,
+                                vec![item_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
+                        }
+                        IterNode::UserIter {
+                            next_fn,
+                            next_back_fn,
+                            ..
+                        } => {
+                            let fn_idx = if reverse {
+                                next_back_fn.ok_or_else(|| {
+                                    VmError::InvalidBytecode(
+                                        "DoubleEndedIterator::rev on UserIter without next_back_fn"
+                                            .into(),
+                                    )
+                                })?
+                            } else {
+                                next_fn
+                            };
+                            let state_ref = Value::Ref(Place {
+                                root: PlaceRoot::Heap(iter_id),
+                                proj: vec![Projection::UserIterState],
+                                is_mut: true,
+                            });
+                            state.stack.last_mut().unwrap().phase = IterFramePhase::UserIterWait;
+                            self.frames[top_idx].active_iter = Some(state);
+                            return self.invoke_fn(
+                                0,
+                                fn_idx,
+                                vec![state_ref],
+                                ReturnTarget::IterAdvance { iter_id },
+                            );
                         }
                     }
                 }
@@ -6008,6 +6885,86 @@ impl<'h> Vm<'h> {
                     });
                     self.frames[top_idx].active_iter = Some(state);
                 }
+                IterFramePhase::FromFnWaitClosure => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("FromFnWaitClosure missing return value".into())
+                    })?;
+                    let item = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "from_fn closure must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "from_fn closure must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    state.pending_value = Some(item);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::SuccessorsWaitClosure => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode(
+                            "SuccessorsWaitClosure missing return value".into(),
+                        )
+                    })?;
+                    let next_opt = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "successors closure must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "successors closure must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    let yielded = if let HeapObj::Iter(IterNode::Successors {
+                        next, cur_item, ..
+                    }) = self.heap.get_mut(iter_id)?
+                    {
+                        *next = next_opt;
+                        cur_item.take()
+                    } else {
+                        return Err(VmError::InvalidBytecode("expected Successors".into()));
+                    };
+                    state.pending_value = Some(yielded);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
+                IterFramePhase::UserIterWait => {
+                    let opt_ret = state.pending_value.take().flatten().ok_or_else(|| {
+                        VmError::InvalidBytecode("UserIterWait missing return value".into())
+                    })?;
+                    let item = match peel_val_ref(&self.module, &self.heap, &self.frames, &opt_ret)? {
+                        Value::Heap(hid) => match self.heap.get(hid)? {
+                            HeapObj::Option(opt) => opt.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "Iterator::next must return Option, got {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Iterator::next must return Option, got {other:?}"
+                            )));
+                        }
+                    };
+                    state.pending_value = Some(item);
+                    state.stack.pop();
+                    self.frames[top_idx].active_iter = Some(state);
+                }
             }
         }
     }
@@ -6031,6 +6988,26 @@ impl<'h> Vm<'h> {
                 } else {
                     tine_check::hir::IterKind::Range
                 }),
+                HeapObj::Struct { struct_id, .. }
+                    if self
+                        .module
+                        .structs
+                        .get(*struct_id as usize)
+                        .and_then(|s| s.iter_next_fn)
+                        .is_some() =>
+                {
+                    Some(tine_check::hir::IterKind::UserIter)
+                }
+                HeapObj::Enum { enum_id, .. }
+                    if self
+                        .module
+                        .enums
+                        .get(*enum_id as usize)
+                        .and_then(|e| e.iter_next_fn)
+                        .is_some() =>
+                {
+                    Some(tine_check::hir::IterKind::UserIter)
+                }
                 HeapObj::String(_) => None,
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
@@ -6734,6 +7711,16 @@ impl<'h> Vm<'h> {
                 }
                 Ok(Some(val))
             }
+            IterNode::Once { .. } => match self.heap.get_mut(iter_id)? {
+                HeapObj::Iter(IterNode::Once { item }) => Ok(item.take()),
+                _ => unreachable!(),
+            },
+            IterNode::Repeat { item } => {
+                self.charge_fuel(1)?;
+                let cloned = self.heap.deep_clone_value(&item)?;
+                Ok(Some(cloned))
+            }
+            IterNode::Empty => Ok(None),
             other => Err(VmError::InvalidBytecode(format!(
                 "step_source_iter called on adapter {other:?}"
             ))),
@@ -7874,5 +8861,88 @@ fn eval_cast(_from: ScalarTy, to: ScalarTy, sv: &Value) -> Result<Value, VmError
         other => Err(VmError::InvalidBytecode(format!(
             "cannot Cast non-scalar {other:?}"
         ))),
+    }
+}
+
+fn fmt_debug_spec(alternate: bool) -> FormatSpec {
+    if alternate {
+        FormatSpec {
+            mode: FormatMode::DebugPretty,
+            raw_spec: "#?".to_string(),
+        }
+    } else {
+        FormatSpec {
+            mode: FormatMode::Debug,
+            raw_spec: "?".to_string(),
+        }
+    }
+}
+
+fn render_container_debug(
+    kind: &FmtContainerKind,
+    rendered: &[String],
+    alternate: bool,
+) -> String {
+    match kind {
+        FmtContainerKind::Tuple => {
+            if rendered.is_empty() {
+                return "()".to_string();
+            }
+            if rendered.len() == 1 {
+                if alternate {
+                    let indented = rendered[0]
+                        .split('\n')
+                        .map(|l| format!("    {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return format!("(\n{indented},\n)");
+                }
+                return format!("({},)", rendered[0]);
+            }
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, "", &entries, false, alternate)
+        }
+        FmtContainerKind::List => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::List, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Set => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Set, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Map => {
+            let entries: Vec<(Option<String>, String)> = rendered
+                .chunks_exact(2)
+                .map(|c| (Some(c[0].clone()), c[1].clone()))
+                .collect();
+            render_debug_builder(DebugBuilderKind::Map, "", &entries, false, alternate)
+        }
+        FmtContainerKind::Struct { name, field_names } => {
+            let entries: Vec<(Option<String>, String)> = field_names
+                .iter()
+                .zip(rendered.iter())
+                .map(|(n, v)| (Some(n.clone()), v.clone()))
+                .collect();
+            render_debug_builder(DebugBuilderKind::Struct, name, &entries, false, alternate)
+        }
+        FmtContainerKind::TupleStruct { name } => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, name, &entries, false, alternate)
+        }
+        FmtContainerKind::OptionSome => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            render_debug_builder(DebugBuilderKind::Tuple, "Some", &entries, false, alternate)
+        }
+        FmtContainerKind::ResultVariant(is_ok) => {
+            let entries: Vec<(Option<String>, String)> =
+                rendered.iter().map(|s| (None, s.clone())).collect();
+            let vname = if *is_ok { "Ok" } else { "Err" };
+            render_debug_builder(DebugBuilderKind::Tuple, vname, &entries, false, alternate)
+        }
     }
 }

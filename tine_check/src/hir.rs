@@ -233,6 +233,12 @@ pub enum IterKind {
     Cloned,
     Inspect,
     OpaqueFnIter,
+    Once,
+    Repeat,
+    Empty,
+    FromFn,
+    Successors,
+    UserIter,
 }
 
 /// Concrete, monomorphized type in [`CheckedProgram`].
@@ -301,6 +307,15 @@ pub enum CheckedTy {
     Captures,
     DiffLine,
     DiffTag,
+    FmtFormatter,
+    FmtError,
+    FmtAlignment,
+    FmtDebugStruct,
+    FmtDebugTuple,
+    FmtDebugList,
+    FmtDebugSet,
+    FmtDebugMap,
+    DynError,
     Struct(StructId),
     Enum(EnumId),
     DynTrait(TraitId),
@@ -427,6 +442,12 @@ pub struct CheckedStruct {
     pub kind: CheckedStructKind,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnId>,
+    pub debug_fn: Option<FnId>,
+    pub error_source_fn: Option<FnId>,
+    pub iter_next_fn: Option<FnId>,
+    pub iter_next_back_fn: Option<FnId>,
+    pub iter_len_fn: Option<FnId>,
     pub span: Span,
 }
 
@@ -452,6 +473,12 @@ pub struct CheckedEnum {
     pub variants: Vec<CheckedVariant>,
     pub derives: Vec<DeriveKind>,
     pub is_copy: bool,
+    pub display_fn: Option<FnId>,
+    pub debug_fn: Option<FnId>,
+    pub error_source_fn: Option<FnId>,
+    pub iter_next_fn: Option<FnId>,
+    pub iter_next_back_fn: Option<FnId>,
+    pub iter_len_fn: Option<FnId>,
     pub span: Span,
 }
 
@@ -662,6 +689,10 @@ pub enum BuiltinVariantKind {
     OrderingLess,
     OrderingEqual,
     OrderingGreater,
+    FmtAlignmentLeft,
+    FmtAlignmentRight,
+    FmtAlignmentCenter,
+    FmtError,
     TineError(String),
 }
 
@@ -684,11 +715,15 @@ pub enum UnsizeKind {
     DerefStr,
     DerefSlice,
     RefMutToRef,
+    ToDynError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TryKind {
-    Result { convert_err_from: bool },
+    Result {
+        convert_err_from: bool,
+        from_fn: Option<FnId>,
+    },
     Option,
 }
 

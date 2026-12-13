@@ -1032,6 +1032,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     );
                     Ok(dst)
                 }
+                UnsizeKind::ToDynError => {
+                    let src = self.compile_expr(inner)?;
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            path: "Error::to_dyn".to_owned(),
+                            type_args: vec![expr.ty.clone()],
+                            args: vec![src],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                }
             },
             CheckedExprKind::Binary { op, lhs, rhs } => self.compile_binary(*op, lhs, rhs, &expr.ty, span),
             CheckedExprKind::Assign { target, op, value } => {
@@ -1946,7 +1960,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 );
                 Ok(dst)
             }
-            TryKind::Result { convert_err_from } => {
+            TryKind::Result {
+                convert_err_from,
+                from_fn,
+            } => {
                 self.emit(
                     Op::TestBuiltinVariant {
                         dst_bool: ok_flag,
@@ -1966,7 +1983,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
-                let final_err = if convert_err_from {
+                let final_err = if let Some(fid) = from_fn {
+                    let conv = self.alloc_reg()?;
+                    self.emit(
+                        Op::Call {
+                            dst: conv,
+                            fn_idx: fid.0 as FnIdx,
+                            args: vec![err_reg],
+                        },
+                        span,
+                    );
+                    conv
+                } else if convert_err_from {
                     let from_ty = match &inner.ty {
                         CheckedTy::Result { err, .. } => (**err).clone(),
                         _ => CheckedTy::TineError,
@@ -2244,6 +2272,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedTy::Unit => {
                 self.emit(Op::LoadUnit { dst }, span);
+            }
+            CheckedTy::FmtError => {
+                self.emit(
+                    Op::MakeBuiltinVariant {
+                        dst,
+                        kind: BuiltinVariantKind::FmtError,
+                        fields: Vec::new(),
+                    },
+                    span,
+                );
             }
             CheckedTy::String => {
                 self.emit(
@@ -2728,6 +2766,32 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     dst: iter_reg,
                     src: reg,
                     kind,
+                    extra: None,
+                },
+                span,
+            );
+            Ok((iter_reg, item_ty))
+        } else if let Some(next_fid) = match peel_refs_ty(&expr.ty) {
+            CheckedTy::Struct(sid) => self.prog.checked.structs.get(sid.0).and_then(|s| s.iter_next_fn),
+            CheckedTy::Enum(eid) => self.prog.checked.enums.get(eid.0).and_then(|e| e.iter_next_fn),
+            _ => None,
+        } {
+            let item_ty = match self
+                .prog
+                .checked
+                .functions
+                .get(next_fid.0)
+                .map(|f| &f.ret_ty)
+            {
+                Some(CheckedTy::Option(inner)) => (**inner).clone(),
+                _ => CheckedTy::Unit,
+            };
+            let iter_reg = self.alloc_reg()?;
+            self.emit(
+                Op::IterMake {
+                    dst: iter_reg,
+                    src: reg,
+                    kind: IterKind::UserIter,
                     extra: None,
                 },
                 span,
@@ -5661,31 +5725,52 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
-                let unused = self.alloc_reg()?;
-                self.emit(
-                    Op::CallMethod {
-                        dst: unused,
-                        receiver: writer_reg,
-                        receiver_kind: MethodReceiverKind::RefMut,
-                        owner: "String".to_owned(),
-                        method: "push_str".to_owned(),
-                        type_args: Vec::new(),
-                        args: vec![str_ref],
-                    },
-                    span,
+                let is_fmt_writer = matches!(
+                    &writer_expr.ty,
+                    CheckedTy::Ref { inner, .. } if matches!(inner.as_ref(), CheckedTy::FmtFormatter)
                 );
-                let unit = self.alloc_reg()?;
-                self.emit(Op::LoadUnit { dst: unit }, span);
-                let dst = self.alloc_reg()?;
-                self.emit(
-                    Op::MakeBuiltinVariant {
-                        dst,
-                        kind: BuiltinVariantKind::ResultOk,
-                        fields: vec![(None, unit)],
-                    },
-                    span,
-                );
-                Ok(dst)
+                if is_fmt_writer {
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallMethod {
+                            dst,
+                            receiver: writer_reg,
+                            receiver_kind: MethodReceiverKind::RefMut,
+                            owner: "Formatter".to_owned(),
+                            method: "write_str".to_owned(),
+                            type_args: Vec::new(),
+                            args: vec![str_ref],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                } else {
+                    let unused = self.alloc_reg()?;
+                    self.emit(
+                        Op::CallMethod {
+                            dst: unused,
+                            receiver: writer_reg,
+                            receiver_kind: MethodReceiverKind::RefMut,
+                            owner: "String".to_owned(),
+                            method: "push_str".to_owned(),
+                            type_args: Vec::new(),
+                            args: vec![str_ref],
+                        },
+                        span,
+                    );
+                    let unit = self.alloc_reg()?;
+                    self.emit(Op::LoadUnit { dst: unit }, span);
+                    let dst = self.alloc_reg()?;
+                    self.emit(
+                        Op::MakeBuiltinVariant {
+                            dst,
+                            kind: BuiltinVariantKind::ResultOk,
+                            fields: vec![(None, unit)],
+                        },
+                        span,
+                    );
+                    Ok(dst)
+                }
             }
         }
     }
@@ -6862,6 +6947,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 // ── Pure helpers ─────────────────────────────────────────────────────────
 
 fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
+    let display_fn = s.display_fn.map(|f| f.0 as FnIdx);
+    let debug_fn = s.debug_fn.map(|f| f.0 as FnIdx);
+    let error_source_fn = s.error_source_fn.map(|f| f.0 as FnIdx);
+    let iter_next_fn = s.iter_next_fn.map(|f| f.0 as FnIdx);
+    let iter_next_back_fn = s.iter_next_back_fn.map(|f| f.0 as FnIdx);
+    let iter_len_fn = s.iter_len_fn.map(|f| f.0 as FnIdx);
     match &s.kind {
         CheckedStructKind::Named(fields) => BcStructDesc {
             name: s.name.clone(),
@@ -6871,6 +6962,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: fields.iter().map(|f| f.ty.clone()).collect(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
         CheckedStructKind::Tuple(elems) => BcStructDesc {
             name: s.name.clone(),
@@ -6880,6 +6977,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: elems.clone(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
         CheckedStructKind::Unit => BcStructDesc {
             name: s.name.clone(),
@@ -6889,6 +6992,12 @@ fn lower_struct_desc(s: &CheckedStruct) -> BcStructDesc {
             field_tys: Vec::new(),
             derives: s.derives.clone(),
             is_copy: s.is_copy,
+            display_fn,
+            debug_fn,
+            error_source_fn,
+            iter_next_fn,
+            iter_next_back_fn,
+            iter_len_fn,
         },
     }
 }
@@ -6929,6 +7038,12 @@ fn lower_enum_desc(e: &CheckedEnum) -> BcEnumDesc {
         variants,
         derives: e.derives.clone(),
         is_copy: e.is_copy,
+        display_fn: e.display_fn.map(|f| f.0 as FnIdx),
+        debug_fn: e.debug_fn.map(|f| f.0 as FnIdx),
+        error_source_fn: e.error_source_fn.map(|f| f.0 as FnIdx),
+        iter_next_fn: e.iter_next_fn.map(|f| f.0 as FnIdx),
+        iter_next_back_fn: e.iter_next_back_fn.map(|f| f.0 as FnIdx),
+        iter_len_fn: e.iter_len_fn.map(|f| f.0 as FnIdx),
     }
 }
 

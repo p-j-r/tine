@@ -586,3 +586,239 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(vm_ref.stdout.contains("|-128") || vm_ref.stdout.starts_with("-128|32000|65500|-999|"));
     assert!(vm_ref.stdout.ends_with("|true|1.1|1.1\n"));
 }
+
+#[test]
+fn b2_v3_snapshot_preserves_user_iter_and_fmt_across_suspend() {
+    use tine_check::hir::{FormatMode, FormatSegment, FormatSpec};
+    use tine_snap::encode_v2;
+    use tine_vm::format_and_traits::{
+        FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget,
+    };
+    use tine_vm::heap::{DebugBuilderKind, DebugBuilderState, FmtState, HeapSlot};
+    use tine_vm::iter::{IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode};
+    use tine_vm::value::HeapId;
+    use tine_vm::vm::ReturnTarget;
+
+    let src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Debug, Display, Formatter};
+
+struct Stepper {
+    n: i32,
+}
+
+impl Iterator for Stepper {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.n <= 0 {
+            None
+        } else {
+            let v = self.n;
+            self.n -= 1;
+            Some(v)
+        }
+    }
+}
+
+impl Display for Stepper {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.pad(&format!("step={}", self.n))
+    }
+}
+
+impl Debug for Stepper {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("Stepper").field("n", &self.n).finish()
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut it = Stepper { n: 4 };
+    let first = it.next().unwrap();
+    let s1 = format!("{:>9}", it);
+    let _t = cx.clock.now().await?;
+    let rest: Vec<i32> = it.map(|x| x * 10).collect();
+    println!("{}|{}|{:?}|{:?}", first, s1, Stepper { n: 9 }, rest);
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+
+    // Restore and resume mid-run over Stepper iterator and custom Display/Debug
+    let mut vm_res = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(42)));
+    let out_res = vm_res.resume(Ok(JsonValue::Int(42)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_res, out_res);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_ref.stdout, "4|   step=3|Stepper { n: 9 }|[30, 20, 10]\n");
+
+    // Roundtrip V3 codec over all active B2 mid-pipeline states (`FormatEvalState`,
+    // `Formatter`, `DebugBuilder`, `DynError`, `Once`, `Repeat`, `Empty`, `FromFn`,
+    // `Successors`, `UserIter`, `FeedFormat`, `FmtAdvance`) and verify V2 rejects them.
+    let mut data = decode_latest(&v3_bytes).expect("decode_latest");
+    let fmt_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::Formatter(FmtState {
+            buf: "hi".to_string(),
+            width: Some(6),
+            precision: Some(3),
+            fill: '*',
+            align: Some(1),
+            alternate: true,
+            sign_plus: false,
+            sign_zero: false,
+        }),
+    });
+    let dbg_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::DebugBuilder(DebugBuilderState {
+            kind: DebugBuilderKind::Map,
+            fmt_hid,
+            name: String::new(),
+            entries: vec![(Some("k".to_string()), "1".to_string())],
+            pending_key: Some("k2".to_string()),
+            non_exhaustive: false,
+            alternate: true,
+        }),
+    });
+    let dyn_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 16,
+        obj: HeapObj::DynError(Value::FmtError),
+    });
+    let it_hid = HeapId(data.heap.slots.len() as u32);
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 64,
+        obj: HeapObj::Iter(IterNode::UserIter {
+            state: Value::FmtAlignment(2),
+            next_fn: 0,
+            next_back_fn: Some(1),
+            len_fn: None,
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::Once {
+            item: Some(Value::I32(7)),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::Repeat {
+            item: Value::Bool(true),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 16,
+        obj: HeapObj::Iter(IterNode::Empty),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 32,
+        obj: HeapObj::Iter(IterNode::FromFn {
+            closure: Value::FnPtr(0),
+        }),
+    });
+    data.heap.slots.push(HeapSlot {
+        byte_cost: 48,
+        obj: HeapObj::Iter(IterNode::Successors {
+            next: Some(Value::I32(1)),
+            cur_item: Some(Value::I32(0)),
+            func: Value::FnPtr(1),
+        }),
+    });
+    data.heap.used_bytes += 64 + 64 + 16 + 64 + 32 + 32 + 16 + 32 + 48;
+    data.heap.peak_bytes = data.heap.peak_bytes.max(data.heap.used_bytes);
+    data.frames[0].active_iter = Some(IterEvalState {
+        target: IterFinishTarget::FeedFormat,
+        stack: vec![
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::UserIterWait,
+            },
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::FromFnWaitClosure,
+            },
+            IterFrame {
+                iter_id: it_hid,
+                reverse: false,
+                phase: IterFramePhase::SuccessorsWaitClosure,
+            },
+        ],
+        pending_value: Some(Some(Value::Heap(dyn_hid))),
+    });
+    data.frames[0].active_fmt = Some(FormatEvalState {
+        finish: FormatFinishTarget::DebugMapEntry {
+            builder_hid: dbg_hid,
+            key_str: Some("k".to_string()),
+            val_v: Value::FmtAlignment(1),
+            alternate: true,
+            ret_ref: Value::Unit,
+            dst: 0,
+        },
+        stack: vec![
+            FmtFrame::Template {
+                segments: vec![
+                    FormatSegment::Literal("a=".to_string()),
+                    FormatSegment::Placeholder {
+                        arg_index: 0,
+                        spec: FormatSpec {
+                            mode: FormatMode::DebugPretty,
+                            raw_spec: "#?".to_string(),
+                        },
+                    },
+                ],
+                args: vec![(
+                    Value::I32(1),
+                    FormatSpec {
+                        mode: FormatMode::Display,
+                        raw_spec: String::new(),
+                    },
+                )],
+                seg_idx: 1,
+                waiting_child: true,
+                buf: "a=".to_string(),
+            },
+            FmtFrame::Value {
+                val: Value::Heap(dyn_hid),
+                spec: FormatSpec {
+                    mode: FormatMode::Debug,
+                    raw_spec: "?".to_string(),
+                },
+                apply_outer_pad: true,
+                phase: FmtValuePhase::WaitUserFmt { fmt_hid },
+            },
+            FmtFrame::DebugEntries {
+                builder_hid: dbg_hid,
+                iter_hid: it_hid,
+                is_map: true,
+                alternate: true,
+                step: 1,
+                pending_key: Some("k".to_string()),
+                pending_val: Some(Value::I32(5)),
+            },
+        ],
+        last_str: Some("v".to_string()),
+        pending_user_ret: Some(Value::Unit),
+        pending_iter_item: Some(None),
+    });
+    data.frames[0].return_target = ReturnTarget::FmtAdvance;
+
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+    let encoded_b2 = encode_v3(&data).expect("encode_v3 B2 state");
+    let decoded_b2 = decode_latest(&encoded_b2).expect("decode_latest B2 state");
+    assert_eq!(decoded_b2.frames[0].active_fmt, data.frames[0].active_fmt);
+    assert_eq!(decoded_b2.frames[0].active_iter, data.frames[0].active_iter);
+    assert_eq!(decoded_b2.frames[0].return_target, ReturnTarget::FmtAdvance);
+}

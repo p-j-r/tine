@@ -158,6 +158,7 @@ pub enum InferredUnsize {
     DerefStr,
     DerefSlice,
     RefMutToRef,
+    ToDynError,
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +542,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
             None,
             c_ty.clone(),
             None,
+            BTreeMap::new(),
         );
         let checked = bc.check_expr_expect(expr, Some(&c_ty));
         bc.coerce_or_unify(&checked.ty, &c_ty, expr.span());
@@ -554,7 +556,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
         let Some(ref body_ast) = raw.fns[idx].body else {
             continue;
         };
-        let (f_id, f_mod_id, f_generics, f_owner_self, f_ret_ty, f_impl_iter) = {
+        let (f_id, f_mod_id, f_generics, f_owner_self, f_ret_ty, f_impl_iter, f_assoc_types) = {
             let f = &raw.fns[idx];
             (
                 f.id,
@@ -563,6 +565,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
                 f.owner_self_ty.clone(),
                 f.ret_ty.clone(),
                 f.impl_iter_ret.clone(),
+                f.assoc_types.clone(),
             )
         };
         let f_params = &raw.fns[idx].params;
@@ -577,6 +580,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
             f_owner_self,
             f_ret_ty.clone(),
             f_impl_iter.clone(),
+            f_assoc_types,
         );
 
         let mut params_out = Vec::with_capacity(f_params.len());
@@ -635,6 +639,7 @@ pub fn infer_program(raw: ResolvedProgram, diags: &mut Vec<Diagnostic>) -> Infer
     }
 
     validate_derive_field_bounds(&raw, &mut tcx, diags);
+    validate_trait_impl_supertraits(&raw, &mut tcx, diags);
 
     InferredProgram {
         raw,
@@ -657,6 +662,7 @@ struct BodyChecker<'a> {
     ret_ty: InferTy,
     impl_iter_ret: Option<(usize, InferTy)>,
     impl_iter_concrete: Option<InferTy>,
+    assoc_types: BTreeMap<String, InferTy>,
     scopes: Vec<BTreeMap<String, LocalBinding>>,
     top_locals: Vec<InferredLocal>,
     top_next_var: usize,
@@ -678,6 +684,7 @@ impl<'a> BodyChecker<'a> {
         self_ty: Option<InferTy>,
         ret_ty: InferTy,
         impl_iter_ret: Option<(usize, InferTy)>,
+        assoc_types: BTreeMap<String, InferTy>,
     ) -> Self {
         Self {
             raw,
@@ -691,6 +698,7 @@ impl<'a> BodyChecker<'a> {
             ret_ty,
             impl_iter_ret,
             impl_iter_concrete: None,
+            assoc_types,
             scopes: vec![BTreeMap::new()],
             top_locals: Vec::new(),
             top_next_var: 0,
@@ -952,7 +960,30 @@ impl<'a> BodyChecker<'a> {
             }
         }
 
-        // &String -> &str, &Vec<T> -> &[T], &[T; N] -> &[T], &mut T -> &T, &&T -> &T
+        // &Concrete / &mut Concrete / Box<Concrete> -> &DynError / Box<DynError>
+        if let (InferTy::Box(inner_a), InferTy::Box(inner_e)) = (&a, &e) {
+            let inner_e_s = self.tcx.resolve_shallow(inner_e);
+            if inner_e_s == InferTy::DynError {
+                let concrete = self.tcx.resolve_shallow(inner_a);
+                if concrete != InferTy::DynError {
+                    self.obligations.push(Obligation::BuiltinTrait {
+                        ty: concrete,
+                        tr: BuiltinTrait::Error,
+                        span,
+                    });
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::ToDynError,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+            }
+        }
+
+        // &String -> &str, &Vec<T> -> &[T], &[T; N] -> &[T], &mut T -> &T, &&T -> &T, &Err -> &dyn Error
         if let (
             InferTy::Ref {
                 is_mut: mut_a,
@@ -967,6 +998,21 @@ impl<'a> BodyChecker<'a> {
             if *mut_a && !*mut_e {
                 let inner_as = self.tcx.resolve_shallow(inner_a);
                 let inner_es = self.tcx.resolve_shallow(inner_e);
+                if inner_es == InferTy::DynError && inner_as != InferTy::DynError {
+                    self.obligations.push(Obligation::BuiltinTrait {
+                        ty: inner_as,
+                        tr: BuiltinTrait::Error,
+                        span,
+                    });
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::ToDynError,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
                 if matches!((&inner_as, &inner_es), (InferTy::String, InferTy::Str)) {
                     return InferredExpr {
                         kind: InferredExprKind::Unsize {
@@ -1013,6 +1059,21 @@ impl<'a> BodyChecker<'a> {
             if *mut_a == *mut_e {
                 let inner_as = self.tcx.resolve_shallow(inner_a);
                 let inner_es = self.tcx.resolve_shallow(inner_e);
+                if !*mut_e && inner_es == InferTy::DynError && inner_as != InferTy::DynError {
+                    self.obligations.push(Obligation::BuiltinTrait {
+                        ty: inner_as,
+                        tr: BuiltinTrait::Error,
+                        span,
+                    });
+                    return InferredExpr {
+                        kind: InferredExprKind::Unsize {
+                            expr: Box::new(expr),
+                            kind: InferredUnsize::ToDynError,
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
                 if matches!((&inner_as, &inner_es), (InferTy::String, InferTy::Str)) && !*mut_a {
                     return InferredExpr {
                         kind: InferredExprKind::Unsize {
@@ -1099,10 +1160,16 @@ impl<'a> BodyChecker<'a> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let(ls) => {
-                    let ann_ty = ls
-                        .ty
-                        .as_ref()
-                        .map(|t| self.raw.resolve_ty(self.mod_id, t, &self.generic_params, self.self_ty.as_ref(), self.diags));
+                    let ann_ty = ls.ty.as_ref().map(|t| {
+                        self.raw.resolve_ty_with_assoc(
+                            self.mod_id,
+                            t,
+                            &self.generic_params,
+                            self.self_ty.as_ref(),
+                            Some(&self.assoc_types),
+                            self.diags,
+                        )
+                    });
                     let var_ty = ann_ty.clone().unwrap_or_else(|| self.tcx.fresh_var());
                     let init_out = ls.init.as_ref().map(|init_expr| {
                         let e = self.check_expr_expect(init_expr, ann_ty.as_ref());
@@ -1800,6 +1867,10 @@ impl<'a> BodyChecker<'a> {
             BuiltinVariantRef::OrderingLess => (BuiltinVariantKind::OrderingLess, InferTy::Ordering, vec![]),
             BuiltinVariantRef::OrderingEqual => (BuiltinVariantKind::OrderingEqual, InferTy::Ordering, vec![]),
             BuiltinVariantRef::OrderingGreater => (BuiltinVariantKind::OrderingGreater, InferTy::Ordering, vec![]),
+            BuiltinVariantRef::FmtAlignmentLeft => (BuiltinVariantKind::FmtAlignmentLeft, InferTy::FmtAlignment, vec![]),
+            BuiltinVariantRef::FmtAlignmentRight => (BuiltinVariantKind::FmtAlignmentRight, InferTy::FmtAlignment, vec![]),
+            BuiltinVariantRef::FmtAlignmentCenter => (BuiltinVariantKind::FmtAlignmentCenter, InferTy::FmtAlignment, vec![]),
+            BuiltinVariantRef::FmtError => (BuiltinVariantKind::FmtError, InferTy::FmtError, vec![]),
             BuiltinVariantRef::DiffTagEqual => (BuiltinVariantKind::DiffTagEqual, InferTy::DiffTag, vec![]),
             BuiltinVariantRef::DiffTagDelete => (BuiltinVariantKind::DiffTagDelete, InferTy::DiffTag, vec![]),
             BuiltinVariantRef::DiffTagInsert => (BuiltinVariantKind::DiffTagInsert, InferTy::DiffTag, vec![]),
@@ -1960,7 +2031,7 @@ impl<'a> BodyChecker<'a> {
                 field_span,
                 ..
             } => self.check_field_access(base, field, *field_span, span),
-            Expr::Index { base, index, .. } => self.check_index(base, index, span),
+            Expr::Index { base, index, .. } => self.check_index_mode(base, index, false, span),
             Expr::Unary { op, expr: inner, .. } => self.check_unary(*op, inner, expected, span),
             Expr::Reference {
                 is_mut,
@@ -1971,7 +2042,16 @@ impl<'a> BodyChecker<'a> {
                     Some(InferTy::Ref { inner: ei, .. }) => Some(*ei),
                     _ => None,
                 };
-                let inner_out = self.check_expr_expect(inner, inner_exp.as_ref());
+                let inner_out = if *is_mut
+                    && let Expr::Index { base, index, .. } = inner.peel_parens()
+                {
+                    self.check_index_mode(base, index, true, inner.span())
+                } else {
+                    self.check_expr_expect(inner, inner_exp.as_ref())
+                };
+                if *is_mut {
+                    self.mark_expr_mutated(&inner_out);
+                }
                 let ty = InferTy::Ref {
                     is_mut: *is_mut,
                     inner: Box::new(inner_out.ty.clone()),
@@ -1989,11 +2069,12 @@ impl<'a> BodyChecker<'a> {
             Expr::Cast {
                 expr: inner, ty, ..
             } => {
-                let target_ty = self.raw.resolve_ty(
+                let target_ty = self.raw.resolve_ty_with_assoc(
                     self.mod_id,
                     ty,
                     &self.generic_params,
                     self.self_ty.as_ref(),
+                    Some(&self.assoc_types),
                     self.diags,
                 );
                 let inner_out = self.check_expr_expect(inner, None);
@@ -2183,8 +2264,8 @@ impl<'a> BodyChecker<'a> {
                 body,
                 ..
             } => {
-                let iter_out = self.check_expr_expect(iter, None);
-                let elem_ty = self.iterator_elem_ty(&iter_out.ty, iter.span());
+                let raw_iter_out = self.check_expr_expect(iter, None);
+                let (iter_out, elem_ty) = self.coerce_into_iter(raw_iter_out, iter.span());
                 self.push_scope();
                 let pat_out = self.bind_pat(pat, &elem_ty, false, None, true);
                 self.break_stack.push(BreakTarget {
@@ -2549,11 +2630,12 @@ impl<'a> BodyChecker<'a> {
         }
 
         if let Some(qs) = &path.qualified_self {
-            let _sty = self.raw.resolve_ty(
+            let _sty = self.raw.resolve_ty_with_assoc(
                 self.mod_id,
                 &qs.ty,
                 &self.generic_params,
                 self.self_ty.as_ref(),
+                Some(&self.assoc_types),
                 self.diags,
             );
             // Fall through to method/assoc lookup below
@@ -2672,6 +2754,39 @@ impl<'a> BodyChecker<'a> {
                 let full = format!("{prefix}::{leaf}");
                 if builtins().std_module_fns.contains_key(&full) {
                     return Some(ResolvedValueTarget::BuiltinFn(full));
+                }
+                match full.as_str() {
+                    "std::fmt::Error" => {
+                        return Some(ResolvedValueTarget::BuiltinVariant {
+                            kind: BuiltinVariantRef::FmtError,
+                        });
+                    }
+                    "std::fmt::Alignment::Left" => {
+                        return Some(ResolvedValueTarget::BuiltinVariant {
+                            kind: BuiltinVariantRef::FmtAlignmentLeft,
+                        });
+                    }
+                    "std::fmt::Alignment::Right" => {
+                        return Some(ResolvedValueTarget::BuiltinVariant {
+                            kind: BuiltinVariantRef::FmtAlignmentRight,
+                        });
+                    }
+                    "std::fmt::Alignment::Center" => {
+                        return Some(ResolvedValueTarget::BuiltinVariant {
+                            kind: BuiltinVariantRef::FmtAlignmentCenter,
+                        });
+                    }
+                    "std::iter::once"
+                    | "std::iter::repeat"
+                    | "std::iter::empty"
+                    | "std::iter::from_fn"
+                    | "std::iter::successors" => {
+                        return Some(ResolvedValueTarget::BuiltinFn(full));
+                    }
+                    _ => {}
+                }
+                if emit_err {
+                    self.emit("T0101", format!("cannot find value `{leaf}` in module `{prefix}`"), path.span);
                 }
                 None
             }
@@ -2983,11 +3098,12 @@ impl<'a> BodyChecker<'a> {
         // Like `raw.resolve_ty` except `Ty::Infer` creates a fresh `TyVar`!
         match ty {
             ast::Ty::Infer(_) => self.tcx_fresh_via_raw_hack(),
-            _ => self.raw.resolve_ty(
+            _ => self.raw.resolve_ty_with_assoc(
                 self.mod_id,
                 ty,
                 &self.generic_params,
                 self.self_ty.as_ref(),
+                Some(&self.assoc_types),
                 &mut Vec::new(),
             ),
         }
@@ -3029,6 +3145,11 @@ impl<'a> BodyChecker<'a> {
                         };
                     }
                 }
+                if segs.len() == 2 && !p.leading_colon && segs[0] == "Self" {
+                    if let Some(aty) = self.assoc_types.get(segs[1]) {
+                        return aty.clone();
+                    }
+                }
                 let mut targs = Vec::new();
                 if let Some(last) = p.segments.last()
                     && let Some(PathArgs::AngleBracketed { args, .. }) = &last.args
@@ -3042,19 +3163,21 @@ impl<'a> BodyChecker<'a> {
                 if let Some(tt) = self.resolve_type_path_for_pat(p) {
                     return self.raw.instantiate_type_target(tt, targs, p.span, self.diags);
                 }
-                self.raw.resolve_ty(
+                self.raw.resolve_ty_with_assoc(
                     self.mod_id,
                     ty,
                     &self.generic_params,
                     self.self_ty.as_ref(),
+                    Some(&self.assoc_types),
                     self.diags,
                 )
             }
-            _ => self.raw.resolve_ty(
+            _ => self.raw.resolve_ty_with_assoc(
                 self.mod_id,
                 ty,
                 &self.generic_params,
                 self.self_ty.as_ref(),
+                Some(&self.assoc_types),
                 self.diags,
             ),
         }
@@ -3151,6 +3274,38 @@ impl<'a> BodyChecker<'a> {
                     fields: Vec::new(),
                 },
                 ty: InferTy::Ordering,
+                span,
+            },
+            BuiltinVariantRef::FmtAlignmentLeft => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::FmtAlignmentLeft,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::FmtAlignment,
+                span,
+            },
+            BuiltinVariantRef::FmtAlignmentRight => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::FmtAlignmentRight,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::FmtAlignment,
+                span,
+            },
+            BuiltinVariantRef::FmtAlignmentCenter => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::FmtAlignmentCenter,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::FmtAlignment,
+                span,
+            },
+            BuiltinVariantRef::FmtError => InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::FmtError,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::FmtError,
                 span,
             },
             BuiltinVariantRef::DiffTagEqual => InferredExpr {
@@ -3496,6 +3651,94 @@ impl<'a> BodyChecker<'a> {
             "std::mem::drop" => {
                 let t = self.tcx.fresh_var();
                 (vec![t.clone()], InferTy::Unit, vec![t])
+            }
+            "std::iter::once" => {
+                let t = explicit_targs
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![t.clone()],
+                    InferTy::Iterator {
+                        item: Box::new(t.clone()),
+                        kind: IterKind::Once,
+                        double_ended: true,
+                    },
+                    vec![t],
+                )
+            }
+            "std::iter::repeat" => {
+                let t = explicit_targs
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![t.clone()],
+                    InferTy::Iterator {
+                        item: Box::new(t.clone()),
+                        kind: IterKind::Repeat,
+                        double_ended: false,
+                    },
+                    vec![t],
+                )
+            }
+            "std::iter::empty" => {
+                let t = explicit_targs
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![],
+                    InferTy::Iterator {
+                        item: Box::new(t.clone()),
+                        kind: IterKind::Empty,
+                        double_ended: true,
+                    },
+                    vec![t],
+                )
+            }
+            "std::iter::from_fn" => {
+                let t = explicit_targs
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![InferTy::FnPtr {
+                        params: vec![],
+                        ret: Box::new(InferTy::Option(Box::new(t.clone()))),
+                    }],
+                    InferTy::Iterator {
+                        item: Box::new(t.clone()),
+                        kind: IterKind::FromFn,
+                        double_ended: false,
+                    },
+                    vec![t],
+                )
+            }
+            "std::iter::successors" => {
+                let t = explicit_targs
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                let ref_t = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(t.clone()),
+                };
+                (
+                    vec![
+                        InferTy::Option(Box::new(t.clone())),
+                        InferTy::FnPtr {
+                            params: vec![ref_t],
+                            ret: Box::new(InferTy::Option(Box::new(t.clone()))),
+                        },
+                    ],
+                    InferTy::Iterator {
+                        item: Box::new(t.clone()),
+                        kind: IterKind::Successors,
+                        double_ended: false,
+                    },
+                    vec![t],
+                )
             }
             other if other.starts_with("__generic_") && other.ends_with("::default") => {
                 let idx_str = other
@@ -4038,8 +4281,17 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_index(&mut self, base: &Expr, index: &Expr, span: Span) -> InferredExpr {
+    fn check_index_mode(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        require_mut: bool,
+        span: Span,
+    ) -> InferredExpr {
         let mut cur = self.check_expr_expect(base, None);
+        if require_mut {
+            self.mark_expr_mutated(&cur);
+        }
         for _ in 0..4 {
             let ty_s = self.tcx.resolve_shallow(&cur.ty);
             match ty_s {
@@ -4056,6 +4308,87 @@ impl<'a> BodyChecker<'a> {
         let idx_out = self.check_expr_expect(index, None);
         let base_ty = self.tcx.resolve_shallow(&cur.ty);
         let idx_ty = self.tcx.resolve_shallow(&idx_out.ty);
+
+        if matches!(base_ty, InferTy::Struct { .. } | InferTy::Enum { .. }) {
+            let owner_args = match &base_ty {
+                InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            let trait_k = if require_mut {
+                BuiltinTrait::IndexMut
+            } else {
+                BuiltinTrait::Index
+            };
+            let method_name = if require_mut { "index_mut" } else { "index" };
+            let recv_k = if require_mut {
+                ReceiverKind::RefMut
+            } else {
+                ReceiverKind::Ref
+            };
+            let index_impl = self.raw.trait_impls.iter().find(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::Index)
+                    && self.impl_matches_ty(&imp.self_ty, &base_ty)
+            });
+            let op_impl = self.raw.trait_impls.iter().find(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(trait_k)
+                    && self.impl_matches_ty(&imp.self_ty, &base_ty)
+                    && imp.methods.contains_key(method_name)
+            });
+            if let Some(imp) = op_impl {
+                let fid = imp.methods[method_name];
+                let expected_idx = imp
+                    .trait_args
+                    .first()
+                    .or_else(|| index_impl.and_then(|ii| ii.trait_args.first()))
+                    .map(|t| substitute_infer_ty(t, &owner_args, Some(&base_ty)))
+                    .unwrap_or_else(|| idx_ty.clone());
+                let idx_coerced = self.coerce_expr(idx_out, &expected_idx);
+                let out_ty = imp
+                    .assoc_types
+                    .get("Output")
+                    .or_else(|| index_impl.and_then(|ii| ii.assoc_types.get("Output")))
+                    .map(|t| substitute_infer_ty(t, &owner_args, Some(&base_ty)))
+                    .unwrap_or_else(|| self.tcx.fresh_var());
+                let recv_wrapped = self.adapt_receiver(cur, recv_k);
+                let call_expr = InferredExpr {
+                    kind: InferredExprKind::CallMethod {
+                        receiver: Box::new(recv_wrapped),
+                        receiver_kind: to_method_recv_kind(recv_k),
+                        target: InferredMethodTarget::Fn {
+                            fn_id: fid,
+                            type_args: owner_args,
+                        },
+                        args: vec![idx_coerced],
+                    },
+                    ty: InferTy::Ref {
+                        is_mut: require_mut,
+                        inner: Box::new(out_ty.clone()),
+                    },
+                    span,
+                };
+                return InferredExpr {
+                    kind: InferredExprKind::AutoDeref(Box::new(call_expr)),
+                    ty: out_ty,
+                    span,
+                };
+            }
+            if require_mut {
+                self.emit(
+                    "T0105",
+                    format!("cannot mutably index into type `{}` (missing `impl IndexMut`)", format_infer_ty(&base_ty)),
+                    span,
+                );
+                return InferredExpr {
+                    kind: InferredExprKind::Index {
+                        base: Box::new(cur),
+                        index: Box::new(idx_out),
+                        kind: IndexKind::Vec,
+                    },
+                    ty: InferTy::Error,
+                    span,
+                };
+            }
+        }
 
         match base_ty {
             InferTy::Vec(elem) => {
@@ -4251,6 +4584,12 @@ impl<'a> BodyChecker<'a> {
         let ty = self.tcx.resolve_shallow(&inner_out.ty);
         match op {
             UnaryOp::Neg => {
+                if matches!(ty, InferTy::Struct { .. } | InferTy::Enum { .. })
+                    && let Some(call) =
+                        self.try_user_unary_op(&inner_out, &ty, BuiltinTrait::Neg, "neg", span)
+                {
+                    return call;
+                }
                 if !ty.is_signed_integer() && !ty.is_float() && ty != InferTy::Error {
                     self.emit(
                         "T0105",
@@ -4268,6 +4607,12 @@ impl<'a> BodyChecker<'a> {
                 }
             }
             UnaryOp::Not => {
+                if matches!(ty, InferTy::Struct { .. } | InferTy::Enum { .. })
+                    && let Some(call) =
+                        self.try_user_unary_op(&inner_out, &ty, BuiltinTrait::Not, "not", span)
+                {
+                    return call;
+                }
                 if ty != InferTy::Bool && !ty.is_integer() && ty != InferTy::Error {
                     self.emit(
                         "T0105",
@@ -4285,6 +4630,46 @@ impl<'a> BodyChecker<'a> {
                 }
             }
             UnaryOp::Deref => {
+                if matches!(ty, InferTy::Struct { .. } | InferTy::Enum { .. }) {
+                    let owner_args = match &ty {
+                        InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+                        _ => Vec::new(),
+                    };
+                    if let Some(imp) = self.raw.trait_impls.iter().find(|imp| {
+                        imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::Deref)
+                            && self.impl_matches_ty(&imp.self_ty, &ty)
+                            && imp.methods.contains_key("deref")
+                    }) {
+                        let fid = imp.methods["deref"];
+                        let target_ty = imp
+                            .assoc_types
+                            .get("Target")
+                            .map(|t| substitute_infer_ty(t, &owner_args, Some(&ty)))
+                            .unwrap_or_else(|| self.tcx.fresh_var());
+                        let recv = self.adapt_receiver(inner_out, ReceiverKind::Ref);
+                        let deref_call = InferredExpr {
+                            kind: InferredExprKind::CallMethod {
+                                receiver: Box::new(recv),
+                                receiver_kind: MethodReceiverKind::Ref,
+                                target: InferredMethodTarget::Fn {
+                                    fn_id: fid,
+                                    type_args: owner_args,
+                                },
+                                args: Vec::new(),
+                            },
+                            ty: InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(target_ty.clone()),
+                            },
+                            span,
+                        };
+                        return InferredExpr {
+                            kind: InferredExprKind::AutoDeref(Box::new(deref_call)),
+                            ty: target_ty,
+                            span,
+                        };
+                    }
+                }
                 let res_ty = match ty {
                     InferTy::Ref { inner: i, .. } | InferTy::Box(i) => *i,
                     InferTy::Error => InferTy::Error,
@@ -4311,10 +4696,24 @@ impl<'a> BodyChecker<'a> {
 
     fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> InferredExpr {
         if op.is_assignment() {
-            let lhs_out = self.check_expr_expect(lhs, None);
+            let lhs_out = if let Expr::Index { base, index, .. } = lhs.peel_parens() {
+                self.check_index_mode(base, index, true, lhs.span())
+            } else {
+                self.check_expr_expect(lhs, None)
+            };
             self.mark_expr_mutated(&lhs_out);
-            let rhs_out = self.check_expr_expect(rhs, Some(&lhs_out.ty));
+            let lhs_ty = self.tcx.resolve_shallow(&lhs_out.ty);
             if let Some(cop) = op.compound_op() {
+                if matches!(lhs_ty, InferTy::Struct { .. } | InferTy::Enum { .. })
+                    && let Some((tr, mname)) = compound_assign_trait(cop)
+                {
+                    let unique_rhs = self.unique_ops_rhs(&lhs_ty, tr);
+                    let r_out = self.check_expr_expect(rhs, unique_rhs.as_ref());
+                    if let Some(call) = self.try_user_compound_assign(&lhs_out, &lhs_ty, tr, mname, r_out, span) {
+                        return call;
+                    }
+                }
+                let rhs_out = self.check_expr_expect(rhs, Some(&lhs_out.ty));
                 if cop == BinOp::Add
                     && self.tcx.resolve_shallow(&lhs_out.ty) == InferTy::String
                 {
@@ -4344,6 +4743,7 @@ impl<'a> BodyChecker<'a> {
                     span,
                 };
             }
+            let rhs_out = self.check_expr_expect(rhs, Some(&lhs_out.ty));
             let rhs_coerced = self.coerce_expr(rhs_out, &lhs_out.ty);
             return InferredExpr {
                 kind: InferredExprKind::Assign {
@@ -4373,6 +4773,26 @@ impl<'a> BodyChecker<'a> {
         }
 
         let l_out = self.check_expr_expect(lhs, None);
+        let l_ty = self.tcx.resolve_shallow(&l_out.ty);
+        if matches!(l_ty, InferTy::Struct { .. } | InferTy::Enum { .. })
+            && let Some((tr, mname)) = binop_trait(op)
+        {
+            let unique_rhs = self.unique_ops_rhs(&l_ty, tr);
+            let r_out = self.check_expr_expect(rhs, unique_rhs.as_ref());
+            if let Some(call) = self.try_user_binary_op(&l_out, &l_ty, tr, mname, r_out, span) {
+                return call;
+            }
+            self.emit(
+                "T0105",
+                format!("cannot apply binary operator `{}` to `{}`", mname, format_infer_ty(&l_ty)),
+                span,
+            );
+            return InferredExpr {
+                kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                ty: InferTy::Error,
+                span,
+            };
+        }
         let r_out = self.check_expr_expect(rhs, Some(&l_out.ty));
 
         // String + &str -> String
@@ -4522,7 +4942,10 @@ impl<'a> BodyChecker<'a> {
                 InferredExpr {
                     kind: InferredExprKind::Try {
                         expr: Box::new(inner_out),
-                        kind: TryKind::Result { convert_err_from },
+                        kind: TryKind::Result {
+                            convert_err_from,
+                            from_fn: None,
+                        },
                     },
                     ty: *ok,
                     span,
@@ -4792,6 +5215,44 @@ impl<'a> BodyChecker<'a> {
                 expected,
                 span,
             ) {
+                if let InferredExprKind::CallMethod {
+                    receiver_kind: MethodReceiverKind::RefMut,
+                    ..
+                } = &res.kind
+                    && let Expr::Index { base, index, .. } = receiver.peel_parens()
+                    && let InferredExprKind::AutoDeref(inner_call) = &recv_out.kind
+                    && let InferredExprKind::CallMethod {
+                        receiver_kind: MethodReceiverKind::Ref,
+                        ..
+                    } = &inner_call.kind
+                {
+                    let mut mut_recv = self.check_index_mode(base, index, true, receiver.span());
+                    for _ in 0..=4 {
+                        let mty = self.tcx.resolve_shallow(&mut_recv.ty);
+                        if mty == InferTy::Error {
+                            break;
+                        }
+                        if let Some(mres) = self.try_method_on_ty(
+                            &mut_recv,
+                            &mty,
+                            method,
+                            &targs,
+                            args,
+                            expected,
+                            span,
+                        ) {
+                            return mres;
+                        }
+                        mut_recv = match mty {
+                            InferTy::Ref { inner, .. } | InferTy::Box(inner) => InferredExpr {
+                                kind: InferredExprKind::AutoDeref(Box::new(mut_recv)),
+                                ty: *inner,
+                                span: receiver.span(),
+                            },
+                            _ => break,
+                        };
+                    }
+                }
                 return res;
             }
 
@@ -4941,6 +5402,61 @@ impl<'a> BodyChecker<'a> {
         if let InferTy::GenericParam { index, .. } = cur_ty {
             let bounds = self.generic_params[*index].bounds.clone();
             for b in bounds {
+                if let ResolvedTraitTarget::Builtin(bt) = b.trait_target {
+                    if matches!(bt, BuiltinTrait::IntoIterator | BuiltinTrait::Iterator)
+                        && let Some(item_ty) = b.assoc_item.clone()
+                    {
+                        let de = self.generic_params[*index].bounds.iter().any(|ob| {
+                            ob.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::DoubleEndedIterator)
+                        });
+                        if method == "into_iter" && bt == BuiltinTrait::IntoIterator && args.is_empty() {
+                            return Some(self.build_builtin_method(
+                                cur_recv,
+                                "IntoIterator",
+                                "into_iter",
+                                ReceiverKind::Value,
+                                &[],
+                                InferTy::Iterator {
+                                    item: Box::new(item_ty),
+                                    kind: IterKind::OpaqueFnIter,
+                                    double_ended: de,
+                                },
+                                targs,
+                                args,
+                                span,
+                            ));
+                        }
+                        if let Some(expr) = self.try_iterator_method(
+                            cur_recv,
+                            &item_ty,
+                            de,
+                            false,
+                            method,
+                            targs,
+                            args,
+                            expected,
+                            span,
+                        ) {
+                            return Some(expr);
+                        }
+                    }
+                    if bt == BuiltinTrait::Error && method == "source" && args.is_empty() {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "Error",
+                            "source",
+                            ReceiverKind::Ref,
+                            &[],
+                            InferTy::Option(Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(InferTy::DynError),
+                            })),
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                }
                 if let ResolvedTraitTarget::User(tid) = b.trait_target {
                     let tdef = &self.raw.traits[tid.0];
                     if let Some((_, msig)) = tdef.methods.iter().enumerate().find(|(_, m)| m.name == method) {
@@ -4986,6 +5502,41 @@ impl<'a> BodyChecker<'a> {
                 _ => Vec::new(),
             };
             return Some(self.finish_user_method_call(cur_recv, cur_ty, fid, &owner_args, targs, args, expected, span));
+        }
+
+        // 6b. Iterator adapters/consumers on user types with `impl Iterator`, and default `Error::source`
+        if let Some((item_ty, de)) = self.find_user_iter_info(cur_ty)
+            && let Some(expr) = self.try_iterator_method(
+                cur_recv,
+                &item_ty,
+                de,
+                false,
+                method,
+                targs,
+                args,
+                expected,
+                span,
+            )
+        {
+            return Some(expr);
+        }
+        if method == "source"
+            && args.is_empty()
+            && self.satisfies_builtin_trait(cur_ty, BuiltinTrait::Error)
+            && matches!(cur_ty, InferTy::Struct { .. } | InferTy::Enum { .. })
+        {
+            let _ = self.adapt_receiver(cur_recv.clone(), ReceiverKind::Ref);
+            return Some(InferredExpr {
+                kind: InferredExprKind::BuiltinVariantLit {
+                    kind: BuiltinVariantKind::OptionNone,
+                    fields: Vec::new(),
+                },
+                ty: InferTy::Option(Box::new(InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::DynError),
+                })),
+                span,
+            });
         }
 
         // 7. Universal trait methods (`clone`, `to_string`, `cmp`, `partial_cmp`)
@@ -5106,6 +5657,10 @@ impl<'a> BodyChecker<'a> {
         match (pattern_ty, concrete) {
             (InferTy::Struct { id: a, .. }, InferTy::Struct { id: b, .. }) => a == b,
             (InferTy::Enum { id: a, .. }, InferTy::Enum { id: b, .. }) => a == b,
+            (
+                InferTy::Ref { is_mut: ma, inner: ia },
+                InferTy::Ref { is_mut: mb, inner: ib },
+            ) => ma == mb && self.impl_matches_ty(ia, ib),
             (a, b) => a == b,
         }
     }
@@ -6462,6 +7017,306 @@ impl<'a> BodyChecker<'a> {
                 };
                 return Some(self.build_builtin_method(cur_recv, "int", method, recv_k, &params, ret, targs, args, span));
             }
+            InferTy::FmtFormatter => {
+                let fmt_res = InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                };
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "write_str" => (ReceiverKind::RefMut, vec![ref_str], fmt_res),
+                    "write_char" => (ReceiverKind::RefMut, vec![InferTy::Char], fmt_res),
+                    "pad" => (ReceiverKind::RefMut, vec![ref_str], fmt_res),
+                    "width" | "precision" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::Usize))),
+                    "fill" => (ReceiverKind::Ref, vec![], InferTy::Char),
+                    "align" => (ReceiverKind::Ref, vec![], InferTy::Option(Box::new(InferTy::FmtAlignment))),
+                    "alternate" | "sign_plus" | "sign_aware_zero_pad" => (ReceiverKind::Ref, vec![], InferTy::Bool),
+                    "debug_struct" => (ReceiverKind::RefMut, vec![ref_str], InferTy::FmtDebugStruct),
+                    "debug_tuple" => (ReceiverKind::RefMut, vec![ref_str], InferTy::FmtDebugTuple),
+                    "debug_list" => (ReceiverKind::RefMut, vec![], InferTy::FmtDebugList),
+                    "debug_set" => (ReceiverKind::RefMut, vec![], InferTy::FmtDebugSet),
+                    "debug_map" => (ReceiverKind::RefMut, vec![], InferTy::FmtDebugMap),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(cur_recv, "Formatter", method, recv_k, &params, ret, targs, args, span));
+            }
+            InferTy::FmtDebugStruct => {
+                let fmt_res = InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                };
+                let ref_mut_self = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(InferTy::FmtDebugStruct),
+                };
+                match method {
+                    "field" => {
+                        let vt = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: vt.clone(),
+                            tr: BuiltinTrait::Debug,
+                            span,
+                        });
+                        let ref_vt = InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(vt.clone()),
+                        };
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugStruct",
+                            "field",
+                            ReceiverKind::RefMut,
+                            &[ref_str, ref_vt],
+                            ref_mut_self,
+                            &[vt],
+                            args,
+                            span,
+                        ));
+                    }
+                    "finish" | "finish_non_exhaustive" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugStruct",
+                            method,
+                            ReceiverKind::RefMut,
+                            &[],
+                            fmt_res,
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    _ => return None,
+                }
+            }
+            InferTy::FmtDebugTuple => {
+                let fmt_res = InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                };
+                let ref_mut_self = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(InferTy::FmtDebugTuple),
+                };
+                match method {
+                    "field" => {
+                        let vt = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: vt.clone(),
+                            tr: BuiltinTrait::Debug,
+                            span,
+                        });
+                        let ref_vt = InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(vt.clone()),
+                        };
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugTuple",
+                            "field",
+                            ReceiverKind::RefMut,
+                            &[ref_vt],
+                            ref_mut_self,
+                            &[vt],
+                            args,
+                            span,
+                        ));
+                    }
+                    "finish" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugTuple",
+                            "finish",
+                            ReceiverKind::RefMut,
+                            &[],
+                            fmt_res,
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    _ => return None,
+                }
+            }
+            InferTy::FmtDebugList | InferTy::FmtDebugSet => {
+                let owner = if *cur_ty == InferTy::FmtDebugList {
+                    "DebugList"
+                } else {
+                    "DebugSet"
+                };
+                let fmt_res = InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                };
+                let ref_mut_self = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(cur_ty.clone()),
+                };
+                match method {
+                    "entry" => {
+                        let vt = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: vt.clone(),
+                            tr: BuiltinTrait::Debug,
+                            span,
+                        });
+                        let ref_vt = InferTy::Ref {
+                            is_mut: false,
+                            inner: Box::new(vt.clone()),
+                        };
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            owner,
+                            "entry",
+                            ReceiverKind::RefMut,
+                            &[ref_vt],
+                            ref_mut_self,
+                            &[vt],
+                            args,
+                            span,
+                        ));
+                    }
+                    "entries" if args.len() == 1 => {
+                        let raw_it = self.check_expr_expect(&args[0], None);
+                        let (it_expr, elem_ty) = self.coerce_into_iter(raw_it, args[0].span());
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: elem_ty.clone(),
+                            tr: BuiltinTrait::Debug,
+                            span,
+                        });
+                        let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::RefMut);
+                        return Some(InferredExpr {
+                            kind: InferredExprKind::CallMethod {
+                                receiver: Box::new(recv_wrapped),
+                                receiver_kind: MethodReceiverKind::RefMut,
+                                target: InferredMethodTarget::Builtin {
+                                    owner: owner.to_string(),
+                                    method: "entries".to_string(),
+                                    type_args: vec![elem_ty],
+                                },
+                                args: vec![it_expr],
+                            },
+                            ty: ref_mut_self,
+                            span,
+                        });
+                    }
+                    "finish" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            owner,
+                            "finish",
+                            ReceiverKind::RefMut,
+                            &[],
+                            fmt_res,
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    _ => return None,
+                }
+            }
+            InferTy::FmtDebugMap => {
+                let fmt_res = InferTy::Result {
+                    ok: Box::new(InferTy::Unit),
+                    err: Box::new(InferTy::FmtError),
+                };
+                let ref_mut_self = InferTy::Ref {
+                    is_mut: true,
+                    inner: Box::new(InferTy::FmtDebugMap),
+                };
+                match method {
+                    "entry" => {
+                        let kt = self.tcx.fresh_var();
+                        let vt = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait { ty: kt.clone(), tr: BuiltinTrait::Debug, span });
+                        self.obligations.push(Obligation::BuiltinTrait { ty: vt.clone(), tr: BuiltinTrait::Debug, span });
+                        let ref_kt = InferTy::Ref { is_mut: false, inner: Box::new(kt.clone()) };
+                        let ref_vt = InferTy::Ref { is_mut: false, inner: Box::new(vt.clone()) };
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugMap",
+                            "entry",
+                            ReceiverKind::RefMut,
+                            &[ref_kt, ref_vt],
+                            ref_mut_self,
+                            &[kt, vt],
+                            args,
+                            span,
+                        ));
+                    }
+                    "key" | "value" => {
+                        let t = self.tcx.fresh_var();
+                        self.obligations.push(Obligation::BuiltinTrait { ty: t.clone(), tr: BuiltinTrait::Debug, span });
+                        let ref_t = InferTy::Ref { is_mut: false, inner: Box::new(t.clone()) };
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugMap",
+                            method,
+                            ReceiverKind::RefMut,
+                            &[ref_t],
+                            ref_mut_self,
+                            &[t],
+                            args,
+                            span,
+                        ));
+                    }
+                    "entries" if args.len() == 1 => {
+                        let raw_it = self.check_expr_expect(&args[0], None);
+                        let (it_expr, elem_ty) = self.coerce_into_iter(raw_it, args[0].span());
+                        let kt = self.tcx.fresh_var();
+                        let vt = self.tcx.fresh_var();
+                        let pair = InferTy::Tuple(vec![kt.clone(), vt.clone()]);
+                        self.unify(&elem_ty, &pair, args[0].span());
+                        self.obligations.push(Obligation::BuiltinTrait { ty: kt.clone(), tr: BuiltinTrait::Debug, span });
+                        self.obligations.push(Obligation::BuiltinTrait { ty: vt.clone(), tr: BuiltinTrait::Debug, span });
+                        let recv_wrapped = self.adapt_receiver(cur_recv.clone(), ReceiverKind::RefMut);
+                        return Some(InferredExpr {
+                            kind: InferredExprKind::CallMethod {
+                                receiver: Box::new(recv_wrapped),
+                                receiver_kind: MethodReceiverKind::RefMut,
+                                target: InferredMethodTarget::Builtin {
+                                    owner: "DebugMap".to_string(),
+                                    method: "entries".to_string(),
+                                    type_args: vec![kt, vt],
+                                },
+                                args: vec![it_expr],
+                            },
+                            ty: ref_mut_self,
+                            span,
+                        });
+                    }
+                    "finish" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "DebugMap",
+                            "finish",
+                            ReceiverKind::RefMut,
+                            &[],
+                            fmt_res,
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    _ => return None,
+                }
+            }
+            InferTy::DynError | InferTy::FmtError | InferTy::TineError if method == "source" => {
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "Error",
+                    "source",
+                    ReceiverKind::Ref,
+                    &[],
+                    InferTy::Option(Box::new(InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::DynError),
+                    })),
+                    targs,
+                    args,
+                    span,
+                ));
+            }
             _ => {}
         }
         None
@@ -6573,8 +7428,8 @@ impl<'a> BodyChecker<'a> {
             ),
             "zip" => {
                 let b = if let Some(a0) = args.first() {
-                    let a0_out = self.check_expr_expect(a0, None);
-                    let elem = self.iterator_elem_ty(&a0_out.ty, a0.span());
+                    let raw_a0 = self.check_expr_expect(a0, None);
+                    let (a0_out, elem) = self.coerce_into_iter(raw_a0, a0.span());
                     return Some(InferredExpr {
                         kind: InferredExprKind::CallMethod {
                             receiver: Box::new(cur_recv.clone()),
@@ -6608,8 +7463,8 @@ impl<'a> BodyChecker<'a> {
             }
             "chain" => {
                 if let Some(a0) = args.first() {
-                    let a0_out = self.check_expr_expect(a0, None);
-                    let elem = self.iterator_elem_ty(&a0_out.ty, a0.span());
+                    let raw_a0 = self.check_expr_expect(a0, None);
+                    let (a0_out, elem) = self.coerce_into_iter(raw_a0, a0.span());
                     self.unify(&item, &elem, a0.span());
                     return Some(InferredExpr {
                         kind: InferredExprKind::CallMethod {
@@ -6946,6 +7801,23 @@ impl<'a> BodyChecker<'a> {
 
     fn iterator_elem_ty(&mut self, ty: &InferTy, span: Span) -> InferTy {
         let t = self.tcx.resolve_shallow(ty);
+        if let Some((item, _)) = self.find_user_iter_info(&t) {
+            return item;
+        }
+        if let Some((_, _, item, _)) = self.find_user_into_iter_info(&t) {
+            return item;
+        }
+        if let InferTy::GenericParam { index, .. } = &t {
+            for b in &self.generic_params[*index].bounds {
+                if matches!(
+                    b.trait_target,
+                    ResolvedTraitTarget::Builtin(BuiltinTrait::Iterator | BuiltinTrait::IntoIterator)
+                ) && let Some(item) = &b.assoc_item
+                {
+                    return item.clone();
+                }
+            }
+        }
         match t {
             InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => *item,
             InferTy::Vec(e) | InferTy::BTreeSet(e) | InferTy::HashSet(e) | InferTy::Option(e) => *e,
@@ -7397,15 +8269,28 @@ impl<'a> BodyChecker<'a> {
                     "write" => FormatMacroKind::Write,
                     _ => FormatMacroKind::Writeln,
                 };
+                let mut writer_is_fmt = false;
                 let writer_out = writer.as_ref().map(|w| {
                     let wo = self.check_expr_expect(w, None);
                     let wty = self.tcx.resolve_shallow(&wo.ty);
-                    let ok_writer = matches!(
-                        wty,
-                        InferTy::Ref { is_mut: true, ref inner } if matches!(self.tcx.resolve_shallow(inner), InferTy::String)
-                    );
+                    let (ok_writer, is_fmt) = match wty {
+                        InferTy::Ref { is_mut: true, ref inner } => {
+                            let inner_s = self.tcx.resolve_shallow(inner);
+                            match inner_s {
+                                InferTy::String => (true, false),
+                                InferTy::FmtFormatter => (true, true),
+                                _ => (false, false),
+                            }
+                        }
+                        _ => (false, false),
+                    };
+                    writer_is_fmt = is_fmt;
                     if !ok_writer && wty != InferTy::Error {
-                        self.emit("T0105", "`write!`/`writeln!` destination must be `&mut String`", w.span());
+                        self.emit(
+                            "T0105",
+                            "`write!`/`writeln!` destination must be `&mut String` or `&mut fmt::Formatter`",
+                            w.span(),
+                        );
                     }
                     Box::new(wo)
                 });
@@ -7421,7 +8306,11 @@ impl<'a> BodyChecker<'a> {
                     FormatMacroKind::Format => InferTy::String,
                     FormatMacroKind::Write | FormatMacroKind::Writeln => InferTy::Result {
                         ok: Box::new(InferTy::Unit),
-                        err: Box::new(InferTy::TineError),
+                        err: Box::new(if writer_is_fmt {
+                            InferTy::FmtError
+                        } else {
+                            InferTy::TineError
+                        }),
                     },
                     _ => InferTy::Unit,
                 };
@@ -8087,6 +8976,33 @@ impl<'a> BodyChecker<'a> {
                 }
             }
             InferTy::Error => {}
+            InferTy::Struct { .. } | InferTy::Enum { .. } => {
+                let matching: Vec<_> = self
+                    .raw
+                    .trait_impls
+                    .iter()
+                    .filter(|imp| {
+                        imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::FromIterator)
+                            && self.impl_matches_ty(&imp.self_ty, target)
+                    })
+                    .collect();
+                if let Some(imp) = matching.first() {
+                    let owner_args = match target {
+                        InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+                        _ => Vec::new(),
+                    };
+                    if let Some(elem_pat) = imp.trait_args.first() {
+                        let expected_item = substitute_infer_ty(elem_pat, &owner_args, Some(target));
+                        self.unify(item, &expected_item, span);
+                    }
+                    return;
+                }
+                self.emit(
+                    "T0105",
+                    format!("cannot `.collect()` into `{}`", format_infer_ty(target)),
+                    span,
+                );
+            }
             other => {
                 self.emit(
                     "T0105",
@@ -8127,6 +9043,12 @@ impl<'a> BodyChecker<'a> {
                         || (tr == BuiltinTrait::PartialEq && bt == BuiltinTrait::Eq)
                         || (tr == BuiltinTrait::PartialOrd && bt == BuiltinTrait::Ord)
                         || (tr == BuiltinTrait::ToString && bt == BuiltinTrait::Display)
+                        || (tr == BuiltinTrait::IntoIterator && bt == BuiltinTrait::Iterator)
+                        || (tr == BuiltinTrait::Iterator
+                            && matches!(
+                                bt,
+                                BuiltinTrait::DoubleEndedIterator | BuiltinTrait::ExactSizeIterator
+                            ))
                 }
                 _ => false,
             });
@@ -8136,6 +9058,14 @@ impl<'a> BodyChecker<'a> {
             imp.trait_target == ResolvedTraitTarget::Builtin(tr)
                 && self.impl_matches_ty(&imp.self_ty, ty)
         }) {
+            return true;
+        }
+        if tr == BuiltinTrait::IntoIterator
+            && self.raw.trait_impls.iter().any(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::Iterator)
+                    && self.impl_matches_ty(&imp.self_ty, ty)
+            })
+        {
             return true;
         }
         if tr == BuiltinTrait::ToString
@@ -8154,6 +9084,23 @@ impl<'a> BodyChecker<'a> {
             return true;
         }
 
+        let standard_trait = matches!(
+            tr,
+            BuiltinTrait::Copy
+                | BuiltinTrait::Clone
+                | BuiltinTrait::Debug
+                | BuiltinTrait::Display
+                | BuiltinTrait::ToString
+                | BuiltinTrait::PartialEq
+                | BuiltinTrait::Eq
+                | BuiltinTrait::PartialOrd
+                | BuiltinTrait::Ord
+                | BuiltinTrait::Hash
+                | BuiltinTrait::Default
+                | BuiltinTrait::TineJson
+                | BuiltinTrait::FromStr
+        );
+
         match ty {
             InferTy::Bool
             | InferTy::Char
@@ -8168,10 +9115,22 @@ impl<'a> BodyChecker<'a> {
             | InferTy::U32
             | InferTy::U64
             | InferTy::U128
-            | InferTy::Usize => true,
-            InferTy::F32 | InferTy::F64 => !matches!(tr, BuiltinTrait::Eq | BuiltinTrait::Ord | BuiltinTrait::Hash | BuiltinTrait::TineJson),
-            InferTy::Unit => !matches!(tr, BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr),
-            InferTy::String => !matches!(tr, BuiltinTrait::Copy),
+            | InferTy::Usize => standard_trait,
+            InferTy::F32 | InferTy::F64 => {
+                standard_trait
+                    && !matches!(
+                        tr,
+                        BuiltinTrait::Eq | BuiltinTrait::Ord | BuiltinTrait::Hash | BuiltinTrait::TineJson
+                    )
+            }
+            InferTy::Unit => {
+                standard_trait
+                    && !matches!(
+                        tr,
+                        BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr
+                    )
+            }
+            InferTy::String => standard_trait && !matches!(tr, BuiltinTrait::Copy),
             InferTy::Str => matches!(tr, BuiltinTrait::Debug | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::PartialEq | BuiltinTrait::Eq | BuiltinTrait::PartialOrd | BuiltinTrait::Ord | BuiltinTrait::Hash),
             InferTy::Ref { is_mut, inner } => {
                 if matches!(tr, BuiltinTrait::Copy | BuiltinTrait::Clone) {
@@ -8188,6 +9147,7 @@ impl<'a> BodyChecker<'a> {
             },
             InferTy::Array { elem, .. } => match tr {
                 BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr | BuiltinTrait::TineJson => false,
+                BuiltinTrait::IntoIterator => true,
                 _ => self.satisfies_builtin_trait_inner(elem, tr, depth + 1, allow_unbound_gen),
             },
             InferTy::Tuple(elems) => match tr {
@@ -8203,13 +9163,14 @@ impl<'a> BodyChecker<'a> {
                             )
                         })
                 }
-                _ => elems
+                _ if standard_trait => elems
                     .iter()
                     .all(|e| self.satisfies_builtin_trait_inner(e, tr, depth + 1, allow_unbound_gen)),
+                _ => false,
             },
             InferTy::Vec(t) | InferTy::BTreeSet(t) | InferTy::HashSet(t) => match tr {
                 BuiltinTrait::Copy | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
-                BuiltinTrait::Default => true,
+                BuiltinTrait::Default | BuiltinTrait::IntoIterator => true,
                 BuiltinTrait::TineJson => {
                     matches!(ty, InferTy::Vec(_))
                         && self.satisfies_builtin_trait_inner(
@@ -8219,19 +9180,26 @@ impl<'a> BodyChecker<'a> {
                             allow_unbound_gen,
                         )
                 }
-                _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
+                _ if standard_trait => {
+                    self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
             },
             InferTy::Option(t) => match tr {
                 BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
-                BuiltinTrait::Default => true,
-                _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
+                BuiltinTrait::Default | BuiltinTrait::IntoIterator => true,
+                _ if standard_trait => {
+                    self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
             },
             InferTy::Result { ok, err } => match tr {
                 BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr | BuiltinTrait::Default | BuiltinTrait::TineJson => false,
-                _ => {
+                _ if standard_trait => {
                     self.satisfies_builtin_trait_inner(ok, tr, depth + 1, allow_unbound_gen)
                         && self.satisfies_builtin_trait_inner(err, tr, depth + 1, allow_unbound_gen)
                 }
+                _ => false,
             },
             InferTy::Box(t) => match tr {
                 BuiltinTrait::Copy | BuiltinTrait::FromStr | BuiltinTrait::TineJson => false,
@@ -8239,7 +9207,7 @@ impl<'a> BodyChecker<'a> {
             },
             InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => match tr {
                 BuiltinTrait::Copy | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
-                BuiltinTrait::Default => true,
+                BuiltinTrait::Default | BuiltinTrait::IntoIterator => true,
                 BuiltinTrait::TineJson => {
                     (matches!(ty, InferTy::BTreeMap { .. }) && **key == InferTy::String
                         || matches!(ty, InferTy::HashMap { .. }))
@@ -8250,10 +9218,26 @@ impl<'a> BodyChecker<'a> {
                             allow_unbound_gen,
                         )
                 }
-                _ => {
+                _ if standard_trait => {
                     self.satisfies_builtin_trait_inner(key, tr, depth + 1, allow_unbound_gen)
                         && self.satisfies_builtin_trait_inner(val, tr, depth + 1, allow_unbound_gen)
                 }
+                _ => false,
+            },
+            InferTy::Iterator { double_ended, .. } => match tr {
+                BuiltinTrait::Iterator | BuiltinTrait::IntoIterator => true,
+                BuiltinTrait::DoubleEndedIterator => *double_ended,
+                _ => false,
+            },
+            InferTy::ImplIter { double_ended, .. } => match tr {
+                BuiltinTrait::Iterator | BuiltinTrait::IntoIterator => true,
+                BuiltinTrait::DoubleEndedIterator => *double_ended,
+                _ => false,
+            },
+            InferTy::Range(t) | InferTy::RangeInclusive(t) => match tr {
+                BuiltinTrait::Iterator | BuiltinTrait::IntoIterator => t.is_integer(),
+                BuiltinTrait::Debug | BuiltinTrait::Clone | BuiltinTrait::PartialEq => true,
+                _ => false,
             },
             InferTy::Ordering | InferTy::DiffTag => matches!(
                 tr,
@@ -8266,6 +9250,36 @@ impl<'a> BodyChecker<'a> {
                     | BuiltinTrait::Ord
                     | BuiltinTrait::Hash
             ),
+            InferTy::FmtAlignment => matches!(
+                tr,
+                BuiltinTrait::Copy
+                    | BuiltinTrait::Clone
+                    | BuiltinTrait::Debug
+                    | BuiltinTrait::PartialEq
+                    | BuiltinTrait::Eq
+            ),
+            InferTy::FmtError => matches!(
+                tr,
+                BuiltinTrait::Copy
+                    | BuiltinTrait::Clone
+                    | BuiltinTrait::Debug
+                    | BuiltinTrait::Display
+                    | BuiltinTrait::ToString
+                    | BuiltinTrait::PartialEq
+                    | BuiltinTrait::Eq
+                    | BuiltinTrait::PartialOrd
+                    | BuiltinTrait::Ord
+                    | BuiltinTrait::Hash
+                    | BuiltinTrait::Default
+                    | BuiltinTrait::Error
+            ),
+            InferTy::DynError => matches!(
+                tr,
+                BuiltinTrait::Debug
+                    | BuiltinTrait::Display
+                    | BuiltinTrait::ToString
+                    | BuiltinTrait::Error
+            ),
             InferTy::TineError => matches!(
                 tr,
                 BuiltinTrait::Clone
@@ -8274,6 +9288,7 @@ impl<'a> BodyChecker<'a> {
                     | BuiltinTrait::ToString
                     | BuiltinTrait::PartialEq
                     | BuiltinTrait::Eq
+                    | BuiltinTrait::Error
             ),
             InferTy::JsonValue => matches!(
                 tr,
@@ -8783,6 +9798,7 @@ fn validate_derive_field_bounds(
             None,
             InferTy::Unit,
             None,
+            BTreeMap::new(),
         );
         for s in &raw.structs {
             for &d in &s.derives {
@@ -8877,4 +9893,336 @@ fn validate_derive_field_bounds(
         }
     }
     diags.extend(extra_diags);
+}
+
+fn validate_trait_impl_supertraits(
+    raw: &ResolvedProgram,
+    tcx: &mut TypeCtx,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let dummy_closures = Vec::new();
+    let mut extra_diags = Vec::new();
+    let mut bc_diags = Vec::new();
+    for imp in &raw.trait_impls {
+        let ResolvedTraitTarget::Builtin(bt) = imp.trait_target else {
+            continue;
+        };
+        let mut closures_clone = dummy_closures.clone();
+        let bc = BodyChecker::new(
+            raw,
+            tcx,
+            &mut closures_clone,
+            &mut bc_diags,
+            imp.module_id,
+            RawFnId(0),
+            imp.generic_params.clone(),
+            Some(imp.self_ty.clone()),
+            InferTy::Unit,
+            None,
+            imp.assoc_types.clone(),
+        );
+        let required: &[BuiltinTrait] = match bt {
+            BuiltinTrait::Error => &[BuiltinTrait::Display, BuiltinTrait::Debug],
+            BuiltinTrait::Eq => &[BuiltinTrait::PartialEq],
+            BuiltinTrait::Ord => &[BuiltinTrait::PartialOrd, BuiltinTrait::Eq],
+            BuiltinTrait::DoubleEndedIterator => &[BuiltinTrait::Iterator],
+            BuiltinTrait::ExactSizeIterator => &[BuiltinTrait::Iterator],
+            _ => &[],
+        };
+        for &req in required {
+            if !bc.satisfies_builtin_trait(&imp.self_ty, req) {
+                extra_diags.push(Diagnostic::new(
+                    "T0107",
+                    format!(
+                        "the trait bound `{}: {}` is not satisfied (required by `{}`)",
+                        format_infer_ty(&imp.self_ty),
+                        req.name(),
+                        bt.name(),
+                    ),
+                    imp.span,
+                ));
+            }
+        }
+    }
+    diags.extend(extra_diags);
+}
+
+fn binop_trait(op: BinOp) -> Option<(BuiltinTrait, &'static str)> {
+    match op {
+        BinOp::Add => Some((BuiltinTrait::Add, "add")),
+        BinOp::Sub => Some((BuiltinTrait::Sub, "sub")),
+        BinOp::Mul => Some((BuiltinTrait::Mul, "mul")),
+        BinOp::Div => Some((BuiltinTrait::Div, "div")),
+        BinOp::Rem => Some((BuiltinTrait::Rem, "rem")),
+        BinOp::BitAnd => Some((BuiltinTrait::BitAnd, "bitand")),
+        BinOp::BitOr => Some((BuiltinTrait::BitOr, "bitor")),
+        BinOp::BitXor => Some((BuiltinTrait::BitXor, "bitxor")),
+        BinOp::Shl => Some((BuiltinTrait::Shl, "shl")),
+        BinOp::Shr => Some((BuiltinTrait::Shr, "shr")),
+        _ => None,
+    }
+}
+
+fn compound_assign_trait(op: BinOp) -> Option<(BuiltinTrait, &'static str)> {
+    match op {
+        BinOp::Add => Some((BuiltinTrait::AddAssign, "add_assign")),
+        BinOp::Sub => Some((BuiltinTrait::SubAssign, "sub_assign")),
+        BinOp::Mul => Some((BuiltinTrait::MulAssign, "mul_assign")),
+        BinOp::Div => Some((BuiltinTrait::DivAssign, "div_assign")),
+        BinOp::Rem => Some((BuiltinTrait::RemAssign, "rem_assign")),
+        BinOp::BitAnd => Some((BuiltinTrait::BitAndAssign, "bitand_assign")),
+        BinOp::BitOr => Some((BuiltinTrait::BitOrAssign, "bitor_assign")),
+        BinOp::BitXor => Some((BuiltinTrait::BitXorAssign, "bitxor_assign")),
+        BinOp::Shl => Some((BuiltinTrait::ShlAssign, "shl_assign")),
+        BinOp::Shr => Some((BuiltinTrait::ShrAssign, "shr_assign")),
+        _ => None,
+    }
+}
+
+impl<'a> BodyChecker<'a> {
+    fn find_user_iter_info(&self, ty: &InferTy) -> Option<(InferTy, bool)> {
+        if !matches!(ty, InferTy::Struct { .. } | InferTy::Enum { .. }) {
+            return None;
+        }
+        let imp = self.raw.trait_impls.iter().find(|imp| {
+            imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::Iterator)
+                && self.impl_matches_ty(&imp.self_ty, ty)
+        })?;
+        let owner_args = match ty {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        let item = imp
+            .assoc_types
+            .get("Item")
+            .map(|t| substitute_infer_ty(t, owner_args, Some(ty)))
+            .unwrap_or(InferTy::Error);
+        let de = self.raw.trait_impls.iter().any(|d| {
+            d.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::DoubleEndedIterator)
+                && self.impl_matches_ty(&d.self_ty, ty)
+        });
+        Some((item, de))
+    }
+
+    fn find_user_into_iter_info(&self, ty: &InferTy) -> Option<(RawFnId, Vec<InferTy>, InferTy, InferTy)> {
+        let imp = self.raw.trait_impls.iter().find(|imp| {
+            imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::IntoIterator)
+                && self.impl_matches_ty(&imp.self_ty, ty)
+                && imp.methods.contains_key("into_iter")
+        })?;
+        let inner = match ty {
+            InferTy::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        let owner_args = match inner {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let item = imp
+            .assoc_types
+            .get("Item")
+            .map(|t| substitute_infer_ty(t, &owner_args, Some(ty)))
+            .unwrap_or(InferTy::Error);
+        let into_iter_ty = imp
+            .assoc_types
+            .get("IntoIter")
+            .map(|t| substitute_infer_ty(t, &owner_args, Some(ty)))
+            .unwrap_or(InferTy::Error);
+        Some((imp.methods["into_iter"], owner_args, item, into_iter_ty))
+    }
+
+    fn coerce_into_iter(&mut self, expr: InferredExpr, span: Span) -> (InferredExpr, InferTy) {
+        let ty_s = self.tcx.resolve_shallow(&expr.ty);
+        if let Some((fid, owner_args, item, into_iter_ty)) = self.find_user_into_iter_info(&ty_s) {
+            let fdef = &self.raw.fns[fid.0];
+            let call = InferredExpr {
+                kind: InferredExprKind::CallMethod {
+                    receiver: Box::new(expr),
+                    receiver_kind: to_method_recv_kind(fdef.receiver),
+                    target: InferredMethodTarget::Fn {
+                        fn_id: fid,
+                        type_args: owner_args,
+                    },
+                    args: Vec::new(),
+                },
+                ty: into_iter_ty,
+                span,
+            };
+            return (call, item);
+        }
+        let elem = self.iterator_elem_ty(&ty_s, span);
+        (expr, elem)
+    }
+
+    fn unique_ops_rhs(&self, lhs_ty: &InferTy, tr: BuiltinTrait) -> Option<InferTy> {
+        let matches: Vec<_> = self
+            .raw
+            .trait_impls
+            .iter()
+            .filter(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(tr)
+                    && self.impl_matches_ty(&imp.self_ty, lhs_ty)
+            })
+            .collect();
+        if matches.len() == 1 {
+            let imp = matches[0];
+            let owner_args = match lhs_ty {
+                InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.as_slice(),
+                _ => &[],
+            };
+            let rhs_pat = imp.trait_args.first().unwrap_or(&imp.self_ty);
+            Some(substitute_infer_ty(rhs_pat, owner_args, Some(lhs_ty)))
+        } else {
+            None
+        }
+    }
+
+    fn try_user_unary_op(
+        &mut self,
+        inner_out: &InferredExpr,
+        ty: &InferTy,
+        tr: BuiltinTrait,
+        method: &str,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        let imp = self.raw.trait_impls.iter().find(|imp| {
+            imp.trait_target == ResolvedTraitTarget::Builtin(tr)
+                && self.impl_matches_ty(&imp.self_ty, ty)
+                && imp.methods.contains_key(method)
+        })?;
+        let fid = imp.methods[method];
+        let owner_args = match ty {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let out_ty = imp
+            .assoc_types
+            .get("Output")
+            .map(|t| substitute_infer_ty(t, &owner_args, Some(ty)))
+            .unwrap_or(ty.clone());
+        let fdef = &self.raw.fns[fid.0];
+        let recv = self.adapt_receiver(inner_out.clone(), fdef.receiver);
+        Some(InferredExpr {
+            kind: InferredExprKind::CallMethod {
+                receiver: Box::new(recv),
+                receiver_kind: to_method_recv_kind(fdef.receiver),
+                target: InferredMethodTarget::Fn {
+                    fn_id: fid,
+                    type_args: owner_args,
+                },
+                args: Vec::new(),
+            },
+            ty: out_ty,
+            span,
+        })
+    }
+
+    fn select_ops_impl(
+        &mut self,
+        lhs_ty: &InferTy,
+        tr: BuiltinTrait,
+        method: &str,
+        rhs_ty: &InferTy,
+    ) -> Option<crate::resolve::RawTraitImpl> {
+        let r_resolved = self.tcx.resolve_shallow(rhs_ty);
+        let owner_args = match lhs_ty {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        let candidates: Vec<_> = self
+            .raw
+            .trait_impls
+            .iter()
+            .filter(|imp| {
+                imp.trait_target == ResolvedTraitTarget::Builtin(tr)
+                    && self.impl_matches_ty(&imp.self_ty, lhs_ty)
+                    && imp.methods.contains_key(method)
+            })
+            .collect();
+        if candidates.len() <= 1 {
+            return candidates.into_iter().next().cloned();
+        }
+        if let Some(exact) = candidates.iter().copied().find(|imp| {
+            let rhs_pat = imp.trait_args.first().unwrap_or(&imp.self_ty);
+            let exp_rhs = substitute_infer_ty(rhs_pat, owner_args, Some(lhs_ty));
+            exp_rhs == r_resolved
+        }) {
+            return Some(exact.clone());
+        }
+        candidates.into_iter().next().cloned()
+    }
+
+    fn try_user_binary_op(
+        &mut self,
+        lhs_out: &InferredExpr,
+        lhs_ty: &InferTy,
+        tr: BuiltinTrait,
+        method: &str,
+        rhs_out: InferredExpr,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        let imp = self.select_ops_impl(lhs_ty, tr, method, &rhs_out.ty)?;
+        let fid = imp.methods[method];
+        let owner_args = match lhs_ty {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let rhs_pat = imp.trait_args.first().unwrap_or(&imp.self_ty);
+        let expected_rhs = substitute_infer_ty(rhs_pat, &owner_args, Some(lhs_ty));
+        let rhs_coerced = self.coerce_expr(rhs_out, &expected_rhs);
+        let out_ty = imp
+            .assoc_types
+            .get("Output")
+            .map(|t| substitute_infer_ty(t, &owner_args, Some(lhs_ty)))
+            .unwrap_or_else(|| self.tcx.fresh_var());
+        let fdef = &self.raw.fns[fid.0];
+        let recv = self.adapt_receiver(lhs_out.clone(), fdef.receiver);
+        Some(InferredExpr {
+            kind: InferredExprKind::CallMethod {
+                receiver: Box::new(recv),
+                receiver_kind: to_method_recv_kind(fdef.receiver),
+                target: InferredMethodTarget::Fn {
+                    fn_id: fid,
+                    type_args: owner_args,
+                },
+                args: vec![rhs_coerced],
+            },
+            ty: out_ty,
+            span,
+        })
+    }
+
+    fn try_user_compound_assign(
+        &mut self,
+        lhs_out: &InferredExpr,
+        lhs_ty: &InferTy,
+        tr: BuiltinTrait,
+        method: &str,
+        rhs_out: InferredExpr,
+        span: Span,
+    ) -> Option<InferredExpr> {
+        let imp = self.select_ops_impl(lhs_ty, tr, method, &rhs_out.ty)?;
+        let fid = imp.methods[method];
+        let owner_args = match lhs_ty {
+            InferTy::Struct { args, .. } | InferTy::Enum { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let rhs_pat = imp.trait_args.first().unwrap_or(&imp.self_ty);
+        let expected_rhs = substitute_infer_ty(rhs_pat, &owner_args, Some(lhs_ty));
+        let rhs_coerced = self.coerce_expr(rhs_out, &expected_rhs);
+        let recv = self.adapt_receiver(lhs_out.clone(), ReceiverKind::RefMut);
+        Some(InferredExpr {
+            kind: InferredExprKind::CallMethod {
+                receiver: Box::new(recv),
+                receiver_kind: MethodReceiverKind::RefMut,
+                target: InferredMethodTarget::Fn {
+                    fn_id: fid,
+                    type_args: owner_args,
+                },
+                args: vec![rhs_coerced],
+            },
+            ty: InferTy::Unit,
+            span,
+        })
+    }
 }

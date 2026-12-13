@@ -282,8 +282,8 @@ fn parse_format_spec(
     } else if raw_spec.ends_with('p') {
         FormatMode::Pointer
     } else {
-        // Basic validation for alignment/width/precision specs like `.2`, `>10`, `04`
-        if raw_spec.contains('$') || raw_spec.contains('*') {
+        // Basic validation for alignment/width/precision specs like `.2`, `>10`, `04`, `*>`
+        if raw_spec.contains('$') || raw_spec.contains(".*") {
             diags.push(
                 Diagnostic::new(
                     "T0110",

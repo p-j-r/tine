@@ -168,6 +168,9 @@ impl<'a> Linter<'a> {
             "Ord",
             "Hash",
             "Default",
+            "DoubleEndedIterator",
+            "ExactSizeIterator",
+            "FromIterator",
             "Fn",
             "FnMut",
             "FnOnce",
@@ -268,6 +271,79 @@ impl<'a> Linter<'a> {
                             && flat.segments.get(1).map(String::as_str) == Some("cmp")
                         {
                             self.insert_name("Ordering");
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("fmt")
+                        {
+                            for n in [
+                                "Display",
+                                "Debug",
+                                "Formatter",
+                                "Write",
+                                "Alignment",
+                                "Result",
+                                "Error",
+                                "DebugStruct",
+                                "DebugTuple",
+                                "DebugList",
+                                "DebugSet",
+                                "DebugMap",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("ops")
+                        {
+                            for n in [
+                                "Add",
+                                "Sub",
+                                "Mul",
+                                "Div",
+                                "Rem",
+                                "Neg",
+                                "Not",
+                                "BitAnd",
+                                "BitOr",
+                                "BitXor",
+                                "Shl",
+                                "Shr",
+                                "AddAssign",
+                                "SubAssign",
+                                "MulAssign",
+                                "DivAssign",
+                                "RemAssign",
+                                "BitAndAssign",
+                                "BitOrAssign",
+                                "BitXorAssign",
+                                "ShlAssign",
+                                "ShrAssign",
+                                "Index",
+                                "IndexMut",
+                                "Deref",
+                                "DerefMut",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("iter")
+                        {
+                            for n in [
+                                "Iterator",
+                                "IntoIterator",
+                                "FromIterator",
+                                "DoubleEndedIterator",
+                                "ExactSizeIterator",
+                                "once",
+                                "repeat",
+                                "empty",
+                                "from_fn",
+                                "successors",
+                            ] {
+                                self.insert_name(n);
+                            }
+                        } else if flat.segments.first().map(String::as_str) == Some("std")
+                            && flat.segments.get(1).map(String::as_str) == Some("error")
+                        {
+                            self.insert_name("Error");
                         }
                     } else if let Some(alias) = &flat.alias {
                         self.insert_name(alias);
@@ -376,7 +452,7 @@ impl<'a> Linter<'a> {
                         let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
                         if !ALLOWED_DERIVES.contains(&simple) {
                             let help = if simple == "Display" {
-                                "Rust has no `Display` derive: print with `{:?}` and `derive(Debug)`, or write a method that returns a `String`"
+                                "Rust has no `Display` derive: implement `std::fmt::Display` via `impl fmt::Display for ...`, or use `#[derive(Debug)]`"
                             } else {
                                 "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
                             };
@@ -1008,7 +1084,15 @@ impl<'a> Linter<'a> {
                 }
             }
             Ty::DynTrait { bounds, .. } => {
+                let has_error_bound = bounds.iter().any(|b| {
+                    matches!(b, TypeBound::Trait { path, .. } if path.segments.last().is_some_and(|s| s.ident == "Error"))
+                });
                 for b in bounds {
+                    if has_error_bound
+                        && matches!(b, TypeBound::Lifetime { name, .. } if matches!(name.as_str(), "static" | "'static"))
+                    {
+                        continue;
+                    }
                     self.check_type_bound(b);
                 }
             }
@@ -1147,12 +1231,19 @@ impl<'a> Linter<'a> {
                             match arg {
                                 GenericArg::Type(t) => self.check_ty(t, nested_pos),
                                 GenericArg::Lifetime { name, span } => {
-                                    self.emit(
-                                        "T0002",
-                                        format!("explicit lifetime argument `'{name}` is forbidden in Tine"),
-                                        *span,
-                                        "remove explicit lifetime arguments",
-                                    );
+                                    let allow_fmt_anon = name == "_"
+                                        && path
+                                            .segments
+                                            .last()
+                                            .is_some_and(|s| s.ident == "Formatter");
+                                    if !allow_fmt_anon {
+                                        self.emit(
+                                            "T0002",
+                                            format!("explicit lifetime argument `'{name}` is forbidden in Tine"),
+                                            *span,
+                                            "remove explicit lifetime arguments",
+                                        );
+                                    }
                                 }
                                 GenericArg::Const { expr, span } => {
                                     self.emit(

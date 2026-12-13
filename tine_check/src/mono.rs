@@ -8,8 +8,8 @@ use crate::hir::*;
 use crate::infer::*;
 use crate::resolve::{ModuleId, RawStructKind, ResolvedTraitTarget};
 use crate::types::{
-    InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId, is_checked_ty_copy,
-    is_checked_ty_owned_serializable,
+    BuiltinTrait, InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId,
+    is_checked_ty_copy, is_checked_ty_owned_serializable,
 };
 
 const MAX_MONO_DEPTH: usize = 64;
@@ -37,6 +37,9 @@ pub fn monomorphize_and_verify(
         const_map: BTreeMap::new(),
         worklist: Vec::new(),
         mono_depth: 0,
+        struct_args: BTreeMap::new(),
+        enum_args: BTreeMap::new(),
+        current_ret_ty: None,
     };
 
     mono.init_traits();
@@ -120,6 +123,9 @@ struct Monomorphizer<'a> {
     const_map: BTreeMap<crate::resolve::RawConstId, ConstId>,
     worklist: Vec<MonoWorkItem>,
     mono_depth: usize,
+    struct_args: BTreeMap<StructId, Vec<CheckedTy>>,
+    enum_args: BTreeMap<EnumId, Vec<CheckedTy>>,
+    current_ret_ty: Option<CheckedTy>,
 }
 
 #[derive(Clone)]
@@ -424,7 +430,9 @@ impl<'a> Monomorphizer<'a> {
         }
 
         let ret_ty = self.lower_ty(&body_inf.ret_ty, subst, f_span);
+        let prev_ret = self.current_ret_ty.replace(ret_ty.clone());
         let body = self.lower_block(&body_inf.body, subst, &mut var_map, &mut next_var);
+        self.current_ret_ty = prev_ret;
         // Append any new VarIds created inside pattern bindings during lowering
         for (&raw_vid, &mapped_vid) in &var_map {
             if !locals.iter().any(|l| l.id == mapped_vid)
@@ -484,14 +492,21 @@ impl<'a> Monomorphizer<'a> {
             kind: CheckedStructKind::Unit,
             derives: sdef.derives.clone(),
             is_copy: false,
+            display_fn: None,
+            debug_fn: None,
+            error_source_fn: None,
+            iter_next_fn: None,
+            iter_next_back_fn: None,
+            iter_len_fn: None,
             span: sdef.span,
         });
         self.struct_map.insert(key, id);
+        self.struct_args.insert(id, args.clone());
 
         if self.mono_depth < MAX_MONO_DEPTH {
             self.mono_depth += 1;
             let subst = SubstCtx {
-                generics: args,
+                generics: args.clone(),
                 self_ty: Some(CheckedTy::Struct(id)),
                 opaque_mode: false,
             };
@@ -531,8 +546,27 @@ impl<'a> Monomorphizer<'a> {
                 kind,
                 derives: sdef.derives,
                 is_copy,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
                 span: sdef.span,
             };
+            let concrete_ty = CheckedTy::Struct(id);
+            let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
+            let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
+            let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
+            let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
+            let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
+            let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
+            self.structs[id.0].display_fn = display_fn;
+            self.structs[id.0].debug_fn = debug_fn;
+            self.structs[id.0].error_source_fn = error_source_fn;
+            self.structs[id.0].iter_next_fn = iter_next_fn;
+            self.structs[id.0].iter_next_back_fn = iter_next_back_fn;
+            self.structs[id.0].iter_len_fn = iter_len_fn;
             self.mono_depth -= 1;
         }
         id
@@ -556,14 +590,21 @@ impl<'a> Monomorphizer<'a> {
             variants: Vec::new(),
             derives: edef.derives.clone(),
             is_copy: false,
+            display_fn: None,
+            debug_fn: None,
+            error_source_fn: None,
+            iter_next_fn: None,
+            iter_next_back_fn: None,
+            iter_len_fn: None,
             span: edef.span,
         });
         self.enum_map.insert(key, id);
+        self.enum_args.insert(id, args.clone());
 
         if self.mono_depth < MAX_MONO_DEPTH {
             self.mono_depth += 1;
             let subst = SubstCtx {
-                generics: args,
+                generics: args.clone(),
                 self_ty: Some(CheckedTy::Enum(id)),
                 opaque_mode: false,
             };
@@ -615,11 +656,58 @@ impl<'a> Monomorphizer<'a> {
                 variants,
                 derives: edef.derives,
                 is_copy,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
                 span: edef.span,
             };
+            let concrete_ty = CheckedTy::Enum(id);
+            let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
+            let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
+            let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
+            let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
+            let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
+            let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
+            self.enums[id.0].display_fn = display_fn;
+            self.enums[id.0].debug_fn = debug_fn;
+            self.enums[id.0].error_source_fn = error_source_fn;
+            self.enums[id.0].iter_next_fn = iter_next_fn;
+            self.enums[id.0].iter_next_back_fn = iter_next_back_fn;
+            self.enums[id.0].iter_len_fn = iter_len_fn;
             self.mono_depth -= 1;
         }
         id
+    }
+
+    fn find_builtin_trait_hook(
+        &mut self,
+        concrete_ty: &CheckedTy,
+        owner_args: &[CheckedTy],
+        bt: BuiltinTrait,
+        method: &str,
+    ) -> Option<FnId> {
+        let fid = self.inferred.raw.trait_impls.iter().find_map(|imp| {
+            if imp.trait_target == ResolvedTraitTarget::Builtin(bt)
+                && self.checked_matches_raw(concrete_ty, &imp.self_ty)
+            {
+                imp.methods.get(method).copied()
+            } else {
+                None
+            }
+        })?;
+        Some(self.get_or_enqueue_fn(fid, owner_args.to_vec(), Some(concrete_ty.clone())))
+    }
+
+    fn owner_args_for_checked(&self, ty: &CheckedTy) -> Vec<CheckedTy> {
+        match ty {
+            CheckedTy::Struct(sid) => self.struct_args.get(sid).cloned().unwrap_or_default(),
+            CheckedTy::Enum(eid) => self.enum_args.get(eid).cloned().unwrap_or_default(),
+            CheckedTy::Ref { inner, .. } => self.owner_args_for_checked(inner),
+            _ => Vec::new(),
+        }
     }
 
     fn get_or_enqueue_vtable(&mut self, rtid: RawTraitId, concrete_ty: CheckedTy) -> VtableId {
@@ -678,6 +766,11 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .any(|((k_eid, _), v_id)| k_eid == reid && v_id == eid)
             }
+            (
+                CheckedTy::Ref { is_mut: ma, inner: ia },
+                InferTy::Ref { is_mut: mb, inner: ib },
+            ) => ma == mb && self.checked_matches_raw(ia, ib),
+            (CheckedTy::TineError, InferTy::TineError) => true,
             (CheckedTy::Bool, InferTy::Bool)
             | (CheckedTy::Char, InferTy::Char)
             | (CheckedTy::I8, InferTy::I8)
@@ -783,6 +876,15 @@ impl<'a> Monomorphizer<'a> {
             InferTy::Captures => CheckedTy::Captures,
             InferTy::DiffLine => CheckedTy::DiffLine,
             InferTy::DiffTag => CheckedTy::DiffTag,
+            InferTy::FmtFormatter => CheckedTy::FmtFormatter,
+            InferTy::FmtError => CheckedTy::FmtError,
+            InferTy::FmtAlignment => CheckedTy::FmtAlignment,
+            InferTy::FmtDebugStruct => CheckedTy::FmtDebugStruct,
+            InferTy::FmtDebugTuple => CheckedTy::FmtDebugTuple,
+            InferTy::FmtDebugList => CheckedTy::FmtDebugList,
+            InferTy::FmtDebugSet => CheckedTy::FmtDebugSet,
+            InferTy::FmtDebugMap => CheckedTy::FmtDebugMap,
+            InferTy::DynError => CheckedTy::DynError,
             InferTy::Struct { id, args } => {
                 let cargs: Vec<CheckedTy> = args
                     .iter()
@@ -1184,6 +1286,7 @@ impl<'a> Monomorphizer<'a> {
                     InferredUnsize::DerefStr => UnsizeKind::DerefStr,
                     InferredUnsize::DerefSlice => UnsizeKind::DerefSlice,
                     InferredUnsize::RefMutToRef => UnsizeKind::RefMutToRef,
+                    InferredUnsize::ToDynError => UnsizeKind::ToDynError,
                 };
                 CheckedExprKind::Unsize {
                     expr: Box::new(self.lower_expr(inner, subst, var_map)),
@@ -1207,10 +1310,66 @@ impl<'a> Monomorphizer<'a> {
                 expr: Box::new(self.lower_expr(inner, subst, var_map)),
                 target_ty: self.lower_ty(target_ty, subst, expr.span),
             },
-            InferredExprKind::Try { expr: inner, kind } => CheckedExprKind::Try {
-                expr: Box::new(self.lower_expr(inner, subst, var_map)),
-                kind: *kind,
-            },
+            InferredExprKind::Try { expr: inner, kind } => {
+                let lowered_inner = self.lower_expr(inner, subst, var_map);
+                let resolved_kind = match *kind {
+                    TryKind::Result {
+                        convert_err_from: true,
+                        from_fn: None,
+                    } if !subst.opaque_mode => {
+                        let from_fn = if let CheckedTy::Result { err: src_err, .. } = &lowered_inner.ty
+                            && let Some(CheckedTy::Result { err: ret_err, .. }) = self.current_ret_ty.clone()
+                            && **src_err != *ret_err
+                        {
+                            let owner_args = self.owner_args_for_checked(&ret_err);
+                            let from_cands: Vec<(RawFnId, Option<InferTy>)> = self
+                                .inferred
+                                .raw
+                                .trait_impls
+                                .iter()
+                                .filter(|imp| {
+                                    imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
+                                        && self.checked_matches_raw(&ret_err, &imp.self_ty)
+                                })
+                                .filter_map(|imp| {
+                                    imp.methods
+                                        .get("from")
+                                        .copied()
+                                        .map(|fid| (fid, imp.trait_args.first().cloned()))
+                                })
+                                .collect();
+                            let mut raw_fid = None;
+                            for (fid, arg0) in from_cands {
+                                if let Some(a) = arg0 {
+                                    let tmp_subst = SubstCtx {
+                                        generics: owner_args.clone(),
+                                        self_ty: Some((*ret_err).clone()),
+                                        opaque_mode: false,
+                                    };
+                                    if self.lower_ty(&a, &tmp_subst, expr.span) == **src_err {
+                                        raw_fid = Some(fid);
+                                        break;
+                                    }
+                                }
+                            }
+                            raw_fid.map(|fid| {
+                                self.get_or_enqueue_fn(fid, owner_args, Some((*ret_err).clone()))
+                            })
+                        } else {
+                            None
+                        };
+                        TryKind::Result {
+                            convert_err_from: true,
+                            from_fn,
+                        }
+                    }
+                    other => other,
+                };
+                CheckedExprKind::Try {
+                    expr: Box::new(lowered_inner),
+                    kind: resolved_kind,
+                }
+            }
             InferredExprKind::Await(inner) => {
                 CheckedExprKind::Await(Box::new(self.lower_expr(inner, subst, var_map)))
             }
@@ -1341,6 +1500,36 @@ impl<'a> Monomorphizer<'a> {
                             .collect(),
                     },
                 };
+                if !subst.opaque_mode
+                    && let InferredMethodTarget::Builtin { owner, method, .. } = target
+                    && owner == "Iterator"
+                    && method == "collect"
+                    && matches!(ty, CheckedTy::Struct(_) | CheckedTy::Enum(_))
+                    && let Some(fid) = self.inferred.raw.trait_impls.iter().find_map(|imp| {
+                        if imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::FromIterator)
+                            && self.checked_matches_raw(&ty, &imp.self_ty)
+                        {
+                            imp.methods.get("from_iter").copied()
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    let mut cargs = self.owner_args_for_checked(&ty);
+                    let fdef_gp_len = self.inferred.raw.fns[fid.0].generic_params.len();
+                    if fdef_gp_len > cargs.len() {
+                        cargs.push(recv_out.ty.clone());
+                    }
+                    let mono_fid = self.get_or_enqueue_fn(fid, cargs, Some(ty.clone()));
+                    return CheckedExpr {
+                        kind: CheckedExprKind::CallFn {
+                            fn_id: mono_fid,
+                            args: vec![recv_out],
+                        },
+                        ty,
+                        span: expr.span,
+                    };
+                }
                 CheckedExprKind::CallMethod {
                     receiver: Box::new(recv_out),
                     receiver_kind: *receiver_kind,
@@ -1466,7 +1655,41 @@ impl<'a> Monomorphizer<'a> {
                 body,
             } => {
                 let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
-                let iter_out = self.lower_expr(iter, subst, var_map);
+                let mut iter_out = self.lower_expr(iter, subst, var_map);
+                if !subst.opaque_mode
+                    && !matches!(iter_out.ty, CheckedTy::Iterator { .. })
+                    && let Some((fid, recv_k, into_iter_raw)) = self.inferred.raw.trait_impls.iter().find_map(|imp| {
+                        if imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::IntoIterator)
+                            && self.checked_matches_raw(&iter_out.ty, &imp.self_ty)
+                            && let Some(&fid) = imp.methods.get("into_iter")
+                        {
+                            let r = to_method_recv(self.inferred.raw.fns[fid.0].receiver);
+                            let ii = imp.assoc_types.get("IntoIter").cloned().unwrap_or(InferTy::Error);
+                            Some((fid, r, ii))
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    let oargs = self.owner_args_for_checked(&iter_out.ty);
+                    let mono_fid = self.get_or_enqueue_fn(fid, oargs.clone(), Some(iter_out.ty.clone()));
+                    let tmp_subst = SubstCtx {
+                        generics: oargs,
+                        self_ty: Some(iter_out.ty.clone()),
+                        opaque_mode: false,
+                    };
+                    let ii_ty = self.lower_ty(&into_iter_raw, &tmp_subst, expr.span);
+                    iter_out = CheckedExpr {
+                        kind: CheckedExprKind::CallMethod {
+                            receiver: Box::new(iter_out),
+                            receiver_kind: recv_k,
+                            target: MethodTarget::Fn(mono_fid),
+                            args: Vec::new(),
+                        },
+                        ty: ii_ty,
+                        span: expr.span,
+                    };
+                }
                 let pat_out = self.lower_pat(pat, subst, var_map, &mut next_var);
                 CheckedExprKind::For {
                     label: label.clone(),
@@ -1652,7 +1875,9 @@ impl<'a> Monomorphizer<'a> {
             .collect();
 
         let ret_ty = self.lower_ty(&rcl.ret_ty, subst, rcl.span);
+        let prev_ret = self.current_ret_ty.replace(ret_ty.clone());
         let body = self.lower_expr(&rcl.body, subst, &mut inner_var_map);
+        self.current_ret_ty = prev_ret;
         for (&raw_vid, &mapped_vid) in &inner_var_map {
             if !locals.iter().any(|l| l.id == mapped_vid)
                 && !params.iter().any(|p| p.var_id == mapped_vid)

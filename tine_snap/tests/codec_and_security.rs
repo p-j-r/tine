@@ -650,6 +650,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
                 }],
                 pending_value: Some(None),
             }),
+            active_fmt: None,
             active_sort_by: Some(SortByState {
                 dst: 1,
                 target: MutSliceTarget {
@@ -700,6 +701,7 @@ fn comprehensive_all_variants_binary_roundtrip() {
             },
             fn_fuel: 12,
             active_iter: None,
+            active_fmt: None,
             active_sort_by: None,
             active_sort_key: None,
         },

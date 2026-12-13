@@ -96,6 +96,41 @@ impl<'de> Deserialize<'de> for CompiledRegex {
     }
 }
 
+/// Mutable state backing `&mut std::fmt::Formatter` during `Display`/`Debug` calls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FmtState {
+    pub buf: String,
+    pub width: Option<usize>,
+    pub precision: Option<usize>,
+    pub fill: char,
+    pub align: Option<u8>,
+    pub alternate: bool,
+    pub sign_plus: bool,
+    pub sign_zero: bool,
+}
+
+/// Kind of `std::fmt::Debug*` builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DebugBuilderKind {
+    Struct,
+    Tuple,
+    List,
+    Set,
+    Map,
+}
+
+/// Accumulated builder state for `DebugStruct`/`DebugTuple`/`DebugList`/`DebugSet`/`DebugMap`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebugBuilderState {
+    pub kind: DebugBuilderKind,
+    pub fmt_hid: HeapId,
+    pub name: String,
+    pub entries: Vec<(Option<String>, String)>,
+    pub pending_key: Option<String>,
+    pub non_exhaustive: bool,
+    pub alternate: bool,
+}
+
 /// All heap-allocated runtime objects managed by [`MeteredHeap`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HeapObj {
@@ -161,6 +196,9 @@ pub enum HeapObj {
         fn_idx: FnIdx,
         captures: Vec<ClosureCapture>,
     },
+    Formatter(FmtState),
+    DebugBuilder(DebugBuilderState),
+    DynError(Value),
     Iter(IterNode),
 }
 
@@ -192,6 +230,13 @@ impl HeapObj {
             Self::Closure { captures, .. } => {
                 BASE_OBJ_BYTES + (captures.len() as u64).saturating_mul(SLOT_BYTES)
             }
+            Self::Formatter(f) => BASE_OBJ_BYTES + f.buf.len() as u64,
+            Self::DebugBuilder(b) => {
+                BASE_OBJ_BYTES
+                    + b.name.len() as u64
+                    + (b.entries.len() as u64).saturating_mul(32)
+            }
+            Self::DynError(_) => BASE_OBJ_BYTES + SLOT_BYTES,
             Self::Iter(node) => estimate_iter_bytes(node),
         }
     }
@@ -380,6 +425,8 @@ impl MeteredHeap {
                 | Value::F64(_)
                 | Value::Ordering(_)
                 | Value::DiffTag(_)
+                | Value::FmtAlignment(_)
+                | Value::FmtError
                 | Value::FnPtr(_) => {}
                 Value::Ref(p) => {
                     if p.is_mut {
@@ -495,6 +542,8 @@ impl MeteredHeap {
                     | Value::F64(_)
                     | Value::Ordering(_)
                     | Value::DiffTag(_)
+                    | Value::FmtAlignment(_)
+                    | Value::FmtError
                     | Value::FnPtr(_)
                     | Value::Cap(_)
                     | Value::Ref(_) => {

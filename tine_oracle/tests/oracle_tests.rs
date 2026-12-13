@@ -1566,3 +1566,524 @@ pub async fn run(_cx: Cx) -> Result<()> {
         );
     }
 }
+
+#[test]
+fn b2_group1_std_fmt_and_debug_builders_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Alignment, Debug, Display, Formatter};
+
+struct PadTester {
+    tag: String,
+    val: i32,
+}
+
+impl Display for PadTester {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let align_code = match f.align() {
+            Some(Alignment::Left) => "L",
+            Some(Alignment::Right) => "R",
+            Some(Alignment::Center) => "C",
+            None => "N",
+        };
+        if f.alternate() {
+            let s = format!(
+                "{}:{}|w={:?},p={:?},fill={},al={}",
+                self.tag,
+                self.val,
+                f.width(),
+                f.precision(),
+                f.fill(),
+                align_code
+            );
+            f.pad(&s)
+        } else if self.tag == "raw" {
+            // Plain write! ignores outer width/align just like Rust
+            write!(f, "{}:{}", self.tag, self.val)
+        } else {
+            let msg = format!("{}:{}", self.tag, self.val);
+            f.pad(&msg)
+        }
+    }
+}
+
+impl Debug for PadTester {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("PadTester")
+            .field("tag", &self.tag)
+            .field("val", &self.val)
+            .finish()
+    }
+}
+
+struct TupleBox(i32, String);
+impl Debug for TupleBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_tuple("TupleBox").field(&self.0).field(&self.1).finish()
+    }
+}
+struct ListBox;
+impl Debug for ListBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_list().entry(&10).entries([20, 30].into_iter()).finish()
+    }
+}
+struct SetBox;
+impl Debug for SetBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_set().entry(&"alpha").entries(["beta"].into_iter()).finish()
+    }
+}
+struct MapBox;
+impl Debug for MapBox {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_map()
+            .entry(&"k1", &1)
+            .key(&"k2")
+            .value(&2)
+            .entries([("k3", 3)].into_iter())
+            .finish()
+    }
+}
+struct NonEx;
+impl Debug for NonEx {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("NonEx").field("a", &1).finish_non_exhaustive()
+    }
+}
+
+struct AllBuilders {
+    items: Vec<PadTester>,
+}
+
+impl Debug for AllBuilders {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("AllBuilders")
+            .field("tuple", &TupleBox(7, "hi".to_string()))
+            .field("list", &ListBox)
+            .field("set", &SetBox)
+            .field("map", &MapBox)
+            .field("nonex", &NonEx)
+            .field("items", &self.items)
+            .finish()
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let raw = PadTester { tag: "raw".to_string(), val: 5 };
+    let padded = PadTester { tag: "hi".to_string(), val: 9 };
+    let alt = PadTester { tag: "abcdef".to_string(), val: 12 };
+    println!("raw=[{:>8}]", raw);
+    println!("pad=[{:>8}]", padded);
+    println!("fill=[{:*^9}]", padded);
+    println!("prec=[{:.4}]", padded);
+    println!("alt=[{:#>25.20}]", alt);
+    println!("tostr={}|{}", raw.to_string(), padded.to_string());
+
+    let ab = AllBuilders {
+        items: vec![
+            PadTester { tag: "x".to_string(), val: 1 },
+            PadTester { tag: "y".to_string(), val: 2 },
+        ],
+    };
+    println!("dbg={:?}", ab);
+    println!("pretty={:#?}", ab);
+    println!("nested={:#?}", (Some(&ab), vec![&padded]));
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group1_std_fmt_and_debug_builders_parity", src);
+
+    // Returning Err(fmt::Error) inside Display::fmt must panic identically
+    let err_fmt_src = r#"
+use tine_std::prelude::*;
+use std::fmt::{self, Display, Formatter};
+
+struct Boom;
+impl Display for Boom {
+    fn fmt(&self, _f: &mut Formatter) -> fmt::Result {
+        Err(fmt::Error)
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let _ = format!("{}", Boom);
+    Ok(())
+}
+"#;
+    let rep = run_differential(err_fmt_src, HostCallLog::default()).expect("err_fmt_src");
+    assert!(matches!(rep.vm.outcome, ExecutionOutcome::Panic(_)));
+}
+
+#[test]
+fn b2_group2_iterator_and_friends_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+
+struct Counter {
+    cur: i32,
+    end: i32,
+}
+
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.cur < self.end {
+            let v = self.cur;
+            self.cur += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl DoubleEndedIterator for Counter {
+    fn next_back(&mut self) -> Option<i32> {
+        if self.cur < self.end {
+            self.end -= 1;
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+
+impl ExactSizeIterator for Counter {
+    fn len(&self) -> usize {
+        (self.end - self.cur) as usize
+    }
+}
+
+struct Bag {
+    xs: Vec<i32>,
+}
+
+struct BagIter {
+    items: Vec<i32>,
+    idx: usize,
+}
+
+impl Iterator for BagIter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.idx < self.items.len() {
+            let v = self.items[self.idx];
+            self.idx += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl IntoIterator for Bag {
+    type Item = i32;
+    type IntoIter = BagIter;
+    fn into_iter(self) -> Self::IntoIter {
+        BagIter { items: self.xs, idx: 0 }
+    }
+}
+
+impl IntoIterator for &Bag {
+    type Item = i32;
+    type IntoIter = BagIter;
+    fn into_iter(self) -> Self::IntoIter {
+        BagIter { items: self.xs.clone(), idx: 0 }
+    }
+}
+
+struct AccSum(i32);
+
+impl FromIterator<i32> for AccSum {
+    fn from_iter<I: IntoIterator<Item = i32>>(iter: I) -> Self {
+        let mut total = 0;
+        for v in iter {
+            total += v;
+        }
+        AccSum(total)
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut c = Counter { cur: 1, end: 6 };
+    println!("len0={}", c.len());
+    let first = c.next();
+    let back = c.next_back();
+    println!("ends={:?}|{:?}|len1={}", first, back, c.len());
+    let rev_tail: Vec<i32> = Counter { cur: 10, end: 14 }.rev().collect();
+    let piped: Vec<i32> = Counter { cur: 1, end: 8 }
+        .filter(|x| *x % 2 == 1)
+        .map(|x| x * 10)
+        .collect();
+    println!("rev={:?}|piped={:?}", rev_tail, piped);
+
+    let acc: AccSum = Counter { cur: 1, end: 5 }.map(|x| x * 3).collect();
+    println!("from_iter={}", acc.0);
+
+    let bag = Bag { xs: vec![2, 4, 6] };
+    let mut rsum = 0;
+    for v in &bag {
+        rsum += v;
+    }
+    let mut osum = 0;
+    for v in bag {
+        osum += v;
+    }
+    println!("bags={rsum}|{osum}");
+
+    // std::iter::{once, repeat, empty, from_fn, successors}
+    let o: Vec<i32> = std::iter::once(42).rev().collect();
+    let e: Vec<i32> = std::iter::empty().rev().collect();
+    let r: Vec<i32> = std::iter::repeat(7).take(4).collect();
+    let mut n = 1;
+    let f: Vec<i32> = std::iter::from_fn(|| {
+        if n > 4 {
+            None
+        } else {
+            let out = n * n;
+            n += 1;
+            Some(out)
+        }
+    }).collect();
+    let s: Vec<i32> = std::iter::successors(Some(1), |prev| {
+        println!("succ({})", *prev);
+        if *prev >= 8 { None } else { Some(*prev * 2) }
+    })
+    .take(3)
+    .collect();
+    println!("iters={:?}|{:?}|{:?}|{:?}|{:?}", o, e, r, f, s);
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group2_iterator_and_friends_parity", src);
+}
+
+#[test]
+fn b2_group3_std_ops_and_indexing_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::ops::{
+    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div,
+    DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Not, Rem, RemAssign, Shl, ShlAssign, Shr,
+    ShrAssign, Sub, SubAssign,
+};
+
+#[derive(Debug, PartialEq)]
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+impl Add for Vec2 {
+    type Output = Vec2;
+    fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x + rhs.x, y: self.y + rhs.y } }
+}
+impl Sub for Vec2 {
+    type Output = Vec2;
+    fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x - rhs.x, y: self.y - rhs.y } }
+}
+impl Mul for Vec2 {
+    type Output = Vec2;
+    fn mul(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x * rhs.x, y: self.y * rhs.y } }
+}
+impl Div for Vec2 {
+    type Output = Vec2;
+    fn div(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x / rhs.x, y: self.y / rhs.y } }
+}
+impl Rem for Vec2 {
+    type Output = Vec2;
+    fn rem(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x % rhs.x, y: self.y % rhs.y } }
+}
+impl Neg for Vec2 {
+    type Output = Vec2;
+    fn neg(self) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+}
+impl Not for Vec2 {
+    type Output = Vec2;
+    fn not(self) -> Vec2 { Vec2 { x: !self.x, y: !self.y } }
+}
+impl BitAnd for Vec2 {
+    type Output = Vec2;
+    fn bitand(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x & rhs.x, y: self.y & rhs.y } }
+}
+impl BitOr for Vec2 {
+    type Output = Vec2;
+    fn bitor(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x | rhs.x, y: self.y | rhs.y } }
+}
+impl BitXor for Vec2 {
+    type Output = Vec2;
+    fn bitxor(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x ^ rhs.x, y: self.y ^ rhs.y } }
+}
+impl Shl<u32> for Vec2 {
+    type Output = Vec2;
+    fn shl(self, rhs: u32) -> Vec2 { Vec2 { x: self.x << rhs, y: self.y << rhs } }
+}
+impl Shr<u32> for Vec2 {
+    type Output = Vec2;
+    fn shr(self, rhs: u32) -> Vec2 { Vec2 { x: self.x >> rhs, y: self.y >> rhs } }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Vec2) { self.x += rhs.x; self.y += rhs.y; }
+}
+impl SubAssign for Vec2 {
+    fn sub_assign(&mut self, rhs: Vec2) { self.x -= rhs.x; self.y -= rhs.y; }
+}
+impl MulAssign for Vec2 {
+    fn mul_assign(&mut self, rhs: Vec2) { self.x *= rhs.x; self.y *= rhs.y; }
+}
+impl DivAssign for Vec2 {
+    fn div_assign(&mut self, rhs: Vec2) { self.x /= rhs.x; self.y /= rhs.y; }
+}
+impl RemAssign for Vec2 {
+    fn rem_assign(&mut self, rhs: Vec2) { self.x %= rhs.x; self.y %= rhs.y; }
+}
+impl BitAndAssign for Vec2 {
+    fn bitand_assign(&mut self, rhs: Vec2) { self.x &= rhs.x; self.y &= rhs.y; }
+}
+impl BitOrAssign for Vec2 {
+    fn bitor_assign(&mut self, rhs: Vec2) { self.x |= rhs.x; self.y |= rhs.y; }
+}
+impl BitXorAssign for Vec2 {
+    fn bitxor_assign(&mut self, rhs: Vec2) { self.x ^= rhs.x; self.y ^= rhs.y; }
+}
+impl ShlAssign<u32> for Vec2 {
+    fn shl_assign(&mut self, rhs: u32) { self.x <<= rhs; self.y <<= rhs; }
+}
+impl ShrAssign<u32> for Vec2 {
+    fn shr_assign(&mut self, rhs: u32) { self.x >>= rhs; self.y >>= rhs; }
+}
+
+impl Index<usize> for Vec2 {
+    type Output = i32;
+    fn index(&self, idx: usize) -> &i32 {
+        if idx == 0 { &self.x } else { &self.y }
+    }
+}
+impl IndexMut<usize> for Vec2 {
+    fn index_mut(&mut self, idx: usize) -> &mut i32 {
+        if idx == 0 { &mut self.x } else { &mut self.y }
+    }
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let a = Vec2 { x: 10, y: 20 } + Vec2 { x: 3, y: 4 };
+    let b = Vec2 { x: 15, y: 7 } - Vec2 { x: 5, y: 2 };
+    let c = Vec2 { x: 3, y: 4 } * Vec2 { x: 5, y: 6 };
+    let d = Vec2 { x: 20, y: 9 } / Vec2 { x: 4, y: 2 };
+    let e = Vec2 { x: 17, y: 10 } % Vec2 { x: 5, y: 3 };
+    let f = -Vec2 { x: 7, y: -8 };
+    let g = !Vec2 { x: 0, y: 1 };
+    let h = ((Vec2 { x: 0b1100, y: 0b1010 } & Vec2 { x: 0b1010, y: 0b0110 })
+        | Vec2 { x: 1, y: 0 })
+        ^ Vec2 { x: 3, y: 3 };
+    let sh = (Vec2 { x: 3, y: 5 } << 2u32) >> 1u32;
+
+    let mut acc = Vec2 { x: 10, y: 20 };
+    acc += Vec2 { x: 2, y: 3 };
+    acc -= Vec2 { x: 1, y: 1 };
+    acc *= Vec2 { x: 2, y: 2 };
+    acc /= Vec2 { x: 2, y: 2 };
+    acc %= Vec2 { x: 7, y: 9 };
+    acc &= Vec2 { x: 0xff, y: 0xff };
+    acc |= Vec2 { x: 8, y: 0 };
+    acc ^= Vec2 { x: 1, y: 2 };
+    acc <<= 1u32;
+    acc >>= 1u32;
+    println!("before_idx={}|{}", acc[0], acc[1]);
+    acc[0] += 5;
+    acc[1] = 99;
+    println!("ops={:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", a, b, c, d, e, f, g, h, sh, acc);
+    Ok(())
+}
+"#;
+    assert_ok_differential("b2_group3_std_ops_and_indexing_parity", src);
+}
+
+#[test]
+fn b2_group4_std_error_and_rejections_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::error::Error;
+use std::fmt::{self, Debug, Display, Formatter};
+
+#[derive(Debug)]
+struct InnerErr {
+    code: i32,
+}
+
+impl Display for InnerErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "inner({})", self.code)
+    }
+}
+
+impl Error for InnerErr {}
+
+struct OuterErr {
+    msg: String,
+    inner: InnerErr,
+}
+
+impl Display for OuterErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "outer: {}", self.msg)
+    }
+}
+
+impl Debug for OuterErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("OuterErr")
+            .field("msg", &self.msg)
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl Error for OuterErr {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+impl From<OuterErr> for TineError {
+    fn from(e: OuterErr) -> TineError {
+        TineError::Custom(format!("{} <- {}", e, e.source().unwrap()))
+    }
+}
+
+fn fallible() -> std::result::Result<(), OuterErr> {
+    Err(OuterErr {
+        msg: "bad".to_string(),
+        inner: InnerErr { code: 404 },
+    })
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let sample = OuterErr {
+        msg: "ok".to_string(),
+        inner: InnerErr { code: 7 },
+    };
+    let sref = sample.source().unwrap();
+    println!("src={}|none={}", sref, sref.source().is_none());
+    fallible()?;
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default()).expect("b2_group4_std_error_and_rejections_parity");
+    assert_eq!(rep.vm.stdout, rep.rustc.stdout);
+    assert!(matches!(rep.vm.outcome, ExecutionOutcome::Err(TineError::Custom(ref s)) if s == "outer: bad <- inner(404)"));
+    assert_eq!(rep.vm.outcome, rep.rustc.outcome);
+
+    // Rejection parity: implementing std::error::Error without Display or Debug must be rejected
+    verify_rejection_parity(
+        r#"
+use tine_std::prelude::*;
+struct BadErr;
+impl std::error::Error for BadErr {}
+pub async fn run(_cx: Cx) -> Result<()> { let _ = BadErr; Ok(()) }
+"#,
+    )
+    .expect("rejection parity for Error without Display/Debug");
+}

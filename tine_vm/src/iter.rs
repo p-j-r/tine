@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tine_bc::{Reg, ScalarTy};
+use tine_bc::{FnIdx, Reg, ScalarTy};
 
 use crate::error::VmError;
 use crate::value::{HeapId, Place, PlaceRoot, Projection, Value, ValueKey};
@@ -277,6 +277,28 @@ pub enum IterNode {
         func: Value,
         pending_item: Option<Value>,
     },
+    // B2 sources & user iterators
+    Once {
+        item: Option<Value>,
+    },
+    Repeat {
+        item: Value,
+    },
+    Empty,
+    FromFn {
+        closure: Value,
+    },
+    Successors {
+        next: Option<Value>,
+        cur_item: Option<Value>,
+        func: Value,
+    },
+    UserIter {
+        state: Value,
+        next_fn: FnIdx,
+        next_back_fn: Option<FnIdx>,
+        len_fn: Option<FnIdx>,
+    },
 }
 
 /// What the VM should do once an [`IterEvalState`] completes pulling one `Option<Value>`.
@@ -284,6 +306,7 @@ pub enum IterNode {
 pub enum IterFinishTarget {
     WriteIterNext { dst_opt: Reg },
     WritePeek { peekable_id: HeapId, dst_opt: Reg },
+    FeedFormat,
 }
 
 /// Phase of a single frame on the non-recursive iterator pipeline stack.
@@ -313,6 +336,9 @@ pub enum IterFramePhase {
     FlatMapWaitOuter,
     FlatMapWaitClosure,
     FlatMapWaitSub,
+    FromFnWaitClosure,
+    SuccessorsWaitClosure,
+    UserIterWait,
 }
 
 /// Explicit frame in [`IterEvalState`] representing one adapter in a chained iterator pipeline.
@@ -352,6 +378,18 @@ impl IterEvalState {
             },
             stack: vec![IterFrame {
                 iter_id: inner_id,
+                reverse: false,
+                phase: IterFramePhase::Start,
+            }],
+            pending_value: None,
+        }
+    }
+
+    pub fn for_fmt(iter_id: HeapId) -> Self {
+        Self {
+            target: IterFinishTarget::FeedFormat,
+            stack: vec![IterFrame {
+                iter_id,
                 reverse: false,
                 phase: IterFramePhase::Start,
             }],

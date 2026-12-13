@@ -899,21 +899,24 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
 
             CheckedExprKind::Field { base, .. } => {
                 if let Some(place) = extract_place(expr) {
-                    if consume_by_value
-                        && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
-                    {
+                    let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
+                    if consume_by_value && !is_copy {
                         self.move_place(&place, &expr.ty, expr.span);
                         return Vec::new();
                     }
                     self.check_place_readable(&place, expr.span);
+                    if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                        return Vec::new();
+                    }
                     return self.borrow_place_origin(expr);
                 }
                 self.visit_expr(base, false)
             }
 
             CheckedExprKind::Index { base, index, .. } => {
+                let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
                 if consume_by_value
-                    && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
+                    && !is_copy
                     && let Some(place) = extract_place(expr)
                 {
                     let _ = self.visit_expr(index, true);
@@ -922,19 +925,29 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 }
                 let origins = self.visit_expr(base, false);
                 let _ = self.visit_expr(index, true);
-                origins
+                if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                    Vec::new()
+                } else {
+                    origins
+                }
             }
 
             CheckedExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Deref => {
+                    let is_copy = is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums);
                     if consume_by_value
-                        && !is_checked_ty_copy(&expr.ty, self.checker.structs, self.checker.enums)
+                        && !is_copy
                         && let Some(place) = extract_place(expr)
                     {
                         self.move_place(&place, &expr.ty, expr.span);
                         return Vec::new();
                     }
-                    self.visit_expr(inner, false)
+                    let origins = self.visit_expr(inner, false);
+                    if consume_by_value && is_copy && !expr.ty.contains_ref() {
+                        Vec::new()
+                    } else {
+                        origins
+                    }
                 }
                 UnaryOp::Neg | UnaryOp::Not => {
                     let _ = self.visit_expr(inner, false);

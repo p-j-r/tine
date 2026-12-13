@@ -381,6 +381,12 @@ fn encode_struct_desc(e: &mut Encoder, s: &BcStructDesc) {
     e.vec(&s.field_tys, encode_checked_ty);
     e.vec(&s.derives, encode_derive);
     e.bool(s.is_copy);
+    e.opt(&s.display_fn, |e, x| e.u32(*x));
+    e.opt(&s.debug_fn, |e, x| e.u32(*x));
+    e.opt(&s.error_source_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_next_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_next_back_fn, |e, x| e.u32(*x));
+    e.opt(&s.iter_len_fn, |e, x| e.u32(*x));
 }
 
 fn decode_struct_desc(d: &mut Decoder<'_>) -> Result<BcStructDesc, CodecError> {
@@ -392,6 +398,12 @@ fn decode_struct_desc(d: &mut Decoder<'_>) -> Result<BcStructDesc, CodecError> {
         field_tys: d.vec(decode_checked_ty)?,
         derives: d.vec(decode_derive)?,
         is_copy: d.bool()?,
+        display_fn: d.opt(Decoder::u32)?,
+        debug_fn: d.opt(Decoder::u32)?,
+        error_source_fn: d.opt(Decoder::u32)?,
+        iter_next_fn: d.opt(Decoder::u32)?,
+        iter_next_back_fn: d.opt(Decoder::u32)?,
+        iter_len_fn: d.opt(Decoder::u32)?,
     })
 }
 
@@ -400,6 +412,12 @@ fn encode_enum_desc(e: &mut Encoder, en: &BcEnumDesc) {
     e.vec(&en.variants, encode_variant_desc);
     e.vec(&en.derives, encode_derive);
     e.bool(en.is_copy);
+    e.opt(&en.display_fn, |e, x| e.u32(*x));
+    e.opt(&en.debug_fn, |e, x| e.u32(*x));
+    e.opt(&en.error_source_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_next_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_next_back_fn, |e, x| e.u32(*x));
+    e.opt(&en.iter_len_fn, |e, x| e.u32(*x));
 }
 
 fn decode_enum_desc(d: &mut Decoder<'_>) -> Result<BcEnumDesc, CodecError> {
@@ -408,6 +426,12 @@ fn decode_enum_desc(d: &mut Decoder<'_>) -> Result<BcEnumDesc, CodecError> {
         variants: d.vec(decode_variant_desc)?,
         derives: d.vec(decode_derive)?,
         is_copy: d.bool()?,
+        display_fn: d.opt(Decoder::u32)?,
+        debug_fn: d.opt(Decoder::u32)?,
+        error_source_fn: d.opt(Decoder::u32)?,
+        iter_next_fn: d.opt(Decoder::u32)?,
+        iter_next_back_fn: d.opt(Decoder::u32)?,
+        iter_len_fn: d.opt(Decoder::u32)?,
     })
 }
 
@@ -698,6 +722,12 @@ fn encode_iter_kind(e: &mut Encoder, k: &IterKind) {
         IterKind::Cloned => 36,
         IterKind::Inspect => 37,
         IterKind::OpaqueFnIter => 38,
+        IterKind::Once => 39,
+        IterKind::Repeat => 40,
+        IterKind::Empty => 41,
+        IterKind::FromFn => 42,
+        IterKind::Successors => 43,
+        IterKind::UserIter => 44,
     };
     e.u8(tag);
 }
@@ -743,6 +773,12 @@ fn decode_iter_kind(d: &mut Decoder<'_>) -> Result<IterKind, CodecError> {
         36 => Ok(IterKind::Cloned),
         37 => Ok(IterKind::Inspect),
         38 => Ok(IterKind::OpaqueFnIter),
+        39 => Ok(IterKind::Once),
+        40 => Ok(IterKind::Repeat),
+        41 => Ok(IterKind::Empty),
+        42 => Ok(IterKind::FromFn),
+        43 => Ok(IterKind::Successors),
+        44 => Ok(IterKind::UserIter),
         tag => Err(CodecError::InvalidTag {
             kind: "IterKind",
             tag,
@@ -888,6 +924,15 @@ fn encode_checked_ty(e: &mut Encoder, ty: &CheckedTy) {
         CheckedTy::U16 => e.u8(49),
         CheckedTy::U128 => e.u8(50),
         CheckedTy::F32 => e.u8(51),
+        CheckedTy::FmtFormatter => e.u8(52),
+        CheckedTy::FmtError => e.u8(53),
+        CheckedTy::FmtAlignment => e.u8(54),
+        CheckedTy::FmtDebugStruct => e.u8(55),
+        CheckedTy::FmtDebugTuple => e.u8(56),
+        CheckedTy::FmtDebugList => e.u8(57),
+        CheckedTy::FmtDebugSet => e.u8(58),
+        CheckedTy::FmtDebugMap => e.u8(59),
+        CheckedTy::DynError => e.u8(60),
     }
 }
 
@@ -977,6 +1022,15 @@ fn decode_checked_ty(d: &mut Decoder<'_>) -> Result<CheckedTy, CodecError> {
         49 => Ok(CheckedTy::U16),
         50 => Ok(CheckedTy::U128),
         51 => Ok(CheckedTy::F32),
+        52 => Ok(CheckedTy::FmtFormatter),
+        53 => Ok(CheckedTy::FmtError),
+        54 => Ok(CheckedTy::FmtAlignment),
+        55 => Ok(CheckedTy::FmtDebugStruct),
+        56 => Ok(CheckedTy::FmtDebugTuple),
+        57 => Ok(CheckedTy::FmtDebugList),
+        58 => Ok(CheckedTy::FmtDebugSet),
+        59 => Ok(CheckedTy::FmtDebugMap),
+        60 => Ok(CheckedTy::DynError),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedTy",
             tag,
@@ -1180,6 +1234,10 @@ fn encode_builtin_variant_kind(e: &mut Encoder, k: &BuiltinVariantKind) {
             e.str(name);
         }
         BuiltinVariantKind::GrantVc => e.u8(20),
+        BuiltinVariantKind::FmtAlignmentLeft => e.u8(21),
+        BuiltinVariantKind::FmtAlignmentRight => e.u8(22),
+        BuiltinVariantKind::FmtAlignmentCenter => e.u8(23),
+        BuiltinVariantKind::FmtError => e.u8(24),
     }
 }
 
@@ -1206,6 +1264,10 @@ fn decode_builtin_variant_kind(d: &mut Decoder<'_>) -> Result<BuiltinVariantKind
         18 => Ok(BuiltinVariantKind::OrderingGreater),
         19 => Ok(BuiltinVariantKind::TineError(d.string()?)),
         20 => Ok(BuiltinVariantKind::GrantVc),
+        21 => Ok(BuiltinVariantKind::FmtAlignmentLeft),
+        22 => Ok(BuiltinVariantKind::FmtAlignmentRight),
+        23 => Ok(BuiltinVariantKind::FmtAlignmentCenter),
+        24 => Ok(BuiltinVariantKind::FmtError),
         tag => Err(CodecError::InvalidTag {
             kind: "BuiltinVariantKind",
             tag,
@@ -2830,6 +2892,12 @@ mod tests {
                 field_tys: vec![CheckedTy::I32],
                 derives: vec![DeriveKind::Copy, DeriveKind::Clone],
                 is_copy: true,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
             }],
             enums: vec![BcEnumDesc {
                 name: "E".to_owned(),
@@ -2843,6 +2911,12 @@ mod tests {
                 }],
                 derives: vec![DeriveKind::Debug],
                 is_copy: false,
+                display_fn: None,
+                debug_fn: None,
+                error_source_fn: None,
+                iter_next_fn: None,
+                iter_next_back_fn: None,
+                iter_len_fn: None,
             }],
             traits: vec![BcTraitDesc {
                 name: "T".to_owned(),

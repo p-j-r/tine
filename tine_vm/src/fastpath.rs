@@ -435,6 +435,9 @@ pub fn value_to_json(
         Value::Cap(_) | Value::FnPtr(_) | Value::Ref(_) => Err(VmError::FastPath(
             "capability handle, fn pointer, or reference cannot cross fast-path boundary".into(),
         )),
+        Value::FmtAlignment(_) | Value::FmtError => Err(VmError::FastPath(
+            "formatting state value cannot cross fast-path boundary".into(),
+        )),
     }
 }
 
@@ -1255,6 +1258,8 @@ fn value_to_key_depth(heap: &MeteredHeap, val: &Value, depth: usize) -> Result<V
         Value::Usize(v) => Ok(ValueKey::Usize(*v)),
         Value::Ordering(o) => Ok(ValueKey::Ordering(*o)),
         Value::DiffTag(t) => Ok(ValueKey::DiffTag(*t)),
+        Value::FmtAlignment(a) => Ok(ValueKey::FmtAlignment(*a)),
+        Value::FmtError => Ok(ValueKey::FmtError),
         Value::Heap(hid) => match heap.get(*hid)? {
             HeapObj::String(s) => Ok(ValueKey::String(s.clone())),
             HeapObj::Tuple(elems) => Ok(ValueKey::Tuple(

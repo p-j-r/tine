@@ -172,6 +172,10 @@ fn builtin_variant_index(kind: &BuiltinVariantKind) -> usize {
         BuiltinVariantKind::DiffTagEqual => 0,
         BuiltinVariantKind::DiffTagDelete => 1,
         BuiltinVariantKind::DiffTagInsert => 2,
+        BuiltinVariantKind::FmtAlignmentLeft => 0,
+        BuiltinVariantKind::FmtAlignmentRight => 1,
+        BuiltinVariantKind::FmtAlignmentCenter => 2,
+        BuiltinVariantKind::FmtError => 0,
         BuiltinVariantKind::GrantDir => 0,
         BuiltinVariantKind::GrantFile => 1,
         BuiltinVariantKind::GrantVc => 2,
@@ -259,6 +263,12 @@ fn ctor_space(
             ("DiffTag::Delete".to_string(), vec![]),
             ("DiffTag::Insert".to_string(), vec![]),
         ]),
+        CheckedTy::FmtAlignment => CtorSpace::Variants(vec![
+            ("Alignment::Left".to_string(), vec![]),
+            ("Alignment::Right".to_string(), vec![]),
+            ("Alignment::Center".to_string(), vec![]),
+        ]),
+        CheckedTy::FmtError => CtorSpace::Variants(vec![("fmt::Error".to_string(), vec![])]),
         CheckedTy::Cap(CapTyKind::Grant) => CtorSpace::Variants(vec![
             (
                 "Grant::Dir".to_string(),

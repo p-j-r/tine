@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use tine_bc::BcModule;
-use tine_check::hir::{CapTyKind, CheckedTy, IterKind};
+use tine_bc::{BcModule, FnIdx};
+use tine_check::hir::{CapTyKind, CheckedTy, FormatMode, FormatSpec, IterKind};
 use tine_std::collections::HashMap as DetHashMap;
 use tine_std::error::TineError;
 use tine_std::json::Value as JsonValue;
@@ -11,15 +11,16 @@ use crate::caps::{CapEntry, CapTable};
 use crate::error::{LimitKind, VmError, VmPanic};
 use crate::fastpath::{json_repr_to_std, std_json_to_heap, value_to_key};
 use crate::format_and_traits::{
-    LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, ResolvedStr, alloc_result_err,
-    alloc_result_ok, alloc_tine_error, borrow_resolved_str, format_debug, format_display,
-    read_place_value, read_slice_elems, read_str, resolve_mut_heap_id, resolve_mut_slice,
-    resolve_slice, resolve_str, tine_json_decode, tine_json_decode_std, tine_json_encode, val_cmp,
-    val_eq, val_partial_cmp,
+    FormatFinishTarget, LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, ResolvedStr,
+    alloc_result_err, alloc_result_ok, alloc_tine_error, borrow_resolved_str, format_debug,
+    format_debug_pretty, format_display, format_pad_str, read_place_value, read_slice_elems,
+    read_str, render_debug_builder, resolve_mut_heap_id, resolve_mut_slice, resolve_slice,
+    resolve_str, tine_json_decode, tine_json_decode_std, tine_json_encode, val_cmp, val_eq,
+    val_partial_cmp, value_needs_vm_format,
 };
 use crate::heap::{
-    BASE_OBJ_BYTES, CompiledRegex, GrantVal, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap,
-    SLOT_BYTES,
+    BASE_OBJ_BYTES, CompiledRegex, DebugBuilderKind, DebugBuilderState, GrantVal, HeapObj,
+    JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
 };
 use crate::iter::{
     IterNode, MapIntoKind, MapIterKind, SliceRootKind, StrPat, StrSliceRef,
@@ -56,6 +57,25 @@ pub enum MethodAction {
     StartSortByKey {
         target: MutSliceTarget,
         closure: Value,
+        fuel: u64,
+    },
+    StartFormatSingle {
+        finish: FormatFinishTarget,
+        val: Value,
+        spec: FormatSpec,
+        fuel: u64,
+    },
+    StartDebugEntries {
+        builder_hid: HeapId,
+        iter_hid: HeapId,
+        is_map: bool,
+        alternate: bool,
+        ret_ref: Value,
+        fuel: u64,
+    },
+    CallUserFn {
+        fn_idx: FnIdx,
+        args: Vec<Value>,
         fuel: u64,
     },
 }
@@ -331,6 +351,95 @@ pub fn eval_builtin(
             })?;
             let v = construct_default_value(module, heap, ty, 0)?;
             Ok((v, 4))
+        }
+        // ── std::iter constructors & Error::to_dyn (B2) ──────────────────────────
+        "std::iter::once" => {
+            let item = args.first().cloned().ok_or_else(|| {
+                VmError::InvalidBytecode("std::iter::once expects 1 arg".into())
+            })?;
+            let hid = heap.alloc(HeapObj::Iter(IterNode::Once { item: Some(item) }))?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "std::iter::repeat" => {
+            let item = args.first().cloned().ok_or_else(|| {
+                VmError::InvalidBytecode("std::iter::repeat expects 1 arg".into())
+            })?;
+            let hid = heap.alloc(HeapObj::Iter(IterNode::Repeat { item }))?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "std::iter::empty" => {
+            let hid = heap.alloc(HeapObj::Iter(IterNode::Empty))?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "std::iter::from_fn" => {
+            let closure = args.first().cloned().ok_or_else(|| {
+                VmError::InvalidBytecode("std::iter::from_fn expects 1 arg".into())
+            })?;
+            let hid = heap.alloc(HeapObj::Iter(IterNode::FromFn { closure }))?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "std::iter::successors" => {
+            if args.len() < 2 {
+                return Err(VmError::InvalidBytecode(
+                    "std::iter::successors expects 2 args".into(),
+                ));
+            }
+            let opt_val = peel_ref_or_box(module, heap, locals, &args[0])?;
+            let next = match opt_val {
+                Value::Heap(hid) => match heap.get(hid)? {
+                    HeapObj::Option(opt) => opt.clone(),
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "std::iter::successors expects Option, got {other:?}"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "std::iter::successors expects Option, got {other:?}"
+                    )));
+                }
+            };
+            let node = IterNode::Successors {
+                next,
+                cur_item: None,
+                func: args[1].clone(),
+            };
+            let hid = heap.alloc(HeapObj::Iter(node))?;
+            Ok((Value::Heap(hid), 3))
+        }
+        "Error::to_dyn" => {
+            let arg = args.first().ok_or_else(|| {
+                VmError::InvalidBytecode("Error::to_dyn expects 1 arg".into())
+            })?;
+            let is_box_target = matches!(type_args.first(), Some(CheckedTy::Box(_)));
+            if is_box_target {
+                let inner = match arg {
+                    Value::Heap(hid) => match heap.get(*hid)? {
+                        HeapObj::Box(v) => v.clone(),
+                        _ => arg.clone(),
+                    },
+                    _ => arg.clone(),
+                };
+                let peeled_inner = peel_ref_or_box(module, heap, locals, &inner)?;
+                let dyn_val = if matches!(peeled_inner, Value::Heap(hid) if matches!(heap.get(hid)?, HeapObj::DynError(_))) {
+                    peeled_inner
+                } else {
+                    let dyn_hid = heap.alloc(HeapObj::DynError(inner))?;
+                    Value::Heap(dyn_hid)
+                };
+                let box_hid = heap.alloc(HeapObj::Box(dyn_val))?;
+                Ok((Value::Heap(box_hid), 2))
+            } else {
+                let inner = peel_ref_or_box(module, heap, locals, arg)?;
+                if let Value::Heap(hid) = inner
+                    && matches!(heap.get(hid)?, HeapObj::DynError(_))
+                {
+                    return Ok((Value::Ref(Place::heap(hid, false)), 1));
+                }
+                let dyn_hid = heap.alloc(HeapObj::DynError(inner))?;
+                Ok((Value::Ref(Place::heap(dyn_hid, false)), 2))
+            }
         }
         // ── tine_std::json ───────────────────────────────────────────────────────
         "tine_std::json::parse" => {
@@ -1492,6 +1601,40 @@ pub fn make_source_iter(
                 }
             }
         }
+        IterKind::UserIter => {
+            let state = peel_ref_or_box(module, heap, locals, src)?;
+            let (next_fn, next_back_fn, len_fn) = match &state {
+                Value::Heap(hid) => match heap.get(*hid)? {
+                    HeapObj::Struct { struct_id, .. } => {
+                        let s = &module.structs[*struct_id as usize];
+                        (s.iter_next_fn, s.iter_next_back_fn, s.iter_len_fn)
+                    }
+                    HeapObj::Enum { enum_id, .. } => {
+                        let e = &module.enums[*enum_id as usize];
+                        (e.iter_next_fn, e.iter_next_back_fn, e.iter_len_fn)
+                    }
+                    other => {
+                        return Err(VmError::InvalidBytecode(format!(
+                            "UserIter on non-struct/enum {other:?}"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "UserIter on non-heap {other:?}"
+                    )));
+                }
+            };
+            let next_fn = next_fn.ok_or_else(|| {
+                VmError::InvalidBytecode("UserIter target lacks iter_next_fn".into())
+            })?;
+            IterNode::UserIter {
+                state,
+                next_fn,
+                next_back_fn,
+                len_fn,
+            }
+        }
         other => {
             return Err(VmError::InvalidBytecode(format!(
                 "unsupported IterMake kind {other:?}"
@@ -1664,6 +1807,17 @@ pub fn eval_method<L: LocalWriter>(
 ) -> Result<MethodAction, VmError> {
     match owner {
         "ToString" if method == "to_string" => {
+            if value_needs_vm_format(module, heap, locals, receiver, true, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::WriteStringReg { dst: 0 },
+                    val: receiver.clone(),
+                    spec: FormatSpec {
+                        mode: FormatMode::Display,
+                        raw_spec: String::new(),
+                    },
+                    fuel: 4,
+                });
+            }
             let s = format_display(module, heap, locals, receiver)?;
             let fuel = 3 + (s.len() as u64) / 16;
             let hid = heap.alloc_string(s)?;
@@ -1671,6 +1825,13 @@ pub fn eval_method<L: LocalWriter>(
                 val: Value::Heap(hid),
                 fuel,
             })
+        }
+        "Formatter" => eval_formatter_method(module, heap, locals, method, receiver, args),
+        "DebugStruct" | "DebugTuple" | "DebugList" | "DebugSet" | "DebugMap" => {
+            eval_debug_builder_method(module, heap, locals, owner, method, receiver, args)
+        }
+        "Error" if method == "source" => {
+            eval_error_source_method(module, heap, locals, receiver)
         }
         "Ord" if method == "cmp" => {
             let ord = val_cmp(module, heap, locals, receiver, &args[0])?;
@@ -1723,6 +1884,524 @@ pub fn eval_method<L: LocalWriter>(
             "unknown builtin method `{owner}::{method}`"
         ))),
     }
+}
+
+fn debug_spec(alternate: bool) -> FormatSpec {
+    if alternate {
+        FormatSpec {
+            mode: FormatMode::DebugPretty,
+            raw_spec: "#?".to_string(),
+        }
+    } else {
+        FormatSpec {
+            mode: FormatMode::Debug,
+            raw_spec: "?".to_string(),
+        }
+    }
+}
+
+fn append_to_fmt_buf(heap: &mut MeteredHeap, fmt_hid: HeapId, add: &str) -> Result<(), VmError> {
+    if !add.is_empty() {
+        heap.ensure_growth(fmt_hid, add.len() as u64)?;
+    }
+    match heap.get_mut(fmt_hid)? {
+        HeapObj::Formatter(st) => st.buf.push_str(add),
+        other => {
+            return Err(VmError::InvalidBytecode(format!(
+                "expected Formatter, got {other:?}"
+            )));
+        }
+    }
+    heap.sync_slot_cost(fmt_hid)?;
+    Ok(())
+}
+
+fn eval_formatter_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &mut L,
+    method: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<MethodAction, VmError> {
+    let fmt_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+    match method {
+        "write_str" => {
+            let s = read_str(module, heap, locals, &args[0])?.to_string();
+            let fuel = 2 + (s.len() as u64) / 16;
+            append_to_fmt_buf(heap, fmt_hid, &s)?;
+            Ok(MethodAction::Done {
+                val: alloc_result_ok(heap, Value::Unit)?,
+                fuel,
+            })
+        }
+        "write_char" => {
+            let Value::Char(c) = args[0] else {
+                return Err(VmError::InvalidBytecode(
+                    "Formatter::write_char expects char".into(),
+                ));
+            };
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            append_to_fmt_buf(heap, fmt_hid, s)?;
+            Ok(MethodAction::Done {
+                val: alloc_result_ok(heap, Value::Unit)?,
+                fuel: 2,
+            })
+        }
+        "pad" => {
+            let s = read_str(module, heap, locals, &args[0])?.to_string();
+            let padded = {
+                let HeapObj::Formatter(st) = heap.get(fmt_hid)? else {
+                    return Err(VmError::InvalidBytecode("expected Formatter".into()));
+                };
+                format_pad_str(&s, st)
+            };
+            let fuel = 3 + (padded.len() as u64) / 16;
+            append_to_fmt_buf(heap, fmt_hid, &padded)?;
+            Ok(MethodAction::Done {
+                val: alloc_result_ok(heap, Value::Unit)?,
+                fuel,
+            })
+        }
+        "width" => {
+            let w = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.width.map(|v| Value::Usize(v as u64)),
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            let hid = heap.alloc(HeapObj::Option(w))?;
+            Ok(MethodAction::Done { val: Value::Heap(hid), fuel: 1 })
+        }
+        "precision" => {
+            let p = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.precision.map(|v| Value::Usize(v as u64)),
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            let hid = heap.alloc(HeapObj::Option(p))?;
+            Ok(MethodAction::Done { val: Value::Heap(hid), fuel: 1 })
+        }
+        "fill" => {
+            let c = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.fill,
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            Ok(MethodAction::Done { val: Value::Char(c), fuel: 1 })
+        }
+        "align" => {
+            let al = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.align.map(Value::FmtAlignment),
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            let hid = heap.alloc(HeapObj::Option(al))?;
+            Ok(MethodAction::Done { val: Value::Heap(hid), fuel: 1 })
+        }
+        "alternate" => {
+            let b = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.alternate,
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            Ok(MethodAction::Done { val: Value::Bool(b), fuel: 1 })
+        }
+        "sign_plus" => {
+            let b = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.sign_plus,
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            Ok(MethodAction::Done { val: Value::Bool(b), fuel: 1 })
+        }
+        "sign_aware_zero_pad" => {
+            let b = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.sign_zero,
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            Ok(MethodAction::Done { val: Value::Bool(b), fuel: 1 })
+        }
+        "debug_struct" | "debug_tuple" | "debug_list" | "debug_set" | "debug_map" => {
+            let (kind, name) = match method {
+                "debug_struct" => (
+                    DebugBuilderKind::Struct,
+                    read_str(module, heap, locals, &args[0])?.to_string(),
+                ),
+                "debug_tuple" => (
+                    DebugBuilderKind::Tuple,
+                    read_str(module, heap, locals, &args[0])?.to_string(),
+                ),
+                "debug_list" => (DebugBuilderKind::List, String::new()),
+                "debug_set" => (DebugBuilderKind::Set, String::new()),
+                "debug_map" => (DebugBuilderKind::Map, String::new()),
+                _ => unreachable!(),
+            };
+            let alternate = match heap.get(fmt_hid)? {
+                HeapObj::Formatter(st) => st.alternate,
+                other => return Err(VmError::InvalidBytecode(format!("expected Formatter, got {other:?}"))),
+            };
+            let bhid = heap.alloc(HeapObj::DebugBuilder(DebugBuilderState {
+                kind,
+                fmt_hid,
+                name,
+                entries: Vec::new(),
+                pending_key: None,
+                non_exhaustive: false,
+                alternate,
+            }))?;
+            Ok(MethodAction::Done {
+                val: Value::Heap(bhid),
+                fuel: 3,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!(
+            "unsupported Formatter method `{method}`"
+        ))),
+    }
+}
+
+fn format_debug_sync(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+    alternate: bool,
+) -> Result<String, VmError> {
+    if alternate {
+        format_debug_pretty(module, heap, locals, val)
+    } else {
+        format_debug(module, heap, locals, val)
+    }
+}
+
+fn ensure_iter_hid_from_val(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+) -> Result<HeapId, VmError> {
+    let peeled = peel_ref_or_box(module, heap, locals, val)?;
+    match peeled {
+        Value::Heap(hid) => match heap.get(hid)? {
+            HeapObj::Iter(_) => Ok(hid),
+            HeapObj::Struct { .. } | HeapObj::Enum { .. } => {
+                let (iv, _) = make_source_iter(module, heap, locals, &IterKind::UserIter, val, None)?;
+                extract_iter_hid(module, heap, locals, &iv)
+            }
+            HeapObj::Vec(_) => {
+                let (iv, _) = make_source_iter(module, heap, locals, &IterKind::VecIntoIter, val, None)?;
+                extract_iter_hid(module, heap, locals, &iv)
+            }
+            HeapObj::Array(_) => {
+                let (iv, _) = make_source_iter(module, heap, locals, &IterKind::ArrayIntoIter, val, None)?;
+                extract_iter_hid(module, heap, locals, &iv)
+            }
+            HeapObj::BTreeMap(_) | HeapObj::HashMap(_) => {
+                let (iv, _) = make_source_iter(module, heap, locals, &IterKind::MapIntoIter, val, None)?;
+                extract_iter_hid(module, heap, locals, &iv)
+            }
+            HeapObj::BTreeSet(_) | HeapObj::HashSet(_) => {
+                let (iv, _) = make_source_iter(module, heap, locals, &IterKind::SetIntoIter, val, None)?;
+                extract_iter_hid(module, heap, locals, &iv)
+            }
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected iterator for Debug::entries, got {other:?}"
+            ))),
+        },
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected iterator for Debug::entries, got {other:?}"
+        ))),
+    }
+}
+
+fn eval_debug_builder_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &mut L,
+    owner: &str,
+    method: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<MethodAction, VmError> {
+    let builder_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+    let alternate = match heap.get(builder_hid)? {
+        HeapObj::DebugBuilder(st) => st.alternate,
+        other => {
+            return Err(VmError::InvalidBytecode(format!(
+                "expected DebugBuilder, got {other:?}"
+            )));
+        }
+    };
+    match (owner, method) {
+        ("DebugStruct", "field") => {
+            let name = read_str(module, heap, locals, &args[0])?.to_string();
+            if value_needs_vm_format(module, heap, locals, &args[1], false, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugStructField {
+                        builder_hid,
+                        field_name: name,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[1].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let val_str = format_debug_sync(module, heap, locals, &args[1], alternate)?;
+            let fuel = 3 + (val_str.len() as u64) / 16;
+            let add_bytes = (name.len() + val_str.len() + 32) as u64;
+            heap.ensure_growth(builder_hid, add_bytes)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => st.entries.push((Some(name), val_str)),
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        ("DebugTuple", "field") => {
+            if value_needs_vm_format(module, heap, locals, &args[0], false, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugTupleField {
+                        builder_hid,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[0].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let val_str = format_debug_sync(module, heap, locals, &args[0], alternate)?;
+            let fuel = 3 + (val_str.len() as u64) / 16;
+            heap.ensure_growth(builder_hid, (val_str.len() + 32) as u64)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => st.entries.push((None, val_str)),
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        ("DebugList" | "DebugSet", "entry") => {
+            if value_needs_vm_format(module, heap, locals, &args[0], false, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugListOrSetEntry {
+                        builder_hid,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[0].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let val_str = format_debug_sync(module, heap, locals, &args[0], alternate)?;
+            let fuel = 3 + (val_str.len() as u64) / 16;
+            heap.ensure_growth(builder_hid, (val_str.len() + 32) as u64)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => st.entries.push((None, val_str)),
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        ("DebugList" | "DebugSet" | "DebugMap", "entries") => {
+            let iter_hid = ensure_iter_hid_from_val(module, heap, locals, &args[0])?;
+            Ok(MethodAction::StartDebugEntries {
+                builder_hid,
+                iter_hid,
+                is_map: owner == "DebugMap",
+                alternate,
+                ret_ref: receiver.clone(),
+                fuel: 4,
+            })
+        }
+        ("DebugMap", "key") => {
+            if value_needs_vm_format(module, heap, locals, &args[0], false, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugMapKey {
+                        builder_hid,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[0].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let key_str = format_debug_sync(module, heap, locals, &args[0], alternate)?;
+            let fuel = 3 + (key_str.len() as u64) / 16;
+            heap.ensure_growth(builder_hid, (key_str.len() + 16) as u64)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => st.pending_key = Some(key_str),
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        ("DebugMap", "value") => {
+            if value_needs_vm_format(module, heap, locals, &args[0], false, 0)? {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugMapValue {
+                        builder_hid,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[0].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let val_str = format_debug_sync(module, heap, locals, &args[0], alternate)?;
+            let fuel = 3 + (val_str.len() as u64) / 16;
+            heap.ensure_growth(builder_hid, (val_str.len() + 32) as u64)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => {
+                    let k = st.pending_key.take();
+                    st.entries.push((k, val_str));
+                }
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        ("DebugMap", "entry") => {
+            let k_needs = value_needs_vm_format(module, heap, locals, &args[0], false, 0)?;
+            let v_needs = value_needs_vm_format(module, heap, locals, &args[1], false, 0)?;
+            if k_needs {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: None,
+                        val_v: args[1].clone(),
+                        alternate,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[0].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let key_str = format_debug_sync(module, heap, locals, &args[0], alternate)?;
+            if v_needs {
+                return Ok(MethodAction::StartFormatSingle {
+                    finish: FormatFinishTarget::DebugMapEntry {
+                        builder_hid,
+                        key_str: Some(key_str),
+                        val_v: args[1].clone(),
+                        alternate,
+                        ret_ref: receiver.clone(),
+                        dst: 0,
+                    },
+                    val: args[1].clone(),
+                    spec: debug_spec(alternate),
+                    fuel: 4,
+                });
+            }
+            let val_str = format_debug_sync(module, heap, locals, &args[1], alternate)?;
+            let fuel = 4 + ((key_str.len() + val_str.len()) as u64) / 16;
+            heap.ensure_growth(builder_hid, (key_str.len() + val_str.len() + 32) as u64)?;
+            match heap.get_mut(builder_hid)? {
+                HeapObj::DebugBuilder(st) => st.entries.push((Some(key_str), val_str)),
+                _ => unreachable!(),
+            }
+            heap.sync_slot_cost(builder_hid)?;
+            Ok(MethodAction::Done {
+                val: receiver.clone(),
+                fuel,
+            })
+        }
+        (_, "finish" | "finish_non_exhaustive") => {
+            let non_exhaustive_call = method == "finish_non_exhaustive";
+            let (kind, fmt_hid, rendered) = match heap.get(builder_hid)? {
+                HeapObj::DebugBuilder(st) => {
+                    let s = render_debug_builder(
+                        st.kind,
+                        &st.name,
+                        &st.entries,
+                        st.non_exhaustive || non_exhaustive_call,
+                        st.alternate,
+                    );
+                    (st.kind, st.fmt_hid, s)
+                }
+                _ => unreachable!(),
+            };
+            let _ = kind;
+            let fuel = 4 + (rendered.len() as u64) / 16;
+            append_to_fmt_buf(heap, fmt_hid, &rendered)?;
+            Ok(MethodAction::Done {
+                val: alloc_result_ok(heap, Value::Unit)?,
+                fuel,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!(
+            "unsupported `{owner}::{method}`"
+        ))),
+    }
+}
+
+fn eval_error_source_method(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &dyn LocalReader,
+    receiver: &Value,
+) -> Result<MethodAction, VmError> {
+    let mut cur = receiver.clone();
+    for _ in 0..32 {
+        match cur {
+            Value::Ref(p) => cur = read_place_value(module, heap, locals, &p)?,
+            Value::Heap(hid) => match heap.get(hid)? {
+                HeapObj::Box(inner) | HeapObj::DynError(inner) => cur = inner.clone(),
+                HeapObj::DynTrait { box_hid, .. } => cur = Value::Heap(*box_hid),
+                HeapObj::Struct { struct_id, .. } => {
+                    if let Some(fn_idx) = module
+                        .structs
+                        .get(*struct_id as usize)
+                        .and_then(|s| s.error_source_fn)
+                    {
+                        return Ok(MethodAction::CallUserFn {
+                            fn_idx,
+                            args: vec![Value::Ref(Place::heap(hid, false))],
+                            fuel: 3,
+                        });
+                    }
+                    break;
+                }
+                HeapObj::Enum { enum_id, .. } => {
+                    if let Some(fn_idx) = module
+                        .enums
+                        .get(*enum_id as usize)
+                        .and_then(|e| e.error_source_fn)
+                    {
+                        return Ok(MethodAction::CallUserFn {
+                            fn_idx,
+                            args: vec![Value::Ref(Place::heap(hid, false))],
+                            fuel: 3,
+                        });
+                    }
+                    break;
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    let none_hid = heap.alloc(HeapObj::Option(None))?;
+    Ok(MethodAction::Done {
+        val: Value::Heap(none_hid),
+        fuel: 2,
+    })
 }
 
 fn eval_string_method<L: LocalWriter>(
