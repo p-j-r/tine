@@ -1451,3 +1451,219 @@ fn check(opt: Option<i32>, other: Option<i32>, third: Option<i32>, flag: bool) -
             && matches!(expr.as_ref(), Expr::StructLit { .. })
     ));
 }
+
+#[test]
+fn parses_assert_matches_macro_variants_and_rejects_if_let_guards() {
+    use tine_syntax::ast::Expr;
+
+    let src = r#"
+fn ok_cases(x: Option<i32>, other: Option<i32>) {
+    assert_matches!(x, Some(v));
+    std::assert_matches!(x, Some(v) if v > 0, "got {}", v);
+    core::assert_matches!(foo::<i32, String>(), Ok(v) if v > 0, "bad: {label}", label = 1,);
+    ::std::assert_matches!(x, Some(_));
+    assert_matches!(x, Some(_),);
+    assert_matches!(x, Some(v) if v > 0,);
+    assert_matches!(x, Some(v) if if let Some(y) = other { y == v } else { false });
+    user_mod::assert_matches!(x, Some(v));
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected fn");
+    };
+    let body = f.body.as_ref().unwrap();
+    assert_eq!(body.stmts.len(), 8);
+
+    // 0: `assert_matches!(x, Some(v));`
+    let Stmt::Expr(Expr::MacroCall(mc0), true) = &body.stmts[0] else {
+        panic!("expected macro 0");
+    };
+    assert_eq!(mc0.macro_name(), Some("assert_matches"));
+    match &mc0.args {
+        MacroArgs::AssertMatches {
+            expr,
+            pat,
+            guard,
+            pat_text,
+            template,
+            template_span,
+            template_expr,
+            args,
+        } => {
+            assert_eq!(out.source_map.snippet(expr.span()), "x");
+            assert_eq!(out.source_map.snippet(pat.span()), "Some(v)");
+            assert!(guard.is_none());
+            assert_eq!(pat_text, "Some(v)");
+            assert!(template.is_none());
+            assert!(template_span.is_none());
+            assert!(template_expr.is_none());
+            assert!(args.is_empty());
+        }
+        other => panic!("expected AssertMatches, got {other:?}"),
+    }
+
+    // 1: `std::assert_matches!(x, Some(v) if v > 0, "got {}", v);`
+    let Stmt::Expr(Expr::MacroCall(mc1), true) = &body.stmts[1] else {
+        panic!("expected macro 1");
+    };
+    assert_eq!(mc1.macro_name(), None);
+    assert_eq!(mc1.path.joined_names(), "std::assert_matches");
+    match &mc1.args {
+        MacroArgs::AssertMatches {
+            expr,
+            pat,
+            guard,
+            pat_text,
+            template,
+            template_span,
+            template_expr,
+            args,
+        } => {
+            assert_eq!(out.source_map.snippet(expr.span()), "x");
+            assert_eq!(out.source_map.snippet(pat.span()), "Some(v)");
+            let g = guard.as_ref().expect("expected guard");
+            assert_eq!(out.source_map.snippet(g.span()), "v > 0");
+            assert_eq!(pat_text, "Some(v) if v > 0");
+            assert_eq!(template.as_deref(), Some("got {}"));
+            assert_eq!(
+                out.source_map.snippet(template_span.expect("template span")),
+                "\"got {}\""
+            );
+            assert!(template_expr.is_some());
+            assert_eq!(args.len(), 1);
+            assert!(args[0].name.is_none());
+            assert_eq!(out.source_map.snippet(args[0].value.span()), "v");
+        }
+        other => panic!("expected AssertMatches, got {other:?}"),
+    }
+
+    // 2: `core::assert_matches!(foo::<i32, String>(), Ok(v) if v > 0, "bad: {label}", label = 1,);`
+    let Stmt::Expr(Expr::MacroCall(mc2), true) = &body.stmts[2] else {
+        panic!("expected macro 2");
+    };
+    assert_eq!(mc2.path.joined_names(), "core::assert_matches");
+    match &mc2.args {
+        MacroArgs::AssertMatches {
+            expr,
+            pat,
+            guard,
+            pat_text,
+            template,
+            args,
+            ..
+        } => {
+            assert_eq!(out.source_map.snippet(expr.span()), "foo::<i32, String>()");
+            assert_eq!(out.source_map.snippet(pat.span()), "Ok(v)");
+            assert!(guard.is_some());
+            assert_eq!(pat_text, "Ok(v) if v > 0");
+            assert_eq!(template.as_deref(), Some("bad: {label}"));
+            assert_eq!(args.len(), 1);
+            assert_eq!(args[0].name.as_deref(), Some("label"));
+            assert_eq!(out.source_map.snippet(args[0].value.span()), "1");
+        }
+        other => panic!("expected AssertMatches, got {other:?}"),
+    }
+
+    // 3: `::std::assert_matches!(x, Some(_));`
+    let Stmt::Expr(Expr::MacroCall(mc3), true) = &body.stmts[3] else {
+        panic!("expected macro 3");
+    };
+    assert!(matches!(
+        &mc3.args,
+        MacroArgs::AssertMatches { pat_text, template: None, .. } if pat_text == "Some(_)"
+    ));
+
+    // 4: `assert_matches!(x, Some(_),);`
+    let Stmt::Expr(Expr::MacroCall(mc4), true) = &body.stmts[4] else {
+        panic!("expected macro 4");
+    };
+    match &mc4.args {
+        MacroArgs::AssertMatches {
+            expr,
+            pat,
+            guard,
+            pat_text,
+            template,
+            template_span,
+            template_expr,
+            args,
+        } => {
+            assert_eq!(out.source_map.snippet(expr.span()), "x");
+            assert_eq!(out.source_map.snippet(pat.span()), "Some(_)");
+            assert!(guard.is_none());
+            assert_eq!(pat_text, "Some(_)");
+            assert!(template.is_none());
+            assert!(template_span.is_none());
+            assert!(template_expr.is_none());
+            assert!(args.is_empty());
+        }
+        other => panic!("expected AssertMatches, got {other:?}"),
+    }
+
+    // 5: `assert_matches!(x, Some(v) if v > 0,);`
+    let Stmt::Expr(Expr::MacroCall(mc5), true) = &body.stmts[5] else {
+        panic!("expected macro 5");
+    };
+    assert!(matches!(
+        &mc5.args,
+        MacroArgs::AssertMatches {
+            guard: Some(_),
+            pat_text,
+            template: None,
+            template_expr: None,
+            args,
+            ..
+        } if pat_text == "Some(v) if v > 0" && args.is_empty()
+    ));
+
+    // 6: `assert_matches!(x, Some(v) if if let Some(y) = other { y == v } else { false });`
+    let Stmt::Expr(Expr::MacroCall(mc6), true) = &body.stmts[6] else {
+        panic!("expected macro 6");
+    };
+    assert!(matches!(
+        &mc6.args,
+        MacroArgs::AssertMatches {
+            guard: Some(g),
+            ..
+        } if matches!(g.as_ref(), Expr::If { .. })
+    ));
+
+    // 7: `user_mod::assert_matches!(x, Some(v));` falls back to Raw
+    let Stmt::Expr(Expr::MacroCall(mc7), true) = &body.stmts[7] else {
+        panic!("expected macro 7");
+    };
+    assert_eq!(mc7.args, MacroArgs::Raw("x, Some(v)".to_owned()));
+
+    // Error case 1: direct `if let` guard
+    let err_if_let = "fn f(x: Option<i32>, other: Option<i32>) { assert_matches!(x, Some(v) if let Some(y) = other); }";
+    let out_e1 = parse(err_if_let);
+    assert_eq!(out_e1.errors.len(), 1, "expected 1 error, got {:?}", out_e1.errors);
+    assert_eq!(
+        out_e1.source_map.snippet(out_e1.errors[0].span),
+        "if let Some(y) = other"
+    );
+
+    // Error case 2: `if ... && let ...` guard chain with format tail
+    let err_let_chain = r#"fn f(x: Option<i32>, flag: bool, other: Option<i32>) { std::assert_matches!(x, Some(v) if flag && let Some(y) = other, "got {}", v); }"#;
+    let out_e2 = parse(err_let_chain);
+    assert_eq!(out_e2.errors.len(), 1, "expected 1 error, got {:?}", out_e2.errors);
+    assert_eq!(
+        out_e2.source_map.snippet(out_e2.errors[0].span),
+        "if flag && let Some(y) = other"
+    );
+
+    // Error cases 3-5: missing comma, missing pattern after comma, double comma in tail
+    for bad in [
+        "fn f(x: Option<i32>) { assert_matches!(x); }",
+        "fn f(x: Option<i32>) { assert_matches!(x,); }",
+        r#"fn f(x: Option<i32>) { assert_matches!(x, Some(_), "msg",,); }"#,
+    ] {
+        let bad_out = parse(bad);
+        assert!(
+            bad_out.has_errors(),
+            "expected syntax error for `{bad}`, got none"
+        );
+    }
+}

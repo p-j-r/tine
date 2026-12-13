@@ -5,7 +5,7 @@ use tine_syntax::ast::*;
 use crate::diag::Diagnostic;
 use crate::generated_caps::CAP_TYPES;
 
-/// The 14 built-in macros permitted in Tine (§2.3).
+/// The 15 built-in macros permitted in Tine (§2.3).
 pub const ALLOWED_MACROS: &[&str] = &[
     "println",
     "eprintln",
@@ -17,11 +17,28 @@ pub const ALLOWED_MACROS: &[&str] = &[
     "assert",
     "assert_eq",
     "assert_ne",
+    "assert_matches",
     "matches",
     "panic",
     "unreachable",
     "todo",
 ];
+
+pub(crate) fn allowed_macro_name(path: &Path) -> Option<&str> {
+    if let Some(name) = path.as_ident() {
+        return Some(name);
+    }
+    if path.qualified_self.is_none()
+        && path.segments.len() == 2
+        && matches!(path.segments[0].ident.as_str(), "std" | "core")
+        && path.segments[0].args.is_none()
+        && path.segments[1].args.is_none()
+        && path.segments[1].ident == "assert_matches"
+    {
+        return Some("assert_matches");
+    }
+    None
+}
 
 /// Supported traits for `#[derive(...)]` in Tine.
 pub const ALLOWED_DERIVES: &[&str] = &[
@@ -1349,6 +1366,21 @@ impl<'a> Linter<'a> {
                 Some("only `RefCell`, `Cell`, `Ref`, `RefMut`, `BorrowError`, and `BorrowMutError` are allowed in `std::cell`")
             }
             "ptr" => Some("raw pointers in `ptr` are forbidden; use safe references, slices, or `Box<T>`"),
+            "mem"
+                if segs.get(2).is_some_and(|s| {
+                    matches!(
+                        *s,
+                        "size_of_val_raw"
+                            | "transmute"
+                            | "transmute_copy"
+                            | "zeroed"
+                            | "uninitialized"
+                            | "forget"
+                    )
+                }) =>
+            {
+                Some("low-level `std::mem` functions are forbidden in Tine; use `std::mem::drop` and safe Rust types")
+            }
             "io" => Some("use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"),
             "future"
                 if segs.get(2).is_some_and(|s| !matches!(*s, "Future" | "IntoFuture")) =>
@@ -1692,7 +1724,7 @@ impl<'a> Linter<'a> {
 
     fn check_macro_call(&mut self, mc: &MacroCall) {
         self.check_attrs(&mc.attrs, AttrTarget::Other);
-        let Some(name) = mc.macro_name() else {
+        let Some(name) = allowed_macro_name(&mc.path) else {
             self.emit(
                 "T0008",
                 format!(
@@ -1700,7 +1732,7 @@ impl<'a> Linter<'a> {
                     mc.path.joined_names()
                 ),
                 mc.span,
-                "only the 14 built-in macros (`println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `matches!`, `panic!`, `unreachable!`, `todo!`) are allowed",
+                "only the 15 built-in macros (`println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, `todo!`) are allowed",
             );
             return;
         };
@@ -1709,7 +1741,7 @@ impl<'a> Linter<'a> {
                 "T0008",
                 format!("macro `{name}!` is forbidden in Tine"),
                 mc.span,
-                "only `println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `matches!`, `panic!`, `unreachable!`, and `todo!` are allowed",
+                "only `println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, and `todo!` are allowed",
             );
             return;
         }
@@ -1769,6 +1801,26 @@ impl<'a> Linter<'a> {
             } => {
                 self.check_expr(left);
                 self.check_expr(right);
+                if let Some(te) = template_expr {
+                    self.check_expr(te);
+                }
+                for a in args {
+                    self.check_expr(&a.value);
+                }
+            }
+            MacroArgs::AssertMatches {
+                expr,
+                pat,
+                guard,
+                template_expr,
+                args,
+                ..
+            } => {
+                self.check_expr(expr);
+                self.check_pat(pat);
+                if let Some(g) = guard {
+                    self.check_expr(g);
+                }
                 if let Some(te) = template_expr {
                     self.check_expr(te);
                 }

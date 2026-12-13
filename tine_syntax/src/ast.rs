@@ -587,6 +587,7 @@ pub struct WherePred {
 
 /// Kind of `where` predicate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum WherePredKind {
     Type {
         ty: Ty,
@@ -1266,6 +1267,17 @@ pub enum MacroArgs {
     AssertEq {
         left: Box<Expr>,
         right: Box<Expr>,
+        template: Option<String>,
+        template_span: Option<Span>,
+        template_expr: Option<Box<Expr>>,
+        args: Vec<FormatArg>,
+    },
+    /// `assert_matches!(expr, pat [if guard] [, "fmt", args...])`
+    AssertMatches {
+        expr: Box<Expr>,
+        pat: Box<Pat>,
+        guard: Option<Box<Expr>>,
+        pat_text: String,
         template: Option<String>,
         template_span: Option<Span>,
         template_expr: Option<Box<Expr>>,

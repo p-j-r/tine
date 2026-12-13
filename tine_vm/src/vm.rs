@@ -3347,12 +3347,12 @@ impl<'h> Vm<'h> {
                         resolve_concrete_range_bounds(start_opt, end_opt, inclusive, len)?;
                     if !full.is_char_boundary(s) {
                         return Err(vm_panic(format!(
-                            "byte index {s} is not a char boundary; it is inside a multi-byte UTF-8 character"
+                            "start byte index {s} is not a char boundary; it is inside a multi-byte UTF-8 character"
                         )));
                     }
                     if !full.is_char_boundary(e) {
                         return Err(vm_panic(format!(
-                            "byte index {e} is not a char boundary; it is inside a multi-byte UTF-8 character"
+                            "end byte index {e} is not a char boundary; it is inside a multi-byte UTF-8 character"
                         )));
                     }
                     (s, e)
@@ -7333,21 +7333,110 @@ impl<'h> Vm<'h> {
         }
     }
 
+    /// Unwraps `Ref` / `Box` / `Rc` / `RefGuard` layers for `flatten` / `flat_map`,
+    /// preserving whether an outer `Value::Ref` was traversed and its mutability.
+    fn peel_into_iter_target(
+        &self,
+        val: &Value,
+    ) -> Result<(Value, Option<bool>, bool), VmError> {
+        let locals = ReadonlyLocals {
+            frames: &self.frames,
+        };
+        let mut cur = val.clone();
+        let mut ref_is_mut: Option<bool> = None;
+        let mut passed_box = false;
+        for _ in 0..16 {
+            match &cur {
+                Value::Ref(p) => {
+                    if ref_is_mut.is_none()
+                        && !(passed_box
+                            && p.proj.is_empty()
+                            && matches!(p.root, PlaceRoot::StaticBytes(_)))
+                    {
+                        ref_is_mut = Some(p.is_mut);
+                    }
+                    if p.proj
+                        .iter()
+                        .any(|pr| matches!(pr, Projection::SliceRange { .. } | Projection::AsBytes))
+                        || matches!(
+                            p.root,
+                            PlaceRoot::StaticStr(_)
+                                | PlaceRoot::StaticBytes(_)
+                                | PlaceRoot::StaticJsonNull
+                        )
+                    {
+                        return Ok((cur, ref_is_mut, passed_box));
+                    }
+                    let next = read_place_value(&self.module, &self.heap, &locals, p)?;
+                    if next == cur {
+                        return Ok((cur, ref_is_mut, passed_box));
+                    }
+                    cur = next;
+                }
+                Value::Rc(hid) => {
+                    if let HeapObj::RcBox {
+                        val: Some(inner), ..
+                    } = self.heap.get(*hid)?
+                    {
+                        cur = inner.clone();
+                    } else {
+                        return Ok((cur, ref_is_mut, passed_box));
+                    }
+                }
+                Value::RefGuard(ghid) => {
+                    if let HeapObj::RefGuard { cell_hid, .. } = self.heap.get(*ghid)?
+                        && let HeapObj::RefCell { val: inner, .. } = self.heap.get(*cell_hid)?
+                    {
+                        cur = inner.clone();
+                    } else {
+                        return Ok((cur, ref_is_mut, passed_box));
+                    }
+                }
+                Value::Heap(hid) => {
+                    if let HeapObj::Box(inner) = self.heap.get(*hid)? {
+                        passed_box = true;
+                        cur = inner.clone();
+                    } else {
+                        return Ok((cur, ref_is_mut, passed_box));
+                    }
+                }
+                _ => return Ok((cur, ref_is_mut, passed_box)),
+            }
+        }
+        Err(VmError::Limit(LimitKind::RecursionDepth))
+    }
+
     fn value_into_iter_hid(&mut self, val: &Value) -> Result<HeapId, VmError> {
-        let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, val)?;
+        let (peeled, ref_is_mut, passed_box) = self.peel_into_iter_target(val)?;
         if let Value::Heap(hid) = peeled {
             let kind_opt = match self.heap.get(hid)? {
                 HeapObj::Iter(_) => return Ok(hid),
-                HeapObj::Vec(_) => Some(tine_check::hir::IterKind::VecIntoIter),
-                HeapObj::Array(_) => Some(tine_check::hir::IterKind::ArrayIntoIter),
-                HeapObj::Option(_) => Some(tine_check::hir::IterKind::OptionIntoIter),
-                HeapObj::BTreeSet(_) | HeapObj::HashSet(_) => {
-                    Some(tine_check::hir::IterKind::SetIntoIter)
-                }
-                HeapObj::BTreeMap(_) | HeapObj::HashMap(_) => {
-                    Some(tine_check::hir::IterKind::MapIntoIter)
-                }
-                HeapObj::Range { inclusive, .. } => Some(if *inclusive {
+                HeapObj::Vec(_) => Some(match ref_is_mut {
+                    Some(true) => tine_check::hir::IterKind::SliceIterMut,
+                    Some(false) => tine_check::hir::IterKind::SliceIter,
+                    None => tine_check::hir::IterKind::VecIntoIter,
+                }),
+                HeapObj::Array(_) => Some(match ref_is_mut {
+                    Some(true) => tine_check::hir::IterKind::SliceIterMut,
+                    Some(false) => tine_check::hir::IterKind::SliceIter,
+                    None => tine_check::hir::IterKind::ArrayIntoIter,
+                }),
+                HeapObj::Option(_) => Some(if ref_is_mut.is_some() {
+                    tine_check::hir::IterKind::OptionIter
+                } else {
+                    tine_check::hir::IterKind::OptionIntoIter
+                }),
+                HeapObj::BTreeSet(_) | HeapObj::HashSet(_) => Some(if ref_is_mut.is_some() {
+                    tine_check::hir::IterKind::SetIter
+                } else {
+                    tine_check::hir::IterKind::SetIntoIter
+                }),
+                HeapObj::BTreeMap(_) | HeapObj::HashMap(_) => Some(match ref_is_mut {
+                    Some(true) => tine_check::hir::IterKind::MapIterMut,
+                    Some(false) => tine_check::hir::IterKind::MapIter,
+                    None => tine_check::hir::IterKind::MapIntoIter,
+                }),
+                HeapObj::Range { inclusive, .. } if ref_is_mut.is_none() => Some(if *inclusive {
                     tine_check::hir::IterKind::RangeInclusive
                 } else {
                     tine_check::hir::IterKind::Range
@@ -7391,18 +7480,30 @@ impl<'h> Vm<'h> {
                 return Ok(ihid);
             }
         }
-        if matches!(peeled, Value::Ref(_)) {
+        if let Value::Ref(ref rp) = peeled {
+            let kind = if ref_is_mut.is_none()
+                && passed_box
+                && rp.proj.is_empty()
+                && matches!(rp.root, PlaceRoot::StaticBytes(_))
+            {
+                tine_check::hir::IterKind::ArrayIntoIter
+            } else if ref_is_mut.unwrap_or(rp.is_mut)
+                && rp.is_mut
+                && !matches!(
+                    rp.root,
+                    PlaceRoot::StaticBytes(_) | PlaceRoot::StaticStr(_)
+                )
+                && !rp.proj.iter().any(|pr| matches!(pr, Projection::AsBytes))
+            {
+                tine_check::hir::IterKind::SliceIterMut
+            } else {
+                tine_check::hir::IterKind::SliceIter
+            };
             let locals = ReadonlyLocals {
                 frames: &self.frames,
             };
-            let (iv, _) = make_source_iter(
-                &self.module,
-                &mut self.heap,
-                &locals,
-                &tine_check::hir::IterKind::SliceIter,
-                val,
-                None,
-            )?;
+            let (iv, _) =
+                make_source_iter(&self.module, &mut self.heap, &locals, &kind, val, None)?;
             let Value::Heap(ihid) = iv else {
                 unreachable!();
             };

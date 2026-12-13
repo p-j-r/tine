@@ -2532,3 +2532,205 @@ pub async fn run(cx: Cx) -> Result<()> {
         w == [("read_to_string", "p0.txt"), ("read_to_string", "p1.txt")]
     }));
 }
+
+#[test]
+fn targeted_rust_195_to_1100_parity() {
+    // 1. First-class never type `!`, uninhabited exhaustiveness, `Box<[T; N]>` iteration,
+    //    `if let` match guards, `&&`-chained `let` guards, and passing `assert_matches!`.
+    let src = r#"
+use tine_std::prelude::*;
+use std::assert_matches;
+
+#[allow(dead_code)]
+enum Void {}
+
+#[allow(dead_code)]
+enum AliveOrNever {
+    Alive(i32),
+    Dead(!),
+}
+
+fn helper_never_err(v: i32) -> std::result::Result<i32, !> {
+    Ok(v * 2)
+}
+
+fn propagate_never(v: i32) -> std::result::Result<i32, !> {
+    let doubled = helper_never_err(v)?;
+    Ok(doubled + 1)
+}
+
+fn absurd_void(v: Void) -> i32 {
+    match v {}
+}
+
+fn absurd_never(x: !) -> i32 {
+    match x {}
+}
+
+fn opt_label(flag: bool) -> Option<String> {
+    if flag {
+        Some(String::from("hello-guard"))
+    } else {
+        None
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+
+    // `!` exhaustiveness and irrefutable `let`
+    let r: std::result::Result<i32, !> = propagate_never(20);
+    let Ok(x1) = r;
+    let x2 = match propagate_never(10) {
+        Ok(n) => n,
+    };
+    let o: Option<!> = None;
+    let None = o;
+    let o2: Option<!> = None;
+    let none_val = match o2 {
+        None => 77,
+    };
+    let aon = AliveOrNever::Alive(9);
+    let AliveOrNever::Alive(a1) = aon;
+    let aon2 = AliveOrNever::Alive(12);
+    let a2 = match aon2 {
+        AliveOrNever::Alive(v) => v,
+    };
+    if false {
+        let _: fn(Void) -> i32 = absurd_void;
+        let _: fn(!) -> i32 = absurd_never;
+    }
+    println!("never={x1},{x2},{none_val},{a1},{a2}");
+
+    // `if let` match guards and `&&`-chained `let` guards (with non-Copy String drops)
+    let pairs = [
+        (Some(10), true, Some(5)),
+        (Some(10), false, Some(5)),
+        (Some(10), true, None),
+        (Some(2), true, Some(100)),
+        (None, true, Some(1)),
+    ];
+    let mut guard_out = Vec::new();
+    for (p, flag, opt_n) in pairs {
+        let chosen = match p {
+            Some(v) if let Some(s) = opt_label(flag) && let Some(n) = opt_n && s.len() > n => {
+                format!("{}:{}", v + (n as i32), s)
+            }
+            Some(v) if let Some(n) = opt_n && v + (n as i32) > 50 => format!("big:{v}"),
+            Some(v) => format!("plain:{v}"),
+            None => String::from("none"),
+        };
+        guard_out.push(chosen);
+    }
+    println!("guards={}", guard_out.join("|"));
+
+    // `if let` / `while let` chains with mixed conditions
+    let a = Some(String::from("abc"));
+    let b = Some(3usize);
+    let chain_res = if let Some(s) = a && let Some(n) = b && s.len() == n {
+        s
+    } else {
+        String::from("miss")
+    };
+    let mut seq = [Some(1), Some(2), Some(5), Some(3)].into_iter();
+    let mut while_sum = 0;
+    while let Some(Some(v)) = seq.next() && v < 4 {
+        if v == 1 {
+            continue;
+        }
+        while_sum += v;
+    }
+    println!("chains={chain_res},{while_sum}");
+
+    // Passing `assert_matches!` (unqualified prelude + qualified `std::assert_matches!`)
+    let target = Some(42);
+    assert_matches!(target, Some(v) if v > 10);
+    std::assert_matches!(Ok::<i32, String>(7), Ok(7), "unexpected");
+
+    // `Box<[T; N]>`, `&Box<[T; N]>`, `&mut Box<[T; N]>`, flatten
+    let mut bx = Box::new([1, 2, 3]);
+    let mut ref_sum = 0;
+    for r in &bx {
+        ref_sum += *r;
+    }
+    for r in &mut bx {
+        *r += 10;
+    }
+    let mut into_ref_sum = 0;
+    for r in (&bx).into_iter() {
+        into_ref_sum += *r;
+    }
+    let mut owned_sum = 0;
+    for v in bx {
+        owned_sum += v;
+    }
+    let b2 = Box::new([100, 200]).into_iter();
+    let b2_sum: i32 = b2.sum();
+    let nested = vec![Box::new([1, 2]), Box::new([3, 4])];
+    let flat: Vec<i32> = nested.into_iter().flatten().collect();
+    println!("box={ref_sum},{into_ref_sum},{owned_sum},{b2_sum},{flat:?}");
+
+    Ok(())
+}
+"#;
+    assert_ok_differential("rust_195_to_1100_parity", src);
+
+    // 2. `assert_matches!` panic parity (default and custom guarded message)
+    let am_default_panic = wrap_run(
+        r#"
+    assert_matches!(Some(2), Some(1));
+"#,
+    );
+    assert_panic_differential(
+        "assert_matches_default_panic",
+        &am_default_panic,
+        "assertion `left matches right` failed\n  left: Some(2)\n right: Some(1)",
+    );
+
+    let am_custom_panic = wrap_run(
+        r#"
+    std::assert_matches!(Some(2), Some(x) if x == 1, "custom msg {}", 42);
+"#,
+    );
+    assert_panic_differential(
+        "assert_matches_custom_panic",
+        &am_custom_panic,
+        "assertion `left matches right` failed: custom msg 42\n  left: Some(2)\n right: Some(x) if x == 1",
+    );
+
+    // 3. Exact Rust 1.100.1 panic parity for `from_str_radix` and UTF-8 start/end boundaries
+    let radix_panic = wrap_run(
+        r#"
+    let _ = i32::from_str_radix("10", 1);
+"#,
+    );
+    assert_panic_differential(
+        "from_str_radix_1100",
+        &radix_panic,
+        "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1",
+    );
+
+    let utf8_end_panic = wrap_run(
+        r#"
+    let s = String::from("héllo");
+    let _ = &s[1..2];
+"#,
+    );
+    assert_panic_differential(
+        "utf8_end_boundary_1100",
+        &utf8_end_panic,
+        "end byte index 2 is not a char boundary",
+    );
+
+    let utf8_start_panic = wrap_run(
+        r#"
+    let s = String::from("héllo");
+    let _ = &s[2..3];
+"#,
+    );
+    assert_panic_differential(
+        "utf8_start_boundary_1100",
+        &utf8_start_panic,
+        "start byte index 2 is not a char boundary",
+    );
+}

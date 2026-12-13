@@ -6,41 +6,73 @@ use crate::hir::{
     CheckedStruct, CheckedStructKind, CheckedTy,
 };
 
-/// Returns `true` if `pat` is irrefutable (always matches any value of its type).
+/// Returns `true` if `ty` has no valid runtime values (e.g. `!`, empty enum, or product containing `!`).
+pub fn is_uninhabited(
+    ty: &CheckedTy,
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        CheckedTy::Never => true,
+        CheckedTy::Ref { inner, .. } | CheckedTy::Box(inner) => {
+            is_uninhabited(inner, structs, enums, depth + 1)
+        }
+        CheckedTy::Array { elem, len } => {
+            *len > 0 && is_uninhabited(elem, structs, enums, depth + 1)
+        }
+        CheckedTy::Tuple(elems) => elems
+            .iter()
+            .any(|e| is_uninhabited(e, structs, enums, depth + 1)),
+        CheckedTy::Struct(sid) => structs.get(sid.0).is_some_and(|s| match &s.kind {
+            CheckedStructKind::Named(fields) => fields
+                .iter()
+                .any(|f| is_uninhabited(&f.ty, structs, enums, depth + 1)),
+            CheckedStructKind::Tuple(elems) => elems
+                .iter()
+                .any(|e| is_uninhabited(e, structs, enums, depth + 1)),
+            CheckedStructKind::Unit => false,
+        }),
+        CheckedTy::Enum(eid) => enums.get(eid.0).is_some_and(|e| {
+            e.variants.iter().all(|v| match &v.kind {
+                CheckedStructKind::Named(fields) => fields
+                    .iter()
+                    .any(|f| is_uninhabited(&f.ty, structs, enums, depth + 1)),
+                CheckedStructKind::Tuple(elems) => elems
+                    .iter()
+                    .any(|e| is_uninhabited(e, structs, enums, depth + 1)),
+                CheckedStructKind::Unit => false,
+            })
+        }),
+        CheckedTy::Result { ok, err } => {
+            is_uninhabited(ok, structs, enums, depth + 1)
+                && is_uninhabited(err, structs, enums, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `pat` is irrefutable against `scrutinee_ty` (always matches any inhabited value).
 pub fn is_irrefutable(
     pat: &CheckedPat,
-    _structs: &[CheckedStruct],
+    scrutinee_ty: &CheckedTy,
+    structs: &[CheckedStruct],
     enums: &[CheckedEnum],
 ) -> bool {
-    match &pat.kind {
-        CheckedPatKind::Wildcard | CheckedPatKind::Rest => true,
-        CheckedPatKind::Binding { subpat: None, .. } => true,
-        CheckedPatKind::Binding {
-            subpat: Some(inner),
-            ..
-        }
-        | CheckedPatKind::Ref { pat: inner, .. } => is_irrefutable(inner, _structs, enums),
-        CheckedPatKind::Tuple(elems) => elems.iter().all(|p| is_irrefutable(p, _structs, enums)),
-        CheckedPatKind::Struct { fields, .. } => {
-            fields.iter().all(|(_, p)| is_irrefutable(p, _structs, enums))
-        }
-        CheckedPatKind::CapStruct { fields, .. } => {
-            fields.iter().all(|(_, p)| is_irrefutable(p, _structs, enums))
-        }
-        CheckedPatKind::EnumVariant {
-            enum_id, fields, ..
-        } => {
-            enums
-                .get(enum_id.0)
-                .is_some_and(|e| e.variants.len() == 1)
-                && fields.iter().all(|(_, p)| is_irrefutable(p, _structs, enums))
-        }
-        CheckedPatKind::Or(alts) => alts.iter().any(|p| is_irrefutable(p, _structs, enums)),
-        CheckedPatKind::Lit { .. }
-        | CheckedPatKind::Slice(_)
-        | CheckedPatKind::BuiltinVariant { .. }
-        | CheckedPatKind::Range { .. } => false,
+    if is_uninhabited(scrutinee_ty, structs, enums, 0) {
+        return true;
     }
+    if let CheckedPatKind::CapStruct { fields, .. } = &pat.kind {
+        return fields
+            .iter()
+            .all(|(_, p)| is_irrefutable(p, &p.ty, structs, enums));
+    }
+    let mut matrix = Vec::new();
+    expand_or_rows(pat, &mut matrix);
+    find_missing_witness(&matrix, std::slice::from_ref(scrutinee_ty), structs, enums, 0).is_none()
 }
 
 /// Checks match exhaustiveness on `scrutinee_ty` across `arms`, emitting `T0120` if non-exhaustive.
@@ -392,6 +424,9 @@ fn find_missing_witness(
         };
     }
     if matrix.is_empty() {
+        if tys.iter().any(|t| is_uninhabited(t, structs, enums, 0)) {
+            return None;
+        }
         return Some("_".to_string());
     }
 
@@ -490,6 +525,9 @@ fn find_missing_witness(
                 }
             }
             if sub.is_empty() {
+                if tail_tys.iter().any(|t| is_uninhabited(t, structs, enums, 0)) {
+                    return None;
+                }
                 return Some("_".to_string());
             }
             find_missing_witness(&sub, tail_tys, structs, enums, depth + 1)

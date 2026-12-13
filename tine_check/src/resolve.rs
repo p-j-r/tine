@@ -1792,6 +1792,7 @@ impl ResolvedProgram {
                 );
                 true
             }
+            "assert_matches" | "matches" => true,
             "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" | "rc" | "cell" => {
                 self.modules[mod_id.0].imported_mods.insert(
                     bind_name.to_string(),

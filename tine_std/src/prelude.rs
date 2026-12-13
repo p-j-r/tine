@@ -11,3 +11,4 @@ pub use crate::error::{Result, TineError};
 pub use crate::json::{TineJson, Value as JsonValue, from_json, from_json_str, to_json, to_json_string};
 pub use crate::path::parent_dir;
 pub use crate::regex::{Captures, Match, Regex};
+pub use std::assert_matches;

@@ -575,3 +575,36 @@ pub async fn run(cx: Cx) -> Result<()> {
         "checking a 200+ line program took {avg_ms:.2} ms (limit: {limit_ms:.1} ms)"
     );
 }
+
+#[test]
+fn rust_195_to_1100_excluded_features_and_rejections() {
+    // Non-deterministic floating-point algebraic operations (Rust 1.98)
+    assert_has_code("fn f(x: f32, y: f32) -> f32 { x.algebraic_add(y) }", "T0006");
+    assert_has_code("fn f(x: f64, y: f64) -> f64 { x.algebraic_sub(y) }", "T0006");
+    assert_has_code("fn f(x: f64, y: f64) -> f64 { x.algebraic_mul(y) }", "T0006");
+    assert_has_code("fn f(x: f32, y: f32) -> f32 { x.algebraic_div(y) }", "T0006");
+    assert_has_code("fn f(x: f64, y: f64) -> f64 { x.algebraic_rem(y) }", "T0006");
+
+    // Excluded conditional / debug macros (Rust 1.95)
+    assert_has_code("fn f() -> i32 { cfg_select! { unix => 1, _ => 2 } }", "T0008");
+    assert_has_code("fn f(x: Option<i32>) { debug_assert_matches!(x, Some(_)); }", "T0008");
+
+    // Excluded unsafe naked functions, C-variadics, allocator API, raw size_of_val_raw
+    assert_has_error("#[unsafe(naked)] fn f() {}");
+    assert_has_code("fn f(_a: i32, ...) {}", "T0014");
+    assert_has_code("use std::alloc::Allocator; fn f() {}", "T0005");
+    assert_has_code("use std::mem::size_of_val_raw; fn f() {}", "T0005");
+
+    // assert_matches! does not accept `if let` guards (matches rustc 1.100.1)
+    assert_has_error("fn f(x: Option<i32>, y: Option<i32>) { assert_matches!(x, Some(a) if let Some(_) = y); }");
+
+    // `Result<T, !>?` into `Result<U, E>` where `E != !` (no From<!> in rustc 1.100.1)
+    assert_has_code(
+        "fn helper() -> Result<i32, !> { Ok(1) }\nfn f() -> Result<i32, i32> { let x = helper()?; Ok(x) }",
+        "T0105",
+    );
+
+    // Non-chain `let` expression outside `if`/`while`/match-guard `&&` chains
+    assert_has_error("fn f(x: Option<i32>) -> bool { let _ = (let Some(v) = x); v > 0 }");
+    assert_has_error("fn f(x: Option<i32>) -> bool { if true || let Some(v) = x { v > 0 } else { false } }");
+}

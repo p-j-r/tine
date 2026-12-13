@@ -918,6 +918,10 @@ pub enum CheckedExprKind {
         then_branch: CheckedBlock,
         else_branch: Option<Box<CheckedExpr>>,
     },
+    Let {
+        pat: CheckedPat,
+        scrutinee: Box<CheckedExpr>,
+    },
     Match {
         scrutinee: Box<CheckedExpr>,
         arms: Vec<CheckedMatchArm>,
@@ -977,6 +981,13 @@ pub enum CheckedExprKind {
         negate: bool,
         left: Box<CheckedExpr>,
         right: Box<CheckedExpr>,
+        message: Option<(CheckedFormatTemplate, Vec<CheckedFormatArg>)>,
+    },
+    AssertMatches {
+        expr: Box<CheckedExpr>,
+        pat: CheckedPat,
+        guard: Option<Box<CheckedExpr>>,
+        pat_text: String,
         message: Option<(CheckedFormatTemplate, Vec<CheckedFormatArg>)>,
     },
     Panic {

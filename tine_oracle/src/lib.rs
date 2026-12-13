@@ -232,23 +232,31 @@ mod tests {
             "assertion failed: x == 42"
         ));
         assert!(runner::panic_messages_match(
-            "byte index 1 is not a char boundary; it is inside a multi-byte UTF-8 character",
-            "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `héllo`"
+            "start byte index 1 is not a char boundary; it is inside a multi-byte UTF-8 character",
+            "start byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `héllo`"
         ));
         assert!(runner::panic_messages_match(
-            "byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character",
+            "end byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character",
             "end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)"
         ));
         assert!(!runner::panic_messages_match(
-            "byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character",
+            "start byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character",
+            "end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)"
+        ));
+        assert!(!runner::panic_messages_match(
+            "end byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character",
             "end byte index 3 is not a char boundary; it is inside 'é' (bytes 1..3 of string)"
         ));
         assert!(runner::panic_messages_match(
-            "from_ascii_radix: radix must lie in the range `[2, 36]` - found 1",
+            "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1",
             "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1"
         ));
         assert!(!runner::panic_messages_match(
             "from_ascii_radix: radix must lie in the range `[2, 36]` - found 1",
+            "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1"
+        ));
+        assert!(!runner::panic_messages_match(
+            "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1",
             "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 37"
         ));
         assert!(runner::panic_messages_match(

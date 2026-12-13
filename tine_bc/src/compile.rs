@@ -6,7 +6,8 @@ use tine_check::hir::{
     CheckedExprKind, CheckedFn, CheckedFormatArg, CheckedFormatTemplate, CheckedLetStmt,
     CheckedLit, CheckedMatchArm, CheckedParam, CheckedPat, CheckedPatKind, CheckedProgram,
     CheckedStmt, CheckedStruct, CheckedStructKind, CheckedTy, ClosureId, FormatMacroKind,
-    FormatSegment, IndexKind, IterKind, MethodReceiverKind, MethodTarget, PanicKind, StructId,
+    FormatMode, FormatSegment, FormatSpec, IndexKind, IterKind, MethodReceiverKind, MethodTarget,
+    PanicKind, StructId,
     TryKind, UnsizeKind, VarId,
 };
 use tine_syntax::Span;
@@ -17,6 +18,8 @@ use crate::module::{
     BcConst, BcEnumDesc, BcFunction, BcModule, BcStructDesc, BcTraitDesc, BcTraitMethodSig,
     BcVariantDesc, BcVtable, FORMAT_VERSION,
 };
+
+type PendingCleanups = Vec<(Vec<u32>, Vec<(Reg, Span)>)>;
 
 /// Error produced when compiling a [`CheckedProgram`] into a [`BcModule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1675,6 +1678,35 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(dst)
             }
             CheckedExprKind::Block(b) => self.compile_block(b),
+            CheckedExprKind::Let { pat, scrutinee } => {
+                // `CheckedExprKind::Let` should only be lowered inside `If`/`While`/`Match` guard conditions;
+                // compile conservatively if reached standalone.
+                self.push_temp_frame();
+                let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(scrutinee, pat)?;
+                let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
+                let mut fail_patches = Vec::new();
+                let mut bindings = Vec::new();
+                let canonical = BTreeMap::new();
+                self.compile_pat_inner(
+                    pat,
+                    &scrut,
+                    &canonical,
+                    &mut fail_patches,
+                    &mut bindings,
+                    false,
+                )?;
+                self.commit_bindings(&bindings, span, true)?;
+                self.emit_temp_drops_for_top_frame();
+                let dst = self.alloc_reg()?;
+                self.emit(Op::LoadBool { dst, val: true }, span);
+                let done_jmp = self.emit_jump_placeholder(span);
+                let fail_pc = self.current_pc();
+                self.patch_all(fail_patches, fail_pc);
+                self.emit(Op::LoadBool { dst, val: false }, span);
+                let end_pc = self.current_pc();
+                self.patch_jump(done_jmp, end_pc);
+                Ok(dst)
+            }
             CheckedExprKind::If {
                 cond,
                 then_branch,
@@ -1801,6 +1833,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Op::LoadUnit { dst }, span);
                 Ok(dst)
             }
+            CheckedExprKind::AssertMatches {
+                expr: e,
+                pat,
+                guard,
+                pat_text,
+                message,
+            } => self.compile_assert_matches(
+                e,
+                pat,
+                guard.as_deref(),
+                pat_text,
+                message.as_ref(),
+                span,
+            ),
             CheckedExprKind::Panic { kind, message } => {
                 let msg = match message {
                     Some((tpl, args)) => Some(self.compile_format_to_reg(tpl, args, span)?),
@@ -3442,8 +3488,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             ("Array", "into_iter") => {
                 return self.emit_iter_make(receiver, IterKind::ArrayIntoIter, None, span);
             }
-            ("Slice", "iter" | "into_iter") => {
+            ("Slice", "iter") => {
                 return self.emit_iter_make(receiver, IterKind::SliceIter, None, span);
+            }
+            ("Slice", "into_iter") => {
+                let kind = if matches!(receiver.ty, CheckedTy::Ref { is_mut: true, .. }) {
+                    IterKind::SliceIterMut
+                } else {
+                    IterKind::SliceIter
+                };
+                return self.emit_iter_make(receiver, kind, None, span);
             }
             ("Slice", "iter_mut") => {
                 return self.emit_iter_make(receiver, IterKind::SliceIterMut, None, span);
@@ -6193,6 +6247,94 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     // ── Control flow ─────────────────────────────────────────────────────
 
+    fn compile_cond_clauses(
+        &mut self,
+        cond: &CheckedExpr,
+    ) -> Result<(Vec<u32>, PendingCleanups), CompileError> {
+        let mut clauses = Vec::new();
+        flatten_and_clauses(cond, &mut clauses);
+        let mut direct_fails = Vec::new();
+        let mut pending_cleanups: PendingCleanups = Vec::new();
+        let mut committed_regs: Vec<(Reg, Span)> = Vec::new();
+
+        for clause in clauses {
+            match &clause.kind {
+                CheckedExprKind::Let { pat, scrutinee } => {
+                    self.push_temp_frame();
+                    let (scrut_reg, is_peeled, origin) =
+                        self.compile_scrutinee_expr(scrutinee, pat)?;
+                    let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
+                    let mut pat_fails = Vec::new();
+                    let mut bindings = Vec::new();
+                    let canonical = BTreeMap::new();
+                    self.compile_pat_inner(
+                        pat,
+                        &scrut,
+                        &canonical,
+                        &mut pat_fails,
+                        &mut bindings,
+                        false,
+                    )?;
+                    let scrut_frame = self.stmt_temp_drops.pop().unwrap_or_default();
+                    if !pat_fails.is_empty() {
+                        if committed_regs.is_empty() && scrut_frame.is_empty() {
+                            direct_fails.extend(pat_fails);
+                        } else {
+                            let mut drops = committed_regs.clone();
+                            drops.extend(scrut_frame.iter().copied());
+                            pending_cleanups.push((pat_fails, drops));
+                        }
+                    }
+                    let prev_scope_len = self.drop_scopes.last().map_or(0, Vec::len);
+                    self.commit_bindings(&bindings, clause.span, true)?;
+                    if let Some(scope) = self.drop_scopes.last() {
+                        for &r in &scope[prev_scope_len..] {
+                            committed_regs.push((r, clause.span));
+                        }
+                    }
+                    for &(reg, tspan) in scrut_frame.iter().rev() {
+                        self.emit(Op::DropVal { src: reg }, tspan);
+                    }
+                }
+                _ => {
+                    self.push_temp_frame();
+                    let b_reg = self.compile_expr(clause)?;
+                    self.emit_temp_drops_for_top_frame();
+                    let j = self.emit_jump_if_false_placeholder(b_reg, clause.span);
+                    if committed_regs.is_empty() {
+                        direct_fails.push(j);
+                    } else {
+                        pending_cleanups.push((vec![j], committed_regs.clone()));
+                    }
+                }
+            }
+        }
+        Ok((direct_fails, pending_cleanups))
+    }
+
+    fn emit_pending_cleanups(
+        &mut self,
+        pending_cleanups: PendingCleanups,
+        fail_target_jumps: &mut Vec<u32>,
+        span: Span,
+    ) {
+        for (patches, drops) in pending_cleanups {
+            if patches.is_empty() {
+                continue;
+            }
+            if drops.is_empty() {
+                fail_target_jumps.extend(patches);
+            } else {
+                let pc = self.current_pc();
+                self.patch_all(patches, pc);
+                for &(reg, tspan) in drops.iter().rev() {
+                    self.emit(Op::DropVal { src: reg }, tspan);
+                }
+                fail_target_jumps.push(self.emit_jump_placeholder(span));
+            }
+        }
+    }
+
     fn compile_if(
         &mut self,
         cond: &CheckedExpr,
@@ -6200,6 +6342,42 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         else_branch: Option<&CheckedExpr>,
         span: Span,
     ) -> Result<Reg, CompileError> {
+        if expr_contains_let(cond) {
+            let dst = self.alloc_reg()?;
+            self.push_drop_scope();
+            let (mut else_patches, pending_cleanups) = self.compile_cond_clauses(cond)?;
+            let then_reg = self.compile_block(then_branch)?;
+            self.pop_drop_scope(then_branch.span);
+            self.emit(
+                Op::Move {
+                    dst,
+                    src: then_reg,
+                },
+                then_branch.span,
+            );
+            let end_jmp = self.emit_jump_placeholder(span);
+            self.emit_pending_cleanups(pending_cleanups, &mut else_patches, span);
+            let else_pc = self.current_pc();
+            self.patch_all(else_patches, else_pc);
+            if let Some(eb) = else_branch {
+                self.push_temp_frame();
+                let else_reg = self.compile_expr(eb)?;
+                self.unmark_temp_drop(else_reg);
+                self.emit(
+                    Op::Move {
+                        dst,
+                        src: else_reg,
+                    },
+                    eb.span,
+                );
+                self.emit_temp_drops_for_top_frame();
+            } else {
+                self.emit(Op::LoadUnit { dst }, span);
+            }
+            let end_pc = self.current_pc();
+            self.patch_jump(end_jmp, end_pc);
+            return Ok(dst);
+        }
         let dst = self.alloc_reg()?;
         self.push_temp_frame();
         let cond_reg = self.compile_expr(cond)?;
@@ -6373,13 +6551,23 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             )?;
             self.commit_bindings(&bindings, arm.span, !has_guard)?;
 
+            let mut guard_cleanups = Vec::new();
             if let Some(guard) = &arm.guard {
-                self.push_temp_frame();
-                let g_reg = self.compile_expr(guard)?;
-                self.emit_temp_drops_for_top_frame();
-                let g_fail = self.emit_jump_if_false_placeholder(g_reg, guard.span);
-                fail_patches.push(g_fail);
-                self.commit_deferred_clears(&bindings, arm.span)?;
+                if expr_contains_let(guard) {
+                    let (guard_fails, pending) = self.compile_cond_clauses(guard)?;
+                    guard_cleanups = pending;
+                    for p in guard_fails {
+                        guard_cleanups.push((vec![p], Vec::new()));
+                    }
+                    self.commit_deferred_clears(&bindings, arm.span)?;
+                } else {
+                    self.push_temp_frame();
+                    let g_reg = self.compile_expr(guard)?;
+                    self.emit_temp_drops_for_top_frame();
+                    let g_fail = self.emit_jump_if_false_placeholder(g_reg, guard.span);
+                    fail_patches.push(g_fail);
+                    self.commit_deferred_clears(&bindings, arm.span)?;
+                }
             }
 
             self.push_temp_frame();
@@ -6395,6 +6583,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             self.emit_temp_drops_for_top_frame();
             self.pop_drop_scope(arm.span);
             end_jumps.push(self.emit_jump_placeholder(arm.span));
+            self.emit_pending_cleanups(guard_cleanups, &mut fail_patches, arm.span);
             prev_fail_patches = fail_patches;
         }
 
@@ -6451,6 +6640,36 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         body: &CheckedBlock,
         span: Span,
     ) -> Result<Reg, CompileError> {
+        if expr_contains_let(cond) {
+            let dst = self.alloc_reg()?;
+            self.emit(Op::LoadUnit { dst }, span);
+            let loop_head = self.current_pc();
+            self.control_stack.push(ControlTarget {
+                label,
+                kind: TargetKind::Loop,
+                break_dst: Some(dst),
+                break_patches: Vec::new(),
+                continue_target: Some(loop_head),
+                continue_patches: Vec::new(),
+                drop_scope_depth: self.drop_scopes.len(),
+                temp_frame_depth: self.stmt_temp_drops.len(),
+            });
+            self.push_drop_scope();
+            let (mut exit_patches, pending_cleanups) = self.compile_cond_clauses(cond)?;
+            let _ = self.compile_block(body)?;
+            self.pop_drop_scope(body.span);
+            self.emit(Op::Jump(loop_head), span);
+            let target = self
+                .control_stack
+                .pop()
+                .expect("control stack balanced");
+            self.patch_all(target.continue_patches, loop_head);
+            self.emit_pending_cleanups(pending_cleanups, &mut exit_patches, span);
+            let end_pc = self.current_pc();
+            self.patch_all(exit_patches, end_pc);
+            self.patch_all(target.break_patches, end_pc);
+            return Ok(dst);
+        }
         let dst = self.alloc_reg()?;
         self.emit(Op::LoadUnit { dst }, span);
         let loop_head = self.current_pc();
@@ -6879,6 +7098,129 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let end_pc = self.current_pc();
         self.patch_jump(done_jmp, end_pc);
         self.emit_temp_drops_for_top_frame();
+        Ok(dst)
+    }
+
+    fn compile_assert_matches(
+        &mut self,
+        scrutinee: &CheckedExpr,
+        pat: &CheckedPat,
+        guard: Option<&CheckedExpr>,
+        pat_text: &str,
+        message: Option<&(CheckedFormatTemplate, Vec<CheckedFormatArg>)>,
+        span: Span,
+    ) -> Result<Reg, CompileError> {
+        self.push_temp_frame();
+        let (scrut_reg, is_peeled, origin) = self.compile_scrutinee_expr(scrutinee, pat)?;
+        let scrut = make_scrutinee(&scrut_reg, &scrutinee.ty, is_peeled, origin);
+        let mut fail_patches = Vec::new();
+        let mut bindings = Vec::new();
+        let canonical = BTreeMap::new();
+        let has_guard = guard.is_some();
+        self.compile_pat_inner(
+            pat,
+            &scrut,
+            &canonical,
+            &mut fail_patches,
+            &mut bindings,
+            has_guard,
+        )?;
+        self.push_drop_scope();
+        self.commit_bindings(&bindings, span, !has_guard)?;
+        if let Some(g) = guard {
+            self.push_temp_frame();
+            let g_reg = self.compile_expr(g)?;
+            self.emit_temp_drops_for_top_frame();
+            fail_patches.push(self.emit_jump_if_false_placeholder(g_reg, g.span));
+            self.commit_deferred_clears(&bindings, span)?;
+        }
+        self.pop_drop_scope(span);
+        let scrut_frame = self.stmt_temp_drops.pop().unwrap_or_default();
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
+        let ok_jmp = self.emit_jump_placeholder(span);
+
+        let fail_pc = self.current_pc();
+        self.patch_all(fail_patches, fail_pc);
+        self.push_temp_frame();
+        let debug_spec = FormatSpec {
+            mode: FormatMode::Debug,
+            raw_spec: String::new(),
+        };
+        let msg_reg = if let Some((tpl, args)) = message {
+            let custom_reg = self.compile_format_to_reg(tpl, args, span)?;
+            let display_spec = FormatSpec {
+                mode: FormatMode::Display,
+                raw_spec: String::new(),
+            };
+            let formatted = self.alloc_reg()?;
+            let fmt_tpl = CheckedFormatTemplate {
+                raw: String::new(),
+                segments: vec![
+                    FormatSegment::Literal("assertion `left matches right` failed: ".to_owned()),
+                    FormatSegment::Placeholder {
+                        arg_index: 0,
+                        spec: display_spec.clone(),
+                    },
+                    FormatSegment::Literal("\n  left: ".to_owned()),
+                    FormatSegment::Placeholder {
+                        arg_index: 1,
+                        spec: debug_spec.clone(),
+                    },
+                    FormatSegment::Literal(format!("\n right: {pat_text}")),
+                ],
+            };
+            self.emit(
+                Op::Format {
+                    dst: formatted,
+                    template: fmt_tpl,
+                    args: vec![(custom_reg, display_spec), (scrut_reg, debug_spec)],
+                },
+                span,
+            );
+            formatted
+        } else {
+            let formatted = self.alloc_reg()?;
+            let fmt_tpl = CheckedFormatTemplate {
+                raw: String::new(),
+                segments: vec![
+                    FormatSegment::Literal(
+                        "assertion `left matches right` failed\n  left: ".to_owned(),
+                    ),
+                    FormatSegment::Placeholder {
+                        arg_index: 0,
+                        spec: debug_spec.clone(),
+                    },
+                    FormatSegment::Literal(format!("\n right: {pat_text}")),
+                ],
+            };
+            self.emit(
+                Op::Format {
+                    dst: formatted,
+                    template: fmt_tpl,
+                    args: vec![(scrut_reg, debug_spec)],
+                },
+                span,
+            );
+            formatted
+        };
+        self.emit_temp_drops_for_top_frame();
+        for &(reg, tspan) in scrut_frame.iter().rev() {
+            self.emit(Op::DropVal { src: reg }, tspan);
+        }
+        self.emit(
+            Op::Panic {
+                kind: PanicKind::Panic,
+                msg: Some(msg_reg),
+            },
+            span,
+        );
+
+        let end_pc = self.current_pc();
+        self.patch_jump(ok_jmp, end_pc);
+        let dst = self.alloc_reg()?;
+        self.emit(Op::LoadUnit { dst }, span);
         Ok(dst)
     }
 
@@ -8524,6 +8866,10 @@ fn infer_into_iter_kind(ty: &CheckedTy) -> Option<(IterKind, CheckedTy)> {
         CheckedTy::RangeInclusive(elem) => Some((IterKind::RangeInclusive, (**elem).clone())),
         CheckedTy::Vec(elem) => Some((IterKind::VecIntoIter, (**elem).clone())),
         CheckedTy::Array { elem, .. } => Some((IterKind::ArrayIntoIter, (**elem).clone())),
+        CheckedTy::Box(inner) => match inner.as_ref() {
+            CheckedTy::Array { elem, .. } => Some((IterKind::ArrayIntoIter, (**elem).clone())),
+            _ => None,
+        },
         CheckedTy::BTreeMap { key, val } | CheckedTy::HashMap { key, val } => Some((
             IterKind::MapIntoIter,
             CheckedTy::Tuple(vec![(**key).clone(), (**val).clone()]),
@@ -8549,6 +8895,23 @@ fn infer_into_iter_kind(ty: &CheckedTy) -> Option<(IterKind, CheckedTy)> {
                     },
                 ))
             }
+            CheckedTy::Box(boxed) => match boxed.as_ref() {
+                CheckedTy::Array { elem, .. } => {
+                    let kind = if *is_mut {
+                        IterKind::SliceIterMut
+                    } else {
+                        IterKind::SliceIter
+                    };
+                    Some((
+                        kind,
+                        CheckedTy::Ref {
+                            is_mut: *is_mut,
+                            inner: elem.clone(),
+                        },
+                    ))
+                }
+                _ => None,
+            },
             CheckedTy::BTreeMap { key, val } | CheckedTy::HashMap { key, val } => {
                 let kind = if *is_mut {
                     IterKind::MapIterMut
@@ -8755,5 +9118,31 @@ fn collect_pat_bindings_canonical(pat: &CheckedPat, out: &mut BTreeMap<String, V
             }
         }
         _ => {}
+    }
+}
+
+fn expr_contains_let(expr: &CheckedExpr) -> bool {
+    match &expr.kind {
+        CheckedExprKind::Let { .. } => true,
+        CheckedExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => expr_contains_let(lhs) || expr_contains_let(rhs),
+        _ => false,
+    }
+}
+
+fn flatten_and_clauses<'a>(expr: &'a CheckedExpr, out: &mut Vec<&'a CheckedExpr>) {
+    if let CheckedExprKind::Binary {
+        op: BinOp::And,
+        lhs,
+        rhs,
+    } = &expr.kind
+    {
+        flatten_and_clauses(lhs, out);
+        flatten_and_clauses(rhs, out);
+    } else {
+        out.push(expr);
     }
 }

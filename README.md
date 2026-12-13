@@ -108,7 +108,7 @@ The full, generated API reference is [`docs/generated/rust_tool_doc.md`](docs/ge
 
 ## Requirements
 
-- Rust stable with edition 2024 (CI uses the latest stable).
+- Rust 1.100+ with edition 2024 (MSRV 1.100; CI uses the latest stable).
 - `rustc` on `PATH`, for the oracle and the compiled fast path.
 - For the benchmark tests in `tine_bench`: Node.js, Bash, `jq` and Python 3.
 

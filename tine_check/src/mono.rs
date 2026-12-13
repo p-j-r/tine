@@ -1611,6 +1611,15 @@ impl<'a> Monomorphizer<'a> {
                         .map(|eb| Box::new(self.lower_expr(eb, subst, var_map))),
                 }
             }
+            InferredExprKind::Let { pat, scrutinee } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                let scrut_out = self.lower_expr(scrutinee, subst, var_map);
+                let pat_out = self.lower_pat(pat, subst, var_map, &mut next_var);
+                CheckedExprKind::Let {
+                    pat: pat_out,
+                    scrutinee: Box::new(scrut_out),
+                }
+            }
             InferredExprKind::Match { scrutinee, arms } => {
                 let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
                 let scrut_out = self.lower_expr(scrutinee, subst, var_map);
@@ -1778,6 +1787,26 @@ impl<'a> Monomorphizer<'a> {
                     .as_ref()
                     .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
             },
+            InferredExprKind::AssertMatches {
+                expr: e,
+                pat,
+                guard,
+                pat_text,
+                message,
+            } => {
+                let mut next_var = var_map.values().map(|v| v.0 + 1).max().unwrap_or(0);
+                CheckedExprKind::AssertMatches {
+                    expr: Box::new(self.lower_expr(e, subst, var_map)),
+                    pat: self.lower_pat(pat, subst, var_map, &mut next_var),
+                    guard: guard
+                        .as_ref()
+                        .map(|g| Box::new(self.lower_expr(g, subst, var_map))),
+                    pat_text: pat_text.clone(),
+                    message: message
+                        .as_ref()
+                        .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
+                }
+            }
             InferredExprKind::Panic { kind, message } => CheckedExprKind::Panic {
                 kind: *kind,
                 message: message
@@ -1977,7 +2006,7 @@ fn format_checked_tys(tys: &[CheckedTy]) -> String {
 fn check_exhaustiveness_program(program: &CheckedProgram, diags: &mut Vec<Diagnostic>) {
     for f in &program.functions {
         for p in &f.params {
-            if !is_irrefutable(&p.pat, &program.structs, &program.enums) {
+            if !is_irrefutable(&p.pat, &p.ty, &program.structs, &program.enums) {
                 diags.push(Diagnostic::new(
                     "T0121",
                     "refutable pattern in function parameter",
@@ -1989,7 +2018,7 @@ fn check_exhaustiveness_program(program: &CheckedProgram, diags: &mut Vec<Diagno
     }
     for c in &program.closures {
         for p in &c.params {
-            if !is_irrefutable(&p.pat, &program.structs, &program.enums) {
+            if !is_irrefutable(&p.pat, &p.ty, &program.structs, &program.enums) {
                 diags.push(Diagnostic::new(
                     "T0121",
                     "refutable pattern in closure parameter",
@@ -2006,7 +2035,7 @@ fn check_exhaust_block(block: &CheckedBlock, program: &CheckedProgram, diags: &m
         match stmt {
             CheckedStmt::Let(ls) => {
                 if ls.else_branch.is_none()
-                    && !is_irrefutable(&ls.pat, &program.structs, &program.enums)
+                    && !is_irrefutable(&ls.pat, &ls.ty, &program.structs, &program.enums)
                 {
                     diags.push(
                         Diagnostic::new(
@@ -2052,7 +2081,7 @@ fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut 
             }
         }
         CheckedExprKind::For { pat, iter, body, .. } => {
-            if !is_irrefutable(pat, &program.structs, &program.enums) {
+            if !is_irrefutable(pat, &pat.ty, &program.structs, &program.enums) {
                 diags.push(Diagnostic::new(
                     "T0121",
                     "refutable pattern in `for` loop binding",
@@ -2087,6 +2116,9 @@ fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut 
             if let Some(eb) = else_branch {
                 check_exhaust_expr(eb, program, diags);
             }
+        }
+        CheckedExprKind::Let { scrutinee, .. } => {
+            check_exhaust_expr(scrutinee, program, diags);
         }
         CheckedExprKind::While { cond, body, .. } => {
             check_exhaust_expr(cond, program, diags);
@@ -2143,6 +2175,28 @@ fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut 
         }
         CheckedExprKind::Break { value: Some(v), .. }
         | CheckedExprKind::Return { value: Some(v) } => check_exhaust_expr(v, program, diags),
+        CheckedExprKind::Matches { expr: e, guard, .. } => {
+            check_exhaust_expr(e, program, diags);
+            if let Some(g) = guard {
+                check_exhaust_expr(g, program, diags);
+            }
+        }
+        CheckedExprKind::AssertMatches {
+            expr: e,
+            guard,
+            message,
+            ..
+        } => {
+            check_exhaust_expr(e, program, diags);
+            if let Some(g) = guard {
+                check_exhaust_expr(g, program, diags);
+            }
+            if let Some((_, args)) = message {
+                for a in args {
+                    check_exhaust_expr(&a.expr, program, diags);
+                }
+            }
+        }
         CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
             if let Some(cl) = program.closures.get(cid.0).cloned() {
                 check_exhaust_expr(&cl.body, program, diags);
@@ -2504,6 +2558,9 @@ fn scan_expr_purity(
                 scan_expr_purity(eb, closures, vtables, uses_impure, callees);
             }
         }
+        CheckedExprKind::Let { scrutinee, .. } => {
+            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
+        }
         CheckedExprKind::Match { scrutinee, arms } => {
             scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
             for arm in arms {
@@ -2553,6 +2610,22 @@ fn scan_expr_purity(
         } => {
             scan_expr_purity(left, closures, vtables, uses_impure, callees);
             scan_expr_purity(right, closures, vtables, uses_impure, callees);
+            if let Some((_, args)) = message {
+                for a in args {
+                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
+                }
+            }
+        }
+        CheckedExprKind::AssertMatches {
+            expr: e,
+            guard,
+            message,
+            ..
+        } => {
+            scan_expr_purity(e, closures, vtables, uses_impure, callees);
+            if let Some(g) = guard {
+                scan_expr_purity(g, closures, vtables, uses_impure, callees);
+            }
             if let Some((_, args)) = message {
                 for a in args {
                     scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);

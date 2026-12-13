@@ -1,12 +1,20 @@
 use std::collections::BTreeMap;
 
-use tine_bc::{BcModule, FnIdx, compile_program};
+use tine_bc::{
+    BcFunction, BcModule, FORMAT_VERSION, FnIdx, Op, ScalarTy, compile_program,
+};
+use tine_check::hir::{BuiltinVariantKind, CheckedTy, IterKind, MethodReceiverKind};
 use tine_check::{CheckOptions, check_source};
 use tine_std::collections::{HASHER_ID, HashMap as StdHashMap, HashSet as StdHashSet};
 use tine_std::json::Value as JsonValue;
+use tine_syntax::Span;
+use tine_syntax::ast::BinOp;
+use tine_vm::builtins::make_source_iter;
+use tine_vm::format_and_traits::{ResolvedSlice, resolve_slice};
+use tine_vm::iter::IterNode;
 use tine_vm::{
-    FastPathError, FastPathHandler, FnExecMode, HeapObj, LimitKind, PathTable, Value, Vm,
-    VmLimits, VmOutcome, VmSnapshotData,
+    FastPathError, FastPathHandler, FnExecMode, HeapObj, LimitKind, MeteredHeap, PathTable, Place,
+    Value, Vm, VmLimits, VmOutcome, VmSnapshotData,
 };
 
 fn compile(src: &str) -> BcModule {
@@ -68,6 +76,10 @@ fn arithmetic_checked_and_panic_messages() {
         ("let x: i64 = 10; let y: i64 = 0; let _ = x % y;", "divisor of zero"),
         ("let x: u32 = 1; let s: u32 = 32; let _ = x << s;", "attempt to shift left with overflow"),
         ("let x: i64 = i64::MIN; let _ = -x;", "attempt to negate with overflow"),
+        (
+            "let _ = i8::from_str_radix(\"10\", 1);",
+            "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found 1",
+        ),
     ] {
         let src = format!(
             "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> {{ let _ = cx; {expr} Ok(()) }}"
@@ -164,7 +176,40 @@ fn utf8_slicing_and_string_panics() {
         VmLimits::default(),
         false,
     );
-    assert!(matches!(out, VmOutcome::Panic(ref p) if p.message.contains("char boundary")), "{out:?}");
+    assert!(
+        matches!(
+            out,
+            VmOutcome::Panic(ref p)
+                if p.message.contains(
+                    "end byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character"
+                )
+        ),
+        "{out:?}"
+    );
+
+    let (out, _) = run_entry(
+        r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let s = "héllo";
+            let _ = &s[2..3];
+            Ok(())
+        }
+        "#,
+        VmLimits::default(),
+        false,
+    );
+    assert!(
+        matches!(
+            out,
+            VmOutcome::Panic(ref p)
+                if p.message.contains(
+                    "start byte index 2 is not a char boundary; it is inside a multi-byte UTF-8 character"
+                )
+        ),
+        "{out:?}"
+    );
 
     // String::truncate non-char boundary
     let (out, _) = run_entry(
@@ -784,4 +829,623 @@ fn b4_rc_refcell_cycle_hits_memory_limit() {
         VmOutcome::LimitExceeded(LimitKind::Memory),
         "expected LimitKind::Memory on Rc cycle leak"
     );
+}
+
+fn make_test_bc_fn(
+    id: FnIdx,
+    name: &str,
+    param_tys: Vec<CheckedTy>,
+    ret_ty: CheckedTy,
+    reg_count: u16,
+    code: Vec<Op>,
+) -> BcFunction {
+    let spans = vec![Span::dummy(); code.len()];
+    BcFunction {
+        id,
+        name: name.to_string(),
+        is_closure: false,
+        is_async: false,
+        is_pure_fastpath_eligible: false,
+        param_count: param_tys.len() as u16,
+        capture_count: 0,
+        reg_count,
+        param_tys,
+        ret_ty,
+        callees: Vec::new(),
+        source_span: Span::dummy(),
+        code,
+        spans,
+    }
+}
+
+fn make_test_module(functions: Vec<BcFunction>, bytes_pool: Vec<Vec<u8>>) -> BcModule {
+    BcModule {
+        format_version: FORMAT_VERSION,
+        entry_fn: Some(0),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
+        vtables: Vec::new(),
+        functions,
+        consts: Vec::new(),
+        strings: Vec::new(),
+        bytes_pool,
+    }
+}
+
+fn run_raw_module(module: BcModule) -> (Value, Vm<'static>) {
+    let mut vm = Vm::new_at_fn(module, 0, Vec::new(), false, VmLimits::default(), false)
+        .expect("Vm::new_at_fn");
+    match vm.run() {
+        VmOutcome::Finished(val) => (val, vm),
+        other => panic!("expected VmOutcome::Finished, got {other:?}"),
+    }
+}
+
+fn extract_i32_vec(vm: &Vm<'_>, val: &Value) -> Vec<i32> {
+    let Value::Heap(hid) = val else {
+        panic!("expected Heap(Vec), got {val:?}");
+    };
+    let HeapObj::Vec(elems) = vm.heap.get(*hid).expect("heap get") else {
+        panic!("expected HeapObj::Vec");
+    };
+    elems
+        .iter()
+        .map(|v| match v {
+            Value::I32(n) => *n,
+            other => panic!("expected Value::I32, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Emits bytecode ops that allocate a `Box<[i32; 3]>` holding `vals` into `dst_box`.
+fn emit_boxed_i32_array(
+    ops: &mut Vec<Op>,
+    tmp0: u16,
+    tmp1: u16,
+    tmp2: u16,
+    tmp_arr: u16,
+    dst_box: u16,
+    vals: [i32; 3],
+) {
+    ops.push(Op::LoadInt {
+        dst: tmp0,
+        val: vals[0] as i128,
+        ty: ScalarTy::I32,
+    });
+    ops.push(Op::LoadInt {
+        dst: tmp1,
+        val: vals[1] as i128,
+        ty: ScalarTy::I32,
+    });
+    ops.push(Op::LoadInt {
+        dst: tmp2,
+        val: vals[2] as i128,
+        ty: ScalarTy::I32,
+    });
+    ops.push(Op::MakeArray {
+        dst: tmp_arr,
+        elems: vec![tmp0, tmp1, tmp2],
+    });
+    ops.push(Op::BoxNew {
+        dst: dst_box,
+        val: tmp_arr,
+    });
+}
+
+/// Emits a loop draining `iter_reg` into `out_vec_reg`, optionally dereferencing each item.
+#[allow(clippy::too_many_arguments)]
+fn emit_drain_iter(
+    ops: &mut Vec<Op>,
+    iter_reg: u16,
+    out_vec_reg: u16,
+    ref_vec_reg: u16,
+    opt_reg: u16,
+    cond_reg: u16,
+    item_reg: u16,
+    val_reg: u16,
+    unit_reg: u16,
+    deref_item: bool,
+) {
+    ops.push(Op::MakeVec {
+        dst: out_vec_reg,
+        elems: Vec::new(),
+    });
+    ops.push(Op::RefLocal {
+        dst: ref_vec_reg,
+        src: out_vec_reg,
+        is_mut: true,
+    });
+    let loop_pc = ops.len() as u32;
+    ops.push(Op::IterNext {
+        dst_opt: opt_reg,
+        iter: iter_reg,
+    });
+    ops.push(Op::TestBuiltinVariant {
+        dst_bool: cond_reg,
+        src: opt_reg,
+        kind: BuiltinVariantKind::OptionSome,
+    });
+    let jump_idx = ops.len();
+    ops.push(Op::JumpIfFalse {
+        cond: cond_reg,
+        target: 0,
+    });
+    ops.push(Op::GetBuiltinField {
+        dst: item_reg,
+        src: opt_reg,
+        field_idx: 0,
+        field_name: None,
+    });
+    let push_reg = if deref_item {
+        ops.push(Op::DerefRead {
+            dst: val_reg,
+            ptr_reg: item_reg,
+        });
+        val_reg
+    } else {
+        item_reg
+    };
+    ops.push(Op::CallMethod {
+        dst: unit_reg,
+        receiver: ref_vec_reg,
+        receiver_kind: MethodReceiverKind::RefMut,
+        owner: "Vec".to_string(),
+        method: "push".to_string(),
+        type_args: Vec::new(),
+        args: vec![push_reg],
+    });
+    ops.push(Op::Jump(loop_pc));
+    let done_pc = ops.len() as u32;
+    ops[jump_idx] = Op::JumpIfFalse {
+        cond: cond_reg,
+        target: done_pc,
+    };
+}
+
+#[test]
+fn box_array_source_and_flatten_iteration() {
+    // 1. Direct helper checks on HeapObj::Box wrapping HeapObj::Array and StaticBytes
+    let mut module = make_test_module(Vec::new(), vec![b"abc".to_vec()]);
+    let mut heap = MeteredHeap::new(1024 * 1024);
+    let arr_hid = heap
+        .alloc(HeapObj::Array(vec![
+            Value::I32(10),
+            Value::I32(20),
+            Value::I32(30),
+        ]))
+        .expect("alloc array");
+    let box_hid = heap
+        .alloc(HeapObj::Box(Value::Heap(arr_hid)))
+        .expect("alloc box");
+    let boxed_val = Value::Heap(box_hid);
+
+    let rs = resolve_slice(&module, &heap, &NoLocals, &boxed_val).expect("resolve_slice");
+    assert!(matches!(
+        rs,
+        ResolvedSlice::HeapArray {
+            hid,
+            start: 0,
+            end: 3,
+            is_mut: false
+        } if hid == arr_hid
+    ));
+
+    let (into_iter_val, _) = make_source_iter(
+        &module,
+        &mut heap,
+        &NoLocals,
+        &IterKind::ArrayIntoIter,
+        &boxed_val,
+        None,
+    )
+    .expect("ArrayIntoIter on Box<[i32; 3]>");
+    let Value::Heap(into_hid) = into_iter_val else {
+        panic!("expected Heap iter");
+    };
+    assert!(matches!(
+        heap.get(into_hid).expect("heap"),
+        HeapObj::Iter(IterNode::VecIntoIter { items, front: 0, back: 3 })
+            if items == &[Value::I32(10), Value::I32(20), Value::I32(30)]
+    ));
+
+    let (slice_iter_val, _) = make_source_iter(
+        &module,
+        &mut heap,
+        &NoLocals,
+        &IterKind::SliceIter,
+        &boxed_val,
+        None,
+    )
+    .expect("SliceIter on Box<[i32; 3]>");
+    let Value::Heap(slice_hid) = slice_iter_val else {
+        panic!("expected Heap iter");
+    };
+    assert!(matches!(
+        heap.get(slice_hid).expect("heap"),
+        HeapObj::Iter(IterNode::SliceIter {
+            front: 0,
+            back: 3,
+            is_mut: false,
+            ..
+        })
+    ));
+
+    let boxed_static_hid = heap
+        .alloc(HeapObj::Box(Value::Ref(Place::static_bytes(0))))
+        .expect("alloc boxed static bytes");
+    let (bytes_iter_val, _) = make_source_iter(
+        &module,
+        &mut heap,
+        &NoLocals,
+        &IterKind::ArrayIntoIter,
+        &Value::Heap(boxed_static_hid),
+        None,
+    )
+    .expect("ArrayIntoIter on Box<StaticBytes>");
+    let Value::Heap(bytes_hid) = bytes_iter_val else {
+        panic!("expected Heap iter");
+    };
+    assert!(matches!(
+        heap.get(bytes_hid).expect("heap"),
+        HeapObj::Iter(IterNode::VecIntoIter { items, front: 0, back: 3 })
+            if items == &[Value::U8(b'a'), Value::U8(b'b'), Value::U8(b'c')]
+    ));
+
+    // 2. End-to-end VM bytecode: ArrayIntoIter on Box<[i32; 3]>
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [10, 20, 30]);
+    ops.push(Op::IterMake {
+        dst: 5,
+        src: 4,
+        kind: IterKind::ArrayIntoIter,
+        extra: None,
+    });
+    emit_drain_iter(&mut ops, 5, 6, 7, 8, 9, 10, 11, 12, false);
+    ops.push(Op::Return(6));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 13, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![10, 20, 30]);
+
+    // 3. End-to-end VM bytecode: SliceIter on &Box<[i32; 3]>
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [4, 5, 6]);
+    ops.push(Op::RefLocal {
+        dst: 5,
+        src: 4,
+        is_mut: false,
+    });
+    ops.push(Op::IterMake {
+        dst: 6,
+        src: 5,
+        kind: IterKind::SliceIter,
+        extra: None,
+    });
+    emit_drain_iter(&mut ops, 6, 7, 8, 9, 10, 11, 12, 13, true);
+    ops.push(Op::Return(7));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 14, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![4, 5, 6]);
+
+    // 4. End-to-end VM bytecode: SliceIterMut on &mut Box<[i32; 3]> mutates elements in place
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [10, 20, 30]);
+    ops.push(Op::RefLocal {
+        dst: 5,
+        src: 4,
+        is_mut: true,
+    });
+    ops.push(Op::IterMake {
+        dst: 6,
+        src: 5,
+        kind: IterKind::SliceIterMut,
+        extra: None,
+    });
+    ops.push(Op::LoadInt {
+        dst: 7,
+        val: 1,
+        ty: ScalarTy::I32,
+    });
+    let loop_pc = ops.len() as u32;
+    ops.push(Op::IterNext {
+        dst_opt: 8,
+        iter: 6,
+    });
+    ops.push(Op::TestBuiltinVariant {
+        dst_bool: 9,
+        src: 8,
+        kind: BuiltinVariantKind::OptionSome,
+    });
+    let jmp_idx = ops.len();
+    ops.push(Op::JumpIfFalse {
+        cond: 9,
+        target: 0,
+    });
+    ops.push(Op::GetBuiltinField {
+        dst: 10,
+        src: 8,
+        field_idx: 0,
+        field_name: None,
+    });
+    ops.push(Op::DerefRead {
+        dst: 11,
+        ptr_reg: 10,
+    });
+    ops.push(Op::Binary {
+        dst: 12,
+        op: BinOp::Add,
+        lhs: 11,
+        rhs: 7,
+        ty: ScalarTy::I32,
+    });
+    ops.push(Op::DerefWrite {
+        ptr_reg: 10,
+        val: 12,
+    });
+    ops.push(Op::Jump(loop_pc));
+    let after_mut_pc = ops.len() as u32;
+    ops[jmp_idx] = Op::JumpIfFalse {
+        cond: 9,
+        target: after_mut_pc,
+    };
+    ops.push(Op::IterMake {
+        dst: 13,
+        src: 4,
+        kind: IterKind::ArrayIntoIter,
+        extra: None,
+    });
+    emit_drain_iter(&mut ops, 13, 14, 15, 16, 17, 18, 19, 20, false);
+    ops.push(Op::Return(14));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 21, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![11, 21, 31]);
+
+    // 5. Flatten on Vec<Box<[i32; 3]>> (owned Box<[T; N]> via value_into_iter_hid)
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [1, 2, 3]);
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 5, [4, 5, 6]);
+    ops.push(Op::MakeVec {
+        dst: 6,
+        elems: vec![4, 5],
+    });
+    ops.push(Op::IterMake {
+        dst: 7,
+        src: 6,
+        kind: IterKind::VecIntoIter,
+        extra: None,
+    });
+    ops.push(Op::IterAdapt {
+        dst: 8,
+        iter: 7,
+        kind: IterKind::Flatten,
+        arg: None,
+    });
+    emit_drain_iter(&mut ops, 8, 9, 10, 11, 12, 13, 14, 15, false);
+    ops.push(Op::Return(9));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 16, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![1, 2, 3, 4, 5, 6]);
+
+    // 6. Flatten on &Vec<Box<[i32; 3]>> (&Box<[T; N]> yields &T via SliceIter in value_into_iter_hid)
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [1, 2, 3]);
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 5, [4, 5, 6]);
+    ops.push(Op::MakeVec {
+        dst: 6,
+        elems: vec![4, 5],
+    });
+    ops.push(Op::RefLocal {
+        dst: 7,
+        src: 6,
+        is_mut: false,
+    });
+    ops.push(Op::IterMake {
+        dst: 8,
+        src: 7,
+        kind: IterKind::SliceIter,
+        extra: None,
+    });
+    ops.push(Op::IterAdapt {
+        dst: 9,
+        iter: 8,
+        kind: IterKind::Flatten,
+        arg: None,
+    });
+    emit_drain_iter(&mut ops, 9, 10, 11, 12, 13, 14, 15, 16, true);
+    ops.push(Op::Return(10));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 17, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![1, 2, 3, 4, 5, 6]);
+
+    // 7. Flatten on &mut Vec<Box<[i32; 3]>> (&mut Box<[T; N]> yields &mut T via SliceIterMut)
+    let mut ops = Vec::new();
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 4, [1, 2, 3]);
+    emit_boxed_i32_array(&mut ops, 0, 1, 2, 3, 5, [4, 5, 6]);
+    ops.push(Op::MakeVec {
+        dst: 6,
+        elems: vec![4, 5],
+    });
+    ops.push(Op::RefLocal {
+        dst: 7,
+        src: 6,
+        is_mut: true,
+    });
+    ops.push(Op::IterMake {
+        dst: 8,
+        src: 7,
+        kind: IterKind::SliceIterMut,
+        extra: None,
+    });
+    ops.push(Op::IterAdapt {
+        dst: 9,
+        iter: 8,
+        kind: IterKind::Flatten,
+        arg: None,
+    });
+    ops.push(Op::LoadInt {
+        dst: 10,
+        val: 100,
+        ty: ScalarTy::I32,
+    });
+    let loop_pc = ops.len() as u32;
+    ops.push(Op::IterNext {
+        dst_opt: 11,
+        iter: 9,
+    });
+    ops.push(Op::TestBuiltinVariant {
+        dst_bool: 12,
+        src: 11,
+        kind: BuiltinVariantKind::OptionSome,
+    });
+    let jmp_idx = ops.len();
+    ops.push(Op::JumpIfFalse {
+        cond: 12,
+        target: 0,
+    });
+    ops.push(Op::GetBuiltinField {
+        dst: 13,
+        src: 11,
+        field_idx: 0,
+        field_name: None,
+    });
+    ops.push(Op::DerefRead {
+        dst: 14,
+        ptr_reg: 13,
+    });
+    ops.push(Op::Binary {
+        dst: 15,
+        op: BinOp::Add,
+        lhs: 14,
+        rhs: 10,
+        ty: ScalarTy::I32,
+    });
+    ops.push(Op::DerefWrite {
+        ptr_reg: 13,
+        val: 15,
+    });
+    ops.push(Op::Jump(loop_pc));
+    let after_mut_pc = ops.len() as u32;
+    ops[jmp_idx] = Op::JumpIfFalse {
+        cond: 12,
+        target: after_mut_pc,
+    };
+    ops.push(Op::IterMake {
+        dst: 16,
+        src: 6,
+        kind: IterKind::VecIntoIter,
+        extra: None,
+    });
+    ops.push(Op::IterAdapt {
+        dst: 17,
+        iter: 16,
+        kind: IterKind::Flatten,
+        arg: None,
+    });
+    emit_drain_iter(&mut ops, 17, 18, 19, 20, 21, 22, 23, 24, false);
+    ops.push(Op::Return(18));
+    module.functions = vec![make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 25, ops)];
+    let (val, vm) = run_raw_module(module.clone());
+    assert_eq!(extract_i32_vec(&vm, &val), vec![101, 102, 103, 104, 105, 106]);
+
+    // 8. FlatMap returning Box<[i32; 2]> via Op::BoxNew
+    let mut main_ops = vec![
+        Op::LoadInt {
+            dst: 0,
+            val: 10,
+            ty: ScalarTy::I32,
+        },
+        Op::LoadInt {
+            dst: 1,
+            val: 20,
+            ty: ScalarTy::I32,
+        },
+        Op::MakeVec {
+            dst: 2,
+            elems: vec![0, 1],
+        },
+        Op::IterMake {
+            dst: 3,
+            src: 2,
+            kind: IterKind::VecIntoIter,
+            extra: None,
+        },
+        Op::MakeClosure {
+            dst: 4,
+            fn_idx: 1,
+            captures: Vec::new(),
+        },
+        Op::IterAdapt {
+            dst: 5,
+            iter: 3,
+            kind: IterKind::FlatMap,
+            arg: Some(4),
+        },
+    ];
+    emit_drain_iter(&mut main_ops, 5, 6, 7, 8, 9, 10, 11, 12, false);
+    main_ops.push(Op::Return(6));
+
+    let closure_ops = vec![
+        Op::LoadInt {
+            dst: 1,
+            val: 1,
+            ty: ScalarTy::I32,
+        },
+        Op::Binary {
+            dst: 2,
+            op: BinOp::Add,
+            lhs: 0,
+            rhs: 1,
+            ty: ScalarTy::I32,
+        },
+        Op::MakeArray {
+            dst: 3,
+            elems: vec![0, 2],
+        },
+        Op::BoxNew { dst: 4, val: 3 },
+        Op::Return(4),
+    ];
+    let mut closure_fn = make_test_bc_fn(
+        1,
+        "flat_map_box_array",
+        vec![CheckedTy::I32],
+        CheckedTy::Box(Box::new(CheckedTy::Array {
+            elem: Box::new(CheckedTy::I32),
+            len: 2,
+        })),
+        5,
+        closure_ops,
+    );
+    closure_fn.is_closure = true;
+
+    module.functions = vec![
+        make_test_bc_fn(0, "main", vec![], CheckedTy::Unit, 13, main_ops),
+        closure_fn,
+    ];
+    let (val, vm) = run_raw_module(module);
+    assert_eq!(extract_i32_vec(&vm, &val), vec![10, 11, 20, 21]);
+
+    // 9. Compiled Tine code: .iter().flatten() / .iter_mut().flatten() on Vec<[i64; 2]> and Vec<Vec<i64>>
+    let (out, vm) = run_entry(
+        r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let arrs = vec![[1i64, 2], [3, 4]];
+            let flat_arrs: Vec<i64> = arrs.iter().flatten().map(|x| *x).collect();
+            assert_eq!(flat_arrs, vec![1i64, 2, 3, 4]);
+
+            let mut vecs = vec![vec![10i64, 20], vec![30]];
+            for x in vecs.iter_mut().flatten() {
+                *x += 5;
+            }
+            assert_eq!(vecs, vec![vec![15i64, 25], vec![35]]);
+            print!("ok");
+            Ok(())
+        }
+        "#,
+        VmLimits::default(),
+        false,
+    );
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout, "ok");
 }

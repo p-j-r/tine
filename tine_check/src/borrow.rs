@@ -1319,6 +1319,14 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 }
             }
 
+            CheckedExprKind::Let { pat, scrutinee } => {
+                let scrut_place = extract_place(scrutinee);
+                let origins = self.visit_expr(scrutinee, scrut_requires_move(pat, &scrutinee.ty));
+                self.check_pat_conflicts(pat, scrut_place.as_ref());
+                self.bind_pat(pat, origins, self.scope_depth + 1);
+                Vec::new()
+            }
+
             CheckedExprKind::IfLet {
                 pat,
                 scrutinee,
@@ -1535,6 +1543,28 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             } => {
                 let _ = self.visit_expr(left, false);
                 let _ = self.visit_expr(right, false);
+                if let Some((_, args)) = message {
+                    for a in args {
+                        let _ = self.visit_expr(&a.expr, false);
+                    }
+                }
+                Vec::new()
+            }
+
+            CheckedExprKind::AssertMatches {
+                expr: e,
+                pat,
+                guard,
+                message,
+                ..
+            } => {
+                let _ = self.visit_expr(e, false);
+                let pre = self.state.clone();
+                self.bind_pat(pat, Vec::new(), self.scope_depth + 1);
+                if let Some(g) = guard {
+                    let _ = self.visit_expr(g, false);
+                }
+                self.state = pre;
                 if let Some((_, args)) = message {
                     for a in args {
                         let _ = self.visit_expr(&a.expr, false);
@@ -2021,6 +2051,12 @@ fn compute_expr_last_use(
                 compute_expr_last_use(eb, closures, seq, expr_seq, last_use, declared);
             }
         }
+        CheckedExprKind::Let { pat, scrutinee } => {
+            compute_expr_last_use(scrutinee, closures, seq, expr_seq, last_use, declared);
+            let mut ids = Vec::new();
+            FnBorrowCtx::pat_var_ids(pat, &mut ids);
+            declared.extend(ids);
+        }
         CheckedExprKind::Match { scrutinee, arms } => {
             compute_expr_last_use(scrutinee, closures, seq, expr_seq, last_use, declared);
             for arm in arms {
@@ -2105,6 +2141,22 @@ fn compute_expr_last_use(
         } => {
             compute_expr_last_use(left, closures, seq, expr_seq, last_use, declared);
             compute_expr_last_use(right, closures, seq, expr_seq, last_use, declared);
+            if let Some((_, args)) = message {
+                for a in args {
+                    compute_expr_last_use(&a.expr, closures, seq, expr_seq, last_use, declared);
+                }
+            }
+        }
+        CheckedExprKind::AssertMatches {
+            expr: e,
+            guard,
+            message,
+            ..
+        } => {
+            compute_expr_last_use(e, closures, seq, expr_seq, last_use, declared);
+            if let Some(g) = guard {
+                compute_expr_last_use(g, closures, seq, expr_seq, last_use, declared);
+            }
             if let Some((_, args)) = message {
                 for a in args {
                     compute_expr_last_use(&a.expr, closures, seq, expr_seq, last_use, declared);

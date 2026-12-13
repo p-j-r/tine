@@ -294,6 +294,10 @@ pub enum InferredExprKind {
         then_branch: InferredBlock,
         else_branch: Option<Box<InferredExpr>>,
     },
+    Let {
+        pat: InferredPat,
+        scrutinee: Box<InferredExpr>,
+    },
     Match {
         scrutinee: Box<InferredExpr>,
         arms: Vec<InferredMatchArm>,
@@ -353,6 +357,13 @@ pub enum InferredExprKind {
         negate: bool,
         left: Box<InferredExpr>,
         right: Box<InferredExpr>,
+        message: Option<(crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>)>,
+    },
+    AssertMatches {
+        expr: Box<InferredExpr>,
+        pat: InferredPat,
+        guard: Option<Box<InferredExpr>>,
+        pat_text: String,
         message: Option<(crate::hir::CheckedFormatTemplate, Vec<InferredFormatArg>)>,
     },
     Panic {
@@ -2305,8 +2316,8 @@ impl<'a> BodyChecker<'a> {
                         span,
                     };
                 }
-                let c_out = self.check_expr_expect(cond, Some(&InferTy::Bool));
-                self.unify(&c_out.ty, &InferTy::Bool, cond.span());
+                self.push_scope();
+                let c_out = self.check_cond_expr(cond);
                 self.break_stack.push(BreakTarget {
                     label: label.clone(),
                     kind: BreakKind::WhileOrFor,
@@ -2314,6 +2325,7 @@ impl<'a> BodyChecker<'a> {
                 });
                 let b_out = self.check_block(body, Some(&InferTy::Unit));
                 self.break_stack.pop();
+                self.pop_scope();
                 InferredExpr {
                     kind: InferredExprKind::While {
                         label: label.clone(),
@@ -2456,13 +2468,16 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::MacroCall(mc) => self.check_macro(mc, expected),
             Expr::Let { pat, expr: scrut, .. } => {
-                // `let` chain or standalone `if let` handled in `check_if`/`check_while`;
-                // if nested inside `&&` chain, bind pat into current scope
+                self.emit(
+                    "T0105",
+                    "`let` expressions are only permitted directly in `if`, `while`, and `match` guard conditions (including `&&` chains)",
+                    span,
+                );
                 let s_out = self.check_expr_expect(scrut, None);
                 let _p_out = self.bind_pat(pat, &s_out.ty, false, None, false);
                 InferredExpr {
-                    kind: InferredExprKind::Lit(InferredLit::Bool(true)),
-                    ty: InferTy::Bool,
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
                     span,
                 }
             }
@@ -5176,7 +5191,11 @@ impl<'a> BodyChecker<'a> {
                 let mut convert_err_from = false;
                 match ret_ty {
                     InferTy::Result { err: ret_err, .. } => {
-                        if self.tcx.unify(&err, &ret_err).is_err() {
+                        let err_s = self.tcx.resolve_shallow(&err);
+                        let ret_err_s = self.tcx.resolve_shallow(&ret_err);
+                        let never_to_concrete = matches!(err_s, InferTy::Never)
+                            && !matches!(ret_err_s, InferTy::Never | InferTy::TyVar(_) | InferTy::Error);
+                        if never_to_concrete || self.tcx.unify(&err, &ret_err).is_err() {
                             convert_err_from = true;
                             self.obligations.push(Obligation::FromConversion {
                                 from: *err,
@@ -6279,6 +6298,66 @@ impl<'a> BodyChecker<'a> {
                 };
                 return Some(self.build_builtin_method(cur_recv, "Vec", method, recv_k, &params, ret, targs, args, span));
             }
+            InferTy::Ref { is_mut, inner } if method == "into_iter" => {
+                let inner_s = self.tcx.resolve_shallow(inner);
+                let slice_elem = match inner_s {
+                    InferTy::Array { elem, .. }
+                    | InferTy::Vec(elem)
+                    | InferTy::Slice(elem) => Some(elem),
+                    InferTy::Box(boxed) => match self.tcx.resolve_shallow(&boxed) {
+                        InferTy::Array { elem, .. } => Some(elem),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(elem) = slice_elem {
+                    let kind = if *is_mut {
+                        IterKind::SliceIterMut
+                    } else {
+                        IterKind::SliceIter
+                    };
+                    return Some(self.build_builtin_method(
+                        cur_recv,
+                        "Slice",
+                        "into_iter",
+                        ReceiverKind::Value,
+                        &[],
+                        InferTy::Iterator {
+                            item: Box::new(InferTy::Ref {
+                                is_mut: *is_mut,
+                                inner: elem,
+                            }),
+                            kind,
+                            double_ended: true,
+                        },
+                        targs,
+                        args,
+                        span,
+                    ));
+                }
+                return None;
+            }
+            InferTy::Box(inner) if method == "into_iter" => {
+                let inner_s = self.tcx.resolve_shallow(inner);
+                if let InferTy::Array { elem, .. } = inner_s {
+                    return Some(self.build_builtin_method(
+                        cur_recv,
+                        "Array",
+                        "into_iter",
+                        ReceiverKind::Value,
+                        &[],
+                        InferTy::Iterator {
+                            item: elem,
+                            kind: IterKind::ArrayIntoIter,
+                            double_ended: true,
+                        },
+                        targs,
+                        args,
+                        span,
+                    ));
+                }
+                return None;
+            }
             InferTy::Array { elem, .. } if method == "into_iter" => {
                 return Some(self.build_builtin_method(
                     cur_recv,
@@ -7201,6 +7280,21 @@ impl<'a> BodyChecker<'a> {
                         }],
                         InferTy::Ordering,
                     ),
+                    "algebraic_add" | "algebraic_sub" | "algebraic_mul" | "algebraic_div"
+                    | "algebraic_rem" => {
+                        self.emit(
+                            "T0006",
+                            format!(
+                                "floating-point `{tname}::{method}` is forbidden in Tine because algebraic float optimizations produce non-deterministic results across targets"
+                            ),
+                            span,
+                        );
+                        return Some(InferredExpr {
+                            kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                            ty: InferTy::Error,
+                            span,
+                        });
+                    }
                     _ => return None,
                 };
                 return Some(self.build_builtin_method(cur_recv, tname, method, recv_k, &params, ret, targs, args, span));
@@ -8303,6 +8397,20 @@ impl<'a> BodyChecker<'a> {
             InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => *item,
             InferTy::Vec(e) | InferTy::BTreeSet(e) | InferTy::HashSet(e) | InferTy::Option(e) => *e,
             InferTy::Array { elem, .. } => *elem,
+            InferTy::Box(inner) => match self.tcx.resolve_shallow(&inner) {
+                InferTy::Array { elem, .. } => *elem,
+                other => {
+                    self.emit(
+                        "T0105",
+                        format!(
+                            "`Box<{}>` is not an iterator",
+                            format_infer_ty(&other)
+                        ),
+                        span,
+                    );
+                    InferTy::Error
+                }
+            },
             InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => {
                 InferTy::Tuple(vec![*key, *val])
             }
@@ -8316,6 +8424,13 @@ impl<'a> BodyChecker<'a> {
                             inner: e,
                         }
                     }
+                    InferTy::Box(boxed) => match self.tcx.resolve_shallow(&boxed) {
+                        InferTy::Array { elem: e, .. } => InferTy::Ref {
+                            is_mut,
+                            inner: e,
+                        },
+                        _ => self.tcx.fresh_var(),
+                    },
                     InferTy::BTreeSet(e) | InferTy::HashSet(e) if !is_mut => InferTy::Ref {
                         is_mut: false,
                         inner: e,
@@ -8661,6 +8776,50 @@ impl<'a> BodyChecker<'a> {
         (cid, c_ret_ty, param_tys, kind)
     }
 
+    fn check_cond_expr(&mut self, expr: &Expr) -> InferredExpr {
+        match expr {
+            Expr::Let {
+                pat,
+                expr: scrut,
+                span,
+            } => {
+                let scrut_out = self.check_expr_expect(scrut, None);
+                let pat_out = self.bind_pat(pat, &scrut_out.ty, false, None, false);
+                InferredExpr {
+                    kind: InferredExprKind::Let {
+                        pat: pat_out,
+                        scrutinee: Box::new(scrut_out),
+                    },
+                    ty: InferTy::Bool,
+                    span: *span,
+                }
+            }
+            Expr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                span,
+            } => {
+                let l_out = self.check_cond_expr(lhs);
+                let r_out = self.check_cond_expr(rhs);
+                InferredExpr {
+                    kind: InferredExprKind::Binary {
+                        op: BinOp::And,
+                        lhs: Box::new(l_out),
+                        rhs: Box::new(r_out),
+                    },
+                    ty: InferTy::Bool,
+                    span: *span,
+                }
+            }
+            _ => {
+                let out = self.check_expr_expect(expr, Some(&InferTy::Bool));
+                self.unify(&out.ty, &InferTy::Bool, expr.span());
+                out
+            }
+        }
+    }
+
     fn check_if(
         &mut self,
         cond: &Expr,
@@ -8697,8 +8856,7 @@ impl<'a> BodyChecker<'a> {
         }
 
         self.push_scope();
-        let cond_out = self.check_expr_expect(cond, Some(&InferTy::Bool));
-        self.unify(&cond_out.ty, &InferTy::Bool, cond.span());
+        let cond_out = self.check_cond_expr(cond);
         let mut then_out = self.check_block(then_branch, expected);
         self.pop_scope();
         let (else_out, res_ty) = if let Some(eb) = else_branch {
@@ -8729,16 +8887,22 @@ impl<'a> BodyChecker<'a> {
         span: Span,
     ) -> InferredExpr {
         let scrut_out = self.check_expr_expect(scrut, None);
+        if arms.is_empty() {
+            return InferredExpr {
+                kind: InferredExprKind::Match {
+                    scrutinee: Box::new(scrut_out),
+                    arms: Vec::new(),
+                },
+                ty: InferTy::Never,
+                span,
+            };
+        }
         let result_ty = expected.cloned().unwrap_or_else(|| self.tcx.fresh_var());
         let mut arms_out = Vec::with_capacity(arms.len());
         for arm in arms {
             self.push_scope();
             let pat_out = self.bind_pat(&arm.pat, &scrut_out.ty, false, None, false);
-            let guard_out = arm.guard.as_ref().map(|g| {
-                let cg = self.check_expr_expect(g, Some(&InferTy::Bool));
-                self.unify(&cg.ty, &InferTy::Bool, g.span());
-                cg
-            });
+            let guard_out = arm.guard.as_ref().map(|g| self.check_cond_expr(g));
             let body_out = self.check_expr_expect(&arm.body, Some(&result_ty));
             let body_coerced = self.coerce_expr(body_out, &result_ty);
             self.pop_scope();
@@ -8867,7 +9031,7 @@ impl<'a> BodyChecker<'a> {
 
     fn check_macro(&mut self, mc: &MacroCall, expected: Option<&InferTy>) -> InferredExpr {
         let span = mc.span;
-        let name = mc.macro_name().unwrap_or("");
+        let name = crate::lint::allowed_macro_name(&mc.path).unwrap_or("");
         match (name, &mc.args) {
             ("vec", MacroArgs::Exprs(exprs)) => {
                 let elem_exp = match expected.map(|e| self.tcx.resolve_shallow(e)) {
@@ -9074,6 +9238,57 @@ impl<'a> BodyChecker<'a> {
                         negate: name == "assert_ne",
                         left: Box::new(l_out),
                         right: Box::new(r_out),
+                        message,
+                    },
+                    ty: InferTy::Unit,
+                    span,
+                }
+            }
+            (
+                "assert_matches",
+                MacroArgs::AssertMatches {
+                    expr,
+                    pat,
+                    guard,
+                    pat_text,
+                    template,
+                    template_span,
+                    template_expr,
+                    args,
+                },
+            ) => {
+                let e_out = self.check_expr_expect(expr, None);
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: e_out.ty.clone(),
+                    tr: BuiltinTrait::Debug,
+                    span,
+                });
+                self.push_scope();
+                let p_out = self.bind_pat(pat, &e_out.ty, false, None, false);
+                let g_out = guard.as_ref().map(|g| {
+                    let cg = self.check_expr_expect(g, Some(&InferTy::Bool));
+                    self.unify(&cg.ty, &InferTy::Bool, g.span());
+                    Box::new(cg)
+                });
+                self.pop_scope();
+                let message = if template.is_some() || template_expr.is_some() {
+                    Some(self.check_format_parts(
+                        template.as_deref(),
+                        *template_span,
+                        template_expr.as_deref(),
+                        args,
+                        false,
+                        span,
+                    ))
+                } else {
+                    None
+                };
+                InferredExpr {
+                    kind: InferredExprKind::AssertMatches {
+                        expr: Box::new(e_out),
+                        pat: p_out,
+                        guard: g_out,
+                        pat_text: pat_text.clone(),
                         message,
                     },
                     ty: InferTy::Unit,
@@ -10139,7 +10354,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn supports_from(&self, from: &InferTy, into: &InferTy) -> bool {
-        if from == into || matches!(from, InferTy::Error | InferTy::Never) || matches!(into, InferTy::Error) {
+        if from == into || matches!(from, InferTy::Error) || matches!(into, InferTy::Error) {
             return true;
         }
         match (from, into) {

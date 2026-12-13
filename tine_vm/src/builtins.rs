@@ -1190,7 +1190,7 @@ fn eval_numeric_assoc_fn(
                     };
                     if !(2..=36).contains(&radix) {
                         return Err(vm_panic(format!(
-                            "from_ascii_radix: radix must lie in the range `[2, 36]` - found {radix}"
+                            "from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found {radix}"
                         )));
                     }
                     let fuel = 2 + (s.len() as u64) / 8;
@@ -1673,6 +1673,13 @@ pub fn make_source_iter(
                         )));
                     }
                 },
+                Value::Ref(ref p)
+                    if *kind == IterKind::ArrayIntoIter
+                        && matches!(p.root, PlaceRoot::StaticBytes(_)) =>
+                {
+                    let rs = resolve_slice(module, heap, locals, &peeled)?;
+                    read_slice_elems(module, heap, &rs)?
+                }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "Vec/ArrayIntoIter on non-heap {other:?}"

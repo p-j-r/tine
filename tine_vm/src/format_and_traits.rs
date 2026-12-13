@@ -685,7 +685,8 @@ fn normalize_place_for_write<L: LocalWriter>(
                 if matches!(proj, Projection::SliceRange { .. }) {
                     // Check for SliceRange followed by Index
                     if let Projection::Index(idx) = cur_place.proj[i + 1]
-                        && let Value::Heap(hid) = cur_val
+                        && let Value::Heap(hid) =
+                            deref_to_heap_val(module, heap, locals, cur_val.clone())?
                     {
                         let mut j = i;
                         let mut base_start = 0usize;

@@ -728,28 +728,9 @@ pub(crate) fn panic_messages_match(vm_msg: &str, rustc_msg: &str) -> bool {
     if vm_msg == "assertion failed" && rustc_msg.starts_with("assertion failed:") {
         return true;
     }
-    if let (Some(vp), Some(rp)) = (vm_msg.split_once(';'), rustc_msg.split_once(';')) {
-        let vp_head = vp
-            .0
-            .strip_prefix("start ")
-            .or_else(|| vp.0.strip_prefix("end "))
-            .unwrap_or(vp.0);
-        let rp_head = rp
-            .0
-            .strip_prefix("start ")
-            .or_else(|| rp.0.strip_prefix("end "))
-            .unwrap_or(rp.0);
-        if vp_head == rp_head && vp_head.contains("not a char boundary") {
-            return true;
-        }
-    }
-    if let (Some(vm_rest), Some(rc_rest)) = (
-        vm_msg.strip_prefix("from_ascii_radix: "),
-        rustc_msg
-            .strip_prefix("from_ascii_bytes_radix: ")
-            .or_else(|| rustc_msg.strip_prefix("from_str_radix: "))
-            .or_else(|| rustc_msg.strip_prefix("from_ascii_radix: ")),
-    ) && vm_rest == rc_rest
+    if let (Some(vp), Some(rp)) = (vm_msg.split_once(';'), rustc_msg.split_once(';'))
+        && vp.0 == rp.0
+        && vp.0.contains("not a char boundary")
     {
         return true;
     }

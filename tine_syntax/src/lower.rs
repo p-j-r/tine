@@ -2106,21 +2106,32 @@ impl<'a> LowerCtx<'a> {
         args_span: Span,
         tt_info: Option<&(ast::TokenTree, u32)>,
     ) -> MacroArgs {
-        let Some(name) = path.as_ident() else {
-            return MacroArgs::Raw(args_text.to_owned());
-        };
-
-        match name {
-            "vec" => self.parse_vec_macro(args_text, args_span),
-            "matches" => self.parse_matches_macro(args_text, args_span, tt_info),
-            "println" | "eprintln" | "print" | "format" | "panic" | "unreachable" | "todo" => {
-                self.parse_format_macro(args_text, args_span, false)
-            }
-            "write" | "writeln" => self.parse_format_macro(args_text, args_span, true),
-            "assert" => self.parse_assert_macro(args_text, args_span),
-            "assert_eq" | "assert_ne" => self.parse_assert_eq_macro(args_text, args_span),
-            _ => MacroArgs::Raw(args_text.to_owned()),
+        if let Some(name) = path.as_ident() {
+            return match name {
+                "vec" => self.parse_vec_macro(args_text, args_span),
+                "matches" => self.parse_matches_macro(args_text, args_span, tt_info),
+                "assert_matches" => {
+                    self.parse_assert_matches_macro(args_text, args_span, tt_info)
+                }
+                "println" | "eprintln" | "print" | "format" | "panic" | "unreachable"
+                | "todo" => self.parse_format_macro(args_text, args_span, false),
+                "write" | "writeln" => self.parse_format_macro(args_text, args_span, true),
+                "assert" => self.parse_assert_macro(args_text, args_span),
+                "assert_eq" | "assert_ne" => self.parse_assert_eq_macro(args_text, args_span),
+                _ => MacroArgs::Raw(args_text.to_owned()),
+            };
         }
+
+        if path.qualified_self.is_none()
+            && path.segments.len() == 2
+            && matches!(path.segments[0].ident.as_str(), "std" | "core")
+            && path.segments[1].ident == "assert_matches"
+            && path.segments.iter().all(|s| s.args.is_none())
+        {
+            return self.parse_assert_matches_macro(args_text, args_span, tt_info);
+        }
+
+        MacroArgs::Raw(args_text.to_owned())
     }
 
     fn parse_vec_macro(&mut self, args_text: &str, args_span: Span) -> MacroArgs {
@@ -2159,6 +2170,43 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn lower_wrapped_expr(
+        &mut self,
+        parsed: &ra_ap_syntax::Parse<SourceFile>,
+        remap: SpanRemap,
+    ) -> Option<Expr> {
+        let mut sub_ctx = self.with_remap(remap);
+        sub_ctx.push_ra_errors(parsed.errors());
+        let inner = find_first_fn_let_init(&parsed.tree()).map(|e| match e {
+            ast::Expr::ParenExpr(pe) => pe.expr().unwrap_or(ast::Expr::ParenExpr(pe)),
+            other => other,
+        })?;
+        Some(sub_ctx.lower_expr(inner))
+    }
+
+    fn lower_wrapped_pat_arm(
+        &mut self,
+        parsed: &ra_ap_syntax::Parse<SourceFile>,
+        remap: SpanRemap,
+        reject_let_guard: bool,
+    ) -> Option<(Pat, Option<Box<Expr>>)> {
+        let mut sub_ctx = self.with_remap(remap);
+        sub_ctx.push_ra_errors(parsed.errors());
+        let arm = find_first_fn_match_arm(&parsed.tree())?;
+        let pat = sub_ctx.lower_pat_opt(arm.pat(), arm.syntax().text_range());
+        let guard = arm.guard().map(|g| {
+            if reject_let_guard && g.condition().is_some_and(|c| guard_contains_let_expr(&c)) {
+                let g_span = sub_ctx.span(g.syntax().text_range());
+                sub_ctx.errors.push(SyntaxError::new(
+                    "`if let` guards are not supported in `assert_matches!`",
+                    g_span,
+                ));
+            }
+            Box::new(sub_ctx.lower_expr_opt(g.condition(), g.syntax().text_range()))
+        });
+        Some((pat, guard))
+    }
+
     fn parse_matches_macro(
         &mut self,
         args_text: &str,
@@ -2169,31 +2217,8 @@ impl<'a> LowerCtx<'a> {
             return MacroArgs::Raw(args_text.to_owned());
         };
 
-        let mut commas = Vec::new();
-        let mut last_non_trivia_is_comma = None;
-        let tt_inner_end = *tt_inner_start + args_text.len() as u32;
-        for el in tt.token_trees_and_tokens() {
-            match el {
-                NodeOrToken::Node(_) => {
-                    last_non_trivia_is_comma = None;
-                }
-                NodeOrToken::Token(tok) => {
-                    let t_start = u32::from(tok.text_range().start());
-                    let t_end = u32::from(tok.text_range().end());
-                    if t_start < *tt_inner_start || t_end > tt_inner_end || tok.kind().is_trivia() {
-                        continue;
-                    }
-                    let c_start = (t_start - *tt_inner_start) as usize;
-                    let c_end = (t_end - *tt_inner_start) as usize;
-                    if tok.kind() == T![,] && c_end <= args_text.len() {
-                        commas.push((c_start, c_end));
-                        last_non_trivia_is_comma = Some(c_start);
-                    } else {
-                        last_non_trivia_is_comma = None;
-                    }
-                }
-            }
-        }
+        let (commas, last_non_trivia_is_comma) =
+            extract_top_level_commas(tt, *tt_inner_start, args_text.len());
 
         // Remove trailing comma only when there is at least one earlier separator comma
         // and the trailing comma is not the sole comma in `matches!(x,)`.
@@ -2211,9 +2236,6 @@ impl<'a> LowerCtx<'a> {
             ));
             return MacroArgs::Raw(args_text.to_owned());
         }
-
-        const EXPR_PREFIX: &str = "fn __t() { let _ = (\n";
-        const PAT_PREFIX: &str = "fn __t() { match () { \n";
 
         struct Candidate {
             c_start: usize,
@@ -2233,11 +2255,11 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
 
-            let expr_wrapped = format!("{EXPR_PREFIX}{left}\n); }}");
+            let expr_wrapped = format!("{MACRO_EXPR_PREFIX}{left}\n); }}");
             let expr_parse = SourceFile::parse(&expr_wrapped, Edition::Edition2024);
             let expr_errs = expr_parse.errors();
 
-            let pat_wrapped = format!("{PAT_PREFIX}{right}\n => () }} }}");
+            let pat_wrapped = format!("{MACRO_PAT_PREFIX}{right}\n => () }} }}");
             let pat_parse = SourceFile::parse(&pat_wrapped, Edition::Edition2024);
             let pat_errs = pat_parse.errors();
 
@@ -2278,51 +2300,116 @@ impl<'a> LowerCtx<'a> {
         let expr_remap = SpanRemap {
             orig_inner_start: args_span.start,
             inner_len: left_len,
-            prefix_len: EXPR_PREFIX.len() as u32,
+            prefix_len: MACRO_EXPR_PREFIX.len() as u32,
         };
         let pat_remap = SpanRemap {
             orig_inner_start: args_span.start + chosen.c_end as u32,
             inner_len: right_len,
-            prefix_len: PAT_PREFIX.len() as u32,
+            prefix_len: MACRO_PAT_PREFIX.len() as u32,
         };
 
-        let lowered_expr = {
-            let mut sub_ctx = self.with_remap(expr_remap);
-            sub_ctx.push_ra_errors(chosen.expr_parse.errors());
-            let inner = find_first_fn_let_init(&chosen.expr_parse.tree()).map(|e| match e {
-                ast::Expr::ParenExpr(pe) => pe.expr().unwrap_or(ast::Expr::ParenExpr(pe)),
-                other => other,
-            });
-            match inner {
-                Some(e) => sub_ctx.lower_expr(e),
-                None => {
-                    return MacroArgs::Raw(args_text.to_owned());
-                }
-            }
+        let Some(lowered_expr) = self.lower_wrapped_expr(&chosen.expr_parse, expr_remap) else {
+            return MacroArgs::Raw(args_text.to_owned());
         };
-
-        let (lowered_pat, lowered_guard) = {
-            let mut sub_ctx = self.with_remap(pat_remap);
-            sub_ctx.push_ra_errors(chosen.pat_parse.errors());
-            let arm = find_first_fn_match_arm(&chosen.pat_parse.tree());
-            match arm {
-                Some(arm) => {
-                    let pat = sub_ctx.lower_pat_opt(arm.pat(), arm.syntax().text_range());
-                    let guard = arm
-                        .guard()
-                        .map(|g| Box::new(sub_ctx.lower_expr_opt(g.condition(), g.syntax().text_range())));
-                    (pat, guard)
-                }
-                None => {
-                    return MacroArgs::Raw(args_text.to_owned());
-                }
-            }
+        let Some((lowered_pat, lowered_guard)) =
+            self.lower_wrapped_pat_arm(&chosen.pat_parse, pat_remap, false)
+        else {
+            return MacroArgs::Raw(args_text.to_owned());
         };
 
         MacroArgs::Matches {
             expr: Box::new(lowered_expr),
             pat: Box::new(lowered_pat),
             guard: lowered_guard,
+        }
+    }
+
+    fn parse_assert_matches_macro(
+        &mut self,
+        args_text: &str,
+        args_span: Span,
+        tt_info: Option<&(ast::TokenTree, u32)>,
+    ) -> MacroArgs {
+        let Some((tt, tt_inner_start)) = tt_info else {
+            return MacroArgs::Raw(args_text.to_owned());
+        };
+
+        let (commas, last_non_trivia_is_comma) =
+            extract_top_level_commas(tt, *tt_inner_start, args_text.len());
+
+        if commas.is_empty() {
+            self.errors.push(SyntaxError::new(
+                "expected `,` separating expression and pattern in `assert_matches!`",
+                args_span,
+            ));
+            return MacroArgs::Raw(args_text.to_owned());
+        }
+
+        // Strip a single trailing comma only when there is at least one earlier separator
+        // comma so `assert_matches!(x,)` still diagnoses the missing pattern.
+        let (candidate_commas, no_tail_pat_end) = match last_non_trivia_is_comma {
+            Some(trail_start) if commas.len() >= 2 => {
+                (&commas[..commas.len() - 1], trail_start)
+            }
+            _ => (commas.as_slice(), args_text.len()),
+        };
+
+        let Some(chosen) =
+            find_assert_matches_split(args_text, candidate_commas, no_tail_pat_end)
+        else {
+            self.errors.push(SyntaxError::new(
+                "malformed arguments in `assert_matches!`",
+                args_span,
+            ));
+            return MacroArgs::Raw(args_text.to_owned());
+        };
+
+        let expr_remap = SpanRemap {
+            orig_inner_start: args_span.start,
+            inner_len: chosen.expr_end as u32,
+            prefix_len: MACRO_EXPR_PREFIX.len() as u32,
+        };
+        let pat_remap = SpanRemap {
+            orig_inner_start: args_span.start + chosen.pat_start as u32,
+            inner_len: (chosen.pat_end - chosen.pat_start) as u32,
+            prefix_len: MACRO_PAT_PREFIX.len() as u32,
+        };
+
+        let Some(lowered_expr) = self.lower_wrapped_expr(&chosen.expr_parse, expr_remap) else {
+            return MacroArgs::Raw(args_text.to_owned());
+        };
+        let Some((lowered_pat, lowered_guard)) =
+            self.lower_wrapped_pat_arm(&chosen.pat_parse, pat_remap, true)
+        else {
+            return MacroArgs::Raw(args_text.to_owned());
+        };
+
+        let pat_text = args_text[chosen.pat_start..chosen.pat_end]
+            .trim()
+            .to_owned();
+
+        let (template, template_span, template_expr, args) =
+            if let Some(tail_start) = chosen.tail_start {
+                let tail_text = &args_text[tail_start..];
+                let tail_abs_start = (args_span.start + tail_start as u32).min(args_span.end);
+                let tail_span = Span::new(tail_abs_start, args_span.end);
+                let Some(raw_tail) = self.parse_call_like_args(tail_text, tail_span) else {
+                    return MacroArgs::Raw(args_text.to_owned());
+                };
+                self.lower_format_tail(&raw_tail)
+            } else {
+                (None, None, None, Vec::new())
+            };
+
+        MacroArgs::AssertMatches {
+            expr: Box::new(lowered_expr),
+            pat: Box::new(lowered_pat),
+            guard: lowered_guard,
+            pat_text,
+            template,
+            template_span,
+            template_expr,
+            args,
         }
     }
 
@@ -2334,13 +2421,12 @@ impl<'a> LowerCtx<'a> {
         if args_text.trim().is_empty() {
             return Some(Vec::new());
         }
-        const PREFIX: &str = "fn __t() { __f(\n";
-        let wrapped = format!("{PREFIX}{args_text}\n); }}");
+        let wrapped = format!("{CALL_LIKE_PREFIX}{args_text}\n); }}");
         let parsed = SourceFile::parse(&wrapped, Edition::Edition2024);
         let remap = SpanRemap {
             orig_inner_start: args_span.start,
             inner_len: args_text.len() as u32,
-            prefix_len: PREFIX.len() as u32,
+            prefix_len: CALL_LIKE_PREFIX.len() as u32,
         };
         {
             let mut err_ctx = self.with_remap(remap);
@@ -2539,6 +2625,221 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+const MACRO_EXPR_PREFIX: &str = "fn __t() { let _ = (\n";
+const MACRO_PAT_PREFIX: &str = "fn __t() { match () { \n";
+const CALL_LIKE_PREFIX: &str = "fn __t() { __f(\n";
+
+fn extract_top_level_commas(
+    tt: &ast::TokenTree,
+    tt_inner_start: u32,
+    args_len: usize,
+) -> (Vec<(usize, usize)>, Option<usize>) {
+    let mut commas = Vec::new();
+    let mut last_non_trivia_is_comma = None;
+    let tt_inner_end = tt_inner_start + args_len as u32;
+    for el in tt.token_trees_and_tokens() {
+        match el {
+            NodeOrToken::Node(_) => {
+                last_non_trivia_is_comma = None;
+            }
+            NodeOrToken::Token(tok) => {
+                let t_start = u32::from(tok.text_range().start());
+                let t_end = u32::from(tok.text_range().end());
+                if t_start < tt_inner_start || t_end > tt_inner_end || tok.kind().is_trivia() {
+                    continue;
+                }
+                let c_start = (t_start - tt_inner_start) as usize;
+                let c_end = (t_end - tt_inner_start) as usize;
+                if tok.kind() == T![,] && c_end <= args_len {
+                    commas.push((c_start, c_end));
+                    last_non_trivia_is_comma = Some(c_start);
+                } else {
+                    last_non_trivia_is_comma = None;
+                }
+            }
+        }
+    }
+    (commas, last_non_trivia_is_comma)
+}
+
+fn guard_contains_let_expr(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::LetExpr(_) => true,
+        ast::Expr::BinExpr(be)
+            if matches!(
+                be.op_kind(),
+                Some(ast::BinaryOp::LogicOp(
+                    ast::LogicOp::And | ast::LogicOp::Or
+                ))
+            ) =>
+        {
+            be.lhs().is_some_and(|l| guard_contains_let_expr(&l))
+                || be.rhs().is_some_and(|r| guard_contains_let_expr(&r))
+        }
+        ast::Expr::ParenExpr(pe) => pe.expr().is_some_and(|e| guard_contains_let_expr(&e)),
+        ast::Expr::PrefixExpr(pe) => pe.expr().is_some_and(|e| guard_contains_let_expr(&e)),
+        _ => false,
+    }
+}
+
+struct AssertMatchesSplit {
+    expr_end: usize,
+    pat_start: usize,
+    pat_end: usize,
+    tail_start: Option<usize>,
+    expr_parse: ra_ap_syntax::Parse<SourceFile>,
+    pat_parse: ra_ap_syntax::Parse<SourceFile>,
+}
+
+fn find_assert_matches_split(
+    args_text: &str,
+    candidate_commas: &[(usize, usize)],
+    no_tail_pat_end: usize,
+) -> Option<AssertMatchesSplit> {
+    enum ExprCache {
+        Unparsed,
+        Empty,
+        Parsed {
+            c_start: usize,
+            c_end: usize,
+            parse: ra_ap_syntax::Parse<SourceFile>,
+            errs: usize,
+        },
+    }
+
+    struct Candidate {
+        expr_idx: usize,
+        expr_end: usize,
+        pat_start: usize,
+        pat_end: usize,
+        tail_start: Option<usize>,
+        pat_parse: ra_ap_syntax::Parse<SourceFile>,
+        err_count: usize,
+    }
+
+    let mut expr_cache: Vec<ExprCache> =
+        (0..candidate_commas.len()).map(|_| ExprCache::Unparsed).collect();
+
+    for zero_only in [true, false] {
+        let mut best: Option<Candidate> = None;
+
+        for (i, &(c_start, c_end)) in candidate_commas.iter().enumerate() {
+            if matches!(expr_cache[i], ExprCache::Unparsed) {
+                let left = &args_text[..c_start];
+                expr_cache[i] = if left.trim().is_empty() {
+                    ExprCache::Empty
+                } else {
+                    let expr_wrapped = format!("{MACRO_EXPR_PREFIX}{left}\n); }}");
+                    let parse = SourceFile::parse(&expr_wrapped, Edition::Edition2024);
+                    let has_init = find_first_fn_let_init(&parse.tree()).is_some();
+                    let errs = parse.errors().len() + usize::from(!has_init);
+                    ExprCache::Parsed {
+                        c_start,
+                        c_end,
+                        parse,
+                        errs,
+                    }
+                };
+            }
+
+            let ExprCache::Parsed {
+                c_start: expr_end,
+                c_end: pat_start,
+                errs: expr_errs,
+                ..
+            } = expr_cache[i]
+            else {
+                continue;
+            };
+
+            let pat_and_tail_options = std::iter::once((no_tail_pat_end, None)).chain(
+                candidate_commas[i + 1..]
+                    .iter()
+                    .map(|&(p_end, t_start)| (p_end, Some(t_start))),
+            );
+
+            for (pat_end, tail_start) in pat_and_tail_options {
+                let limit = if zero_only {
+                    1
+                } else {
+                    best.as_ref().map_or(usize::MAX, |b| b.err_count)
+                };
+                if expr_errs >= limit {
+                    break;
+                }
+
+                let pat_raw = &args_text[pat_start..pat_end];
+                if pat_raw.trim().is_empty() {
+                    continue;
+                }
+                if let Some(t_start) = tail_start
+                    && args_text[t_start..].trim().is_empty()
+                {
+                    continue;
+                }
+
+                let pat_wrapped = format!("{MACRO_PAT_PREFIX}{pat_raw}\n => () }} }}");
+                let pat_parse = SourceFile::parse(&pat_wrapped, Edition::Edition2024);
+                let has_arm = find_first_fn_match_arm(&pat_parse.tree()).is_some();
+                let pat_errs = pat_parse.errors().len() + usize::from(!has_arm);
+                if expr_errs + pat_errs >= limit {
+                    continue;
+                }
+
+                let tail_errs = if let Some(t_start) = tail_start {
+                    let tail_raw = &args_text[t_start..];
+                    let tail_wrapped = format!("{CALL_LIKE_PREFIX}{tail_raw}\n); }}");
+                    let tail_parse = SourceFile::parse(&tail_wrapped, Edition::Edition2024);
+                    let has_call = find_first_fn_stmt_expr(&tail_parse.tree())
+                        .is_some_and(|e| matches!(e, ast::Expr::CallExpr(_)));
+                    tail_parse.errors().len() + usize::from(!has_call)
+                } else {
+                    0
+                };
+
+                let err_count = expr_errs + pat_errs + tail_errs;
+                if err_count < limit {
+                    best = Some(Candidate {
+                        expr_idx: i,
+                        expr_end,
+                        pat_start,
+                        pat_end,
+                        tail_start,
+                        pat_parse,
+                        err_count,
+                    });
+                    if zero_only {
+                        break;
+                    }
+                }
+            }
+
+            if zero_only && best.is_some() {
+                break;
+            }
+        }
+
+        if let Some(chosen) = best {
+            let ExprCache::Parsed {
+                parse: expr_parse, ..
+            } = std::mem::replace(&mut expr_cache[chosen.expr_idx], ExprCache::Empty)
+            else {
+                return None;
+            };
+            return Some(AssertMatchesSplit {
+                expr_end: chosen.expr_end,
+                pat_start: chosen.pat_start,
+                pat_end: chosen.pat_end,
+                tail_start: chosen.tail_start,
+                expr_parse,
+                pat_parse: chosen.pat_parse,
+            });
+        }
+    }
+
+    None
+}
+
 fn find_first_fn_stmt_expr(file: &SourceFile) -> Option<ast::Expr> {
     let f = file.items().find_map(|it| match it {
         ast::Item::Fn(f) => Some(f),
@@ -2684,14 +2985,13 @@ pub fn parse_expr(src: &str) -> (Option<Expr>, Vec<SyntaxError>) {
             vec![SyntaxError::new("expected expression", Span::new(0, 0))],
         );
     }
-    const PREFIX: &str = "fn __t() { let _ = (\n";
-    let wrapped = format!("{PREFIX}{src}\n); }}");
+    let wrapped = format!("{MACRO_EXPR_PREFIX}{src}\n); }}");
     let parsed = SourceFile::parse(&wrapped, Edition::Edition2024);
     let mut errors = Vec::new();
     let remap = SpanRemap {
         orig_inner_start: 0,
         inner_len: src.len() as u32,
-        prefix_len: PREFIX.len() as u32,
+        prefix_len: MACRO_EXPR_PREFIX.len() as u32,
     };
     let mut ctx = LowerCtx::new(&mut errors);
     let mut sub_ctx = ctx.with_remap(remap);
@@ -2733,14 +3033,13 @@ pub fn parse_pat(src: &str) -> (Option<Pat>, Vec<SyntaxError>) {
             vec![SyntaxError::new("expected pattern", Span::new(0, 0))],
         );
     }
-    const PREFIX: &str = "fn __t() { match () { \n";
-    let wrapped = format!("{PREFIX}{src}\n => () }} }}");
+    let wrapped = format!("{MACRO_PAT_PREFIX}{src}\n => () }} }}");
     let parsed = SourceFile::parse(&wrapped, Edition::Edition2024);
     let mut errors = Vec::new();
     let remap = SpanRemap {
         orig_inner_start: 0,
         inner_len: src.len() as u32,
-        prefix_len: PREFIX.len() as u32,
+        prefix_len: MACRO_PAT_PREFIX.len() as u32,
     };
     let mut ctx = LowerCtx::new(&mut errors);
     let mut sub_ctx = ctx.with_remap(remap);
