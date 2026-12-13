@@ -1029,8 +1029,15 @@ fn escape_10_wire_frame_oversized_and_10000_deep_json_bomb_preparse() {
             srv.serve(&mut s_r, &mut s_w)
         });
         codec.client_handshake(&mut c_r, &mut c_w).unwrap();
-        c_w.write_all(&raw_evil_bytes).unwrap();
-        c_w.flush().unwrap();
+        // Server rejects oversized frames as soon as the 4-byte length prefix arrives
+        // and drops its reader, so sending trailing bytes over byte-wise channels may
+        // observe BrokenPipe.
+        match c_w.write_all(&raw_evil_bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("unexpected write error sending evil frame: {e}"),
+        }
+        let _ = c_w.flush();
         drop(c_w);
         drop(c_r);
         t.join().unwrap().unwrap_err()
