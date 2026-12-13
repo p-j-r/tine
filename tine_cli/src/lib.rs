@@ -1234,7 +1234,8 @@ fn decode_hex(hex_str: &str) -> Result<Vec<u8>, String> {
         return Err(format!("invalid hex key: odd length ({})", trimmed.len()));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
-    for pair in trimmed.as_bytes().chunks_exact(2) {
+    let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+    for pair in pairs {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);

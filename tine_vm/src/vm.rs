@@ -8619,15 +8619,13 @@ impl<'h> Vm<'h> {
         ) {
             match v {
                 Value::Ref(p) => rebase_place(p, old_base, delta, queue, visited),
-                Value::Heap(hid) | Value::Rc(hid) | Value::RefGuard(hid) => {
-                    if visited.insert(*hid) {
-                        queue.push_back(*hid);
-                    }
-                }
-                Value::Weak(Some(hid)) => {
-                    if visited.insert(*hid) {
-                        queue.push_back(*hid);
-                    }
+                Value::Heap(hid)
+                | Value::Rc(hid)
+                | Value::RefGuard(hid)
+                | Value::Weak(Some(hid))
+                    if visited.insert(*hid) =>
+                {
+                    queue.push_back(*hid);
                 }
                 _ => {}
             }
@@ -9770,9 +9768,10 @@ fn render_container_debug(
             render_debug_builder(DebugBuilderKind::Set, "", &entries, false, alternate)
         }
         FmtContainerKind::Map => {
-            let entries: Vec<(Option<String>, String)> = rendered
-                .chunks_exact(2)
-                .map(|c| (Some(c[0].clone()), c[1].clone()))
+            let (pairs, _) = rendered.as_chunks::<2>();
+            let entries: Vec<(Option<String>, String)> = pairs
+                .iter()
+                .map(|[k, v]| (Some(k.clone()), v.clone()))
                 .collect();
             render_debug_builder(DebugBuilderKind::Map, "", &entries, false, alternate)
         }

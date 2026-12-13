@@ -3579,7 +3579,7 @@ fn eval_slice_method<L: LocalWriter>(
             let sorted = fallible_sort_values(module, heap, locals, window)?;
             match heap.get_mut(target.hid)? {
                 HeapObj::Vec(v) | HeapObj::Array(v) => {
-                    for (slot, val) in v[target.start..target.end].iter_mut().zip(sorted.into_iter()) {
+                    for (slot, val) in v[target.start..target.end].iter_mut().zip(sorted) {
                         *slot = val;
                     }
                 }
