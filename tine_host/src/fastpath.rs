@@ -1658,7 +1658,12 @@ fn prebuild_tine_std_for_target(
                 let Some(s) = f.as_str() else {
                     continue;
                 };
-                if s.ends_with(".rlib") || s.ends_with(".rmeta") {
+                if s.ends_with(".rlib")
+                    || s.ends_with(".rmeta")
+                    || s.ends_with(".so")
+                    || s.ends_with(".dylib")
+                    || s.ends_with(".dll")
+                {
                     let p = PathBuf::from(s);
                     if let Some(parent) = p.parent() {
                         dep_dirs_set.insert(parent.to_path_buf());

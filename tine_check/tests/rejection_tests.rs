@@ -569,8 +569,9 @@ pub async fn run(cx: Cx) -> Result<()> {
         "200+ line ({} lines) check_source avg: {avg_ms:.2} ms",
         src.lines().count()
     );
+    let limit_ms = if cfg!(debug_assertions) { 50.0 } else { 10.0 };
     assert!(
-        avg_ms < 10.0,
-        "checking a 200+ line program took {avg_ms:.2} ms (limit: 10.0 ms)"
+        avg_ms < limit_ms,
+        "checking a 200+ line program took {avg_ms:.2} ms (limit: {limit_ms:.1} ms)"
     );
 }

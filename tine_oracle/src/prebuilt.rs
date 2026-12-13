@@ -65,6 +65,36 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let prebuilt = parse_cargo_artifacts(&stdout)?;
+
+    if !prebuilt.rlib_path.is_file() {
+        return Err(OracleError::PrebuildFailed(format!(
+            "missing prebuilt tine_std rlib at {}",
+            prebuilt.rlib_path.display()
+        )));
+    }
+
+    for dir in &prebuilt.dep_dirs {
+        if !dir.is_dir() {
+            return Err(OracleError::PrebuildFailed(format!(
+                "missing prebuilt tine_std dependency directory at {}",
+                dir.display()
+            )));
+        }
+    }
+
+    Ok(prebuilt)
+}
+
+fn is_rustc_dep_artifact(path: &str) -> bool {
+    path.ends_with(".rlib")
+        || path.ends_with(".rmeta")
+        || path.ends_with(".so")
+        || path.ends_with(".dylib")
+        || path.ends_with(".dll")
+}
+
+fn parse_cargo_artifacts(stdout: &str) -> Result<PrebuiltStd, OracleError> {
     let mut rlib_path: Option<PathBuf> = None;
     let mut dep_dirs_set: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -81,7 +111,7 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
                 let Some(s) = f.as_str() else {
                     continue;
                 };
-                if s.ends_with(".rlib") || s.ends_with(".rmeta") {
+                if is_rustc_dep_artifact(s) {
                     let path = PathBuf::from(s);
                     if let Some(parent) = path.parent() {
                         dep_dirs_set.insert(parent.to_path_buf());
@@ -100,30 +130,52 @@ fn build_tine_std_once() -> Result<PrebuiltStd, OracleError> {
         )
     })?;
 
-    if !rlib_path.is_file() {
-        return Err(OracleError::PrebuildFailed(format!(
-            "missing prebuilt tine_std rlib at {}",
-            rlib_path.display()
-        )));
-    }
-
     let dep_dirs: Vec<PathBuf> = dep_dirs_set.into_iter().collect();
     if dep_dirs.is_empty() {
         return Err(OracleError::PrebuildFailed(
-            "cargo build did not emit any .rlib/.rmeta dependency directories".into(),
+            "cargo build did not emit any .rlib/.rmeta/proc-macro dependency directories".into(),
         ));
-    }
-    for dir in &dep_dirs {
-        if !dir.is_dir() {
-            return Err(OracleError::PrebuildFailed(format!(
-                "missing prebuilt tine_std dependency directory at {}",
-                dir.display()
-            )));
-        }
     }
 
     Ok(PrebuiltStd {
         rlib_path,
         dep_dirs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cargo_artifacts_includes_proc_macro_dirs_for_cargo_1_100_layout() {
+        let json_stream = [
+            r#"{"reason":"compiler-artifact","target":{"name":"serde_derive","kind":["proc-macro"]},"filenames":["/ws/target/oracle-std/debug/build/serde_derive/1111/out/libserde_derive.so"]}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"rustversion","kind":["proc-macro"]},"filenames":["/ws/target/oracle-std/debug/build/rustversion/2222/out/librustversion.dylib"]}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"win_macro","kind":["proc-macro"]},"filenames":["/ws/target/oracle-std/debug/build/win_macro/3333/out/win_macro.dll"]}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"serde","kind":["lib"]},"filenames":["/ws/target/oracle-std/debug/build/serde/4444/out/libserde.rlib","/ws/target/oracle-std/debug/build/serde/4444/out/libserde.rmeta"]}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"tine_std","kind":["lib"]},"filenames":["/ws/target/oracle-std/debug/libtine_std.rlib","/ws/target/oracle-std/debug/build/tine_std/5555/out/libtine_std.rmeta"]}"#,
+        ]
+        .join("\n");
+
+        let parsed = parse_cargo_artifacts(&json_stream).expect("parse simulated Cargo 1.100 JSON");
+        assert_eq!(
+            parsed.rlib_path,
+            PathBuf::from("/ws/target/oracle-std/debug/libtine_std.rlib")
+        );
+        for expected in [
+            "/ws/target/oracle-std/debug/build/serde_derive/1111/out",
+            "/ws/target/oracle-std/debug/build/rustversion/2222/out",
+            "/ws/target/oracle-std/debug/build/win_macro/3333/out",
+            "/ws/target/oracle-std/debug/build/serde/4444/out",
+            "/ws/target/oracle-std/debug/build/tine_std/5555/out",
+            "/ws/target/oracle-std/debug",
+        ] {
+            assert!(
+                parsed.dep_dirs.contains(&PathBuf::from(expected)),
+                "missing expected dep dir {expected} in {:?}",
+                parsed.dep_dirs
+            );
+        }
+    }
 }
