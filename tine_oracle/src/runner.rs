@@ -788,6 +788,7 @@ fn extract_rustc_str_oob_index(msg: &str) -> Option<&str> {
         .unwrap_or(msg);
     let rest = stripped.strip_prefix("byte index ")?;
     rest.split_once(" is out of bounds of ")
+        .or_else(|| rest.split_once(" is out of bounds for "))
         .map(|(idx, _)| idx)
 }
 

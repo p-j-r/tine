@@ -260,6 +260,14 @@ mod tests {
             "byte index 9 is out of bounds of `abc`"
         ));
         assert!(runner::panic_messages_match(
+            "range end index 10 out of range for slice of length 3",
+            "end byte index 10 is out of bounds for string of length 3"
+        ));
+        assert!(!runner::panic_messages_match(
+            "range end index 10 out of range for slice of length 3",
+            "end byte index 9 is out of bounds for string of length 3"
+        ));
+        assert!(runner::panic_messages_match(
             "slice index starts at 2 but ends at 1",
             "begin <= end (2 <= 1) when slicing `abc`"
         ));
