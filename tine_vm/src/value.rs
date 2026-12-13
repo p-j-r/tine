@@ -208,6 +208,9 @@ pub enum Value {
     Cap(CapId),
     Heap(HeapId),
     Ref(Place),
+    Rc(HeapId),
+    Weak(Option<HeapId>),
+    RefGuard(HeapId),
 }
 
 mod f32_bits {

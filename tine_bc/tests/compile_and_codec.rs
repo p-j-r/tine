@@ -268,6 +268,13 @@ fn verify_op_regs(op: &Op, reg_count: u16, fn_name: &str, pc: usize) {
                 check_r(*a, "arg");
             }
         }
+        Op::DropVal { src } => check_r(*src, "src"),
+        Op::ClearMoved { base, dyn_idx, .. } => {
+            check_r(*base, "base");
+            if let Some(d) = dyn_idx {
+                check_r(*d, "dyn_idx");
+            }
+        }
     }
 }
 

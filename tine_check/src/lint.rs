@@ -37,11 +37,7 @@ pub const ALLOWED_DERIVES: &[&str] = &[
 ];
 
 const FORBIDDEN_SYNC_CONCURRENCY_TYPES: &[&str] = &[
-    "Rc",
     "Arc",
-    "Weak",
-    "RefCell",
-    "Cell",
     "UnsafeCell",
     "Mutex",
     "RwLock",
@@ -1284,10 +1280,10 @@ impl<'a> Linter<'a> {
                 self.emit(
                     "T0006",
                     format!(
-                        "shared ownership or interior/atomic mutability (`{seg}`) is forbidden in Tine"
+                        "thread or atomic synchronization primitive (`{seg}`) is forbidden in Tine"
                     ),
                     span,
-                    "use owned values, `let mut` bindings, `&mut` borrows, or `cx.agents` message passing instead",
+                    "Tine runs single-threaded; use `Rc`, `Weak`, `RefCell`, `Cell`, owned values, or `cx.agents` message passing instead",
                 );
                 break;
             }
@@ -1338,9 +1334,20 @@ impl<'a> Linter<'a> {
             "net" => Some("direct network access is forbidden; use `cx.agents` or `cx.exec` capabilities"),
             "process" => Some("use `cx.exec.run(cmd, timeout_s).await` instead of `std::process`"),
             "thread" => Some("use `cx.agents.spawn` with `join_all`/`join_any` instead of `std::thread`"),
-            "sync" => Some("use owned values or `cx.agents` coordination instead of `std::sync`"),
-            "rc" => Some("use owned values or `Box<T>` instead of `std::rc`"),
-            "cell" => Some("use `let mut` and `&mut` instead of interior mutability in `std::cell`"),
+            "sync" => Some("use owned values, `Rc`/`RefCell`, or `cx.agents` coordination instead of `std::sync`"),
+            "rc" if segs.get(2).is_some_and(|s| !matches!(*s, "Rc" | "Weak")) => {
+                Some("only `Rc` and `Weak` are allowed in `std::rc`")
+            }
+            "cell"
+                if segs.get(2).is_some_and(|s| {
+                    !matches!(
+                        *s,
+                        "RefCell" | "Cell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "UnsafeCell"
+                    )
+                }) =>
+            {
+                Some("only `RefCell`, `Cell`, `Ref`, `RefMut`, `BorrowError`, and `BorrowMutError` are allowed in `std::cell`")
+            }
             "ptr" => Some("raw pointers in `ptr` are forbidden; use safe references, slices, or `Box<T>`"),
             "io" => Some("use `cx.repo`/`cx.work` for file I/O or `println!`/`format!` for text"),
             "os" | "ffi" | "arch" | "alloc" | "task" | "future" | "pin" | "hint" | "panic" => {

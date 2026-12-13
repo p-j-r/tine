@@ -919,7 +919,11 @@ impl<'a> BodyChecker<'a> {
             (InferTy::Ref { inner: inner_a, .. }, _) => {
                 self.tcx.unify(inner_a, &ei_s).is_ok() || self.can_deref_ref(inner_a, &ei_s)
             }
-            (InferTy::Box(inner_a), _) => self.tcx.unify(inner_a, &ei_s).is_ok(),
+            (InferTy::Box(inner_a), _)
+            | (InferTy::Rc(inner_a), _)
+            | (InferTy::RefGuard { inner: inner_a, .. }, _) => {
+                self.tcx.unify(inner_a, &ei_s).is_ok()
+            }
             _ => false,
         }
     }
@@ -1120,6 +1124,58 @@ impl<'a> BodyChecker<'a> {
                         span,
                     };
                     return self.coerce_expr(derefed, &e);
+                }
+                if let InferTy::Box(inner_v)
+                | InferTy::Rc(inner_v)
+                | InferTy::RefGuard { inner: inner_v, .. } = &inner_as
+                    && !*mut_e
+                    && self.tcx.unify(inner_v, &inner_es).is_ok()
+                {
+                    let inner_d = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(expr)),
+                        ty: inner_as.clone(),
+                        span,
+                    };
+                    let val_d = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(inner_d)),
+                        ty: (**inner_v).clone(),
+                        span,
+                    };
+                    return InferredExpr {
+                        kind: InferredExprKind::AutoRef {
+                            is_mut: false,
+                            expr: Box::new(val_d),
+                        },
+                        ty: e,
+                        span,
+                    };
+                }
+                if *mut_e
+                    && let InferTy::Box(inner_v)
+                    | InferTy::RefGuard {
+                        mut_borrow: true,
+                        inner: inner_v,
+                    } = &inner_as
+                    && self.tcx.unify(inner_v, &inner_es).is_ok()
+                {
+                    let inner_d = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(expr)),
+                        ty: inner_as.clone(),
+                        span,
+                    };
+                    let val_d = InferredExpr {
+                        kind: InferredExprKind::AutoDeref(Box::new(inner_d)),
+                        ty: (**inner_v).clone(),
+                        span,
+                    };
+                    return InferredExpr {
+                        kind: InferredExprKind::AutoRef {
+                            is_mut: true,
+                            expr: Box::new(val_d),
+                        },
+                        ty: e,
+                        span,
+                    };
                 }
             }
         }
@@ -2854,6 +2910,10 @@ impl<'a> BodyChecker<'a> {
                     return Some(ResolvedValueTarget::Fn(fid));
                 }
             }
+            InferTy::Rc(_) => return Some(ResolvedValueTarget::BuiltinFn(format!("Rc::{leaf}"))),
+            InferTy::Weak(_) => return Some(ResolvedValueTarget::BuiltinFn(format!("Weak::{leaf}"))),
+            InferTy::RefCell(_) => return Some(ResolvedValueTarget::BuiltinFn(format!("RefCell::{leaf}"))),
+            InferTy::Cell(_) => return Some(ResolvedValueTarget::BuiltinFn(format!("Cell::{leaf}"))),
             _ => {}
         }
         let _ = span;
@@ -2902,6 +2962,18 @@ impl<'a> BodyChecker<'a> {
                     return Some(imp.clone());
                 }
                 None
+            }
+            Some(ResolvedModTarget::StdMod(prefix)) => {
+                let full = format!("{prefix}::{leaf}");
+                match full.as_str() {
+                    "std::rc::Rc" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Rc)),
+                    "std::rc::Weak" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Weak)),
+                    "std::cell::RefCell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefCell)),
+                    "std::cell::Cell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cell)),
+                    "std::cell::Ref" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ref)),
+                    "std::cell::RefMut" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefMut)),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -3580,6 +3652,167 @@ impl<'a> BodyChecker<'a> {
                 let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
                 (vec![t.clone()], InferTy::Box(Box::new(t.clone())), vec![t])
             }
+            "Rc::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![t.clone()], InferTy::Rc(Box::new(t.clone())), vec![t])
+            }
+            "Rc::clone" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                let rc_t = InferTy::Rc(Box::new(t.clone()));
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(rc_t.clone()),
+                    }],
+                    rc_t,
+                    vec![t],
+                )
+            }
+            "Rc::strong_count" | "Rc::weak_count" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                let rc_t = InferTy::Rc(Box::new(t.clone()));
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(rc_t),
+                    }],
+                    InferTy::Usize,
+                    vec![t],
+                )
+            }
+            "Rc::ptr_eq" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                let rc_ref = InferTy::Ref {
+                    is_mut: false,
+                    inner: Box::new(InferTy::Rc(Box::new(t.clone()))),
+                };
+                (vec![rc_ref.clone(), rc_ref], InferTy::Bool, vec![t])
+            }
+            "Rc::downgrade" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Rc(Box::new(t.clone()))),
+                    }],
+                    InferTy::Weak(Box::new(t.clone())),
+                    vec![t],
+                )
+            }
+            "Rc::try_unwrap" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                let rc_t = InferTy::Rc(Box::new(t.clone()));
+                (
+                    vec![rc_t.clone()],
+                    InferTy::Result {
+                        ok: Box::new(t.clone()),
+                        err: Box::new(rc_t),
+                    },
+                    vec![t],
+                )
+            }
+            "Rc::get_mut" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![InferTy::Ref {
+                        is_mut: true,
+                        inner: Box::new(InferTy::Rc(Box::new(t.clone()))),
+                    }],
+                    InferTy::Option(Box::new(InferTy::Ref {
+                        is_mut: true,
+                        inner: Box::new(t.clone()),
+                    })),
+                    vec![t],
+                )
+            }
+            "Rc::make_mut" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                self.obligations.push(Obligation::BuiltinTrait {
+                    ty: t.clone(),
+                    tr: BuiltinTrait::Clone,
+                    span,
+                });
+                (
+                    vec![InferTy::Ref {
+                        is_mut: true,
+                        inner: Box::new(InferTy::Rc(Box::new(t.clone()))),
+                    }],
+                    InferTy::Ref {
+                        is_mut: true,
+                        inner: Box::new(t.clone()),
+                    },
+                    vec![t],
+                )
+            }
+            "Weak::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![], InferTy::Weak(Box::new(t.clone())), vec![t])
+            }
+            "Weak::clone" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                let wk_t = InferTy::Weak(Box::new(t.clone()));
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(wk_t.clone()),
+                    }],
+                    wk_t,
+                    vec![t],
+                )
+            }
+            "Weak::upgrade" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Weak(Box::new(t.clone()))),
+                    }],
+                    InferTy::Option(Box::new(InferTy::Rc(Box::new(t.clone())))),
+                    vec![t],
+                )
+            }
+            "Weak::strong_count" | "Weak::weak_count" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (
+                    vec![InferTy::Ref {
+                        is_mut: false,
+                        inner: Box::new(InferTy::Weak(Box::new(t.clone()))),
+                    }],
+                    InferTy::Usize,
+                    vec![t],
+                )
+            }
+            "RefCell::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![t.clone()], InferTy::RefCell(Box::new(t.clone())), vec![t])
+            }
+            "Cell::new" => {
+                let t = explicit_targs.into_iter().next().unwrap_or_else(|| self.tcx.fresh_var());
+                (vec![t.clone()], InferTy::Cell(Box::new(t.clone())), vec![t])
+            }
+            "Rc::as_ptr"
+            | "Rc::into_raw"
+            | "Rc::from_raw"
+            | "Rc::increment_strong_count"
+            | "Rc::decrement_strong_count"
+            | "Weak::as_ptr"
+            | "Weak::into_raw"
+            | "Weak::from_raw"
+            | "RefCell::as_ptr"
+            | "Cell::as_ptr" => {
+                self.emit(
+                    "T0004",
+                    format!(
+                        "`{bpath}` is forbidden in Tine because raw pointer addresses are non-deterministic"
+                    ),
+                    span,
+                );
+                return InferredExpr {
+                    kind: InferredExprKind::Lit(InferredLit::Bool(false)),
+                    ty: InferTy::Error,
+                    span,
+                };
+            }
             "Regex::new" => (
                 vec![InferTy::Ref {
                     is_mut: false,
@@ -4058,7 +4291,10 @@ impl<'a> BodyChecker<'a> {
         for _ in 0..4 {
             let ty_s = self.tcx.resolve_shallow(&cur.ty);
             match ty_s {
-                InferTy::Ref { inner, .. } | InferTy::Box(inner) => {
+                InferTy::Ref { inner, .. }
+                | InferTy::Box(inner)
+                | InferTy::Rc(inner)
+                | InferTy::RefGuard { inner, .. } => {
                     cur = InferredExpr {
                         kind: InferredExprKind::AutoDeref(Box::new(cur)),
                         ty: *inner,
@@ -4295,7 +4531,10 @@ impl<'a> BodyChecker<'a> {
         for _ in 0..4 {
             let ty_s = self.tcx.resolve_shallow(&cur.ty);
             match ty_s {
-                InferTy::Ref { inner, .. } | InferTy::Box(inner) => {
+                InferTy::Ref { inner, .. }
+                | InferTy::Box(inner)
+                | InferTy::Rc(inner)
+                | InferTy::RefGuard { inner, .. } => {
                     cur = InferredExpr {
                         kind: InferredExprKind::AutoDeref(Box::new(cur)),
                         ty: *inner,
@@ -4671,7 +4910,10 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
                 let res_ty = match ty {
-                    InferTy::Ref { inner: i, .. } | InferTy::Box(i) => *i,
+                    InferTy::Ref { inner: i, .. }
+                    | InferTy::Box(i)
+                    | InferTy::Rc(i)
+                    | InferTy::RefGuard { inner: i, .. } => *i,
                     InferTy::Error => InferTy::Error,
                     other => {
                         self.emit(
@@ -5244,7 +5486,10 @@ impl<'a> BodyChecker<'a> {
                             return mres;
                         }
                         mut_recv = match mty {
-                            InferTy::Ref { inner, .. } | InferTy::Box(inner) => InferredExpr {
+                            InferTy::Ref { inner, .. }
+                            | InferTy::Box(inner)
+                            | InferTy::Rc(inner)
+                            | InferTy::RefGuard { inner, .. } => InferredExpr {
                                 kind: InferredExprKind::AutoDeref(Box::new(mut_recv)),
                                 ty: *inner,
                                 span: receiver.span(),
@@ -5258,7 +5503,10 @@ impl<'a> BodyChecker<'a> {
 
             // Advance one deref step
             cur_recv = match cur_ty {
-                InferTy::Ref { inner, .. } | InferTy::Box(inner) => InferredExpr {
+                InferTy::Ref { inner, .. }
+                | InferTy::Box(inner)
+                | InferTy::Rc(inner)
+                | InferTy::RefGuard { inner, .. } => InferredExpr {
                     kind: InferredExprKind::AutoDeref(Box::new(cur_recv)),
                     ty: *inner,
                     span: receiver.span(),
@@ -5545,7 +5793,7 @@ impl<'a> BodyChecker<'a> {
                 let resolved_inner = self.tcx.resolve_shallow(inner);
                 !self.satisfies_builtin_trait(&resolved_inner, BuiltinTrait::Clone)
             }
-            InferTy::Ref { is_mut: true, .. } => false,
+            InferTy::Ref { is_mut: true, .. } | InferTy::RefGuard { .. } => false,
             _ => true,
         };
         match method {
@@ -6280,7 +6528,7 @@ impl<'a> BodyChecker<'a> {
                         let deref_t = match self.tcx.resolve_shallow(&inner) {
                             InferTy::String => InferTy::Str,
                             InferTy::Vec(x) => InferTy::Slice(x),
-                            InferTy::Box(x) => *x,
+                            InferTy::Box(x) | InferTy::Rc(x) => *x,
                             _ => self.tcx.fresh_var(),
                         };
                         (
@@ -7316,6 +7564,211 @@ impl<'a> BodyChecker<'a> {
                     args,
                     span,
                 ));
+            }
+            InferTy::Rc(inner) if method == "clone" => {
+                let inner = inner.as_ref().clone();
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "Rc",
+                    "clone",
+                    ReceiverKind::Ref,
+                    &[],
+                    cur_ty.clone(),
+                    &[inner],
+                    args,
+                    span,
+                ));
+            }
+            InferTy::Weak(inner) => {
+                let inner = inner.as_ref().clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "upgrade" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Option(Box::new(InferTy::Rc(Box::new(inner.clone())))),
+                    ),
+                    "strong_count" | "weak_count" => (ReceiverKind::Ref, vec![], InferTy::Usize),
+                    "clone" => (ReceiverKind::Ref, vec![], cur_ty.clone()),
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "Weak",
+                    method,
+                    recv_k,
+                    &params,
+                    ret,
+                    &[inner],
+                    args,
+                    span,
+                ));
+            }
+            InferTy::RefCell(inner) => {
+                let inner = inner.as_ref().clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "borrow" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::RefGuard {
+                            mut_borrow: false,
+                            inner: Box::new(inner.clone()),
+                        },
+                    ),
+                    "borrow_mut" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::RefGuard {
+                            mut_borrow: true,
+                            inner: Box::new(inner.clone()),
+                        },
+                    ),
+                    "try_borrow" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Result {
+                            ok: Box::new(InferTy::RefGuard {
+                                mut_borrow: false,
+                                inner: Box::new(inner.clone()),
+                            }),
+                            err: Box::new(InferTy::BorrowError),
+                        },
+                    ),
+                    "try_borrow_mut" => (
+                        ReceiverKind::Ref,
+                        vec![],
+                        InferTy::Result {
+                            ok: Box::new(InferTy::RefGuard {
+                                mut_borrow: true,
+                                inner: Box::new(inner.clone()),
+                            }),
+                            err: Box::new(InferTy::BorrowMutError),
+                        },
+                    ),
+                    "replace" => (ReceiverKind::Ref, vec![inner.clone()], inner.clone()),
+                    "take" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Default,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], inner.clone())
+                    }
+                    "into_inner" => (ReceiverKind::Value, vec![], inner.clone()),
+                    "get_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(inner.clone()),
+                        },
+                    ),
+                    "clone" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Clone,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], cur_ty.clone())
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "RefCell",
+                    method,
+                    recv_k,
+                    &params,
+                    ret,
+                    &[inner],
+                    args,
+                    span,
+                ));
+            }
+            InferTy::Cell(inner) => {
+                let inner = inner.as_ref().clone();
+                let (recv_k, params, ret): (ReceiverKind, Vec<InferTy>, InferTy) = match method {
+                    "get" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Copy,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], inner.clone())
+                    }
+                    "set" => (ReceiverKind::Ref, vec![inner.clone()], InferTy::Unit),
+                    "replace" => (ReceiverKind::Ref, vec![inner.clone()], inner.clone()),
+                    "take" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Default,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], inner.clone())
+                    }
+                    "into_inner" => (ReceiverKind::Value, vec![], inner.clone()),
+                    "get_mut" => (
+                        ReceiverKind::RefMut,
+                        vec![],
+                        InferTy::Ref {
+                            is_mut: true,
+                            inner: Box::new(inner.clone()),
+                        },
+                    ),
+                    "clone" => {
+                        self.obligations.push(Obligation::BuiltinTrait {
+                            ty: inner.clone(),
+                            tr: BuiltinTrait::Copy,
+                            span,
+                        });
+                        (ReceiverKind::Ref, vec![], cur_ty.clone())
+                    }
+                    _ => return None,
+                };
+                return Some(self.build_builtin_method(
+                    cur_recv,
+                    "Cell",
+                    method,
+                    recv_k,
+                    &params,
+                    ret,
+                    &[inner],
+                    args,
+                    span,
+                ));
+            }
+            InferTy::BorrowError | InferTy::BorrowMutError => {
+                match method {
+                    "source" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "Error",
+                            "source",
+                            ReceiverKind::Ref,
+                            &[],
+                            InferTy::Option(Box::new(InferTy::Ref {
+                                is_mut: false,
+                                inner: Box::new(InferTy::DynError),
+                            })),
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    "clone" => {
+                        return Some(self.build_builtin_method(
+                            cur_recv,
+                            "BorrowError",
+                            "clone",
+                            ReceiverKind::Ref,
+                            &[],
+                            cur_ty.clone(),
+                            targs,
+                            args,
+                            span,
+                        ));
+                    }
+                    _ => return None,
+                }
             }
             _ => {}
         }
@@ -9205,6 +9658,79 @@ impl<'a> BodyChecker<'a> {
                 BuiltinTrait::Copy | BuiltinTrait::FromStr | BuiltinTrait::TineJson => false,
                 _ => self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen),
             },
+            InferTy::Rc(t) => match tr {
+                BuiltinTrait::Clone | BuiltinTrait::Deref => true,
+                BuiltinTrait::Copy
+                | BuiltinTrait::DerefMut
+                | BuiltinTrait::FromStr
+                | BuiltinTrait::TineJson => false,
+                BuiltinTrait::Default
+                | BuiltinTrait::Display
+                | BuiltinTrait::ToString
+                | BuiltinTrait::Debug
+                | BuiltinTrait::PartialEq
+                | BuiltinTrait::Eq
+                | BuiltinTrait::PartialOrd
+                | BuiltinTrait::Ord
+                | BuiltinTrait::Hash => {
+                    self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
+            },
+            InferTy::Weak(_) => matches!(
+                tr,
+                BuiltinTrait::Clone | BuiltinTrait::Default | BuiltinTrait::Debug
+            ),
+            InferTy::RefCell(t) => match tr {
+                BuiltinTrait::Clone
+                | BuiltinTrait::Default
+                | BuiltinTrait::Debug
+                | BuiltinTrait::PartialEq
+                | BuiltinTrait::Eq
+                | BuiltinTrait::PartialOrd
+                | BuiltinTrait::Ord => {
+                    self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
+            },
+            InferTy::Cell(t) => match tr {
+                BuiltinTrait::Default => {
+                    self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                BuiltinTrait::Clone => {
+                    self.satisfies_builtin_trait_inner(t, BuiltinTrait::Copy, depth + 1, allow_unbound_gen)
+                }
+                BuiltinTrait::Debug
+                | BuiltinTrait::PartialEq
+                | BuiltinTrait::Eq
+                | BuiltinTrait::PartialOrd
+                | BuiltinTrait::Ord => {
+                    self.satisfies_builtin_trait_inner(t, BuiltinTrait::Copy, depth + 1, allow_unbound_gen)
+                        && self.satisfies_builtin_trait_inner(t, tr, depth + 1, allow_unbound_gen)
+                }
+                _ => false,
+            },
+            InferTy::RefGuard { inner, mut_borrow } => match tr {
+                BuiltinTrait::Display
+                | BuiltinTrait::ToString
+                | BuiltinTrait::Debug
+                | BuiltinTrait::PartialEq
+                | BuiltinTrait::Eq
+                | BuiltinTrait::PartialOrd
+                | BuiltinTrait::Ord => {
+                    self.satisfies_builtin_trait_inner(inner, tr, depth + 1, allow_unbound_gen)
+                }
+                BuiltinTrait::Deref => true,
+                BuiltinTrait::DerefMut => *mut_borrow,
+                _ => false,
+            },
+            InferTy::BorrowError | InferTy::BorrowMutError => matches!(
+                tr,
+                BuiltinTrait::Debug
+                    | BuiltinTrait::Display
+                    | BuiltinTrait::ToString
+                    | BuiltinTrait::Error
+            ),
             InferTy::BTreeMap { key, val } | InferTy::HashMap { key, val } => match tr {
                 BuiltinTrait::Copy | BuiltinTrait::Display | BuiltinTrait::ToString | BuiltinTrait::FromStr => false,
                 BuiltinTrait::Default | BuiltinTrait::IntoIterator => true,
@@ -9581,6 +10107,11 @@ fn has_unresolved_var(ty: &InferTy) -> bool {
         | InferTy::Vec(t)
         | InferTy::Option(t)
         | InferTy::Box(t)
+        | InferTy::Rc(t)
+        | InferTy::Weak(t)
+        | InferTy::RefCell(t)
+        | InferTy::Cell(t)
+        | InferTy::RefGuard { inner: t, .. }
         | InferTy::BTreeSet(t)
         | InferTy::HashSet(t)
         | InferTy::Range(t)

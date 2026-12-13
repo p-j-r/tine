@@ -1872,6 +1872,23 @@ impl<'h> Vm<'h> {
                         p.is_mut = is_mut;
                         Value::Ref(p)
                     }
+                    Value::Rc(hid) => Value::Ref(Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Deref],
+                        is_mut,
+                    }),
+                    Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => Value::Ref(Place {
+                            root: PlaceRoot::Heap(*cell_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut,
+                        }),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "RefDeref on invalid RefGuard {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => match self.heap.get(hid)? {
                         HeapObj::DynTrait { .. } => Value::Ref(Place::heap(hid, is_mut)),
                         _ => Value::Ref(Place {
@@ -1899,6 +1916,23 @@ impl<'h> Vm<'h> {
                 let new_val = self.read_current_reg(val)?;
                 let target_place = match pv {
                     Value::Ref(p) => p,
+                    Value::Rc(hid) => Place {
+                        root: PlaceRoot::Heap(hid),
+                        proj: vec![Projection::Deref],
+                        is_mut: true,
+                    },
+                    Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => Place {
+                            root: PlaceRoot::Heap(*cell_hid),
+                            proj: vec![Projection::Deref],
+                            is_mut: true,
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "DerefWrite on invalid RefGuard {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => Place {
                         root: PlaceRoot::Heap(hid),
                         proj: vec![Projection::Deref],
@@ -2382,13 +2416,13 @@ impl<'h> Vm<'h> {
                     avals.push(self.read_current_reg(r)?);
                 }
                 let (val, extra_fuel) = {
-                    let locals = ReadonlyLocals {
-                        frames: &self.frames,
+                    let mut locals = MutLocals {
+                        frames: &mut self.frames,
                     };
                     eval_builtin(
                         &self.module,
                         &mut self.heap,
-                        &locals,
+                        &mut locals,
                         &self.caps,
                         &path,
                         &type_args,
@@ -2759,6 +2793,28 @@ impl<'h> Vm<'h> {
                 };
                 self.frames[top_idx].active_iter = Some(IterEvalState::for_next(iter_id, dst_opt));
             }
+            Op::DropVal { src } => {
+                let old = self.read_current_reg(src)?;
+                self.write_current_reg(src, Value::Unit)?;
+                self.heap.drop_value(old)?;
+            }
+            Op::ClearMoved {
+                base,
+                field_idx,
+                dyn_idx,
+            } => {
+                let bv = self.read_current_reg(base)?;
+                if let Value::Heap(hid) = bv {
+                    let idx = match dyn_idx {
+                        Some(dreg) => {
+                            let iv = self.read_current_reg(dreg)?;
+                            as_usize_vm(&iv, "ClearMoved")?
+                        }
+                        None => field_idx as usize,
+                    };
+                    self.heap.clear_moved_slot(hid, idx)?;
+                }
+            }
         }
         Ok(None)
     }
@@ -2769,8 +2825,31 @@ impl<'h> Vm<'h> {
         };
         match val {
             Value::Ref(p) => read_place_value(&self.module, &self.heap, &locals, p),
+            Value::Rc(hid) => match self.heap.get(*hid)? {
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => Ok(inner.clone()),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "DerefRead on empty/invalid RcBox {other:?}"
+                ))),
+            },
+            Value::RefGuard(ghid) => match self.heap.get(*ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => match self.heap.get(*cell_hid)? {
+                    HeapObj::RefCell { val, .. } => Ok(val.clone()),
+                    other => Err(VmError::InvalidBytecode(format!(
+                        "DerefRead RefGuard target not RefCell: {other:?}"
+                    ))),
+                },
+                other => Err(VmError::InvalidBytecode(format!(
+                    "DerefRead invalid RefGuard: {other:?}"
+                ))),
+            },
             Value::Heap(hid) => match self.heap.get(*hid)? {
-                HeapObj::Box(inner) => Ok(inner.clone()),
+                HeapObj::Box(inner) | HeapObj::Cell(inner) => Ok(inner.clone()),
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => Ok(inner.clone()),
+                HeapObj::RefCell { val, .. } => Ok(val.clone()),
                 _ => Err(VmError::InvalidBytecode(
                     "DerefRead on non-pointer Heap object".into(),
                 )),
@@ -2859,6 +2938,23 @@ impl<'h> Vm<'h> {
         };
         let base_place = match base_val {
             Value::Ref(p) => append_place_proj(p, proj, is_mut),
+            Value::Rc(rhid) => Place {
+                root: PlaceRoot::Heap(rhid),
+                proj: vec![Projection::Deref, proj],
+                is_mut,
+            },
+            Value::RefGuard(ghid) => match self.heap.get(ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => Place {
+                    root: PlaceRoot::Heap(*cell_hid),
+                    proj: vec![Projection::Deref, proj],
+                    is_mut,
+                },
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "build_field_place invalid RefGuard {other:?}"
+                    )));
+                }
+            },
             Value::Heap(_) => {
                 let mut bp = self.make_reg_place(frame_idx, base_reg, is_mut);
                 bp.proj.push(proj);
@@ -5640,6 +5736,24 @@ impl<'h> Vm<'h> {
                                             FmtContainerKind::ResultVariant(false),
                                             vec![v.clone()],
                                         )),
+                                        HeapObj::RefCell { val, borrow_state }
+                                            if *borrow_state >= 0 =>
+                                        {
+                                            Some((
+                                                FmtContainerKind::Struct {
+                                                    name: "RefCell".to_string(),
+                                                    field_names: vec!["value".to_string()],
+                                                },
+                                                vec![val.clone()],
+                                            ))
+                                        }
+                                        HeapObj::Cell(val) => Some((
+                                            FmtContainerKind::Struct {
+                                                name: "Cell".to_string(),
+                                                field_names: vec!["value".to_string()],
+                                            },
+                                            vec![val.clone()],
+                                        )),
                                         HeapObj::BTreeSet(s) => Some((
                                             FmtContainerKind::Set,
                                             s.values().cloned().collect(),
@@ -8027,6 +8141,25 @@ fn peel_val_ref(
                     return Ok(cur);
                 }
                 cur = next;
+            }
+            Value::Rc(hid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(*hid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Ok(cur);
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Ok(cur);
+                }
             }
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {

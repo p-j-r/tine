@@ -67,18 +67,25 @@ fn t1_lint_rules_t0001_through_t0015() {
     let hm_out = check_source("use std::collections::HashMap;", lib_opts());
     assert!(hm_out.diagnostics.iter().any(|d| d.code == "T0005" && d.help.as_deref().unwrap_or("").contains("tine_std::collections::HashMap")));
     assert_has_code("use std::collections::HashSet;", "T0005");
-    assert_has_code("use std::rc::Rc;", "T0005");
-    assert_has_code("use std::cell::RefCell;", "T0005");
     assert_has_code("use std::ptr;", "T0005");
 
-    // T0006: Rc, Arc, RefCell, Cell, Mutex, RwLock, atomics
-    assert_has_code("fn f() { let _ = Rc::new(1); }", "T0006");
+    // T0006: Arc, Mutex, RwLock, atomics, UnsafeCell (threads/atomics remain forbidden)
     assert_has_code("fn f() { let _ = Arc::new(1); }", "T0006");
-    assert_has_code("fn f() { let _ = RefCell::new(1); }", "T0006");
-    assert_has_code("fn f() { let _ = Cell::new(1); }", "T0006");
+    assert_has_code("fn f() { let _ = UnsafeCell::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = Mutex::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = RwLock::new(1); }", "T0006");
     assert_has_code("fn f() { let _ = AtomicUsize::new(0); }", "T0006");
+
+    // B4 address-exposure rejections: Rc::as_ptr, {:p}, raw pointer cast
+    assert_has_code(
+        "use std::rc::Rc; fn f() { let r = Rc::new(1); let _ = Rc::as_ptr(&r); }",
+        "T0004",
+    );
+    assert_has_code(
+        "use std::rc::Rc; fn f() { let r = Rc::new(1); let _ = format!(\"{:p}\", r); }",
+        "T0110",
+    );
+    assert_has_code("fn f() { let x = 1; let _ = &x as *const i32; }", "T0004");
 
     // T0007: extern blocks, extern fn, extern crate, static mut
     assert_has_code("extern \"C\" { fn puts(s: *const u8); }", "T0007");

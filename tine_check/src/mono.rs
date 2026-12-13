@@ -848,6 +848,16 @@ impl<'a> Monomorphizer<'a> {
                 err: Box::new(self.lower_ty(&err, subst, span)),
             },
             InferTy::Box(t) => CheckedTy::Box(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Rc(t) => CheckedTy::Rc(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Weak(t) => CheckedTy::Weak(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::RefCell(t) => CheckedTy::RefCell(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::Cell(t) => CheckedTy::Cell(Box::new(self.lower_ty(&t, subst, span))),
+            InferTy::RefGuard { mut_borrow, inner } => CheckedTy::RefGuard {
+                mut_borrow,
+                inner: Box::new(self.lower_ty(&inner, subst, span)),
+            },
+            InferTy::BorrowError => CheckedTy::BorrowError,
+            InferTy::BorrowMutError => CheckedTy::BorrowMutError,
             InferTy::BTreeMap { key, val } => CheckedTy::BTreeMap {
                 key: Box::new(self.lower_ty(&key, subst, span)),
                 val: Box::new(self.lower_ty(&val, subst, span)),
@@ -1942,7 +1952,11 @@ fn to_method_recv(rk: crate::generated_caps::ReceiverKind) -> MethodReceiverKind
 
 fn peel_ref_checked(ty: &CheckedTy) -> CheckedTy {
     let mut cur = ty;
-    while let CheckedTy::Ref { inner, .. } | CheckedTy::Box(inner) = cur {
+    while let CheckedTy::Ref { inner, .. }
+    | CheckedTy::Box(inner)
+    | CheckedTy::Rc(inner)
+    | CheckedTy::RefGuard { inner, .. } = cur
+    {
         cur = inner;
     }
     cur.clone()

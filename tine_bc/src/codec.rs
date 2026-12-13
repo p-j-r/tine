@@ -933,6 +933,29 @@ fn encode_checked_ty(e: &mut Encoder, ty: &CheckedTy) {
         CheckedTy::FmtDebugSet => e.u8(58),
         CheckedTy::FmtDebugMap => e.u8(59),
         CheckedTy::DynError => e.u8(60),
+        CheckedTy::Rc(t) => {
+            e.u8(61);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::Weak(t) => {
+            e.u8(62);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::RefCell(t) => {
+            e.u8(63);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::Cell(t) => {
+            e.u8(64);
+            encode_checked_ty(e, t);
+        }
+        CheckedTy::RefGuard { mut_borrow, inner } => {
+            e.u8(65);
+            e.bool(*mut_borrow);
+            encode_checked_ty(e, inner);
+        }
+        CheckedTy::BorrowError => e.u8(66),
+        CheckedTy::BorrowMutError => e.u8(67),
     }
 }
 
@@ -1031,6 +1054,16 @@ fn decode_checked_ty(d: &mut Decoder<'_>) -> Result<CheckedTy, CodecError> {
         58 => Ok(CheckedTy::FmtDebugSet),
         59 => Ok(CheckedTy::FmtDebugMap),
         60 => Ok(CheckedTy::DynError),
+        61 => Ok(CheckedTy::Rc(Box::new(decode_checked_ty(d)?))),
+        62 => Ok(CheckedTy::Weak(Box::new(decode_checked_ty(d)?))),
+        63 => Ok(CheckedTy::RefCell(Box::new(decode_checked_ty(d)?))),
+        64 => Ok(CheckedTy::Cell(Box::new(decode_checked_ty(d)?))),
+        65 => Ok(CheckedTy::RefGuard {
+            mut_borrow: d.bool()?,
+            inner: Box::new(decode_checked_ty(d)?),
+        }),
+        66 => Ok(CheckedTy::BorrowError),
+        67 => Ok(CheckedTy::BorrowMutError),
         tag => Err(CodecError::InvalidTag {
             kind: "CheckedTy",
             tag,
@@ -2151,6 +2184,20 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             e.u16(*dst);
             e.u32(*bits);
         }
+        Op::DropVal { src } => {
+            e.u8(74);
+            e.u16(*src);
+        }
+        Op::ClearMoved {
+            base,
+            field_idx,
+            dyn_idx,
+        } => {
+            e.u8(75);
+            e.u16(*base);
+            e.u32(*field_idx);
+            e.opt(dyn_idx, |e, r| e.u16(*r));
+        }
     }
 }
 
@@ -2523,6 +2570,12 @@ fn decode_op(d: &mut Decoder<'_>) -> Result<Op, CodecError> {
             dst: d.u16()?,
             bits: d.u32()?,
         }),
+        74 => Ok(Op::DropVal { src: d.u16()? }),
+        75 => Ok(Op::ClearMoved {
+            base: d.u16()?,
+            field_idx: d.u32()?,
+            dyn_idx: d.opt(Decoder::u16)?,
+        }),
         tag => Err(CodecError::InvalidTag { kind: "Op", tag }),
     }
 }
@@ -2877,6 +2930,12 @@ mod tests {
             Op::IterNext {
                 dst_opt: 0,
                 iter: 1,
+            },
+            Op::DropVal { src: 0 },
+            Op::ClearMoved {
+                base: 0,
+                field_idx: 2,
+                dyn_idx: Some(1),
             },
         ];
 

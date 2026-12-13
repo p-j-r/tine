@@ -280,6 +280,16 @@ pub enum InferTy {
     FmtDebugSet,
     FmtDebugMap,
     DynError,
+    Rc(Box<InferTy>),
+    Weak(Box<InferTy>),
+    RefCell(Box<InferTy>),
+    Cell(Box<InferTy>),
+    RefGuard {
+        mut_borrow: bool,
+        inner: Box<InferTy>,
+    },
+    BorrowError,
+    BorrowMutError,
     Struct {
         id: RawStructId,
         args: Vec<InferTy>,
@@ -479,6 +489,14 @@ impl TypeCtx {
                 err: Box::new(self.resolve_deep(&err)),
             },
             InferTy::Box(t) => InferTy::Box(Box::new(self.resolve_deep(&t))),
+            InferTy::Rc(t) => InferTy::Rc(Box::new(self.resolve_deep(&t))),
+            InferTy::Weak(t) => InferTy::Weak(Box::new(self.resolve_deep(&t))),
+            InferTy::RefCell(t) => InferTy::RefCell(Box::new(self.resolve_deep(&t))),
+            InferTy::Cell(t) => InferTy::Cell(Box::new(self.resolve_deep(&t))),
+            InferTy::RefGuard { mut_borrow, inner } => InferTy::RefGuard {
+                mut_borrow,
+                inner: Box::new(self.resolve_deep(&inner)),
+            },
             InferTy::BTreeMap { key, val } => InferTy::BTreeMap {
                 key: Box::new(self.resolve_deep(&key)),
                 val: Box::new(self.resolve_deep(&val)),
@@ -579,6 +597,11 @@ impl TypeCtx {
             | InferTy::Vec(t)
             | InferTy::Option(t)
             | InferTy::Box(t)
+            | InferTy::Rc(t)
+            | InferTy::Weak(t)
+            | InferTy::RefCell(t)
+            | InferTy::Cell(t)
+            | InferTy::RefGuard { inner: t, .. }
             | InferTy::BTreeSet(t)
             | InferTy::HashSet(t)
             | InferTy::Range(t)
@@ -680,11 +703,25 @@ impl TypeCtx {
             | (InferTy::Vec(x), InferTy::Vec(y))
             | (InferTy::Option(x), InferTy::Option(y))
             | (InferTy::Box(x), InferTy::Box(y))
+            | (InferTy::Rc(x), InferTy::Rc(y))
+            | (InferTy::Weak(x), InferTy::Weak(y))
+            | (InferTy::RefCell(x), InferTy::RefCell(y))
+            | (InferTy::Cell(x), InferTy::Cell(y))
             | (InferTy::BTreeSet(x), InferTy::BTreeSet(y))
             | (InferTy::HashSet(x), InferTy::HashSet(y))
             | (InferTy::Range(x), InferTy::Range(y))
             | (InferTy::RangeInclusive(x), InferTy::RangeInclusive(y))
             | (InferTy::Future(x), InferTy::Future(y)) => self.unify(x, y),
+            (
+                InferTy::RefGuard {
+                    mut_borrow: m1,
+                    inner: i1,
+                },
+                InferTy::RefGuard {
+                    mut_borrow: m2,
+                    inner: i2,
+                },
+            ) if m1 == m2 => self.unify(i1, i2),
 
             (InferTy::Array { elem: x, len: lx }, InferTy::Array { elem: y, len: ly }) => {
                 if lx != ly {
@@ -946,6 +983,14 @@ pub fn substitute_infer_ty(ty: &InferTy, generics: &[InferTy], self_ty: Option<&
             err: Box::new(substitute_infer_ty(err, generics, self_ty)),
         },
         InferTy::Box(t) => InferTy::Box(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Rc(t) => InferTy::Rc(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Weak(t) => InferTy::Weak(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::RefCell(t) => InferTy::RefCell(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::Cell(t) => InferTy::Cell(Box::new(substitute_infer_ty(t, generics, self_ty))),
+        InferTy::RefGuard { mut_borrow, inner } => InferTy::RefGuard {
+            mut_borrow: *mut_borrow,
+            inner: Box::new(substitute_infer_ty(inner, generics, self_ty)),
+        },
         InferTy::BTreeMap { key, val } => InferTy::BTreeMap {
             key: Box::new(substitute_infer_ty(key, generics, self_ty)),
             val: Box::new(substitute_infer_ty(val, generics, self_ty)),
@@ -1069,6 +1114,14 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
             format!("Result<{}, {}>", format_infer_ty(ok), format_infer_ty(err))
         }
         InferTy::Box(t) => format!("Box<{}>", format_infer_ty(t)),
+        InferTy::Rc(t) => format!("Rc<{}>", format_infer_ty(t)),
+        InferTy::Weak(t) => format!("Weak<{}>", format_infer_ty(t)),
+        InferTy::RefCell(t) => format!("RefCell<{}>", format_infer_ty(t)),
+        InferTy::Cell(t) => format!("Cell<{}>", format_infer_ty(t)),
+        InferTy::RefGuard { mut_borrow: false, inner } => format!("Ref<{}>", format_infer_ty(inner)),
+        InferTy::RefGuard { mut_borrow: true, inner } => format!("RefMut<{}>", format_infer_ty(inner)),
+        InferTy::BorrowError => "BorrowError".to_string(),
+        InferTy::BorrowMutError => "BorrowMutError".to_string(),
         InferTy::BTreeMap { key, val } => {
             format!("BTreeMap<{}, {}>", format_infer_ty(key), format_infer_ty(val))
         }

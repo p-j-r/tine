@@ -745,3 +745,43 @@ fn t7_path_table_and_fastpath_handler_dispatch() {
     assert_eq!(handler.called.len(), 1);
     assert_eq!(handler.called[0].0, helper_idx);
 }
+
+#[test]
+fn b4_rc_refcell_cycle_hits_memory_limit() {
+    let src = r#"
+    use tine_std::prelude::*;
+    use std::rc::Rc;
+    use std::cell::RefCell;
+
+    struct CycleNode {
+        next: Option<Rc<RefCell<CycleNode>>>,
+        payload: Vec<u8>,
+    }
+
+    pub async fn run(_cx: Cx) -> Result<()> {
+        for _ in 0..10_000 {
+            let a = Rc::new(RefCell::new(CycleNode {
+                next: None,
+                payload: vec![1, 2, 3, 4],
+            }));
+            let b = Rc::new(RefCell::new(CycleNode {
+                next: Some(Rc::clone(&a)),
+                payload: vec![5, 6, 7, 8],
+            }));
+            a.borrow_mut().next = Some(b);
+            // `a` and `b` drop here, leaving strong == 1 cycle leaked on metered heap.
+        }
+        Ok(())
+    }
+    "#;
+    let limits = VmLimits {
+        max_memory_bytes: 32 * 1024,
+        ..VmLimits::default()
+    };
+    let (out, _vm) = run_entry(src, limits, false);
+    assert_eq!(
+        out,
+        VmOutcome::LimitExceeded(LimitKind::Memory),
+        "expected LimitKind::Memory on Rc cycle leak"
+    );
+}

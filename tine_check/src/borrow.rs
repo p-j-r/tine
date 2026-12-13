@@ -632,28 +632,68 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                         mut_ok = is_mut;
                         cur_ty = *inner;
                     }
+                    CheckedTy::RefGuard { mut_borrow, inner } => {
+                        if !mut_borrow {
+                            mut_ok = false;
+                        }
+                        cur_ty = *inner;
+                    }
+                    CheckedTy::Rc(inner) => {
+                        mut_ok = false;
+                        cur_ty = *inner;
+                    }
                     CheckedTy::Box(inner) => {
                         cur_ty = *inner;
                     }
                     _ => {}
                 },
                 PlaceElem::Field(name) => {
-                    while let CheckedTy::Ref { is_mut, inner } = cur_ty {
-                        mut_ok = is_mut;
-                        cur_ty = *inner;
-                    }
-                    while let CheckedTy::Box(inner) = cur_ty {
-                        cur_ty = *inner;
+                    loop {
+                        match cur_ty {
+                            CheckedTy::Ref { is_mut, inner } => {
+                                mut_ok = is_mut;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::RefGuard { mut_borrow, inner } => {
+                                if !mut_borrow {
+                                    mut_ok = false;
+                                }
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Rc(inner) => {
+                                mut_ok = false;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Box(inner) => {
+                                cur_ty = *inner;
+                            }
+                            _ => break,
+                        }
                     }
                     cur_ty = field_ty_of(&cur_ty, name, self.checker.structs);
                 }
                 PlaceElem::Index => {
-                    while let CheckedTy::Ref { is_mut, inner } = cur_ty {
-                        mut_ok = is_mut;
-                        cur_ty = *inner;
-                    }
-                    while let CheckedTy::Box(inner) = cur_ty {
-                        cur_ty = *inner;
+                    loop {
+                        match cur_ty {
+                            CheckedTy::Ref { is_mut, inner } => {
+                                mut_ok = is_mut;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::RefGuard { mut_borrow, inner } => {
+                                if !mut_borrow {
+                                    mut_ok = false;
+                                }
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Rc(inner) => {
+                                mut_ok = false;
+                                cur_ty = *inner;
+                            }
+                            CheckedTy::Box(inner) => {
+                                cur_ty = *inner;
+                            }
+                            _ => break,
+                        }
                     }
                     cur_ty = index_elem_ty(&cur_ty);
                 }
@@ -689,7 +729,12 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             for elem in &place.proj {
                 match elem {
                     PlaceElem::Deref => {
-                        if matches!(cur_ty, CheckedTy::Ref { .. }) {
+                        if matches!(
+                            cur_ty,
+                            CheckedTy::Ref { .. }
+                                | CheckedTy::Rc(_)
+                                | CheckedTy::RefGuard { .. }
+                        ) {
                             behind_ref_or_index = true;
                             break;
                         }

@@ -316,6 +316,16 @@ pub enum CheckedTy {
     FmtDebugSet,
     FmtDebugMap,
     DynError,
+    Rc(Box<CheckedTy>),
+    Weak(Box<CheckedTy>),
+    RefCell(Box<CheckedTy>),
+    Cell(Box<CheckedTy>),
+    RefGuard {
+        mut_borrow: bool,
+        inner: Box<CheckedTy>,
+    },
+    BorrowError,
+    BorrowMutError,
     Struct(StructId),
     Enum(EnumId),
     DynTrait(TraitId),
@@ -342,7 +352,7 @@ pub enum CheckedTy {
 impl CheckedTy {
     pub fn contains_ref(&self) -> bool {
         match self {
-            CheckedTy::Ref { .. } => true,
+            CheckedTy::Ref { .. } | CheckedTy::RefGuard { .. } => true,
             CheckedTy::Slice(inner)
             | CheckedTy::Array { elem: inner, .. }
             | CheckedTy::Vec(inner)
@@ -384,6 +394,11 @@ impl CheckedTy {
                 key.contains_cap_handle() || val.contains_cap_handle()
             }
             CheckedTy::Tuple(elems) => elems.iter().any(CheckedTy::contains_cap_handle),
+            CheckedTy::Rc(inner)
+            | CheckedTy::Weak(inner)
+            | CheckedTy::RefCell(inner)
+            | CheckedTy::Cell(inner)
+            | CheckedTy::RefGuard { inner, .. } => inner.contains_cap_handle(),
             CheckedTy::Iterator { item, .. } => item.contains_cap_handle(),
             CheckedTy::FnPtr { params, ret } | CheckedTy::Closure { params, ret, .. } => {
                 params.iter().any(CheckedTy::contains_cap_handle) || ret.contains_cap_handle()

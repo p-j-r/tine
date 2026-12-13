@@ -280,7 +280,15 @@ fn parse_format_spec(
     } else if raw_spec.ends_with('E') {
         FormatMode::UpperExp
     } else if raw_spec.ends_with('p') {
-        FormatMode::Pointer
+        diags.push(
+            Diagnostic::new(
+                "T0110",
+                format!("pointer format spec `:{raw_spec}` is forbidden in Tine"),
+                span,
+            )
+            .with_help("memory addresses are non-deterministic in Tine"),
+        );
+        return None;
     } else {
         // Basic validation for alignment/width/precision specs like `.2`, `>10`, `04`, `*>`
         if raw_spec.contains('$') || raw_spec.contains(".*") {

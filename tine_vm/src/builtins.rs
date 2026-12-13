@@ -16,7 +16,7 @@ use crate::format_and_traits::{
     format_debug_pretty, format_display, format_pad_str, read_place_value, read_slice_elems,
     read_str, render_debug_builder, resolve_mut_heap_id, resolve_mut_slice, resolve_slice,
     resolve_str, tine_json_decode, tine_json_decode_std, tine_json_encode, val_cmp, val_eq,
-    val_partial_cmp, value_needs_vm_format,
+    val_partial_cmp, value_needs_vm_format, write_place_value,
 };
 use crate::heap::{
     BASE_OBJ_BYTES, CompiledRegex, DebugBuilderKind, DebugBuilderState, GrantVal, HeapObj,
@@ -191,10 +191,10 @@ fn make_str_slice_from_resolved(rs: &ResolvedStr) -> StrSliceRef {
 
 /// Executes an `Op::CallBuiltin` synchronously, returning `(result_value, extra_fuel)`.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_builtin(
+pub fn eval_builtin<L: LocalWriter>(
     module: &BcModule,
     heap: &mut MeteredHeap,
-    locals: &dyn LocalReader,
+    locals: &mut L,
     caps: &CapTable,
     path: &str,
     type_args: &[CheckedTy],
@@ -272,6 +272,307 @@ pub fn eval_builtin(
                 .cloned()
                 .ok_or_else(|| VmError::InvalidBytecode("Box::new expects 1 arg".into()))?;
             let hid = heap.alloc(HeapObj::Box(val))?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "Rc::new" => {
+            let val = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::new expects 1 arg".into()))?;
+            let hid = heap.alloc(HeapObj::RcBox {
+                val: Some(val),
+                strong: 1,
+                weak: 0,
+            })?;
+            Ok((Value::Rc(hid), 2))
+        }
+        "Rc::clone" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::clone expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::clone on {rv:?}")));
+            };
+            let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? else {
+                return Err(VmError::InvalidBytecode("Rc::clone target not RcBox".into()));
+            };
+            *strong = strong.saturating_add(1);
+            Ok((Value::Rc(hid), 2))
+        }
+        "Rc::strong_count" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::strong_count expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::strong_count on {rv:?}")));
+            };
+            let HeapObj::RcBox { strong, .. } = heap.get(hid)? else {
+                return Err(VmError::InvalidBytecode("Rc::strong_count target not RcBox".into()));
+            };
+            Ok((Value::Usize(*strong as u64), 1))
+        }
+        "Rc::weak_count" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::weak_count expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::weak_count on {rv:?}")));
+            };
+            let HeapObj::RcBox { weak, .. } = heap.get(hid)? else {
+                return Err(VmError::InvalidBytecode("Rc::weak_count target not RcBox".into()));
+            };
+            Ok((Value::Usize(*weak as u64), 1))
+        }
+        "Rc::ptr_eq" => {
+            let a = peel_ref_or_box(module, heap, locals, &args[0])?;
+            let b = peel_ref_or_box(module, heap, locals, &args[1])?;
+            let (Value::Rc(ha), Value::Rc(hb)) = (a, b) else {
+                return Err(VmError::InvalidBytecode("Rc::ptr_eq expects two Rc".into()));
+            };
+            Ok((Value::Bool(ha == hb), 1))
+        }
+        "Rc::downgrade" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::downgrade expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::downgrade on {rv:?}")));
+            };
+            let HeapObj::RcBox { weak, .. } = heap.get_mut(hid)? else {
+                return Err(VmError::InvalidBytecode("Rc::downgrade target not RcBox".into()));
+            };
+            *weak = weak.saturating_add(1);
+            Ok((Value::Weak(Some(hid)), 2))
+        }
+        "Rc::try_unwrap" => {
+            let arg = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::try_unwrap expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, &arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::try_unwrap on {rv:?}")));
+            };
+            let unwrap_res = match heap.get_mut(hid)? {
+                HeapObj::RcBox { val, strong, .. } => {
+                    if *strong == 1 {
+                        let inner = val.take().ok_or_else(|| {
+                            VmError::InvalidBytecode("Rc::try_unwrap on empty RcBox".into())
+                        })?;
+                        *strong = 0;
+                        Ok(inner)
+                    } else {
+                        Err(Value::Rc(hid))
+                    }
+                }
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "Rc::try_unwrap target not RcBox".into(),
+                    ));
+                }
+            };
+            let rhid = heap.alloc(HeapObj::Result(unwrap_res))?;
+            Ok((Value::Heap(rhid), 2))
+        }
+        "Rc::get_mut" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Rc::get_mut expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Rc(hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Rc::get_mut on {rv:?}")));
+            };
+            let eligible = match heap.get(hid)? {
+                HeapObj::RcBox { strong, weak, .. } => *strong == 1 && *weak == 0,
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "Rc::get_mut target not RcBox".into(),
+                    ));
+                }
+            };
+            let opt = if eligible {
+                Some(Value::Ref(Place {
+                    root: PlaceRoot::Heap(hid),
+                    proj: vec![Projection::Deref],
+                    is_mut: true,
+                }))
+            } else {
+                None
+            };
+            let ohid = heap.alloc(HeapObj::Option(opt))?;
+            Ok((Value::Heap(ohid), 2))
+        }
+        "Rc::make_mut" => {
+            let mut cur_place = match args.first() {
+                Some(Value::Ref(p)) => p.clone(),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "Rc::make_mut expects &mut Rc, got {other:?}"
+                    )));
+                }
+            };
+            let cur_rc = loop {
+                let v = read_place_value(module, heap, locals, &cur_place)?;
+                match v {
+                    Value::Ref(next_p) => cur_place = next_p,
+                    other => break other,
+                }
+            };
+            let Value::Rc(old_hid) = cur_rc else {
+                return Err(VmError::InvalidBytecode(format!(
+                    "Rc::make_mut target not Rc: {cur_rc:?}"
+                )));
+            };
+            let (strong, weak) = match heap.get(old_hid)? {
+                HeapObj::RcBox { strong, weak, .. } => (*strong, *weak),
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "Rc::make_mut target not RcBox".into(),
+                    ));
+                }
+            };
+            if strong == 1 && weak == 0 {
+                return Ok((
+                    Value::Ref(Place {
+                        root: PlaceRoot::Heap(old_hid),
+                        proj: vec![Projection::Deref],
+                        is_mut: true,
+                    }),
+                    2,
+                ));
+            }
+            let new_inner = if strong == 1 {
+                let HeapObj::RcBox { val, strong, .. } = heap.get_mut(old_hid)? else {
+                    unreachable!();
+                };
+                *strong = 0;
+                val.take().ok_or_else(|| {
+                    VmError::InvalidBytecode("Rc::make_mut on empty RcBox".into())
+                })?
+            } else {
+                let inner = match heap.get(old_hid)? {
+                    HeapObj::RcBox {
+                        val: Some(inner), ..
+                    } => inner.clone(),
+                    _ => {
+                        return Err(VmError::InvalidBytecode(
+                            "Rc::make_mut on empty RcBox".into(),
+                        ));
+                    }
+                };
+                heap.deep_clone_value(&inner)?
+            };
+            let new_hid = heap.alloc(HeapObj::RcBox {
+                val: Some(new_inner),
+                strong: 1,
+                weak: 0,
+            })?;
+            write_place_value(module, heap, locals, &cur_place, Value::Rc(new_hid))?;
+            Ok((
+                Value::Ref(Place {
+                    root: PlaceRoot::Heap(new_hid),
+                    proj: vec![Projection::Deref],
+                    is_mut: true,
+                }),
+                4,
+            ))
+        }
+        "Weak::new" => Ok((Value::Weak(None), 1)),
+        "Weak::clone" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Weak::clone expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Weak(opt_hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Weak::clone on {rv:?}")));
+            };
+            if let Some(hid) = opt_hid {
+                let HeapObj::RcBox { weak, .. } = heap.get_mut(hid)? else {
+                    return Err(VmError::InvalidBytecode("Weak::clone target not RcBox".into()));
+                };
+                *weak = weak.saturating_add(1);
+            }
+            Ok((Value::Weak(opt_hid), 2))
+        }
+        "Weak::upgrade" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Weak::upgrade expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Weak(opt_hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Weak::upgrade on {rv:?}")));
+            };
+            let upgraded = if let Some(hid) = opt_hid {
+                let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? else {
+                    return Err(VmError::InvalidBytecode("Weak::upgrade target not RcBox".into()));
+                };
+                if *strong > 0 {
+                    *strong = strong.saturating_add(1);
+                    Some(Value::Rc(hid))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ohid = heap.alloc(HeapObj::Option(upgraded))?;
+            Ok((Value::Heap(ohid), 2))
+        }
+        "Weak::strong_count" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Weak::strong_count expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Weak(opt_hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Weak::strong_count on {rv:?}")));
+            };
+            let count = match opt_hid {
+                Some(hid) => match heap.get(hid)? {
+                    HeapObj::RcBox { strong, .. } => *strong as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            Ok((Value::Usize(count), 1))
+        }
+        "Weak::weak_count" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| VmError::InvalidBytecode("Weak::weak_count expects 1 arg".into()))?;
+            let rv = peel_ref_or_box(module, heap, locals, arg)?;
+            let Value::Weak(opt_hid) = rv else {
+                return Err(VmError::InvalidBytecode(format!("Weak::weak_count on {rv:?}")));
+            };
+            let count = match opt_hid {
+                Some(hid) => match heap.get(hid)? {
+                    HeapObj::RcBox { strong, weak, .. } if *strong > 0 => *weak as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            Ok((Value::Usize(count), 1))
+        }
+        "RefCell::new" => {
+            let val = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("RefCell::new expects 1 arg".into()))?;
+            let hid = heap.alloc(HeapObj::RefCell {
+                val,
+                borrow_state: 0,
+            })?;
+            Ok((Value::Heap(hid), 2))
+        }
+        "Cell::new" => {
+            let val = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("Cell::new expects 1 arg".into()))?;
+            let hid = heap.alloc(HeapObj::Cell(val))?;
             Ok((Value::Heap(hid), 2))
         }
         "Regex::new" => {
@@ -1250,6 +1551,26 @@ pub fn construct_default_value(
             let iv = construct_default_value(module, heap, inner, depth + 1)?;
             Ok(Value::Heap(heap.alloc(HeapObj::Box(iv))?))
         }
+        CheckedTy::Rc(inner) => {
+            let iv = construct_default_value(module, heap, inner, depth + 1)?;
+            Ok(Value::Rc(heap.alloc(HeapObj::RcBox {
+                val: Some(iv),
+                strong: 1,
+                weak: 0,
+            })?))
+        }
+        CheckedTy::Weak(_) => Ok(Value::Weak(None)),
+        CheckedTy::RefCell(inner) => {
+            let iv = construct_default_value(module, heap, inner, depth + 1)?;
+            Ok(Value::Heap(heap.alloc(HeapObj::RefCell {
+                val: iv,
+                borrow_state: 0,
+            })?))
+        }
+        CheckedTy::Cell(inner) => {
+            let iv = construct_default_value(module, heap, inner, depth + 1)?;
+            Ok(Value::Heap(heap.alloc(HeapObj::Cell(iv))?))
+        }
         CheckedTy::Tuple(elems) => {
             let mut vals = Vec::with_capacity(elems.len());
             for e in elems {
@@ -1873,6 +2194,11 @@ pub fn eval_method<L: LocalWriter>(
         "f32" => eval_f32_method(module, heap, locals, method, receiver, args),
         "f64" => eval_f64_method(module, heap, locals, method, receiver, args),
         "int" => eval_int_method(module, heap, locals, method, receiver, args),
+        "Rc" => eval_rc_method(module, heap, locals, method, receiver),
+        "Weak" => eval_weak_method(module, heap, locals, method, receiver),
+        "RefCell" => eval_refcell_method(module, heap, locals, method, receiver, args),
+        "Cell" => eval_cell_method(module, heap, locals, method, receiver, args),
+        "BorrowError" => eval_borrow_error_method(module, heap, locals, method, receiver),
         "Grant" => {
             // Ensure Caps unused warning is not triggered
             let _ = caps;
@@ -2964,9 +3290,12 @@ fn eval_vec_method<L: LocalWriter>(
         }
         "clear" => {
             let hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
-            match heap.get_mut(hid)? {
-                HeapObj::Vec(v) => v.clear(),
+            let drained = match heap.get_mut(hid)? {
+                HeapObj::Vec(v) => std::mem::take(v),
                 other => return Err(VmError::InvalidBytecode(format!("Vec::clear on {other:?}"))),
+            };
+            for item in drained.into_iter().rev() {
+                heap.drop_value(item)?;
             }
             heap.sync_slot_cost(hid)?;
             Ok(MethodAction::Done {
@@ -2977,13 +3306,22 @@ fn eval_vec_method<L: LocalWriter>(
         "truncate" => {
             let new_len = as_usize_arg(&args[0], "Vec::truncate")?;
             let hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
-            match heap.get_mut(hid)? {
-                HeapObj::Vec(v) => v.truncate(new_len),
+            let drained = match heap.get_mut(hid)? {
+                HeapObj::Vec(v) => {
+                    if new_len < v.len() {
+                        v.drain(new_len..).collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "Vec::truncate on {other:?}"
                     )));
                 }
+            };
+            for item in drained.into_iter().rev() {
+                heap.drop_value(item)?;
             }
             heap.sync_slot_cost(hid)?;
             Ok(MethodAction::Done {
@@ -3797,10 +4135,18 @@ fn eval_map_method<L: LocalWriter>(
         }
         "clear" => {
             let mhid = resolve_mut_heap_id(module, heap, locals, receiver)?;
-            match heap.get_mut(mhid)? {
-                HeapObj::BTreeMap(m) => m.clear(),
-                HeapObj::HashMap(m) => m.clear(),
+            let drained: Vec<(Value, Value)> = match heap.get_mut(mhid)? {
+                HeapObj::BTreeMap(m) => std::mem::take(m).into_values().collect(),
+                HeapObj::HashMap(m) => {
+                    let items: Vec<(Value, Value)> = m.values().cloned().collect();
+                    m.clear();
+                    items
+                }
                 other => return Err(VmError::InvalidBytecode(format!("Map::clear on {other:?}"))),
+            };
+            for (k, v) in drained {
+                heap.drop_value(v)?;
+                heap.drop_value(k)?;
             }
             heap.sync_slot_cost(mhid)?;
             Ok(MethodAction::Done {
@@ -4056,10 +4402,17 @@ fn eval_set_method<L: LocalWriter>(
         }
         "clear" => {
             let shid = resolve_mut_heap_id(module, heap, locals, receiver)?;
-            match heap.get_mut(shid)? {
-                HeapObj::BTreeSet(s) => s.clear(),
-                HeapObj::HashSet(s) => s.clear(),
+            let drained: Vec<Value> = match heap.get_mut(shid)? {
+                HeapObj::BTreeSet(s) => std::mem::take(s).into_values().collect(),
+                HeapObj::HashSet(s) => {
+                    let items: Vec<Value> = s.values().cloned().collect();
+                    s.clear();
+                    items
+                }
                 other => return Err(VmError::InvalidBytecode(format!("Set::clear on {other:?}"))),
+            };
+            for v in drained {
+                heap.drop_value(v)?;
             }
             heap.sync_slot_cost(shid)?;
             Ok(MethodAction::Done {
@@ -5016,6 +5369,400 @@ fn eval_int_method(
         Value::Usize(x) => int_ops!(u64, x, Value::Usize, u64, Value::Usize),
         other => Err(VmError::InvalidBytecode(format!(
             "expected integer receiver for `{method}`, got {other:?}"
+        ))),
+    }
+}
+
+fn eval_rc_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &L,
+    method: &str,
+    receiver: &Value,
+) -> Result<MethodAction, VmError> {
+    let rv = peel_ref_or_box(module, heap, locals, receiver)?;
+    let Value::Rc(hid) = rv else {
+        return Err(VmError::InvalidBytecode(format!(
+            "Rc::{method} on {rv:?}"
+        )));
+    };
+    match method {
+        "clone" => {
+            let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? else {
+                return Err(VmError::InvalidBytecode("Rc target not RcBox".into()));
+            };
+            *strong = strong.saturating_add(1);
+            Ok(MethodAction::Done {
+                val: Value::Rc(hid),
+                fuel: 2,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!("unknown Rc method `{method}`"))),
+    }
+}
+
+fn eval_weak_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &L,
+    method: &str,
+    receiver: &Value,
+) -> Result<MethodAction, VmError> {
+    let rv = peel_ref_or_box(module, heap, locals, receiver)?;
+    let Value::Weak(opt_hid) = rv else {
+        return Err(VmError::InvalidBytecode(format!(
+            "Weak::{method} on {rv:?}"
+        )));
+    };
+    match method {
+        "clone" => {
+            if let Some(hid) = opt_hid {
+                let HeapObj::RcBox { weak, .. } = heap.get_mut(hid)? else {
+                    return Err(VmError::InvalidBytecode("Weak target not RcBox".into()));
+                };
+                *weak = weak.saturating_add(1);
+            }
+            Ok(MethodAction::Done {
+                val: Value::Weak(opt_hid),
+                fuel: 2,
+            })
+        }
+        "upgrade" => {
+            let upgraded = if let Some(hid) = opt_hid {
+                let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? else {
+                    return Err(VmError::InvalidBytecode("Weak target not RcBox".into()));
+                };
+                if *strong > 0 {
+                    *strong = strong.saturating_add(1);
+                    Some(Value::Rc(hid))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ohid = heap.alloc(HeapObj::Option(upgraded))?;
+            Ok(MethodAction::Done {
+                val: Value::Heap(ohid),
+                fuel: 2,
+            })
+        }
+        "strong_count" => {
+            let count = match opt_hid {
+                Some(hid) => match heap.get(hid)? {
+                    HeapObj::RcBox { strong, .. } => *strong as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            Ok(MethodAction::Done {
+                val: Value::Usize(count),
+                fuel: 1,
+            })
+        }
+        "weak_count" => {
+            let count = match opt_hid {
+                Some(hid) => match heap.get(hid)? {
+                    HeapObj::RcBox { strong, weak, .. } if *strong > 0 => *weak as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            Ok(MethodAction::Done {
+                val: Value::Usize(count),
+                fuel: 1,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!("unknown Weak method `{method}`"))),
+    }
+}
+
+fn eval_refcell_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &L,
+    method: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<MethodAction, VmError> {
+    let cell_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+    match method {
+        "borrow" => {
+            let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode("RefCell::borrow on non-RefCell".into()));
+            };
+            if *borrow_state < 0 {
+                return Err(vm_panic("RefCell already mutably borrowed"));
+            }
+            *borrow_state += 1;
+            let ghid = heap.alloc(HeapObj::RefGuard {
+                cell_hid,
+                is_mut: false,
+                active: true,
+            })?;
+            Ok(MethodAction::Done {
+                val: Value::RefGuard(ghid),
+                fuel: 2,
+            })
+        }
+        "borrow_mut" => {
+            let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "RefCell::borrow_mut on non-RefCell".into(),
+                ));
+            };
+            if *borrow_state != 0 {
+                return Err(vm_panic("RefCell already borrowed"));
+            }
+            *borrow_state = -1;
+            let ghid = heap.alloc(HeapObj::RefGuard {
+                cell_hid,
+                is_mut: true,
+                active: true,
+            })?;
+            Ok(MethodAction::Done {
+                val: Value::RefGuard(ghid),
+                fuel: 2,
+            })
+        }
+        "try_borrow" => {
+            let can_borrow = match heap.get_mut(cell_hid)? {
+                HeapObj::RefCell { borrow_state, .. } => {
+                    if *borrow_state < 0 {
+                        false
+                    } else {
+                        *borrow_state += 1;
+                        true
+                    }
+                }
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "RefCell::try_borrow on non-RefCell".into(),
+                    ));
+                }
+            };
+            let res = if can_borrow {
+                let ghid = heap.alloc(HeapObj::RefGuard {
+                    cell_hid,
+                    is_mut: false,
+                    active: true,
+                })?;
+                Ok(Value::RefGuard(ghid))
+            } else {
+                let ehid = heap.alloc(HeapObj::BorrowError)?;
+                Err(Value::Heap(ehid))
+            };
+            let rhid = heap.alloc(HeapObj::Result(res))?;
+            Ok(MethodAction::Done {
+                val: Value::Heap(rhid),
+                fuel: 2,
+            })
+        }
+        "try_borrow_mut" => {
+            let can_borrow = match heap.get_mut(cell_hid)? {
+                HeapObj::RefCell { borrow_state, .. } => {
+                    if *borrow_state != 0 {
+                        false
+                    } else {
+                        *borrow_state = -1;
+                        true
+                    }
+                }
+                _ => {
+                    return Err(VmError::InvalidBytecode(
+                        "RefCell::try_borrow_mut on non-RefCell".into(),
+                    ));
+                }
+            };
+            let res = if can_borrow {
+                let ghid = heap.alloc(HeapObj::RefGuard {
+                    cell_hid,
+                    is_mut: true,
+                    active: true,
+                })?;
+                Ok(Value::RefGuard(ghid))
+            } else {
+                let ehid = heap.alloc(HeapObj::BorrowMutError)?;
+                Err(Value::Heap(ehid))
+            };
+            let rhid = heap.alloc(HeapObj::Result(res))?;
+            Ok(MethodAction::Done {
+                val: Value::Heap(rhid),
+                fuel: 2,
+            })
+        }
+        "replace" => {
+            let new_v = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("RefCell::replace expects 1 arg".into()))?;
+            let HeapObj::RefCell { val, borrow_state } = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "RefCell::replace on non-RefCell".into(),
+                ));
+            };
+            if *borrow_state != 0 {
+                return Err(vm_panic("RefCell already borrowed"));
+            }
+            let old = std::mem::replace(val, new_v);
+            Ok(MethodAction::Done { val: old, fuel: 2 })
+        }
+        "into_inner" => {
+            let HeapObj::RefCell { val, .. } = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "RefCell::into_inner on non-RefCell".into(),
+                ));
+            };
+            let old = std::mem::replace(val, Value::Unit);
+            Ok(MethodAction::Done { val: old, fuel: 2 })
+        }
+        "get_mut" => {
+            let HeapObj::RefCell { .. } = heap.get(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "RefCell::get_mut on non-RefCell".into(),
+                ));
+            };
+            Ok(MethodAction::Done {
+                val: Value::Ref(Place {
+                    root: PlaceRoot::Heap(cell_hid),
+                    proj: vec![Projection::Deref],
+                    is_mut: true,
+                }),
+                fuel: 1,
+            })
+        }
+        "clone" => {
+            let cloned = heap.deep_clone_value(&Value::Heap(cell_hid))?;
+            Ok(MethodAction::Done {
+                val: cloned,
+                fuel: 3,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!(
+            "unknown RefCell method `{method}`"
+        ))),
+    }
+}
+
+fn eval_cell_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &L,
+    method: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<MethodAction, VmError> {
+    let cell_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+    match method {
+        "get" => {
+            let cur = match heap.get(cell_hid)? {
+                HeapObj::Cell(v) => v.clone(),
+                _ => return Err(VmError::InvalidBytecode("Cell::get on non-Cell".into())),
+            };
+            let copied = heap.copy_if_copy_aggregate(module, &cur)?;
+            Ok(MethodAction::Done {
+                val: copied,
+                fuel: 2,
+            })
+        }
+        "set" => {
+            let new_v = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("Cell::set expects 1 arg".into()))?;
+            let HeapObj::Cell(val) = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode("Cell::set on non-Cell".into()));
+            };
+            let old = std::mem::replace(val, new_v);
+            heap.drop_value(old)?;
+            Ok(MethodAction::Done {
+                val: Value::Unit,
+                fuel: 2,
+            })
+        }
+        "replace" => {
+            let new_v = args
+                .first()
+                .cloned()
+                .ok_or_else(|| VmError::InvalidBytecode("Cell::replace expects 1 arg".into()))?;
+            let HeapObj::Cell(val) = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode("Cell::replace on non-Cell".into()));
+            };
+            let old = std::mem::replace(val, new_v);
+            Ok(MethodAction::Done { val: old, fuel: 2 })
+        }
+        "into_inner" => {
+            let HeapObj::Cell(val) = heap.get_mut(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "Cell::into_inner on non-Cell".into(),
+                ));
+            };
+            let old = std::mem::replace(val, Value::Unit);
+            Ok(MethodAction::Done { val: old, fuel: 2 })
+        }
+        "get_mut" => {
+            let HeapObj::Cell(_) = heap.get(cell_hid)? else {
+                return Err(VmError::InvalidBytecode(
+                    "Cell::get_mut on non-Cell".into(),
+                ));
+            };
+            Ok(MethodAction::Done {
+                val: Value::Ref(Place {
+                    root: PlaceRoot::Heap(cell_hid),
+                    proj: vec![Projection::Deref],
+                    is_mut: true,
+                }),
+                fuel: 1,
+            })
+        }
+        "clone" => {
+            let cloned = heap.deep_clone_value(&Value::Heap(cell_hid))?;
+            Ok(MethodAction::Done {
+                val: cloned,
+                fuel: 3,
+            })
+        }
+        _ => Err(VmError::InvalidBytecode(format!(
+            "unknown Cell method `{method}`"
+        ))),
+    }
+}
+
+fn eval_borrow_error_method<L: LocalWriter>(
+    module: &BcModule,
+    heap: &mut MeteredHeap,
+    locals: &L,
+    method: &str,
+    receiver: &Value,
+) -> Result<MethodAction, VmError> {
+    let rv = peel_ref_or_box(module, heap, locals, receiver)?;
+    let Value::Heap(hid) = rv else {
+        return Err(VmError::InvalidBytecode(format!(
+            "BorrowError::{method} on {rv:?}"
+        )));
+    };
+    match method {
+        "clone" => match heap.get(hid)? {
+            HeapObj::BorrowError => {
+                let nhid = heap.alloc(HeapObj::BorrowError)?;
+                Ok(MethodAction::Done {
+                    val: Value::Heap(nhid),
+                    fuel: 1,
+                })
+            }
+            HeapObj::BorrowMutError => {
+                let nhid = heap.alloc(HeapObj::BorrowMutError)?;
+                Ok(MethodAction::Done {
+                    val: Value::Heap(nhid),
+                    fuel: 1,
+                })
+            }
+            other => Err(VmError::InvalidBytecode(format!(
+                "BorrowError::clone on {other:?}"
+            ))),
+        },
+        _ => Err(VmError::InvalidBytecode(format!(
+            "unknown BorrowError method `{method}`"
         ))),
     }
 }

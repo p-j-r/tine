@@ -2087,3 +2087,234 @@ pub async fn run(_cx: Cx) -> Result<()> { let _ = BadErr; Ok(()) }
     )
     .expect("rejection parity for Error without Display/Debug");
 }
+
+#[test]
+fn b4_rc_weak_refcell_cell_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+use std::cell::{RefCell, Cell};
+use std::error::Error;
+
+#[derive(Debug)]
+struct Node {
+    name: String,
+    parent: Weak<RefCell<Node>>,
+    children: Vec<Rc<RefCell<Node>>>,
+    score: Cell<i32>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // Tree with Weak parents & Rc<RefCell<Node>> children
+    let root = Rc::new(RefCell::new(Node {
+        name: "root".to_string(),
+        parent: Weak::new(),
+        children: Vec::new(),
+        score: Cell::new(10),
+    }));
+    let child = Rc::new(RefCell::new(Node {
+        name: "child".to_string(),
+        parent: Rc::downgrade(&root),
+        children: Vec::new(),
+        score: Cell::new(25),
+    }));
+    root.borrow_mut().children.push(Rc::clone(&child));
+
+    let s1 = Rc::strong_count(&root);
+    let w1 = Rc::weak_count(&root);
+    let up_name = child.borrow().parent.upgrade().map(|p| p.borrow().name.clone()).unwrap();
+    let weak_ref = Rc::downgrade(&child);
+    let ws1 = weak_ref.strong_count();
+    let ww1 = weak_ref.weak_count();
+    let eq_self = Rc::ptr_eq(&root.borrow().children[0], &child);
+
+    // Drop strong refs to child and confirm Weak fails upgrade and reports 0 weak_count
+    root.borrow_mut().children.clear();
+    drop(child);
+    let up_after = weak_ref.upgrade().is_none();
+    let ws2 = weak_ref.strong_count();
+    let ww2 = weak_ref.weak_count();
+
+    // try_borrow / try_borrow_mut & BorrowError / BorrowMutError
+    let cell = RefCell::new(Pair { a: 3, b: 4 });
+    let dbg_unborrowed = format!("{:?}", cell);
+    let g_mut = cell.borrow_mut();
+    let dbg_borrowed = format!("{:?}", cell);
+    let e_read = match cell.try_borrow() {
+        Err(e) => e,
+        Ok(_) => panic!("expected borrow error"),
+    };
+    let e_write = match cell.try_borrow_mut() {
+        Err(e) => e,
+        Ok(_) => panic!("expected borrow_mut error"),
+    };
+    let err_msgs = format!(
+        "{}|{:?}|{}|{:?}|{}",
+        e_read,
+        e_read,
+        e_write,
+        e_write,
+        e_read.source().is_none()
+    );
+    drop(g_mut);
+
+    let old_rep = cell.replace(Pair { a: 7, b: 8 });
+    let taken = cell.take();
+    let cur_after_take = cell.borrow().clone();
+    let cell_cloned = cell.clone();
+    *cell_cloned.borrow_mut() = Pair { a: 9, b: 10 };
+    let eq_cells = cell == cell_cloned;
+    let moved_out = cell.into_inner();
+
+    // Rc::get_mut / Rc::make_mut / Rc::try_unwrap
+    let mut cow = Rc::new(String::from("hi"));
+    let can_get_alive = Rc::get_mut(&mut cow).is_some();
+    let cow_w = Rc::downgrade(&cow);
+    let can_get_weak = Rc::get_mut(&mut cow).is_some();
+    Rc::make_mut(&mut cow).push('!');
+    let cow_weak_alive = cow_w.upgrade().is_some();
+
+    let mut cow2 = Rc::clone(&cow);
+    Rc::make_mut(&mut cow2).push('?');
+    let ptr_diff = !Rc::ptr_eq(&cow, &cow2);
+    let unwrap_err = Rc::try_unwrap(Rc::clone(&cow));
+    let got_err = unwrap_err.is_err();
+    drop(unwrap_err);
+    let cow_s = cow.to_string();
+    let unwrapped = Rc::try_unwrap(cow).unwrap();
+
+    // Cell operations + Debug + destructuring temp drops
+    let c = Cell::new(100);
+    c.set(200);
+    let prev = c.replace(300);
+    let took = c.take();
+    let c_clone = c.clone();
+    c_clone.set(42);
+    let mut c_dbg_val = Cell::new(5);
+    *c_dbg_val.get_mut() += 2;
+    let c_dbg = format!("{:?}", c_dbg_val);
+    let c_inner = c_dbg_val.into_inner();
+
+    // BTreeMap with Rc<String> keys & tuple destructure `(a, _)` temp drop
+    let mut map: BTreeMap<Rc<String>, i32> = BTreeMap::new();
+    let k1 = Rc::new("alpha".to_string());
+    map.insert(Rc::clone(&k1), 11);
+    map.insert(Rc::new("beta".to_string()), 22);
+    let map_got = map[&k1];
+
+    let rc_keep = Rc::new(55);
+    let rc_drop = Rc::new(66);
+    let (kept, _) = (Rc::clone(&rc_keep), Rc::clone(&rc_drop));
+    let sc_keep_before = Rc::strong_count(&rc_keep);
+    let sc_drop_after = Rc::strong_count(&rc_drop);
+    drop(kept);
+    let sc_keep_after = Rc::strong_count(&rc_keep);
+
+    // Borrow temporary in if condition must drop before mut borrow in body
+    let flag = RefCell::new(true);
+    if *flag.borrow() {
+        *flag.borrow_mut() = false;
+    }
+
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        s1, w1, up_name, ws1, ww1, eq_self, up_after, ws2, ww2,
+        dbg_unborrowed, dbg_borrowed, err_msgs,
+        old_rep, taken, cur_after_take, eq_cells, moved_out,
+        can_get_alive, can_get_weak, cow_s, cow_weak_alive,
+        cow2, ptr_diff, got_err, unwrapped,
+        prev, took, c_clone.get(), c_dbg, c_inner,
+        map_got, sc_keep_before, sc_drop_after, sc_keep_after, *flag.borrow()
+    );
+    Ok(())
+}
+"#;
+    let rep = run_differential(src, HostCallLog::default()).expect("b4_rc_weak_refcell_cell_parity");
+    assert_eq!(rep.vm.stdout, rep.rustc.stdout);
+    assert_eq!(rep.vm.outcome, rep.rustc.outcome);
+}
+
+#[test]
+fn b4_refcell_borrow_panic_parity() {
+    for (label, stmt, expected) in [
+        (
+            "double_borrow_mut",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _b = c.borrow_mut();",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_then_borrow_mut",
+            "let c = RefCell::new(1); let _a = c.borrow(); let _b = c.borrow_mut();",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_mut_then_borrow",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _b = c.borrow();",
+            "RefCell already mutably borrowed",
+        ),
+        (
+            "borrow_mut_then_replace",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _ = c.replace(2);",
+            "RefCell already borrowed",
+        ),
+        (
+            "borrow_mut_then_clone",
+            "let c = RefCell::new(1); let _a = c.borrow_mut(); let _ = c.clone();",
+            "RefCell already mutably borrowed",
+        ),
+    ] {
+        let src = format!(
+            "use tine_std::prelude::*;\nuse std::cell::RefCell;\npub async fn run(_cx: Cx) -> Result<()> {{ {stmt} Ok(()) }}"
+        );
+        assert_panic_differential(label, &src, expected);
+    }
+
+    // Rejection parity for B4 address-exposure and thread-sync rejections
+    for bad in [
+        r#"
+use tine_std::prelude::*;
+use std::rc::Rc;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let r = Rc::new(1);
+    let _p = Rc::as_ptr(&r);
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let x = 1;
+    let _ = format!("{:p}", &x);
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let x = 1;
+    let _p = &x as *const i32;
+    Ok(())
+}
+"#,
+        r#"
+use tine_std::prelude::*;
+use std::sync::Arc;
+pub async fn run(_cx: Cx) -> Result<()> { let _ = Arc::new(1); Ok(()) }
+"#,
+        r#"
+use tine_std::prelude::*;
+use std::cell::UnsafeCell;
+pub async fn run(_cx: Cx) -> Result<()> { let _ = UnsafeCell::new(1); Ok(()) }
+"#,
+    ] {
+        let res = run_differential(bad, HostCallLog::default());
+        assert!(res.is_err(), "expected rejection for:\n{bad}");
+    }
+}

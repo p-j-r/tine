@@ -1759,6 +1759,24 @@ fn encode_value(e: &mut Encoder, val: &Value, depth: usize) -> Result<(), SnapEr
             e.require_v3()?;
             e.u8(24);
         }
+        Value::Rc(hid) => {
+            e.require_v3()?;
+            e.u8(25);
+            e.u32(hid.0);
+        }
+        Value::Weak(opt_hid) => {
+            e.require_v3()?;
+            e.u8(26);
+            e.opt(opt_hid, |e, h| {
+                e.u32(h.0);
+                Ok(())
+            })?;
+        }
+        Value::RefGuard(ghid) => {
+            e.require_v3()?;
+            e.u8(27);
+            e.u32(ghid.0);
+        }
     }
     Ok(())
 }
@@ -1817,6 +1835,18 @@ fn decode_value(d: &mut Decoder<'_>, depth: usize) -> Result<Value, SnapError> {
         24 => {
             d.require_v3()?;
             Ok(Value::FmtError)
+        }
+        25 => {
+            d.require_v3()?;
+            Ok(Value::Rc(HeapId(d.read_u32()?)))
+        }
+        26 => {
+            d.require_v3()?;
+            Ok(Value::Weak(d.read_opt(|d| Ok(HeapId(d.read_u32()?)))?))
+        }
+        27 => {
+            d.require_v3()?;
+            Ok(Value::RefGuard(HeapId(d.read_u32()?)))
         }
         tag => Err(SnapError::InvalidTag { kind: "Value", tag }),
     }
@@ -2370,6 +2400,43 @@ fn encode_heap_obj(e: &mut Encoder, obj: &HeapObj) -> Result<(), SnapError> {
             e.u8(28);
             encode_value(e, v, 0)?;
         }
+        HeapObj::RcBox { val, strong, weak } => {
+            e.require_v3()?;
+            e.u8(29);
+            e.opt(val, |e, v| encode_value(e, v, 0))?;
+            e.usize_u64(*strong);
+            e.usize_u64(*weak);
+        }
+        HeapObj::RefCell { val, borrow_state } => {
+            e.require_v3()?;
+            e.u8(30);
+            encode_value(e, val, 0)?;
+            e.i64(*borrow_state);
+        }
+        HeapObj::RefGuard {
+            cell_hid,
+            is_mut,
+            active,
+        } => {
+            e.require_v3()?;
+            e.u8(31);
+            e.u32(cell_hid.0);
+            e.bool(*is_mut);
+            e.bool(*active);
+        }
+        HeapObj::Cell(val) => {
+            e.require_v3()?;
+            e.u8(32);
+            encode_value(e, val, 0)?;
+        }
+        HeapObj::BorrowError => {
+            e.require_v3()?;
+            e.u8(33);
+        }
+        HeapObj::BorrowMutError => {
+            e.require_v3()?;
+            e.u8(34);
+        }
     }
     Ok(())
 }
@@ -2543,6 +2610,41 @@ fn decode_heap_obj(d: &mut Decoder<'_>) -> Result<HeapObj, SnapError> {
         28 => {
             d.require_v3()?;
             Ok(HeapObj::DynError(decode_value(d, 0)?))
+        }
+        29 => {
+            d.require_v3()?;
+            Ok(HeapObj::RcBox {
+                val: d.read_opt(|d| decode_value(d, 0))?,
+                strong: d.read_usize_u64()?,
+                weak: d.read_usize_u64()?,
+            })
+        }
+        30 => {
+            d.require_v3()?;
+            Ok(HeapObj::RefCell {
+                val: decode_value(d, 0)?,
+                borrow_state: d.read_i64()?,
+            })
+        }
+        31 => {
+            d.require_v3()?;
+            Ok(HeapObj::RefGuard {
+                cell_hid: HeapId(d.read_u32()?),
+                is_mut: d.read_bool()?,
+                active: d.read_bool()?,
+            })
+        }
+        32 => {
+            d.require_v3()?;
+            Ok(HeapObj::Cell(decode_value(d, 0)?))
+        }
+        33 => {
+            d.require_v3()?;
+            Ok(HeapObj::BorrowError)
+        }
+        34 => {
+            d.require_v3()?;
+            Ok(HeapObj::BorrowMutError)
         }
         tag => Err(SnapError::InvalidTag {
             kind: "HeapObj",

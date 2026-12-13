@@ -87,12 +87,41 @@ pub fn read_place_value(
                     Value::Ref(inner_p) => {
                         cur = read_place_value(module, heap, locals, &inner_p)?;
                     }
+                    Value::Rc(hid) => match heap.get(hid)? {
+                        HeapObj::RcBox {
+                            val: Some(inner), ..
+                        } => cur = inner.clone(),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Deref projection on Rc object {other:?}"
+                            )));
+                        }
+                    },
+                    Value::RefGuard(ghid) => match heap.get(ghid)? {
+                        HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                            HeapObj::RefCell { val, .. } => cur = val.clone(),
+                            other => {
+                                return Err(VmError::InvalidBytecode(format!(
+                                    "RefGuard target not RefCell: {other:?}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "RefGuard projection on {other:?}"
+                            )));
+                        }
+                    },
                     Value::Heap(hid) => match heap.get(hid)? {
-                        HeapObj::Box(inner) => cur = inner.clone(),
-                        _ => {
-                            return Err(VmError::InvalidBytecode(
-                                "Deref projection on non-Box heap object".into(),
-                            ));
+                        HeapObj::Box(inner) | HeapObj::Cell(inner) => cur = inner.clone(),
+                        HeapObj::RcBox {
+                            val: Some(inner), ..
+                        } => cur = inner.clone(),
+                        HeapObj::RefCell { val, .. } => cur = val.clone(),
+                        other => {
+                            return Err(VmError::InvalidBytecode(format!(
+                                "Deref projection on non-pointer heap object {other:?}"
+                            )));
                         }
                     },
                     other => {
@@ -470,6 +499,19 @@ fn deref_to_heap_val(
                 }
                 cur = next;
             }
+            Value::Rc(hid) => match heap.get(*hid)? {
+                HeapObj::RcBox {
+                    val: Some(inner), ..
+                } => cur = inner.clone(),
+                _ => return Ok(cur),
+            },
+            Value::RefGuard(ghid) => match heap.get(*ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                    HeapObj::RefCell { val, .. } => cur = val.clone(),
+                    _ => return Ok(cur),
+                },
+                _ => return Ok(cur),
+            },
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {
                     cur = inner.clone();
@@ -506,6 +548,15 @@ fn read_single_step_for_write(
     let single = Place {
         root: match cur {
             Value::Heap(hid) => PlaceRoot::Heap(hid),
+            Value::Rc(hid) => PlaceRoot::Heap(hid),
+            Value::RefGuard(ghid) => match heap.get(ghid)? {
+                HeapObj::RefGuard { cell_hid, .. } => PlaceRoot::Heap(*cell_hid),
+                other => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "RefGuard project target {other:?}"
+                    )));
+                }
+            },
             other => {
                 let p = match other {
                     Value::Ref(rp) => rp,
@@ -568,6 +619,41 @@ fn normalize_place_for_write<L: LocalWriter>(
                 combined.extend(rem);
                 cur_place = Place {
                     root: inner_p.root.clone(),
+                    proj: combined,
+                    is_mut: cur_place.is_mut,
+                };
+                restarted = true;
+                break;
+            }
+            if let Value::RefGuard(ghid) = cur_val
+                && !(i + 1 == cur_place.proj.len() && matches!(proj, Projection::Deref))
+                && let HeapObj::RefGuard { cell_hid, .. } = heap.get(ghid)?
+            {
+                let mut combined = vec![Projection::Deref];
+                if matches!(proj, Projection::Deref) {
+                    combined.extend(cur_place.proj[i + 1..].iter().cloned());
+                } else {
+                    combined.extend(cur_place.proj[i..].iter().cloned());
+                }
+                cur_place = Place {
+                    root: PlaceRoot::Heap(*cell_hid),
+                    proj: combined,
+                    is_mut: cur_place.is_mut,
+                };
+                restarted = true;
+                break;
+            }
+            if let Value::Rc(rhid) = cur_val
+                && !(i + 1 == cur_place.proj.len() && matches!(proj, Projection::Deref))
+            {
+                let mut combined = vec![Projection::Deref];
+                if matches!(proj, Projection::Deref) {
+                    combined.extend(cur_place.proj[i + 1..].iter().cloned());
+                } else {
+                    combined.extend(cur_place.proj[i..].iter().cloned());
+                }
+                cur_place = Place {
+                    root: PlaceRoot::Heap(rhid),
                     proj: combined,
                     is_mut: cur_place.is_mut,
                 };
@@ -674,7 +760,11 @@ pub fn write_place_value<L: LocalWriter>(
     let norm = normalize_place_for_write(module, heap, locals, place)?;
     if norm.proj.is_empty() {
         return match norm.root {
-            PlaceRoot::Local { frame_idx, reg } => locals.set_local(frame_idx, reg, new_val),
+            PlaceRoot::Local { frame_idx, reg } => {
+                let old = locals.get_local(frame_idx, reg)?.clone();
+                locals.set_local(frame_idx, reg, new_val)?;
+                heap.drop_value(old)
+            }
             PlaceRoot::Heap(_) => Err(VmError::InvalidBytecode(
                 "cannot overwrite bare Heap root without projection".into(),
             )),
@@ -698,7 +788,7 @@ pub fn write_place_value<L: LocalWriter>(
 
     let container_val = match &norm.proj[last_idx] {
         Projection::Deref => {
-            // Only deref intermediate `Value::Ref`, keep outermost `HeapObj::Box`!
+            // Only deref intermediate `Value::Ref`, keep outermost `HeapObj::Box`/`Rc`/`RefGuard`!
             let mut v = cur_val;
             for _ in 0..16 {
                 match v {
@@ -714,21 +804,37 @@ pub fn write_place_value<L: LocalWriter>(
         _ => deref_to_heap_val(module, heap, locals, cur_val)?,
     };
 
-    let Value::Heap(hid) = container_val else {
-        return Err(VmError::InvalidBytecode(format!(
-            "cannot mutate {:?} through {:?}",
-            norm.proj[last_idx], container_val
-        )));
+    let hid = match container_val {
+        Value::Heap(hid) | Value::Rc(hid) => hid,
+        Value::RefGuard(ghid) => match heap.get(ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => *cell_hid,
+            other => {
+                return Err(VmError::InvalidBytecode(format!(
+                    "RefGuard target invalid for write: {other:?}"
+                )));
+            }
+        },
+        other => {
+            return Err(VmError::InvalidBytecode(format!(
+                "cannot mutate {:?} through {other:?}",
+                norm.proj[last_idx]
+            )));
+        }
     };
 
-    match &norm.proj[last_idx] {
+    let replaced_old = match &norm.proj[last_idx] {
         Projection::Deref => {
             let obj = heap.get_mut(hid)?;
             match obj {
-                HeapObj::Box(inner) => *inner = new_val,
+                HeapObj::Box(inner)
+                | HeapObj::RcBox {
+                    val: Some(inner), ..
+                }
+                | HeapObj::RefCell { val: inner, .. }
+                | HeapObj::Cell(inner) => Some(std::mem::replace(inner, new_val)),
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
-                        "Deref write on non-Box {other:?}"
+                        "Deref write on non-pointer container {other:?}"
                     )));
                 }
             }
@@ -742,10 +848,14 @@ pub fn write_place_value<L: LocalWriter>(
                     let slot = fs.get_mut(*fidx).ok_or_else(|| {
                         VmError::InvalidBytecode(format!("field index {fidx} out of bounds"))
                     })?;
-                    *slot = new_val;
+                    Some(std::mem::replace(slot, new_val))
                 }
-                HeapObj::Option(Some(inner)) if *fidx == 0 => *inner = new_val,
-                HeapObj::Result(Ok(inner) | Err(inner)) if *fidx == 0 => *inner = new_val,
+                HeapObj::Option(Some(inner)) if *fidx == 0 => {
+                    Some(std::mem::replace(inner, new_val))
+                }
+                HeapObj::Result(Ok(inner) | Err(inner)) if *fidx == 0 => {
+                    Some(std::mem::replace(inner, new_val))
+                }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "Field({fidx}) write on {other:?}"
@@ -757,7 +867,7 @@ pub fn write_place_value<L: LocalWriter>(
             let obj = heap.get_mut(hid)?;
             match obj {
                 HeapObj::Closure { captures, .. } => match captures.get_mut(*cidx) {
-                    Some(ClosureCapture::Owned(v)) => *v = new_val,
+                    Some(ClosureCapture::Owned(v)) => Some(std::mem::replace(v, new_val)),
                     Some(ClosureCapture::Ref(_)) => {
                         return Err(VmError::InvalidBytecode(
                             "unnormalized ClosureCapture::Ref on write".into(),
@@ -790,7 +900,7 @@ pub fn write_place_value<L: LocalWriter>(
                             pc: None,
                         })
                     })?;
-                    *slot = new_val;
+                    Some(std::mem::replace(slot, new_val))
                 }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
@@ -804,7 +914,7 @@ pub fn write_place_value<L: LocalWriter>(
             match obj {
                 HeapObj::BTreeMap(m) => {
                     if let Some((_, v)) = m.get_mut(vk) {
-                        *v = new_val;
+                        Some(std::mem::replace(v, new_val))
                     } else {
                         return Err(VmError::Panic(crate::error::VmPanic {
                             message: "no entry found for key".into(),
@@ -815,7 +925,7 @@ pub fn write_place_value<L: LocalWriter>(
                 }
                 HeapObj::HashMap(m) => {
                     if let Some((_, v)) = m.get_mut(vk) {
-                        *v = new_val;
+                        Some(std::mem::replace(v, new_val))
                     } else {
                         return Err(VmError::Panic(crate::error::VmPanic {
                             message: "no entry found for key".into(),
@@ -841,7 +951,7 @@ pub fn write_place_value<L: LocalWriter>(
                 | HeapObj::Iter(crate::iter::IterNode::Inspect {
                     pending_item: Some(v),
                     ..
-                }) => *v = new_val,
+                }) => Some(std::mem::replace(v, new_val)),
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "IterPendingItem write on invalid iter node".into(),
@@ -855,7 +965,7 @@ pub fn write_place_value<L: LocalWriter>(
                 HeapObj::Iter(crate::iter::IterNode::Peekable {
                     peeked: Some(Some(v)),
                     ..
-                }) => *v = new_val,
+                }) => Some(std::mem::replace(v, new_val)),
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "IterPeekedItem write on invalid peekable".into(),
@@ -866,7 +976,9 @@ pub fn write_place_value<L: LocalWriter>(
         Projection::UserIterState => {
             let obj = heap.get_mut(hid)?;
             match obj {
-                HeapObj::Iter(crate::iter::IterNode::UserIter { state, .. }) => *state = new_val,
+                HeapObj::Iter(crate::iter::IterNode::UserIter { state, .. }) => {
+                    Some(std::mem::replace(state, new_val))
+                }
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "UserIterState write on non-UserIter".into(),
@@ -879,6 +991,9 @@ pub fn write_place_value<L: LocalWriter>(
                 "unsupported mutable write projection {other:?}"
             )));
         }
+    };
+    if let Some(old) = replaced_old {
+        heap.drop_value(old)?;
     }
     heap.sync_slot_cost(hid)?;
     Ok(())
@@ -904,6 +1019,25 @@ pub fn resolve_mut_heap_id<L: LocalWriter>(
             }
             Value::Ref(p) => {
                 cur = read_place_value(module, heap, locals, &p)?;
+            }
+            Value::Rc(rhid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(rhid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Err(VmError::InvalidBytecode("RcBox empty on mut resolve".into()));
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Err(VmError::InvalidBytecode("invalid RefGuard on mut resolve".into()));
+                }
             }
             other => {
                 return Err(VmError::InvalidBytecode(format!(
@@ -960,6 +1094,25 @@ pub fn resolve_str(
             HeapObj::Box(inner) => resolve_str(module, heap, locals, inner),
             other => Err(VmError::InvalidBytecode(format!(
                 "expected String heap object, found {other:?}"
+            ))),
+        },
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => resolve_str(module, heap, locals, inner),
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected Rc<String>, found {other:?}"
+            ))),
+        },
+        Value::RefGuard(ghid) => match heap.get(*ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => resolve_str(module, heap, locals, val),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "expected RefCell in RefGuard for str, found {other:?}"
+                ))),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected RefGuard for str, found {other:?}"
             ))),
         },
         Value::Ref(place) => resolve_str_from_place(module, heap, locals, place),
@@ -1131,6 +1284,25 @@ pub fn resolve_slice(
             }),
             other => Err(VmError::InvalidBytecode(format!(
                 "expected slice/Vec/Array, found {other:?}"
+            ))),
+        },
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => resolve_slice(module, heap, locals, inner),
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected Rc slice target, found {other:?}"
+            ))),
+        },
+        Value::RefGuard(ghid) => match heap.get(*ghid)? {
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => resolve_slice(module, heap, locals, val),
+                other => Err(VmError::InvalidBytecode(format!(
+                    "expected RefCell in RefGuard for slice, found {other:?}"
+                ))),
+            },
+            other => Err(VmError::InvalidBytecode(format!(
+                "expected RefGuard for slice, found {other:?}"
             ))),
         },
         Value::Ref(place) => resolve_slice_from_place(module, heap, locals, place),
@@ -1599,6 +1771,30 @@ pub fn val_eq(
                 (HeapObj::HashSet(a), HeapObj::HashSet(b)) => {
                     Ok(a.len() == b.len() && a.keys().all(|k| b.contains_key(k)))
                 }
+                (HeapObj::BorrowError, HeapObj::BorrowError)
+                | (HeapObj::BorrowMutError, HeapObj::BorrowMutError) => Ok(true),
+                (HeapObj::Cell(a), HeapObj::Cell(b)) => {
+                    val_eq(module, heap, locals, a, b, depth + 1)
+                }
+                (
+                    HeapObj::RefCell {
+                        val: a,
+                        borrow_state: ba,
+                    },
+                    HeapObj::RefCell {
+                        val: b,
+                        borrow_state: bb,
+                    },
+                ) => {
+                    if *ba < 0 || *bb < 0 {
+                        return Err(VmError::Panic(crate::error::VmPanic {
+                            message: "RefCell already mutably borrowed".to_owned(),
+                            fn_idx: None,
+                            pc: None,
+                        }));
+                    }
+                    val_eq(module, heap, locals, a, b, depth + 1)
+                }
                 (HeapObj::Json(a), HeapObj::Json(b)) => {
                     let ja = json_repr_to_std(heap, a, depth + 1)?;
                     let jb = json_repr_to_std(heap, b, depth + 1)?;
@@ -1805,6 +2001,27 @@ pub fn val_partial_cmp(
                 }
                 Ok(Some(a.len().cmp(&b.len())))
             }
+            (HeapObj::BorrowError, HeapObj::BorrowError)
+            | (HeapObj::BorrowMutError, HeapObj::BorrowMutError) => Ok(Some(Ordering::Equal)),
+            (
+                HeapObj::RefCell {
+                    val: a,
+                    borrow_state: ba,
+                },
+                HeapObj::RefCell {
+                    val: b,
+                    borrow_state: bb,
+                },
+            ) => {
+                if *ba < 0 || *bb < 0 {
+                    return Err(VmError::Panic(crate::error::VmPanic {
+                        message: "RefCell already mutably borrowed".to_owned(),
+                        fn_idx: None,
+                        pc: None,
+                    }));
+                }
+                val_partial_cmp(module, heap, locals, a, b, depth + 1)
+            }
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -1860,6 +2077,25 @@ pub fn peel_for_cmp(
                     return Ok(cur);
                 }
                 cur = next;
+            }
+            Value::Rc(hid) => {
+                if let HeapObj::RcBox {
+                    val: Some(inner), ..
+                } = heap.get(*hid)?
+                {
+                    cur = inner.clone();
+                } else {
+                    return Ok(cur);
+                }
+            }
+            Value::RefGuard(ghid) => {
+                if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                    && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+                {
+                    cur = val.clone();
+                } else {
+                    return Ok(cur);
+                }
             }
             Value::Heap(hid) => {
                 if let HeapObj::Box(inner) = heap.get(*hid)? {
@@ -2270,6 +2506,8 @@ fn format_display_inner(
                 let p = peel_for_cmp(module, heap, locals, inner)?;
                 format_display_inner(module, heap, locals, &p, depth + 1)
             }
+            HeapObj::BorrowError => Ok("RefCell already mutably borrowed".to_string()),
+            HeapObj::BorrowMutError => Ok("RefCell already borrowed".to_string()),
             HeapObj::String(s) => Ok(s.clone()),
             HeapObj::TineError { variant, message } => {
                 let msg = match heap.get(*message)? {
@@ -2398,6 +2636,28 @@ fn format_debug_inner(
         Value::Ref(p) => {
             let inner = read_place_value(module, heap, locals, p)?;
             format_debug_inner(module, heap, locals, &inner, pretty, indent, depth + 1)
+        }
+        Value::Weak(_) => Ok("(Weak)".to_string()),
+        Value::Rc(hid) => {
+            if let HeapObj::RcBox {
+                val: Some(inner), ..
+            } = heap.get(*hid)?
+            {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            } else {
+                Ok("<dropped Rc>".to_string())
+            }
+        }
+        Value::RefGuard(ghid) => {
+            if let HeapObj::RefGuard { cell_hid, .. } = heap.get(*ghid)?
+                && let HeapObj::RefCell { val, .. } = heap.get(*cell_hid)?
+            {
+                let p = peel_for_cmp(module, heap, locals, val)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            } else {
+                Ok("<released Ref>".to_string())
+            }
         }
         Value::Heap(hid) => match heap.get(*hid)? {
             HeapObj::String(s) => Ok(format!("{s:?}")),
@@ -2695,6 +2955,47 @@ fn format_debug_inner(
             HeapObj::DynError(inner) => {
                 let p = peel_for_cmp(module, heap, locals, inner)?;
                 format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            }
+            HeapObj::BorrowError => Ok("BorrowError".to_string()),
+            HeapObj::BorrowMutError => Ok("BorrowMutError".to_string()),
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => {
+                let p = peel_for_cmp(module, heap, locals, inner)?;
+                format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+            }
+            HeapObj::RcBox { val: None, .. } => Ok("<dropped Rc>".to_string()),
+            HeapObj::RefGuard { cell_hid, .. } => match heap.get(*cell_hid)? {
+                HeapObj::RefCell { val, .. } => {
+                    let p = peel_for_cmp(module, heap, locals, val)?;
+                    format_debug_inner(module, heap, locals, &p, pretty, indent, depth + 1)
+                }
+                _ => Ok("<released Ref>".to_string()),
+            },
+            HeapObj::RefCell { val, borrow_state } => {
+                let rendered = if *borrow_state < 0 {
+                    "<borrowed>".to_string()
+                } else {
+                    format_debug_inner(module, heap, locals, val, pretty, indent + 4, depth + 1)?
+                };
+                if pretty {
+                    let pad = " ".repeat(indent + 4);
+                    let close_pad = " ".repeat(indent);
+                    Ok(format!("RefCell {{\n{pad}value: {rendered},\n{close_pad}}}"))
+                } else {
+                    Ok(format!("RefCell {{ value: {rendered} }}"))
+                }
+            }
+            HeapObj::Cell(val) => {
+                let rendered =
+                    format_debug_inner(module, heap, locals, val, pretty, indent + 4, depth + 1)?;
+                if pretty {
+                    let pad = " ".repeat(indent + 4);
+                    let close_pad = " ".repeat(indent);
+                    Ok(format!("Cell {{\n{pad}value: {rendered},\n{close_pad}}}"))
+                } else {
+                    Ok(format!("Cell {{ value: {rendered} }}"))
+                }
             }
         },
     }
@@ -3687,6 +3988,23 @@ pub fn value_needs_vm_format(
                 }
             }
             Ok(false)
+        }
+        HeapObj::RcBox {
+            val: Some(inner), ..
+        } => value_needs_vm_format(module, heap, locals, inner, is_display, depth + 1),
+        HeapObj::RefCell { val, borrow_state } => {
+            if !is_display && *borrow_state >= 0 {
+                value_needs_vm_format(module, heap, locals, val, false, depth + 1)
+            } else {
+                Ok(false)
+            }
+        }
+        HeapObj::Cell(val) => {
+            if !is_display {
+                value_needs_vm_format(module, heap, locals, val, false, depth + 1)
+            } else {
+                Ok(false)
+            }
         }
         _ => Ok(false),
     }

@@ -5,8 +5,8 @@ use tine_bc::{BcModule, FnIdx};
 use tine_check::hir::CapTyKind;
 use tine_std::collections::HashMap as DetHashMap;
 
-use crate::error::{LimitKind, VmError};
-use crate::iter::IterNode;
+use crate::error::{LimitKind, VmError, VmPanic};
+use crate::iter::{IterNode, MapIntoKind};
 use crate::value::{DiffTagVal, HeapId, Place, Value, ValueKey};
 
 /// Deterministic byte weight charged per slot in `Vec`/`Tuple`/`Array`/`Struct`/`Enum`.
@@ -200,6 +200,23 @@ pub enum HeapObj {
     DebugBuilder(DebugBuilderState),
     DynError(Value),
     Iter(IterNode),
+    RcBox {
+        val: Option<Value>,
+        strong: usize,
+        weak: usize,
+    },
+    RefCell {
+        val: Value,
+        borrow_state: i64,
+    },
+    RefGuard {
+        cell_hid: HeapId,
+        is_mut: bool,
+        active: bool,
+    },
+    Cell(Value),
+    BorrowError,
+    BorrowMutError,
 }
 
 impl HeapObj {
@@ -238,6 +255,9 @@ impl HeapObj {
             }
             Self::DynError(_) => BASE_OBJ_BYTES + SLOT_BYTES,
             Self::Iter(node) => estimate_iter_bytes(node),
+            Self::RcBox { .. } | Self::RefCell { .. } => 48,
+            Self::RefGuard { .. } | Self::Cell(_) => 32,
+            Self::BorrowError | Self::BorrowMutError => 16,
         }
     }
 }
@@ -433,7 +453,7 @@ impl MeteredHeap {
                         return Ok(false);
                     }
                 }
-                Value::Cap(_) => return Ok(false),
+                Value::Cap(_) | Value::Rc(_) | Value::Weak(_) | Value::RefGuard(_) => return Ok(false),
                 Value::Heap(hid) => match self.get(hid)? {
                     HeapObj::Array(elems) | HeapObj::Tuple(elems) => {
                         work.extend(elems.iter().cloned());
@@ -510,6 +530,8 @@ impl MeteredHeap {
             BuildCaptures { mask: Vec<bool> },
             BuildDiffLine { tag: DiffTagVal },
             BuildTineError { variant: String },
+            BuildRefCell,
+            BuildCell,
         }
 
         let mut tasks = vec![Task::Visit(val.clone())];
@@ -548,6 +570,27 @@ impl MeteredHeap {
                     | Value::Cap(_)
                     | Value::Ref(_) => {
                         results.push(v);
+                    }
+                    Value::Rc(hid) => {
+                        let HeapObj::RcBox { strong, .. } = self.get_mut(hid)? else {
+                            return Err(VmError::InvalidBytecode("Value::Rc not pointing to RcBox".into()));
+                        };
+                        *strong = strong.saturating_add(1);
+                        results.push(Value::Rc(hid));
+                    }
+                    Value::Weak(opt_hid) => {
+                        if let Some(hid) = opt_hid {
+                            let HeapObj::RcBox { weak, .. } = self.get_mut(hid)? else {
+                                return Err(VmError::InvalidBytecode("Value::Weak not pointing to RcBox".into()));
+                            };
+                            *weak = weak.saturating_add(1);
+                        }
+                        results.push(Value::Weak(opt_hid));
+                    }
+                    Value::RefGuard(_) => {
+                        return Err(VmError::InvalidBytecode(
+                            "Ref/RefMut cannot be cloned".into(),
+                        ));
                     }
                     Value::Heap(hid) => {
                         let obj = self.get(hid)?.clone();
@@ -751,6 +794,29 @@ impl MeteredHeap {
                                 tasks.push(Task::BuildTineError { variant });
                                 tasks.push(Task::Visit(Value::Heap(message)));
                             }
+                            HeapObj::RefCell { val, borrow_state } => {
+                                if borrow_state < 0 {
+                                    return Err(VmError::Panic(VmPanic {
+                                        message: "RefCell already mutably borrowed".to_owned(),
+                                        fn_idx: None,
+                                        pc: None,
+                                    }));
+                                }
+                                tasks.push(Task::BuildRefCell);
+                                tasks.push(Task::Visit(val));
+                            }
+                            HeapObj::Cell(val) => {
+                                tasks.push(Task::BuildCell);
+                                tasks.push(Task::Visit(val));
+                            }
+                            HeapObj::BorrowError => {
+                                let new_id = self.alloc(HeapObj::BorrowError)?;
+                                results.push(Value::Heap(new_id));
+                            }
+                            HeapObj::BorrowMutError => {
+                                let new_id = self.alloc(HeapObj::BorrowMutError)?;
+                                results.push(Value::Heap(new_id));
+                            }
                             other => {
                                 let new_id = self.alloc(other)?;
                                 results.push(Value::Heap(new_id));
@@ -943,6 +1009,19 @@ impl MeteredHeap {
                     let id = self.alloc(HeapObj::TineError { variant, message })?;
                     results.push(Value::Heap(id));
                 }
+                Task::BuildRefCell => {
+                    let inner = results.pop().unwrap();
+                    let id = self.alloc(HeapObj::RefCell {
+                        val: inner,
+                        borrow_state: 0,
+                    })?;
+                    results.push(Value::Heap(id));
+                }
+                Task::BuildCell => {
+                    let inner = results.pop().unwrap();
+                    let id = self.alloc(HeapObj::Cell(inner))?;
+                    results.push(Value::Heap(id));
+                }
             }
         }
         Ok(results.pop().unwrap_or(Value::Unit))
@@ -974,5 +1053,353 @@ impl MeteredHeap {
         } else {
             Ok(val.clone())
         }
+    }
+
+    /// Deterministically runs drop side-effects (`RefGuard` release, `Rc` / `Weak` refcount
+    /// decrements, container traversal) using an explicit worklist so `Rc` cycles cannot
+    /// overflow the host stack. Dropped owned container slots are replaced with `Unit` / emptied
+    /// so subsequent drops are idempotent, while leaked `Rc` cycles remain allocated against memory limits.
+    pub fn drop_value(&mut self, root: Value) -> Result<(), VmError> {
+        if root.is_scalar_copy()
+            || matches!(
+                root,
+                Value::Ref(_) | Value::Cap(_) | Value::FmtAlignment(_) | Value::FmtError
+            )
+        {
+            return Ok(());
+        }
+        let mut work = vec![root];
+        let mut steps = 0usize;
+        while let Some(cur) = work.pop() {
+            steps += 1;
+            if steps > 10_000_000 {
+                return Err(VmError::Limit(LimitKind::Memory));
+            }
+            match cur {
+                Value::RefGuard(ghid) => {
+                    let info = match self.get_mut(ghid)? {
+                        HeapObj::RefGuard {
+                            cell_hid,
+                            is_mut,
+                            active,
+                        } => {
+                            if *active {
+                                *active = false;
+                                Some((*cell_hid, *is_mut))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((cell_hid, is_mut)) = info
+                        && let HeapObj::RefCell { borrow_state, .. } = self.get_mut(cell_hid)?
+                    {
+                        if is_mut {
+                            *borrow_state = 0;
+                        } else if *borrow_state > 0 {
+                            *borrow_state -= 1;
+                        }
+                    }
+                }
+                Value::Rc(hid) => {
+                    let dropped_inner = match self.get_mut(hid)? {
+                        HeapObj::RcBox { val, strong, .. } => {
+                            if *strong > 0 {
+                                *strong -= 1;
+                                if *strong == 0 {
+                                    val.take()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(inner) = dropped_inner {
+                        work.push(inner);
+                    }
+                }
+                Value::Weak(Some(hid)) => {
+                    if let HeapObj::RcBox { weak, .. } = self.get_mut(hid)? {
+                        *weak = weak.saturating_sub(1);
+                    }
+                }
+                Value::Weak(None) => {}
+                Value::Heap(hid) => match self.get_mut(hid)? {
+                    HeapObj::Box(inner) | HeapObj::Cell(inner) | HeapObj::DynError(inner) => {
+                        let v = std::mem::replace(inner, Value::Unit);
+                        work.push(v);
+                    }
+                    HeapObj::RefCell { val, .. } => {
+                        let v = std::mem::replace(val, Value::Unit);
+                        work.push(v);
+                    }
+                    HeapObj::Option(opt) => {
+                        if let Some(v) = opt.take() {
+                            work.push(v);
+                        }
+                    }
+                    HeapObj::Result(res) => {
+                        let old = std::mem::replace(res, Ok(Value::Unit));
+                        match old {
+                            Ok(v) | Err(v) => work.push(v),
+                        }
+                    }
+                    HeapObj::Tuple(elems) | HeapObj::Array(elems) | HeapObj::Vec(elems) => {
+                        let taken = std::mem::take(elems);
+                        for v in taken.into_iter().rev() {
+                            work.push(v);
+                        }
+                    }
+                    HeapObj::Struct { fields, .. } | HeapObj::Enum { fields, .. } => {
+                        let taken = std::mem::take(fields);
+                        for v in taken.into_iter().rev() {
+                            work.push(v);
+                        }
+                    }
+                    HeapObj::BTreeMap(m) => {
+                        let taken = std::mem::take(m);
+                        for (_, (k, v)) in taken.into_iter().rev() {
+                            work.push(v);
+                            work.push(k);
+                        }
+                    }
+                    HeapObj::HashMap(m) => {
+                        let drained: Vec<(Value, Value)> = m.values().cloned().collect();
+                        m.clear();
+                        for (k, v) in drained.into_iter().rev() {
+                            work.push(v);
+                            work.push(k);
+                        }
+                    }
+                    HeapObj::BTreeSet(s) => {
+                        let taken = std::mem::take(s);
+                        for (_, v) in taken.into_iter().rev() {
+                            work.push(v);
+                        }
+                    }
+                    HeapObj::HashSet(s) => {
+                        let drained: Vec<Value> = s.values().cloned().collect();
+                        s.clear();
+                        for v in drained.into_iter().rev() {
+                            work.push(v);
+                        }
+                    }
+                    HeapObj::DynTrait { box_hid, .. } => {
+                        let bh = *box_hid;
+                        work.push(Value::Heap(bh));
+                    }
+                    HeapObj::Closure { captures, .. } => {
+                        let taken = std::mem::take(captures);
+                        for cap in taken.into_iter().rev() {
+                            if let ClosureCapture::Owned(v) = cap {
+                                work.push(v);
+                            }
+                        }
+                    }
+                    HeapObj::Iter(node) => {
+                        let mut extra = Vec::new();
+                        match node {
+                            IterNode::VecIntoIter { items, front, back }
+                            | IterNode::SetIntoIter { items, front, back } => {
+                                let taken = std::mem::take(items);
+                                let f = *front;
+                                let b = *back;
+                                *front = 0;
+                                *back = 0;
+                                for item in taken
+                                    .into_iter()
+                                    .skip(f)
+                                    .take(b.saturating_sub(f))
+                                    .rev()
+                                {
+                                    extra.push(item);
+                                }
+                            }
+                            IterNode::MapIntoIter {
+                                entries,
+                                front,
+                                back,
+                                kind,
+                            } => {
+                                let taken = std::mem::take(entries);
+                                let f = *front;
+                                let b = *back;
+                                let k = *kind;
+                                *front = 0;
+                                *back = 0;
+                                for (idx, (key_v, val_v)) in taken.into_iter().enumerate().rev() {
+                                    if idx >= f && idx < b {
+                                        extra.push(val_v);
+                                        extra.push(key_v);
+                                    } else if idx < f {
+                                        match k {
+                                            MapIntoKind::Keys => extra.push(val_v),
+                                            MapIntoKind::Values => extra.push(key_v),
+                                            MapIntoKind::Entries => {}
+                                        }
+                                    }
+                                }
+                            }
+                            IterNode::OptionIntoIter { item } => {
+                                if let Some(v) = item.take() {
+                                    extra.push(v);
+                                }
+                            }
+                            IterNode::Map { inner, func }
+                            | IterNode::FilterMap { inner, func } => {
+                                let f = std::mem::replace(func, Value::Unit);
+                                extra.push(Value::Heap(*inner));
+                                extra.push(f);
+                            }
+                            IterNode::Filter {
+                                inner,
+                                pred,
+                                pending_item,
+                            } => {
+                                let p = std::mem::replace(pred, Value::Unit);
+                                if let Some(pi) = pending_item.take() {
+                                    extra.push(pi);
+                                }
+                                extra.push(Value::Heap(*inner));
+                                extra.push(p);
+                            }
+                            IterNode::FlatMap {
+                                inner,
+                                func,
+                                current_sub,
+                            } => {
+                                let f = std::mem::replace(func, Value::Unit);
+                                if let Some(sub) = current_sub.take() {
+                                    extra.push(Value::Heap(sub));
+                                }
+                                extra.push(Value::Heap(*inner));
+                                extra.push(f);
+                            }
+                            IterNode::Flatten { inner, current_sub } => {
+                                if let Some(sub) = current_sub.take() {
+                                    extra.push(Value::Heap(sub));
+                                }
+                                extra.push(Value::Heap(*inner));
+                            }
+                            IterNode::Enumerate { inner, .. }
+                            | IterNode::Take { inner, .. }
+                            | IterNode::Skip { inner, .. }
+                            | IterNode::Rev { inner }
+                            | IterNode::Copied { inner }
+                            | IterNode::Cloned { inner } => {
+                                extra.push(Value::Heap(*inner));
+                            }
+                            IterNode::Zip { left, right } => {
+                                extra.push(Value::Heap(*right));
+                                extra.push(Value::Heap(*left));
+                            }
+                            IterNode::Chain { first, second, .. } => {
+                                extra.push(Value::Heap(*second));
+                                extra.push(Value::Heap(*first));
+                            }
+                            IterNode::Peekable { inner, peeked } => {
+                                if let Some(Some(pv)) = peeked.take() {
+                                    extra.push(pv);
+                                }
+                                extra.push(Value::Heap(*inner));
+                            }
+                            IterNode::Inspect {
+                                inner,
+                                func,
+                                pending_item,
+                            } => {
+                                let f = std::mem::replace(func, Value::Unit);
+                                if let Some(pi) = pending_item.take() {
+                                    extra.push(pi);
+                                }
+                                extra.push(Value::Heap(*inner));
+                                extra.push(f);
+                            }
+                            IterNode::Once { item } => {
+                                if let Some(v) = item.take() {
+                                    extra.push(v);
+                                }
+                            }
+                            IterNode::Repeat { item } => {
+                                let v = std::mem::replace(item, Value::Unit);
+                                extra.push(v);
+                            }
+                            IterNode::FromFn { closure } => {
+                                let c = std::mem::replace(closure, Value::Unit);
+                                extra.push(c);
+                            }
+                            IterNode::Successors {
+                                next,
+                                cur_item,
+                                func,
+                            } => {
+                                let f = std::mem::replace(func, Value::Unit);
+                                if let Some(nv) = next.take() {
+                                    extra.push(nv);
+                                }
+                                if let Some(cv) = cur_item.take() {
+                                    extra.push(cv);
+                                }
+                                extra.push(f);
+                            }
+                            IterNode::UserIter { state, .. } => {
+                                let s = std::mem::replace(state, Value::Unit);
+                                extra.push(s);
+                            }
+                            IterNode::SliceIter { .. }
+                            | IterNode::SliceWindows { .. }
+                            | IterNode::SliceChunks { .. }
+                            | IterNode::StrChars { .. }
+                            | IterNode::StrBytes { .. }
+                            | IterNode::StrLines { .. }
+                            | IterNode::StrSplit { .. }
+                            | IterNode::StrRsplit { .. }
+                            | IterNode::StrSplitWhitespace { .. }
+                            | IterNode::MapIter { .. }
+                            | IterNode::SetIter { .. }
+                            | IterNode::OptionIter { .. }
+                            | IterNode::Range { .. }
+                            | IterNode::Empty => {}
+                        }
+                        work.extend(extra);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces a moved-out field/slot inside an owned heap container with `Value::Unit` without
+    /// running `drop_value` on the old slot value.
+    pub fn clear_moved_slot(&mut self, hid: HeapId, idx: usize) -> Result<(), VmError> {
+        match self.get_mut(hid)? {
+            HeapObj::Tuple(elems) | HeapObj::Array(elems) | HeapObj::Vec(elems) => {
+                if let Some(slot) = elems.get_mut(idx) {
+                    *slot = Value::Unit;
+                }
+            }
+            HeapObj::Struct { fields, .. } | HeapObj::Enum { fields, .. } => {
+                if let Some(slot) = fields.get_mut(idx) {
+                    *slot = Value::Unit;
+                }
+            }
+            HeapObj::Option(Some(inner)) if idx == 0 => {
+                *inner = Value::Unit;
+            }
+            HeapObj::Result(Ok(inner) | Err(inner)) if idx == 0 => {
+                *inner = Value::Unit;
+            }
+            HeapObj::Box(inner) if idx == 0 => {
+                *inner = Value::Unit;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }

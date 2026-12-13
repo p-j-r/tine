@@ -75,6 +75,14 @@ pub enum BuiltinTypeTarget {
     FmtDebugList,
     FmtDebugSet,
     FmtDebugMap,
+    Rc,
+    Weak,
+    RefCell,
+    Cell,
+    Ref,
+    RefMut,
+    BorrowError,
+    BorrowMutError,
     Cap(CapTyKind),
 }
 
@@ -1020,6 +1028,38 @@ impl ResolvedProgram {
             }
             return true;
         }
+        if segs == ["std", "rc"] || segs == ["core", "rc"] {
+            for (n, bt) in [
+                ("Rc", BuiltinTypeTarget::Rc),
+                ("Weak", BuiltinTypeTarget::Weak),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_types
+                    .insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+                self.modules[mod_id.0]
+                    .imported_mods
+                    .insert(n.to_string(), (ResolvedModTarget::BuiltinEnum(bt), is_reexport));
+            }
+            return true;
+        }
+        if segs == ["std", "cell"] || segs == ["core", "cell"] {
+            for (n, bt) in [
+                ("RefCell", BuiltinTypeTarget::RefCell),
+                ("Cell", BuiltinTypeTarget::Cell),
+                ("Ref", BuiltinTypeTarget::Ref),
+                ("RefMut", BuiltinTypeTarget::RefMut),
+                ("BorrowError", BuiltinTypeTarget::BorrowError),
+                ("BorrowMutError", BuiltinTypeTarget::BorrowMutError),
+            ] {
+                self.modules[mod_id.0]
+                    .imported_types
+                    .insert(n.to_string(), (ResolvedTypeTarget::Builtin(bt), is_reexport));
+                self.modules[mod_id.0]
+                    .imported_mods
+                    .insert(n.to_string(), (ResolvedModTarget::BuiltinEnum(bt), is_reexport));
+            }
+            return true;
+        }
         if segs == ["std", "ops"] || segs == ["core", "ops"] {
             for tr in [
                 BuiltinTrait::Add,
@@ -1744,10 +1784,90 @@ impl ResolvedProgram {
                 );
                 true
             }
-            "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" => {
+            "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" | "rc" | "cell" => {
                 self.modules[mod_id.0].imported_mods.insert(
                     bind_name.to_string(),
                     (ResolvedModTarget::StdMod(format!("std::{joined}")), is_reexport),
+                );
+                true
+            }
+            "rc::Rc" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Rc), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Rc), is_reexport),
+                );
+                true
+            }
+            "rc::Weak" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Weak), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Weak), is_reexport),
+                );
+                true
+            }
+            "cell::RefCell" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefCell), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::RefCell), is_reexport),
+                );
+                true
+            }
+            "cell::Cell" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cell), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Cell), is_reexport),
+                );
+                true
+            }
+            "cell::Ref" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ref), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::Ref), is_reexport),
+                );
+                true
+            }
+            "cell::RefMut" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefMut), is_reexport),
+                );
+                self.modules[mod_id.0].imported_mods.insert(
+                    bind_name.to_string(),
+                    (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::RefMut), is_reexport),
+                );
+                true
+            }
+            "cell::BorrowError" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowError), is_reexport),
+                );
+                true
+            }
+            "cell::BorrowMutError" => {
+                self.modules[mod_id.0].imported_types.insert(
+                    bind_name.to_string(),
+                    (ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowMutError), is_reexport),
                 );
                 true
             }
@@ -2253,6 +2373,14 @@ impl ResolvedProgram {
                         "std::fmt::DebugList" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugList)),
                         "std::fmt::DebugSet" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugSet)),
                         "std::fmt::DebugMap" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::FmtDebugMap)),
+                        "std::rc::Rc" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Rc)),
+                        "std::rc::Weak" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Weak)),
+                        "std::cell::RefCell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefCell)),
+                        "std::cell::Cell" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Cell)),
+                        "std::cell::Ref" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::Ref)),
+                        "std::cell::RefMut" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::RefMut)),
+                        "std::cell::BorrowError" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowError)),
+                        "std::cell::BorrowMutError" => Some(ResolvedTypeTarget::Builtin(BuiltinTypeTarget::BorrowMutError)),
                         _ => leaf
                             .strip_prefix("")
                             .and_then(CapTyKind::from_name)
@@ -2419,6 +2547,28 @@ impl ResolvedProgram {
                 BuiltinTypeTarget::Box => InferTy::Box(Box::new(
                     args.into_iter().next().unwrap_or(InferTy::Error),
                 )),
+                BuiltinTypeTarget::Rc => InferTy::Rc(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Weak => InferTy::Weak(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::RefCell => InferTy::RefCell(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Cell => InferTy::Cell(Box::new(
+                    args.into_iter().next().unwrap_or(InferTy::Error),
+                )),
+                BuiltinTypeTarget::Ref => InferTy::RefGuard {
+                    mut_borrow: false,
+                    inner: Box::new(args.into_iter().next().unwrap_or(InferTy::Error)),
+                },
+                BuiltinTypeTarget::RefMut => InferTy::RefGuard {
+                    mut_borrow: true,
+                    inner: Box::new(args.into_iter().next().unwrap_or(InferTy::Error)),
+                },
+                BuiltinTypeTarget::BorrowError => InferTy::BorrowError,
+                BuiltinTypeTarget::BorrowMutError => InferTy::BorrowMutError,
                 BuiltinTypeTarget::BTreeSet => InferTy::BTreeSet(Box::new(
                     args.into_iter().next().unwrap_or(InferTy::Error),
                 )),
@@ -4013,6 +4163,11 @@ fn infer_ty_mentions_self(ty: &InferTy) -> bool {
         | InferTy::Vec(t)
         | InferTy::Option(t)
         | InferTy::Box(t)
+        | InferTy::Rc(t)
+        | InferTy::Weak(t)
+        | InferTy::RefCell(t)
+        | InferTy::Cell(t)
+        | InferTy::RefGuard { inner: t, .. }
         | InferTy::BTreeSet(t)
         | InferTy::HashSet(t)
         | InferTy::Future(t) => infer_ty_mentions_self(t),

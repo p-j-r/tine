@@ -492,4 +492,12 @@ pub enum Op {
         dst_opt: Reg,
         iter: Reg,
     },
+    DropVal {
+        src: Reg,
+    },
+    ClearMoved {
+        base: Reg,
+        field_idx: u32,
+        dyn_idx: Option<Reg>,
+    },
 }

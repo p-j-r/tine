@@ -435,6 +435,9 @@ pub fn value_to_json(
         Value::Cap(_) | Value::FnPtr(_) | Value::Ref(_) => Err(VmError::FastPath(
             "capability handle, fn pointer, or reference cannot cross fast-path boundary".into(),
         )),
+        Value::Rc(_) | Value::Weak(_) | Value::RefGuard(_) => Err(VmError::FastPath(
+            "shared/interior-mutability cell handle cannot cross fast-path boundary".into(),
+        )),
         Value::FmtAlignment(_) | Value::FmtError => Err(VmError::FastPath(
             "formatting state value cannot cross fast-path boundary".into(),
         )),
@@ -1260,7 +1263,28 @@ fn value_to_key_depth(heap: &MeteredHeap, val: &Value, depth: usize) -> Result<V
         Value::DiffTag(t) => Ok(ValueKey::DiffTag(*t)),
         Value::FmtAlignment(a) => Ok(ValueKey::FmtAlignment(*a)),
         Value::FmtError => Ok(ValueKey::FmtError),
+        Value::Rc(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => value_to_key_depth(heap, inner, depth + 1),
+            other => Err(VmError::InvalidBytecode(format!(
+                "invalid RcBox for Value::Rc: {other:?}"
+            ))),
+        },
         Value::Heap(hid) => match heap.get(*hid)? {
+            HeapObj::RcBox {
+                val: Some(inner), ..
+            } => value_to_key_depth(heap, inner, depth + 1),
+            HeapObj::RefCell { val, borrow_state } => {
+                if *borrow_state < 0 {
+                    return Err(VmError::Panic(crate::error::VmPanic {
+                        message: "RefCell already mutably borrowed".to_owned(),
+                        fn_idx: None,
+                        pc: None,
+                    }));
+                }
+                value_to_key_depth(heap, val, depth + 1)
+            }
             HeapObj::String(s) => Ok(ValueKey::String(s.clone())),
             HeapObj::Tuple(elems) => Ok(ValueKey::Tuple(
                 elems

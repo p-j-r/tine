@@ -822,3 +822,82 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(decoded_b2.frames[0].active_iter, data.frames[0].active_iter);
     assert_eq!(decoded_b2.frames[0].return_target, ReturnTarget::FmtAdvance);
 }
+
+#[test]
+fn b4_v3_snapshot_preserves_rc_weak_refcell_sharing() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::rc::{Rc, Weak};
+use std::cell::{RefCell, Cell};
+
+#[derive(Debug)]
+struct TreeNode {
+    label: String,
+    parent: Weak<RefCell<TreeNode>>,
+    children: Vec<Rc<RefCell<TreeNode>>>,
+    count: Cell<i32>,
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let root = Rc::new(RefCell::new(TreeNode {
+        label: "root".to_string(),
+        parent: Weak::new(),
+        children: Vec::new(),
+        count: Cell::new(1),
+    }));
+    let child = Rc::new(RefCell::new(TreeNode {
+        label: "child".to_string(),
+        parent: Rc::downgrade(&root),
+        children: Vec::new(),
+        count: Cell::new(10),
+    }));
+    root.borrow_mut().children.push(Rc::clone(&child));
+    let root_alias = Rc::clone(&root);
+
+    // Hold a live immutable borrow across the host suspension point to test RefGuard snapshot too
+    let held_guard = root_alias.borrow();
+    let pre_s = Rc::strong_count(&root);
+    let pre_w = Rc::weak_count(&root);
+    let child_s = Rc::strong_count(&child);
+
+    let tag = cx.clock.now().await?;
+
+    let eq_alias = Rc::ptr_eq(&root, &root_alias);
+    drop(held_guard);
+
+    // Mutate via `root_alias`, observe via `root` and `child`'s `Weak` parent upgrade
+    root_alias.borrow_mut().count.set(99 + tag as i32);
+    let parent_up = child.borrow().parent.upgrade().unwrap();
+    let eq_up = Rc::ptr_eq(&parent_up, &root);
+    let observed = parent_up.borrow().count.get();
+    println!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        pre_s,
+        pre_w,
+        child_s,
+        eq_alias,
+        eq_up,
+        observed,
+        root.borrow().label
+    );
+    Ok(())
+}
+"#;
+    let module = compile_tine(src);
+    let mut vm_ref = Vm::new(module.clone(), false, VmLimits::default()).expect("Vm::new");
+    assert!(matches!(vm_ref.run(), VmOutcome::HostCall(_)));
+
+    let v3_bytes = snapshot_vm(&vm_ref).expect("snapshot_vm V3");
+    assert_eq!(inspect(&v3_bytes).expect("inspect V3").version, VERSION_V3);
+    let data = decode_latest(&v3_bytes).expect("decode_latest V3");
+    assert_eq!(encode_v2(&data), Err(SnapError::UnsupportedVersion(VERSION_V2)));
+
+    let mut vm_res = restore_vm(&v3_bytes, module).expect("restore_vm V3");
+    let out_ref = vm_ref.resume(Ok(JsonValue::Int(5)));
+    let out_res = vm_res.resume(Ok(JsonValue::Int(5)));
+    assert_ok_unit(&vm_ref, out_ref);
+    assert_ok_unit(&vm_res, out_res);
+    assert_eq!(vm_res.stdout, vm_ref.stdout);
+    assert_eq!(vm_res.fuel_used, vm_ref.fuel_used);
+    assert_eq!(vm_ref.stdout, "2|1|2|true|true|104|root\n");
+}
