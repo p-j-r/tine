@@ -7,7 +7,7 @@ use tine_std::collections::{HASHER_ID, HashMap as DetHashMap};
 use tine_std::json::Value as JsonValue;
 use tine_vm::caps::{CapEntry, CapTable, PendingHostCall, PendingHostCallKind};
 use tine_vm::error::{FnFuelStats, HostCallRequest, VmError, VmLimits, VmOutcome};
-use tine_vm::fastpath::{FnExecMode, PathTable};
+use tine_vm::snapshot::{FnExecMode, PathTable};
 use tine_vm::format_and_traits::MutSliceTarget;
 use tine_vm::heap::{
     ClosureCapture, CompiledRegex, FutureState, GrantVal, HeapObj, HeapSlot, JsonRepr, MeteredHeap,
@@ -755,7 +755,6 @@ fn comprehensive_all_variants_binary_roundtrip() {
                 calls: 1,
                 total_fuel: 900,
                 max_single_call_fuel: 900,
-                is_pure_fastpath_eligible: false,
             },
             FnFuelStats {
                 fn_idx: 1,
@@ -763,7 +762,6 @@ fn comprehensive_all_variants_binary_roundtrip() {
                 calls: 7,
                 total_fuel: 87_654,
                 max_single_call_fuel: 15_000,
-                is_pure_fastpath_eligible: true,
             },
         ],
         finished: false,
@@ -831,9 +829,11 @@ fn comprehensive_all_variants_binary_roundtrip() {
             remaining_handles: vec![CapId(1), CapId(2)],
         },
         PendingHostCallKind::JudgeAsk,
+        PendingHostCallKind::JudgeCheckCommand,
         PendingHostCallKind::ExecRun,
         PendingHostCallKind::TranscriptRead,
         PendingHostCallKind::TranscriptPropose,
+        PendingHostCallKind::TranscriptStats,
         PendingHostCallKind::ClockNow,
         PendingHostCallKind::RandU64,
         PendingHostCallKind::RandRange,
@@ -1177,4 +1177,44 @@ fn b5_v3_future_join_codec_roundtrip_and_v2_rejects() {
         encode_v2(&s_join),
         Err(SnapError::UnsupportedVersion(_))
     ));
+
+    // Phase 3A V3-only CapTyKind variants and PendingHostCallKind variants reject in V2
+    for cap_kind in [
+        CapTyKind::JudgeQuestion,
+        CapTyKind::JudgeAnswer,
+        CapTyKind::JudgeResponse,
+        CapTyKind::CommandCheckMetadata,
+        CapTyKind::CommandCheckResult,
+        CapTyKind::ExecOpts,
+        CapTyKind::TranscriptTurn,
+        CapTyKind::TranscriptProposeResult,
+        CapTyKind::TranscriptStats,
+    ] {
+        let mut s_cap = base_snap.clone();
+        let obj = HeapObj::CapStruct {
+            kind: cap_kind,
+            fields: BTreeMap::new(),
+        };
+        let byte_cost = obj.estimated_bytes();
+        s_cap.heap.slots.push(HeapSlot { obj, byte_cost });
+        let enc = encode_v3(&s_cap).unwrap();
+        assert_eq!(decode_latest(&enc).unwrap(), s_cap);
+        assert!(matches!(
+            encode_v2(&s_cap),
+            Err(SnapError::UnsupportedVersion(_))
+        ));
+    }
+    for v3_kind in [
+        PendingHostCallKind::JudgeCheckCommand,
+        PendingHostCallKind::TranscriptStats,
+    ] {
+        let mut s_p = base_snap.clone();
+        s_p.pending_host_call.as_mut().unwrap().kind = v3_kind;
+        let enc = encode_v3(&s_p).unwrap();
+        assert_eq!(decode_latest(&enc).unwrap(), s_p);
+        assert!(matches!(
+            encode_v2(&s_p),
+            Err(SnapError::UnsupportedVersion(_))
+        ));
+    }
 }

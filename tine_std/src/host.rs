@@ -117,11 +117,15 @@ pub struct SimFixture {
     #[serde(default)]
     pub judge: Vec<JudgeReplyRule>,
     #[serde(default)]
+    pub check_command: Vec<CommandCheckReplyRule>,
+    #[serde(default)]
     pub exec: Vec<ExecReplyRule>,
     #[serde(default)]
     pub transcript_initial: String,
     #[serde(default = "default_true")]
     pub transcript_accept_propose: bool,
+    #[serde(default)]
+    pub transcript_stats: Option<SimTranscriptStats>,
     #[serde(default = "default_true")]
     pub allow_exec: bool,
     #[serde(default)]
@@ -145,9 +149,11 @@ impl Default for SimFixture {
             rand_seed: default_rand_seed(),
             agents: Vec::new(),
             judge: Vec::new(),
+            check_command: Vec::new(),
             exec: Vec::new(),
             transcript_initial: String::new(),
             transcript_accept_propose: true,
+            transcript_stats: None,
             allow_exec: true,
             vc: SimVcFixture::default(),
         }
@@ -232,12 +238,84 @@ pub struct JudgeReplyRule {
     #[serde(default)]
     pub question_contains: String,
     #[serde(default)]
+    pub id_contains: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub answer: bool,
+    #[serde(default)]
+    pub answer_value: Option<Value>,
+    #[serde(default)]
+    pub prob: Option<f64>,
+    #[serde(default = "default_true")]
+    pub calibrated: bool,
+    #[serde(default)]
+    pub backend: String,
     #[serde(default)]
     pub reason: String,
 }
 
+impl Default for JudgeReplyRule {
+    fn default() -> Self {
+        Self {
+            state_contains: String::new(),
+            question_contains: String::new(),
+            id_contains: String::new(),
+            kind: String::new(),
+            answer: false,
+            answer_value: None,
+            prob: None,
+            calibrated: true,
+            backend: String::new(),
+            reason: String::new(),
+        }
+    }
+}
+
+fn default_allow_decision() -> String {
+    "allow".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandCheckReplyRule {
+    #[serde(default)]
+    pub cmd_contains: String,
+    #[serde(default = "default_allow_decision")]
+    pub decision: String,
+    #[serde(default = "default_true")]
+    pub allowed: bool,
+    #[serde(default = "default_true")]
+    pub fast_path: bool,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub fail_closed: Option<bool>,
+    #[serde(default)]
+    pub latency_us: u64,
+    #[serde(default)]
+    pub reason: Option<Value>,
+    #[serde(default)]
+    pub metadata: Option<crate::cx::CommandCheckMetadata>,
+}
+
+impl Default for CommandCheckReplyRule {
+    fn default() -> Self {
+        Self {
+            cmd_contains: String::new(),
+            decision: default_allow_decision(),
+            allowed: true,
+            fast_path: true,
+            cached: false,
+            fail_closed: None,
+            latency_us: 0,
+            reason: None,
+            metadata: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecReplyRule {
     #[serde(default)]
@@ -248,6 +326,35 @@ pub struct ExecReplyRule {
     pub stdout: String,
     #[serde(default)]
     pub stderr: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub status: Option<i32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub out_file: Option<String>,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimTranscriptStats {
+    #[serde(default)]
+    pub invalidated_tokens: u64,
+    #[serde(default)]
+    pub preserved_prefix_tokens: u64,
+    #[serde(default)]
+    pub estimated_recache_microusd: u64,
+    #[serde(default)]
+    pub stats: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub formatted: String,
 }
 
 #[cfg(feature = "sim")]
@@ -255,7 +362,9 @@ pub struct ExecReplyRule {
 mod vc_local;
 
 #[cfg(feature = "sim")]
-pub use sim_impl::{ClockMode, SimHost, SimHostConfig};
+pub use sim_impl::{
+    ClockMode, SimHost, SimHostConfig, SimHostSnapshot, SimVcMountSnapshot, SimVcRepoSnapshot,
+};
 #[cfg(feature = "sim")]
 pub use vc_local::{VcMountConfig, VcMountSource, default_local_vc_protected_paths};
 
@@ -270,7 +379,7 @@ mod sim_impl {
     use vc_local::{MountedVcRepo, vc_confine_path, vc_path_denied, vc_under_root};
 
     /// Clock advancement policy for [`SimHost`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub enum ClockMode {
         /// Deterministic virtual millisecond counter starting at `clock_seed` and incrementing by 1 per call.
         #[default]
@@ -289,6 +398,43 @@ mod sim_impl {
         pub vc_mounts: Vec<VcMountConfig>,
     }
 
+    /// Serialized mount configuration and pinned Git `HEAD` SHA for a mounted `cx.vc` repository.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SimVcMountSnapshot {
+        pub name: String,
+        pub kind: String,
+        pub path: PathBuf,
+        pub read_only: bool,
+        pub protected_paths: Vec<String>,
+        pub deny_paths: Vec<String>,
+        pub pinned_head_sha: Option<String>,
+    }
+
+    /// Serialized runtime state for a fixture-backed `cx.vc` repository.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SimVcRepoSnapshot {
+        pub data: SimVcRepo,
+        pub changed_paths_by_rev: BTreeMap<String, Vec<String>>,
+    }
+
+    /// Complete serializable snapshot of [`SimHost`] state for CLI pause/resume sidecars.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SimHostSnapshot {
+        pub fixture: SimFixture,
+        pub repo_root: Option<PathBuf>,
+        pub clock_mode: ClockMode,
+        pub clock_ms: u64,
+        pub rng_state: u64,
+        pub next_agent_id: u64,
+        pub spawned: BTreeMap<String, String>,
+        pub agent_messages: BTreeMap<String, Vec<String>>,
+        pub transcript: String,
+        pub vc_state: BTreeMap<String, SimVcRepoSnapshot>,
+        pub mounted_vcs: Vec<SimVcMountSnapshot>,
+        pub host_call_log: HostCallLog,
+    }
+
+    #[derive(Debug, Clone)]
     struct SimVcRepoRuntime {
         data: SimVcRepo,
         changed_paths_by_rev: BTreeMap<String, Vec<String>>,
@@ -392,6 +538,7 @@ mod sim_impl {
         transcript: Mutex<String>,
         vc_state: Mutex<BTreeMap<String, SimVcRepoRuntime>>,
         mounted_vcs: Mutex<BTreeMap<String, MountedVcRepo>>,
+        mounted_vc_configs: Mutex<Vec<SimVcMountSnapshot>>,
         log: Mutex<Vec<HostCallRecord>>,
     }
 
@@ -444,6 +591,7 @@ mod sim_impl {
             }
 
             let mut mounted_vcs = BTreeMap::new();
+            let mut mounted_vc_configs = Vec::with_capacity(config.vc_mounts.len());
             for mount in config.vc_mounts {
                 if mounted_vcs.contains_key(&mount.name) {
                     return Err(TineError::InvalidInput(format!(
@@ -452,8 +600,10 @@ mod sim_impl {
                     )));
                 }
                 let name = mount.name.clone();
-                let mounted = MountedVcRepo::open(mount, fixture.clock_seed)?;
+                let mounted = MountedVcRepo::open(mount.clone(), fixture.clock_seed)?;
+                let mount_snap = snapshot_mount_config(&mount)?;
                 mounted_vcs.insert(name, mounted);
+                mounted_vc_configs.push(mount_snap);
             }
 
             Ok(Self {
@@ -471,6 +621,7 @@ mod sim_impl {
                 transcript: Mutex::new(transcript),
                 vc_state: Mutex::new(vc_runtime),
                 mounted_vcs: Mutex::new(mounted_vcs),
+                mounted_vc_configs: Mutex::new(mounted_vc_configs),
                 log: Mutex::new(Vec::new()),
             })
         }
@@ -485,9 +636,148 @@ mod sim_impl {
                 )));
             }
             let name = mount.name.clone();
-            let mounted = MountedVcRepo::open(mount, self.fixture.clock_seed)?;
+            let mounted = MountedVcRepo::open(mount.clone(), self.fixture.clock_seed)?;
+            let mount_snap = snapshot_mount_config(&mount)?;
             guard.insert(name, mounted);
+            self.mounted_vc_configs
+                .lock()
+                .expect("mounted vc configs lock")
+                .push(mount_snap);
             Ok(())
+        }
+
+        /// Exports complete [`SimHost`] state (seeds, counters, spawned agents, transcript,
+        /// `vc_state`, mounted VC specs with pinned Git `HEAD` SHAs, and call log prefix).
+        pub fn export_snapshot(&self) -> Result<SimHostSnapshot> {
+            let vc_guard = self.vc_state.lock().expect("vc lock");
+            let mut vc_state = BTreeMap::new();
+            for (name, rt) in vc_guard.iter() {
+                vc_state.insert(
+                    name.clone(),
+                    SimVcRepoSnapshot {
+                        data: rt.data.clone(),
+                        changed_paths_by_rev: rt.changed_paths_by_rev.clone(),
+                    },
+                );
+            }
+            let mounted_vcs = self
+                .mounted_vc_configs
+                .lock()
+                .expect("mounted vc configs lock")
+                .clone();
+            Ok(SimHostSnapshot {
+                fixture: self.fixture.clone(),
+                repo_root: if self._repo_temp_dir.is_none() {
+                    Some(self.repo_root.clone())
+                } else {
+                    None
+                },
+                clock_mode: self.clock_mode,
+                clock_ms: *self.clock_ms.lock().expect("clock lock"),
+                rng_state: *self.rng_state.lock().expect("rng lock"),
+                next_agent_id: *self.next_agent_id.lock().expect("id lock"),
+                spawned: self.spawned.lock().expect("spawned lock").clone(),
+                agent_messages: self.agent_messages.lock().expect("msg lock").clone(),
+                transcript: self.transcript.lock().expect("transcript lock").clone(),
+                vc_state,
+                mounted_vcs,
+                host_call_log: self.take_log(),
+            })
+        }
+
+        /// Restores a [`SimHost`] from a [`SimHostSnapshot`], verifying any pinned Git `HEAD`
+        /// SHAs and replaying pre-snapshot mounted-VC mutations cleanly.
+        pub fn from_snapshot(snap: SimHostSnapshot) -> Result<Self> {
+            let (repo_temp, repo_root) = match &snap.repo_root {
+                Some(dir) => (None, fs::canonicalize(dir)?),
+                None => {
+                    let temp = TempDir::new()?;
+                    let canon = fs::canonicalize(temp.path())?;
+                    (Some(temp), canon)
+                }
+            };
+            let work_dir = TempDir::new()?;
+            let work_root = fs::canonicalize(work_dir.path())?;
+
+            let mut vc_state = BTreeMap::new();
+            for (name, rt) in snap.vc_state {
+                vc_state.insert(
+                    name,
+                    SimVcRepoRuntime {
+                        data: rt.data,
+                        changed_paths_by_rev: rt.changed_paths_by_rev,
+                    },
+                );
+            }
+
+            let mut mounted_vcs = BTreeMap::new();
+            for m_snap in &snap.mounted_vcs {
+                if mounted_vcs.contains_key(&m_snap.name) {
+                    return Err(TineError::InvalidInput(format!(
+                        "duplicate vc mount repository name `{}`",
+                        m_snap.name
+                    )));
+                }
+                let source = match m_snap.kind.as_str() {
+                    "plain_dir" => VcMountSource::PlainDir(m_snap.path.clone()),
+                    "git" => {
+                        let current_head = resolve_git_head_sha(&m_snap.path)?;
+                        if current_head != m_snap.pinned_head_sha {
+                            return Err(TineError::Conflict(format!(
+                                "mounted git repository `{}` HEAD drifted: expected {}, got {}",
+                                m_snap.name,
+                                m_snap.pinned_head_sha.as_deref().unwrap_or("<unborn>"),
+                                current_head.as_deref().unwrap_or("<unborn>"),
+                            )));
+                        }
+                        VcMountSource::Git(m_snap.path.clone())
+                    }
+                    other => {
+                        return Err(TineError::InvalidInput(format!(
+                            "unknown mounted vc kind `{other}`"
+                        )));
+                    }
+                };
+                let cfg = VcMountConfig {
+                    name: m_snap.name.clone(),
+                    source,
+                    read_only: m_snap.read_only,
+                    protected_paths: m_snap.protected_paths.clone(),
+                    deny_paths: m_snap.deny_paths.clone(),
+                };
+                let mounted = MountedVcRepo::open(cfg, snap.fixture.clock_seed)?;
+                mounted_vcs.insert(m_snap.name.clone(), mounted);
+            }
+
+            for rec in &snap.host_call_log.records {
+                if rec.capability == "vc"
+                    && rec.result.is_ok()
+                    && matches!(rec.method.as_str(), "commit" | "submit")
+                    && let Some(repo_name) = rec.args.get("repo").and_then(Value::as_str)
+                    && let Some(mounted) = mounted_vcs.get_mut(repo_name)
+                {
+                    mounted.dispatch(&rec.method, &rec.args)?;
+                }
+            }
+
+            Ok(Self {
+                _repo_temp_dir: repo_temp,
+                repo_root,
+                work_dir,
+                work_root,
+                fixture: snap.fixture,
+                clock_mode: snap.clock_mode,
+                clock_ms: Mutex::new(snap.clock_ms),
+                rng_state: Mutex::new(snap.rng_state),
+                next_agent_id: Mutex::new(snap.next_agent_id),
+                spawned: Mutex::new(snap.spawned),
+                agent_messages: Mutex::new(snap.agent_messages),
+                transcript: Mutex::new(snap.transcript),
+                vc_state: Mutex::new(vc_state),
+                mounted_vcs: Mutex::new(mounted_vcs),
+                mounted_vc_configs: Mutex::new(snap.mounted_vcs),
+                log: Mutex::new(snap.host_call_log.records),
+            })
         }
 
         /// Builder variant of [`SimHost::mount_vc`].
@@ -892,32 +1182,164 @@ mod sim_impl {
                     ))),
                 },
                 "judge" => match req.method.as_str() {
-                    "ask" => {
-                        let state = req.args["state"].as_str().unwrap_or("");
-                        let questions = req.args["questions"]
-                            .as_array()
-                            .ok_or_else(|| TineError::InvalidInput("missing questions".into()))?;
-                        let mut verdicts = Vec::with_capacity(questions.len());
-                        for qv in questions {
-                            let q = qv.as_str().unwrap_or("");
+                    "ask" | "judge" | "noul" | "choice" | "score" => {
+                        let input_val = req.args.get("input").cloned().unwrap_or(Value::Null);
+                        let input_str = match &input_val {
+                            Value::String(s) => s.clone(),
+                            other => crate::json::to_string(other),
+                        };
+                        let questions = match req.args.get("questions") {
+                            Some(Value::Array(arr)) => arr.clone(),
+                            None => {
+                                if req.method == "noul" {
+                                    let mut q = BTreeMap::new();
+                                    q.insert("id".to_string(), Value::String("q1".to_string()));
+                                    q.insert("type".to_string(), Value::String("noul".to_string()));
+                                    q.insert("prompt".to_string(), Value::String(input_str.clone()));
+                                    vec![Value::Object(q)]
+                                } else {
+                                    return Err(TineError::InvalidInput("missing questions".into()));
+                                }
+                            }
+                            Some(_) => {
+                                return Err(TineError::InvalidInput("questions must be an array".into()));
+                            }
+                        };
+                        let mut answers = BTreeMap::new();
+                        let mut all_calibrated = true;
+                        let mut backend_name = "sim".to_string();
+                        let mut metadata_reasons = BTreeMap::new();
+                        for (idx, qv) in questions.iter().enumerate() {
+                            let qobj = qv.as_object().ok_or_else(|| {
+                                TineError::InvalidInput("question entry must be an object".into())
+                            })?;
+                            let id = qobj
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("q{}", idx + 1));
+                            let qtype = qobj
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| "noul".to_string());
+                            let prompt = qobj
+                                .get("prompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
                             let matched = self.fixture.judge.iter().find(|r| {
-                                (r.state_contains.is_empty() || state.contains(&r.state_contains))
+                                (r.state_contains.is_empty()
+                                    || input_str.contains(&r.state_contains))
                                     && (r.question_contains.is_empty()
-                                        || q.contains(&r.question_contains))
+                                        || prompt.contains(&r.question_contains))
+                                    && (r.id_contains.is_empty() || id.contains(&r.id_contains))
                             });
                             let rule = matched.ok_or_else(|| {
                                 TineError::Host(format!(
-                                    "no scripted judge reply for question: {q}"
+                                    "no scripted judge reply for question: {prompt}"
                                 ))
                             })?;
-                            let mut vobj = BTreeMap::new();
-                            vobj.insert("question".to_string(), Value::String(q.to_string()));
-                            vobj.insert("answer".to_string(), Value::Bool(rule.answer));
-                            vobj.insert("reason".to_string(), Value::String(rule.reason.clone()));
-                            verdicts.push(Value::Object(vobj));
+                            if !rule.backend.is_empty() {
+                                backend_name = rule.backend.clone();
+                            }
+                            if !rule.calibrated {
+                                all_calibrated = false;
+                            }
+                            if !rule.reason.is_empty() {
+                                metadata_reasons.insert(
+                                    format!("{id}_reason"),
+                                    Value::String(rule.reason.clone()),
+                                );
+                            }
+                            let eff_type = if rule.kind.is_empty() {
+                                qtype.clone()
+                            } else {
+                                rule.kind.clone()
+                            };
+                            let answer_val = rule.answer_value.clone().unwrap_or_else(|| {
+                                if eff_type == "noul" {
+                                    Value::String(
+                                        if rule.answer { "yes" } else { "no" }.to_string(),
+                                    )
+                                } else {
+                                    Value::Bool(rule.answer)
+                                }
+                            });
+                            let prob = rule
+                                .prob
+                                .unwrap_or(if rule.answer { 0.99 } else { 0.01 });
+                            let mut aobj = BTreeMap::new();
+                            aobj.insert("id".to_string(), Value::String(id.clone()));
+                            aobj.insert("type".to_string(), Value::String(eff_type));
+                            aobj.insert("answer".to_string(), answer_val);
+                            aobj.insert("prob".to_string(), Value::Float(prob));
+                            aobj.insert("calibrated".to_string(), Value::Bool(rule.calibrated));
+                            answers.insert(id, Value::Object(aobj));
                         }
                         let mut obj = BTreeMap::new();
-                        obj.insert("verdicts".to_string(), Value::Array(verdicts));
+                        obj.insert("answers".to_string(), Value::Object(answers));
+                        obj.insert("calibrated".to_string(), Value::Bool(all_calibrated));
+                        obj.insert("backend".to_string(), Value::String(backend_name));
+                        obj.insert("cached".to_string(), Value::Bool(false));
+                        obj.insert("latency_ms".to_string(), Value::Int(1));
+                        if !metadata_reasons.is_empty() {
+                            obj.insert("metadata".to_string(), Value::Object(metadata_reasons));
+                        }
+                        Ok(Value::Object(obj))
+                    }
+                    "check_command" => {
+                        let cmd = req
+                            .args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .or_else(|| req.args.get("input").and_then(Value::as_str))
+                            .ok_or_else(|| TineError::InvalidInput("missing command".into()))?;
+                        let mut obj = BTreeMap::new();
+                        if let Some(rule) = self.fixture.check_command.iter().find(|r| {
+                            r.cmd_contains.is_empty() || cmd.contains(&r.cmd_contains)
+                        }) {
+                            obj.insert("decision".to_string(), Value::String(rule.decision.clone()));
+                            obj.insert("allowed".to_string(), Value::Bool(rule.allowed));
+                            obj.insert("fast_path".to_string(), Value::Bool(rule.fast_path));
+                            obj.insert("cached".to_string(), Value::Bool(rule.cached));
+                            if let Some(fc) = rule.fail_closed {
+                                obj.insert("fail_closed".to_string(), Value::Bool(fc));
+                            }
+                            obj.insert("latency_us".to_string(), Value::Int(rule.latency_us as i64));
+                            if let Some(reason) = &rule.reason {
+                                obj.insert("reason".to_string(), reason.clone());
+                            }
+                            if let Some(md) = &rule.metadata {
+                                let mut mobj = BTreeMap::new();
+                                if let Some(pi) = md.prompt_injection {
+                                    mobj.insert("prompt_injection".to_string(), Value::Bool(pi));
+                                }
+                                if let Some(pe) = md.parse_error {
+                                    mobj.insert("parse_error".to_string(), Value::Bool(pe));
+                                }
+                                obj.insert("metadata".to_string(), Value::Object(mobj));
+                            }
+                        } else {
+                            let blocked = cmd.contains("rm -rf") || cmd.contains("sudo ");
+                            obj.insert(
+                                "decision".to_string(),
+                                Value::String(if blocked { "block" } else { "allow" }.to_string()),
+                            );
+                            obj.insert("allowed".to_string(), Value::Bool(!blocked));
+                            obj.insert("fast_path".to_string(), Value::Bool(true));
+                            obj.insert("cached".to_string(), Value::Bool(false));
+                            obj.insert("latency_us".to_string(), Value::Int(10));
+                            if blocked {
+                                obj.insert(
+                                    "reason".to_string(),
+                                    Value::String("blocked by sim policy".to_string()),
+                                );
+                            }
+                            let mut mobj = BTreeMap::new();
+                            mobj.insert("prompt_injection".to_string(), Value::Bool(false));
+                            mobj.insert("parse_error".to_string(), Value::Bool(false));
+                            obj.insert("metadata".to_string(), Value::Object(mobj));
+                        }
                         Ok(Value::Object(obj))
                     }
                     _ => Err(TineError::Host(format!(
@@ -926,13 +1348,17 @@ mod sim_impl {
                     ))),
                 },
                 "exec" => match req.method.as_str() {
-                    "run" => {
+                    "run" | "bash" | "exec" => {
                         if !self.fixture.allow_exec {
                             return Err(TineError::PermissionDenied(
                                 "exec is not permitted in this grant".into(),
                             ));
                         }
-                        let cmd = req.args["cmd"].as_str().unwrap_or("");
+                        let cmd = req
+                            .args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         let rule = self
                             .fixture
                             .exec
@@ -941,10 +1367,51 @@ mod sim_impl {
                             .ok_or_else(|| {
                                 TineError::Host(format!("no scripted exec reply for cmd: {cmd}"))
                             })?;
+                        let status = rule.status.unwrap_or(rule.exit_code);
+                        let output = if let Some(out) = &rule.output {
+                            out.clone()
+                        } else if rule.stderr.is_empty() {
+                            rule.stdout.clone()
+                        } else if rule.stdout.is_empty() {
+                            rule.stderr.clone()
+                        } else {
+                            format!("{}\n{}", rule.stdout, rule.stderr)
+                        };
+                        let lines = if output.is_empty() {
+                            0
+                        } else {
+                            output.lines().count() as u64
+                        };
+                        let job_id = if rule.job_id.is_empty() {
+                            "sim-job-1".to_string()
+                        } else {
+                            rule.job_id.clone()
+                        };
                         let mut obj = BTreeMap::new();
-                        obj.insert("exit_code".to_string(), Value::Int(rule.exit_code as i64));
-                        obj.insert("stdout".to_string(), Value::String(rule.stdout.clone()));
-                        obj.insert("stderr".to_string(), Value::String(rule.stderr.clone()));
+                        obj.insert("job_id".to_string(), Value::String(job_id));
+                        obj.insert("status".to_string(), Value::Int(status as i64));
+                        obj.insert(
+                            "duration_ms".to_string(),
+                            Value::Int(rule.duration_ms.unwrap_or(1) as i64),
+                        );
+                        obj.insert("output".to_string(), Value::String(output));
+                        obj.insert("lines".to_string(), Value::Int(lines as i64));
+                        obj.insert("truncated".to_string(), Value::Bool(rule.truncated));
+                        if let Some(out_file) = &rule.out_file {
+                            obj.insert("out_file".to_string(), Value::String(out_file.clone()));
+                        } else {
+                            obj.insert("out_file".to_string(), Value::Null);
+                        }
+                        obj.insert(
+                            "files_changed".to_string(),
+                            Value::Array(
+                                rule.files_changed
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        );
                         Ok(Value::Object(obj))
                     }
                     _ => Err(TineError::Host(format!(
@@ -953,17 +1420,93 @@ mod sim_impl {
                     ))),
                 },
                 "transcript" => match req.method.as_str() {
-                    "read" => Ok(Value::String(
-                        self.transcript.lock().expect("transcript lock").clone(),
-                    )),
-                    "propose" => {
-                        let new_json = req.args["new_json"].as_str().unwrap_or("").to_string();
-                        if self.fixture.transcript_accept_propose {
-                            *self.transcript.lock().expect("transcript lock") = new_json;
-                            Ok(Value::Bool(true))
+                    "read" => {
+                        let raw = self.transcript.lock().expect("transcript lock").clone();
+                        if raw.trim().is_empty() {
+                            Ok(Value::Array(Vec::new()))
+                        } else if let Ok(Value::Array(arr)) = crate::json::parse(&raw) {
+                            Ok(Value::Array(arr))
                         } else {
-                            Ok(Value::Bool(false))
+                            Ok(Value::String(raw))
                         }
+                    }
+                    "propose_edits" => {
+                        let arg_val = req
+                            .args
+                            .get("arg")
+                            .ok_or_else(|| TineError::InvalidInput("missing arg".into()))?;
+                        if !arg_val.is_array() {
+                            return Err(TineError::InvalidInput("arg must be an array".into()));
+                        }
+                        crate::reply_schema::decode_transcript_read(arg_val).map_err(|e| {
+                            TineError::InvalidInput(format!("invalid transcript turns: {e}"))
+                        })?;
+                        let proposed_canonical = crate::json::to_string(arg_val);
+                        let proposed_sha = crate::hash::sha256_str(&proposed_canonical);
+                        let mut guard = self.transcript.lock().expect("transcript lock");
+                        let current_canonical = if guard.trim().is_empty() {
+                            "[]".to_string()
+                        } else if let Ok(parsed) = crate::json::parse(&guard) {
+                            crate::json::to_string(&parsed)
+                        } else {
+                            guard.clone()
+                        };
+                        let (status, sha256) =
+                            if !self.fixture.transcript_accept_propose
+                                || current_canonical == proposed_canonical
+                            {
+                                ("unchanged", crate::hash::sha256_str(&current_canonical))
+                            } else {
+                                *guard = proposed_canonical;
+                                ("adopted", proposed_sha)
+                            };
+                        let mut obj = BTreeMap::new();
+                        obj.insert("status".to_string(), Value::String(status.to_string()));
+                        obj.insert("sha256".to_string(), Value::String(sha256));
+                        Ok(Value::Object(obj))
+                    }
+                    "stats" => {
+                        let raw = self.transcript.lock().expect("transcript lock").clone();
+                        let mut obj = BTreeMap::new();
+                        if let Some(st) = &self.fixture.transcript_stats {
+                            obj.insert(
+                                "invalidated_tokens".to_string(),
+                                Value::Int(st.invalidated_tokens as i64),
+                            );
+                            obj.insert(
+                                "preserved_prefix_tokens".to_string(),
+                                Value::Int(st.preserved_prefix_tokens as i64),
+                            );
+                            obj.insert(
+                                "estimated_recache_microusd".to_string(),
+                                Value::Int(st.estimated_recache_microusd as i64),
+                            );
+                            obj.insert("stats".to_string(), Value::Object(st.stats.clone()));
+                            obj.insert(
+                                "formatted".to_string(),
+                                Value::String(st.formatted.clone()),
+                            );
+                        } else {
+                            let turn_count = match crate::json::parse(&raw) {
+                                Ok(Value::Array(arr)) => arr.len() as u64,
+                                _ => 0,
+                            };
+                            let tokens = turn_count.saturating_mul(64);
+                            let mut stats_map = BTreeMap::new();
+                            stats_map.insert("turns".to_string(), Value::Int(turn_count as i64));
+                            obj.insert("invalidated_tokens".to_string(), Value::Int(0));
+                            obj.insert(
+                                "preserved_prefix_tokens".to_string(),
+                                Value::Int(tokens as i64),
+                            );
+                            obj.insert("estimated_recache_microusd".to_string(), Value::Int(0));
+                            obj.insert("stats".to_string(), Value::Object(stats_map));
+                            obj.insert(
+                                "formatted".to_string(),
+                                Value::String(format!("turns={turn_count} preserved={tokens}")),
+                            );
+                        }
+                        Ok(Value::Object(obj))
                     }
                     _ => Err(TineError::Host(format!(
                         "unknown transcript method: {}",
@@ -1751,5 +2294,65 @@ mod sim_impl {
             }
         }
         Ok(())
+    }
+
+    fn resolve_git_head_sha(dir: &Path) -> Result<Option<String>> {
+        let rev_parse = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .map_err(|e| TineError::Unavailable(format!("failed to invoke git: {e}")))?;
+        if rev_parse.status.success() {
+            let sha = String::from_utf8_lossy(&rev_parse.stdout).trim().to_string();
+            if sha.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(sha))
+            }
+        } else {
+            let check = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("LC_ALL", "C")
+                .args(["rev-parse", "--git-dir"])
+                .output()
+                .map_err(|e| TineError::Unavailable(format!("failed to invoke git: {e}")))?;
+            if !check.status.success() {
+                let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
+                return Err(TineError::InvalidInput(format!(
+                    "not a valid git repository `{}`: {stderr}",
+                    dir.display()
+                )));
+            }
+            Ok(None)
+        }
+    }
+
+    fn snapshot_mount_config(mount: &VcMountConfig) -> Result<SimVcMountSnapshot> {
+        let (kind, raw_path, pinned_head_sha) = match &mount.source {
+            VcMountSource::PlainDir(dir) => (
+                "plain_dir".to_string(),
+                fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()),
+                None,
+            ),
+            VcMountSource::Git(dir) => {
+                let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                let head = resolve_git_head_sha(&canon)?;
+                ("git".to_string(), canon, head)
+            }
+        };
+        Ok(SimVcMountSnapshot {
+            name: mount.name.clone(),
+            kind,
+            path: raw_path,
+            read_only: mount.read_only,
+            protected_paths: mount.protected_paths.clone(),
+            deny_paths: mount.deny_paths.clone(),
+            pinned_head_sha,
+        })
     }
 }

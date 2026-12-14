@@ -105,7 +105,7 @@ pub enum VmError {
     AlreadyFinished,
     Limit(LimitKind),
     Panic(VmPanic),
-    FastPath(String),
+    JsonConversion(String),
     BadReply(String),
     Cancelled,
 }
@@ -119,7 +119,7 @@ impl fmt::Display for VmError {
             Self::AlreadyFinished => write!(f, "VM execution has already finished"),
             Self::Limit(k) => write!(f, "{k}"),
             Self::Panic(p) => write!(f, "{p}"),
-            Self::FastPath(m) => write!(f, "fast-path error: {m}"),
+            Self::JsonConversion(m) => write!(f, "JSON conversion error: {m}"),
             Self::BadReply(m) => write!(f, "bad host reply: {m}"),
             Self::Cancelled => write!(f, "execution cancelled"),
         }
@@ -214,7 +214,7 @@ pub enum VmOutcome {
     Cancelled,
 }
 
-/// Per-function deterministic fuel profile collected during VM execution (T7).
+/// Per-function deterministic fuel profile collected during VM execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnFuelStats {
     pub fn_idx: FnIdx,
@@ -222,18 +222,16 @@ pub struct FnFuelStats {
     pub calls: u64,
     pub total_fuel: u64,
     pub max_single_call_fuel: u64,
-    pub is_pure_fastpath_eligible: bool,
 }
 
 impl FnFuelStats {
-    pub fn new(fn_idx: FnIdx, name: String, is_pure_fastpath_eligible: bool) -> Self {
+    pub fn new(fn_idx: FnIdx, name: String) -> Self {
         Self {
             fn_idx,
             name,
             calls: 0,
             total_fuel: 0,
             max_single_call_fuel: 0,
-            is_pure_fastpath_eligible,
         }
     }
 }

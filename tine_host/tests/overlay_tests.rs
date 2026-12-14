@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tempfile::TempDir;
-use tine_host::fastpath::FastPathConfig;
 use tine_host::frame::{FrameCodec, FrameLimits, RawFrame};
-use tine_host::local_caps::{LocalCaps, LocalCapsConfig};
+use tine_host::local_caps::{FsGrantConfig, LocalCaps, LocalCapsConfig};
 use tine_host::overlay::{
     BLAKE3_PREFIX, FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION, OverlayBlobStore,
     OverlayDiffEntry, OverlayEntry, OverlayFs, OverlayManifest, OverlayRestoreError,
@@ -20,17 +19,10 @@ use tine_std::error::TineError;
 use tine_std::host::HostRequest;
 use tine_std::json::Value as TineJsonValue;
 
-fn make_server_cfg(cache_dir: PathBuf, blob_store_dir: Option<PathBuf>) -> HostServerConfig {
+fn make_server_cfg(blob_store_dir: Option<PathBuf>) -> HostServerConfig {
     HostServerConfig {
         frame_limits: FrameLimits::default(),
-        fastpath: FastPathConfig {
-            enabled: false,
-            cache_dir,
-            ..FastPathConfig::default()
-        },
         blob_store_dir,
-        auto_promote_fastpath: false,
-        wait_fastpath_on_done: false,
         vc_replay_by_object_id: false,
         ..HostServerConfig::default()
     }
@@ -562,10 +554,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 "#;
 
     // Server #1: start -> mutates overlay -> pauses at agents.spawn -> snapshot
-    let mut srv1 = HostServer::new(make_server_cfg(
-        tmp.path().join("fp1"),
-        Some(store_dir.clone()),
-    ));
+    let mut srv1 = HostServer::new(make_server_cfg(Some(store_dir.clone())));
     let mut codec = FrameCodec::default();
     let _welcome = srv1.handle_frame(&RawFrame::json(json!({"op": "hello"})));
     let _ = &mut codec;
@@ -614,10 +603,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(snap_manifest.base_tree_hash, orig_repo_hash);
 
     // Server #2 (fresh process simulation sharing `store_dir`): restore + resume + done + commit
-    let mut srv2 = HostServer::new(make_server_cfg(
-        tmp.path().join("fp2"),
-        Some(store_dir),
-    ));
+    let mut srv2 = HostServer::new(make_server_cfg(Some(store_dir)));
     let restored = srv2.handle_frame(&RawFrame::new(
         json!({
             "op": "restore",
@@ -716,10 +702,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 "#;
 
-    let mut srv1 = HostServer::new(make_server_cfg(
-        tmp.path().join("fp1"),
-        Some(store_dir.clone()),
-    ));
+    let mut srv1 = HostServer::new(make_server_cfg(Some(store_dir.clone())));
     let r1 = srv1.handle_frame(&RawFrame::json(json!({
         "op": "start",
         "session_id": "drift-1",
@@ -741,7 +724,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         serde_json::from_value(snap_frame.header["work_overlay"].clone()).unwrap();
 
     // Case 1: Empty MemoryBlobStore server -> missing blob rejected!
-    let mut srv_no_blobs = HostServer::new(make_server_cfg(tmp.path().join("fp_empty"), None));
+    let mut srv_no_blobs = HostServer::new(make_server_cfg(None));
     let missing_res = srv_no_blobs.handle_frame(&RawFrame::new(
         json!({
             "op": "restore",
@@ -761,10 +744,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     // Case 2: Mutate `repo_dir` while paused -> base drift rejected!
     fs::write(repo_dir.join("a.txt"), "v1-changed-externally").unwrap();
-    let mut srv_drift = HostServer::new(make_server_cfg(
-        tmp.path().join("fp2"),
-        Some(store_dir.clone()),
-    ));
+    let mut srv_drift = HostServer::new(make_server_cfg(Some(store_dir.clone())));
     let drift_res = srv_drift.handle_frame(&RawFrame::new(
         json!({
             "op": "restore",
@@ -816,7 +796,7 @@ fn host_server_without_overlay_omits_overlay_headers() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
-    let mut srv = HostServer::new(make_server_cfg(tmp.path().join("fp"), None));
+    let mut srv = HostServer::new(make_server_cfg(None));
 
     let source = r#"
 use tine_std::prelude::*;
@@ -848,4 +828,208 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(done[0].op(), Some("done"));
     assert!(done[0].header.get("work_overlay").is_none());
     assert!(done[0].header.get("work_overlay_diff").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn work_overlay_enforces_fs_grant_ro_rw_deny_and_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    fs::create_dir_all(base_dir.join("docs/secret")).unwrap();
+    fs::create_dir_all(base_dir.join("out/locked")).unwrap();
+    fs::create_dir_all(base_dir.join("other")).unwrap();
+
+    fs::write(base_dir.join("docs/guide.md"), "base-guide").unwrap();
+    fs::write(base_dir.join("docs/secret/key.txt"), "DENY_BASE_KEY").unwrap();
+    fs::write(base_dir.join("out/base.txt"), "base-out").unwrap();
+    fs::write(base_dir.join("out/locked/a.txt"), "DENY_LOCKED").unwrap();
+    fs::write(base_dir.join("other/hidden.txt"), "OUTSIDE_SCOPE").unwrap();
+    fs::write(base_dir.join("bad.secret"), "DENY_GLOB_SECRET").unwrap();
+    symlink(base_dir.join("docs/guide.md"), base_dir.join("out/link_to_ro")).unwrap();
+    symlink(base_dir.join("docs/secret/key.txt"), base_dir.join("out/link_to_secret")).unwrap();
+
+    // 1. Direct LocalCaps + OverlayFs + FsGrantConfig checks
+    let store = Arc::new(MemoryBlobStore::new());
+    let overlay = OverlayFs::new(&base_dir, store, 1024 * 1024, 128, true).unwrap();
+    let fs_grant = FsGrantConfig {
+        ro: vec!["docs".into()],
+        rw: vec!["out".into()],
+        deny: vec!["docs/secret".into(), "out/locked".into(), "*.secret".into()],
+    };
+    let mut caps = LocalCaps::new(LocalCapsConfig {
+        repo_root: Some(base_dir.clone()),
+        ..LocalCapsConfig::default()
+    })
+    .unwrap()
+    .with_work_overlay(overlay)
+    .with_fs_grant(Some(fs_grant))
+    .unwrap();
+
+    // Allowed read in `ro` and read/write in `rw`
+    assert_eq!(
+        caps.dispatch(&req("work", "read_to_string", json!({"path": "docs/guide.md"})))
+            .unwrap()
+            .as_str(),
+        Some("base-guide")
+    );
+    caps.dispatch(&req(
+        "work",
+        "write",
+        json!({"path": "out/new.txt", "contents": "overlay-written"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        caps.dispatch(&req("work", "read_to_string", json!({"path": "out/new.txt"})))
+            .unwrap()
+            .as_str(),
+        Some("overlay-written")
+    );
+
+    // `ro`-only paths forbid writes in overlay
+    assert!(matches!(
+        caps.dispatch(&req(
+            "work",
+            "write",
+            json!({"path": "docs/guide.md", "contents": "pwn"})
+        )),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        caps.dispatch(&req("work", "create_dir_all", json!({"path": "docs/newdir"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        caps.dispatch(&req("work", "remove_file", json!({"path": "docs/guide.md"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        caps.dispatch(&req(
+            "work",
+            "rename",
+            json!({"from": "docs/guide.md", "to": "out/stolen.md"})
+        )),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    // `deny` paths forbid reads & writes in overlay (and symlink targets!)
+    for p in ["docs/secret/key.txt", "out/locked/a.txt", "bad.secret", "out/link_to_secret", "other/hidden.txt"] {
+        assert!(
+            matches!(
+                caps.dispatch(&req("work", "read_to_string", json!({"path": p}))),
+                Err(TineError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied reading `{p}`"
+        );
+        assert!(
+            matches!(
+                caps.dispatch(&req("work", "write", json!({"path": p, "contents": "x"}))),
+                Err(TineError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied writing `{p}`"
+        );
+    }
+    assert!(matches!(
+        caps.dispatch(&req(
+            "work",
+            "write",
+            json!({"path": "out/link_to_ro", "contents": "symlink-bypass"})
+        )),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        caps.dispatch(&req("work", "rename", json!({"from": "out", "to": "out_moved"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    // `subdir` / `file` narrow writability accurately and reject denied paths
+    let sub_docs = caps.dispatch(&req("work", "subdir", json!({"path": "docs"}))).unwrap();
+    assert_eq!(sub_docs["writable"].as_bool(), Some(false));
+    let f_docs = caps
+        .dispatch(&req("work", "file", json!({"path": "docs/guide.md"})))
+        .unwrap();
+    assert_eq!(f_docs["writable"].as_bool(), Some(false));
+    assert!(matches!(
+        caps.dispatch(&req("work", "subdir", json!({"path": "docs/secret"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        caps.dispatch(&req("work", "read_dir", json!({"path": "other"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    // `read_dir` and `glob` filter out denied and out-of-scope entries
+    let root_items = caps.dispatch(&req("work", "read_dir", json!({"path": "."}))).unwrap();
+    let root_names: Vec<String> = root_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(root_names, vec!["docs", "out"]);
+
+    let docs_items = caps.dispatch(&req("work", "read_dir", json!({"path": "docs"}))).unwrap();
+    let docs_names: Vec<String> = docs_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(docs_names, vec!["guide.md"]);
+
+    let globbed = caps.dispatch(&req("work", "glob", json!({"pattern": "**/*"}))).unwrap();
+    let glob_paths: Vec<String> = globbed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        glob_paths,
+        vec![
+            "docs/guide.md",
+            "out/base.txt",
+            "out/link_to_ro",
+            "out/new.txt",
+        ]
+    );
+
+    // 2. End-to-end via HostServer with work_overlay + grant.fs
+    let mut srv = HostServer::new(make_server_cfg(None));
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    assert_eq!(cx.work.read_to_string("docs/guide.md").await?, "base-guide");
+    assert!(matches!(cx.work.write("docs/guide.md", "no").await, Err(TineError::PermissionDenied(_))));
+    assert!(matches!(cx.work.read_to_string("docs/secret/key.txt").await, Err(TineError::PermissionDenied(_))));
+    cx.work.write("out/guest.txt", "guest-overlay-ok").await?;
+    let all = cx.work.glob("out/**/*").await?;
+    assert!(all.contains(&"out/guest.txt".to_string()));
+    assert!(!all.iter().any(|p| p.contains("locked")));
+    println!("ov_fs_ok={}", cx.work.read_to_string("out/guest.txt").await?);
+    Ok(())
+}
+"#;
+    let resp = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "ov-fs-grant",
+        "source": src,
+        "grant": {
+            "profile": "local",
+            "repo_dir": base_dir,
+            "work_overlay": { "base_dir": base_dir },
+            "fs": {
+                "ro": ["docs"],
+                "rw": ["out"],
+                "deny": ["docs/secret", "out/locked", "*.secret"]
+            }
+        },
+        "limits": {}
+    })));
+    assert_eq!(resp[0].op(), Some("done"), "unexpected resp: {resp:?}");
+    assert_eq!(resp[0].header["stdout"], "ov_fs_ok=guest-overlay-ok\n");
+    // Base directory untouched
+    assert!(!base_dir.join("out/guest.txt").exists());
+    assert_eq!(fs::read_to_string(base_dir.join("docs/guide.md")).unwrap(), "base-guide");
 }

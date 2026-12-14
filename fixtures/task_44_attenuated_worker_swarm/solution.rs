@@ -28,18 +28,25 @@ pub async fn run(cx: Cx) -> Result<()> {
         }
     }
 
-    let cur_tx = cx.transcript.read().await?;
-    let cur_doc = tine_std::json::parse(&cur_tx)?;
-    let epoch = cur_doc["epoch"].as_i64().unwrap_or(0) + 1;
+    let mut turns = cx.transcript.read().await?;
+    let epoch = turns
+        .last()
+        .and_then(|t| t.parts.first())
+        .and_then(|p| p["epoch"].as_i64())
+        .unwrap_or(0)
+        + 1;
     let ts = cx.clock.now().await?;
 
     let mut prop = BTreeMap::new();
     prop.insert("epoch".to_string(), JsonValue::Int(epoch));
     prop.insert("updated_at".to_string(), JsonValue::Int(ts as i64));
-    let proposal_accepted = cx
-        .transcript
-        .propose(tine_std::json::to_string(&JsonValue::Object(prop)))
-        .await?;
+    turns.push(TranscriptTurn::new(
+        "t1",
+        "assistant",
+        vec![JsonValue::Object(prop)],
+    ));
+    let proposal = cx.transcript.propose_edits(turns).await?;
+    let proposal_accepted = proposal.is_adopted();
 
     let mut root = BTreeMap::new();
     root.insert("proposal_accepted".to_string(), JsonValue::Bool(proposal_accepted));

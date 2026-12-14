@@ -1,7 +1,7 @@
 {
   "id": "task_40_retry_until_tests_pass",
   "category": "coordination",
-  "prompt": "Run `cargo test --attempt 1` via `cx.exec.run`. If it fails, spawn a fix agent granted read-only `src/parser.rs`, wait for its completion, re-run `cargo test --attempt 2`, verify the final state via `cx.judge.ask`, write `ci_retry_report.json` in `cx.work`, and print `attempts=<n> passed=<bool>`.",
+  "prompt": "Run `cargo test --attempt 1` via `cx.exec.run`. If it fails, spawn a fix agent granted read-only `src/parser.rs`, wait for its completion, re-run `cargo test --attempt 2`, verify the final state via `cx.judge.noul`, write `ci_retry_report.json` in `cx.work`, and print `attempts=<n> passed=<bool>`.",
   "clock_seed": 1700000000000,
   "rand_seed": 140,
   "allow_exec": true,
@@ -20,7 +20,7 @@
   ],
   "judge": [
     {
-      "state_contains": "exit_code=0",
+      "state_contains": "status=0",
       "question_contains": "ready to merge",
       "answer": true,
       "reason": "attempt 2 tests pass cleanly"
@@ -29,15 +29,17 @@
   "exec": [
     {
       "cmd_contains": "attempt 1",
-      "exit_code": 1,
-      "stdout": "",
-      "stderr": "test parse_empty FAILED"
+      "job_id": "job-attempt-1",
+      "status": 1,
+      "duration_ms": 120,
+      "output": "test parse_empty FAILED"
     },
     {
       "cmd_contains": "attempt 2",
-      "exit_code": 0,
-      "stdout": "test result: ok. 12 passed",
-      "stderr": ""
+      "job_id": "job-attempt-2",
+      "status": 0,
+      "duration_ms": 95,
+      "output": "test result: ok. 12 passed"
     }
   ],
   "checker": {

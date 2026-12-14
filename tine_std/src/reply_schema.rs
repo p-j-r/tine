@@ -12,8 +12,10 @@ use std::fmt;
 
 use crate::collections::BTreeMap;
 use crate::cx::{
-    BlameLine, ChangeStatus, CheckRun, Diagnostic, DirEntry, ExecResult, LogEntry, Metadata,
-    Report, RevisionRef, SearchHit, SubmitStatus, VcDirEntry, VcMetadata, Verdict, Verdicts,
+    BlameLine, ChangeStatus, CheckRun, CommandCheckMetadata, CommandCheckResult, Diagnostic,
+    DirEntry, ExecResult, JudgeAnswer, JudgeResponse, LogEntry, Metadata, Report, RevisionRef,
+    SearchHit, SubmitStatus, TranscriptProposeResult, TranscriptStats, TranscriptTurn, VcDirEntry,
+    VcMetadata,
 };
 use crate::error::TineError;
 use crate::json::Value as TineValue;
@@ -115,9 +117,13 @@ pub trait ReplyJson: Sized + sealed::Sealed {
     #[doc(hidden)]
     fn as_u64_strict(&self) -> Option<u64>;
     #[doc(hidden)]
+    fn as_f64_strict(&self) -> Option<f64>;
+    #[doc(hidden)]
     fn as_str_val(&self) -> Option<&str>;
     #[doc(hidden)]
     fn as_array_val(&self) -> Option<&[Self]>;
+    #[doc(hidden)]
+    fn object_entries(&self) -> Option<Vec<(&str, &Self)>>;
     #[doc(hidden)]
     fn get_field(&self, key: &str) -> Option<&Self>;
     #[doc(hidden)]
@@ -151,6 +157,13 @@ impl ReplyJson for TineValue {
             _ => None,
         }
     }
+    fn as_f64_strict(&self) -> Option<f64> {
+        match self {
+            TineValue::Int(i) => Some(*i as f64),
+            TineValue::Float(f) if f.is_finite() => Some(*f),
+            _ => None,
+        }
+    }
     fn as_str_val(&self) -> Option<&str> {
         match self {
             TineValue::String(s) => Some(s.as_str()),
@@ -160,6 +173,12 @@ impl ReplyJson for TineValue {
     fn as_array_val(&self) -> Option<&[Self]> {
         match self {
             TineValue::Array(arr) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+    fn object_entries(&self) -> Option<Vec<(&str, &Self)>> {
+        match self {
+            TineValue::Object(map) => Some(map.iter().map(|(k, v)| (k.as_str(), v)).collect()),
             _ => None,
         }
     }
@@ -210,6 +229,12 @@ impl ReplyJson for serde_json::Value {
             _ => None,
         }
     }
+    fn as_f64_strict(&self) -> Option<f64> {
+        match self {
+            serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+            _ => None,
+        }
+    }
     fn as_str_val(&self) -> Option<&str> {
         match self {
             serde_json::Value::String(s) => Some(s.as_str()),
@@ -219,6 +244,14 @@ impl ReplyJson for serde_json::Value {
     fn as_array_val(&self) -> Option<&[Self]> {
         match self {
             serde_json::Value::Array(arr) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+    fn object_entries(&self) -> Option<Vec<(&str, &Self)>> {
+        match self {
+            serde_json::Value::Object(map) => {
+                Some(map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            }
             _ => None,
         }
     }
@@ -392,6 +425,88 @@ fn req_i32<V: ReplyJson>(
         .as_i64_strict()
         .ok_or_else(|| bad(cap, method, &desc, &v.describe()))?;
     i32::try_from(i).map_err(|_| bad(cap, method, &desc, &v.describe()))
+}
+
+fn req_f64<V: ReplyJson>(
+    cap: &str,
+    method: &str,
+    obj: &V,
+    key: &str,
+) -> Result<f64, ReplyDecodeError> {
+    let desc = format!("finite f64 field `{key}`");
+    let v = req_field(cap, method, obj, key, &desc)?;
+    v.as_f64_strict()
+        .ok_or_else(|| bad(cap, method, &desc, &v.describe()))
+}
+
+fn opt_bool<V: ReplyJson>(
+    cap: &str,
+    method: &str,
+    obj: &V,
+    key: &str,
+) -> Result<Option<bool>, ReplyDecodeError> {
+    let Some(v) = obj.get_field(key) else {
+        return Ok(None);
+    };
+    if v.is_null_val() {
+        return Ok(None);
+    }
+    v.as_bool_val()
+        .map(Some)
+        .ok_or_else(|| bad(cap, method, &format!("optional bool field `{key}`"), &v.describe()))
+}
+
+fn opt_value<V: ReplyJson>(obj: &V, key: &str) -> Option<TineValue> {
+    match obj.get_field(key) {
+        None => None,
+        Some(v) if v.is_null_val() => None,
+        Some(v) => Some(v.to_tine_json()),
+    }
+}
+
+fn req_json_map<V: ReplyJson>(
+    cap: &str,
+    method: &str,
+    obj: &V,
+    key: &str,
+) -> Result<BTreeMap<String, TineValue>, ReplyDecodeError> {
+    let desc = format!("object field `{key}`");
+    let v = req_field(cap, method, obj, key, &desc)?;
+    let entries = v
+        .object_entries()
+        .ok_or_else(|| bad(cap, method, &desc, &v.describe()))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in entries {
+        out.insert(k.to_owned(), val.to_tine_json());
+    }
+    Ok(out)
+}
+
+fn opt_json_map<V: ReplyJson>(
+    cap: &str,
+    method: &str,
+    obj: &V,
+    key: &str,
+) -> Result<Option<BTreeMap<String, TineValue>>, ReplyDecodeError> {
+    let Some(v) = obj.get_field(key) else {
+        return Ok(None);
+    };
+    if v.is_null_val() {
+        return Ok(None);
+    }
+    let entries = v.object_entries().ok_or_else(|| {
+        bad(
+            cap,
+            method,
+            &format!("optional object field `{key}`"),
+            &v.describe(),
+        )
+    })?;
+    let mut out = BTreeMap::new();
+    for (k, val) in entries {
+        out.insert(k.to_owned(), val.to_tine_json());
+    }
+    Ok(Some(out))
 }
 
 fn req_usize<V: ReplyJson>(
@@ -985,51 +1100,275 @@ pub fn decode_agents_join_any<V: ReplyJson>(
     Ok(DecodedJoinAny { index, report })
 }
 
-/// Decodes `judge.ask` (`Verdicts`).
-pub fn decode_judge_ask<V: ReplyJson>(val: &V) -> Result<Verdicts, ReplyDecodeError> {
-    let obj = req_object("judge", "ask", val, "{ verdicts } object")?;
-    let arr_val = req_field("judge", "ask", obj, "verdicts", "array field `verdicts`")?;
-    let arr = arr_val
-        .as_array_val()
-        .ok_or_else(|| bad("judge", "ask", "array field `verdicts`", &arr_val.describe()))?;
-    let mut verdicts = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let vobj = req_object(
+/// Decodes `judge.{ask, judge, noul, choice, score}` into [`JudgeResponse`].
+pub fn decode_judge_reply<V: ReplyJson>(
+    method: &str,
+    val: &V,
+) -> Result<JudgeResponse, ReplyDecodeError> {
+    let obj = req_object(
+        "judge",
+        method,
+        val,
+        "{ answers, calibrated, backend, cached, latency_ms, metadata? } object",
+    )?;
+    let answers_val = req_field("judge", method, obj, "answers", "object field `answers`")?;
+    let answer_entries = answers_val
+        .object_entries()
+        .ok_or_else(|| bad("judge", method, "object field `answers`", &answers_val.describe()))?;
+    let mut answers = BTreeMap::new();
+    for (key, item) in answer_entries {
+        let aobj = req_object(
             "judge",
-            "ask",
+            method,
             item,
-            &format!("Verdict object at verdicts[{idx}]"),
+            &format!("JudgeAnswer object at answers[{key:?}]"),
         )?;
-        verdicts.push(Verdict {
-            question: req_str("judge", "ask", vobj, "question")?,
-            answer: req_bool("judge", "ask", vobj, "answer")?,
-            reason: req_str("judge", "ask", vobj, "reason")?,
-        });
+        let id = req_str("judge", method, aobj, "id")?;
+        let kind = req_str("judge", method, aobj, "type")?;
+        let answer = req_field("judge", method, aobj, "answer", "field `answer`")?.to_tine_json();
+        let prob = req_f64("judge", method, aobj, "prob")?;
+        let calibrated = req_bool("judge", method, aobj, "calibrated")?;
+        answers.insert(
+            key.to_owned(),
+            JudgeAnswer {
+                id,
+                kind,
+                answer,
+                prob,
+                calibrated,
+            },
+        );
     }
-    Ok(Verdicts { verdicts })
+    Ok(JudgeResponse {
+        answers,
+        calibrated: req_bool("judge", method, obj, "calibrated")?,
+        backend: req_str("judge", method, obj, "backend")?,
+        cached: req_bool("judge", method, obj, "cached")?,
+        latency_ms: req_u64("judge", method, obj, "latency_ms")?,
+        metadata: opt_json_map("judge", method, obj, "metadata")?,
+    })
+}
+
+/// Decodes `judge.ask` (`JudgeResponse`).
+pub fn decode_judge_ask<V: ReplyJson>(val: &V) -> Result<JudgeResponse, ReplyDecodeError> {
+    decode_judge_reply("ask", val)
+}
+
+/// Decodes `judge.check_command` (`CommandCheckResult`).
+pub fn decode_judge_check_command<V: ReplyJson>(
+    val: &V,
+) -> Result<CommandCheckResult, ReplyDecodeError> {
+    let obj = req_object("judge", "check_command", val, "CommandCheckResult object")?;
+    let decision = req_str("judge", "check_command", obj, "decision")?;
+    if !matches!(decision.as_str(), "allow" | "ask" | "block") {
+        return Err(bad(
+            "judge",
+            "check_command",
+            "decision in [\"allow\", \"ask\", \"block\"]",
+            &format!("{decision:?}"),
+        ));
+    }
+    let metadata = match obj.get_field("metadata") {
+        None => None,
+        Some(v) if v.is_null_val() => None,
+        Some(v) => {
+            let mobj = req_object("judge", "check_command", v, "object field `metadata`")?;
+            Some(CommandCheckMetadata {
+                prompt_injection: opt_bool("judge", "check_command", mobj, "prompt_injection")?,
+                parse_error: opt_bool("judge", "check_command", mobj, "parse_error")?,
+            })
+        }
+    };
+    Ok(CommandCheckResult {
+        decision,
+        allowed: req_bool("judge", "check_command", obj, "allowed")?,
+        fast_path: req_bool("judge", "check_command", obj, "fast_path")?,
+        cached: req_bool("judge", "check_command", obj, "cached")?,
+        fail_closed: opt_bool("judge", "check_command", obj, "fail_closed")?,
+        latency_us: req_u64("judge", "check_command", obj, "latency_us")?,
+        reason: opt_value(obj, "reason"),
+        metadata,
+    })
+}
+
+/// Decodes `exec.{run, bash, exec}` (`ExecResult`).
+pub fn decode_exec_reply<V: ReplyJson>(
+    method: &str,
+    val: &V,
+) -> Result<ExecResult, ReplyDecodeError> {
+    let obj = req_object("exec", method, val, "ExecResult object")?;
+    let fc_val = req_field(
+        "exec",
+        method,
+        obj,
+        "files_changed",
+        "string array field `files_changed`",
+    )?;
+    Ok(ExecResult {
+        job_id: req_str("exec", method, obj, "job_id")?,
+        status: req_i32("exec", method, obj, "status")?,
+        duration_ms: req_u64("exec", method, obj, "duration_ms")?,
+        output: req_str("exec", method, obj, "output")?,
+        lines: req_u64("exec", method, obj, "lines")?,
+        truncated: req_bool("exec", method, obj, "truncated")?,
+        out_file: opt_str("exec", method, obj, "out_file")?,
+        files_changed: req_string_array("exec", method, fc_val, "files_changed")?,
+    })
 }
 
 /// Decodes `exec.run` (`ExecResult`).
 pub fn decode_exec_run<V: ReplyJson>(val: &V) -> Result<ExecResult, ReplyDecodeError> {
-    let obj = req_object("exec", "run", val, "ExecResult object")?;
-    Ok(ExecResult {
-        exit_code: req_i32("exec", "run", obj, "exit_code")?,
-        stdout: req_str("exec", "run", obj, "stdout")?,
-        stderr: req_str("exec", "run", obj, "stderr")?,
+    decode_exec_reply("run", val)
+}
+
+fn decode_transcript_turn_slice<V: ReplyJson>(
+    arr: &[V],
+) -> Result<Vec<TranscriptTurn>, ReplyDecodeError> {
+    let mut turns = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = req_object(
+            "transcript",
+            "read",
+            item,
+            &format!("TranscriptTurn object at [{idx}]"),
+        )?;
+        let id = req_str("transcript", "read", obj, "id")?;
+        let role = req_str("transcript", "read", obj, "role")?;
+        if !matches!(role.as_str(), "user" | "assistant" | "tool") {
+            return Err(bad(
+                "transcript",
+                "read",
+                "role in [\"user\", \"assistant\", \"tool\"]",
+                &format!("{role:?}"),
+            ));
+        }
+        let parts_val = req_field("transcript", "read", obj, "parts", "array field `parts`")?;
+        let parts_arr = parts_val.as_array_val().ok_or_else(|| {
+            bad(
+                "transcript",
+                "read",
+                "array field `parts`",
+                &parts_val.describe(),
+            )
+        })?;
+        let parts = parts_arr.iter().map(ReplyJson::to_tine_json).collect();
+        turns.push(TranscriptTurn { id, role, parts });
+    }
+    Ok(turns)
+}
+
+/// Decodes `transcript.read` (`Vec<TranscriptTurn>`) from either an array of turns
+/// or a canonical JSON string encoding `[{ id, role, parts }]`.
+pub fn decode_transcript_read<V: ReplyJson>(
+    val: &V,
+) -> Result<Vec<TranscriptTurn>, ReplyDecodeError> {
+    if let Some(arr) = val.as_array_val() {
+        return decode_transcript_turn_slice(arr);
+    }
+    if let Some(raw) = val.as_str_val() {
+        let parsed = crate::json::parse(raw).map_err(|_| {
+            bad(
+                "transcript",
+                "read",
+                "array of TranscriptTurn or JSON array string",
+                &val.describe(),
+            )
+        })?;
+        let TineValue::Array(arr) = parsed else {
+            return Err(bad(
+                "transcript",
+                "read",
+                "array of TranscriptTurn or JSON array string",
+                &val.describe(),
+            ));
+        };
+        return decode_transcript_turn_slice(&arr);
+    }
+    Err(bad(
+        "transcript",
+        "read",
+        "array of TranscriptTurn or JSON array string",
+        &val.describe(),
+    ))
+}
+
+/// Decodes `transcript.propose_edits` (`TranscriptProposeResult`), converting
+/// `{ ok: false, error: ... }` into [`ReplyDecodeError::GuestError`].
+pub fn decode_transcript_propose_edits<V: ReplyJson>(
+    val: &V,
+) -> Result<TranscriptProposeResult, ReplyDecodeError> {
+    let obj = req_object(
+        "transcript",
+        "propose_edits",
+        val,
+        "{ status, sha256 } object",
+    )?;
+    if let Some(ok_val) = obj.get_field("ok") {
+        let ok = ok_val.as_bool_val().ok_or_else(|| {
+            bad(
+                "transcript",
+                "propose_edits",
+                "bool field `ok`",
+                &ok_val.describe(),
+            )
+        })?;
+        if !ok {
+            let err_val = req_field(
+                "transcript",
+                "propose_edits",
+                obj,
+                "error",
+                "string or object field `error` when `ok` is false",
+            )?;
+            if let Some(msg) = err_val.as_str_val() {
+                return Err(ReplyDecodeError::GuestError {
+                    code: None,
+                    message: msg.to_owned(),
+                });
+            }
+            if err_val.is_object_val() {
+                let message = req_str("transcript", "propose_edits", err_val, "message")?;
+                let code = opt_str("transcript", "propose_edits", err_val, "code")?;
+                return Err(ReplyDecodeError::GuestError { code, message });
+            }
+            return Err(bad(
+                "transcript",
+                "propose_edits",
+                "string or { message, code? } field `error`",
+                &err_val.describe(),
+            ));
+        }
+    }
+    let status = req_str("transcript", "propose_edits", obj, "status")?;
+    if !matches!(status.as_str(), "adopted" | "unchanged") {
+        return Err(bad(
+            "transcript",
+            "propose_edits",
+            "status \"adopted\" or \"unchanged\"",
+            &format!("{status:?}"),
+        ));
+    }
+    let sha256 = req_str("transcript", "propose_edits", obj, "sha256")?;
+    Ok(TranscriptProposeResult { status, sha256 })
+}
+
+/// Decodes `transcript.stats` (`TranscriptStats`).
+pub fn decode_transcript_stats<V: ReplyJson>(
+    val: &V,
+) -> Result<TranscriptStats, ReplyDecodeError> {
+    let obj = req_object("transcript", "stats", val, "TranscriptStats object")?;
+    Ok(TranscriptStats {
+        invalidated_tokens: req_u64("transcript", "stats", obj, "invalidated_tokens")?,
+        preserved_prefix_tokens: req_u64("transcript", "stats", obj, "preserved_prefix_tokens")?,
+        estimated_recache_microusd: req_u64(
+            "transcript",
+            "stats",
+            obj,
+            "estimated_recache_microusd",
+        )?,
+        stats: req_json_map("transcript", "stats", obj, "stats")?,
+        formatted: req_str("transcript", "stats", obj, "formatted")?,
     })
-}
-
-/// Decodes `transcript.read` (`String`).
-pub fn decode_transcript_read<V: ReplyJson>(val: &V) -> Result<String, ReplyDecodeError> {
-    val.as_str_val()
-        .map(str::to_owned)
-        .ok_or_else(|| bad("transcript", "read", "string", &val.describe()))
-}
-
-/// Decodes `transcript.propose` (`bool`).
-pub fn decode_transcript_propose<V: ReplyJson>(val: &V) -> Result<bool, ReplyDecodeError> {
-    val.as_bool_val()
-        .ok_or_else(|| bad("transcript", "propose", "bool", &val.describe()))
 }
 
 /// Decodes `clock.now` (`u64`).
@@ -1392,17 +1731,23 @@ pub fn validate_reply_value<V: ReplyJson>(
         ("agents", "join_any") => {
             decode_agents_join_any(val, opts.remaining_count)?;
         }
-        ("judge", "ask") => {
-            decode_judge_ask(val)?;
+        ("judge", method @ ("ask" | "judge" | "noul" | "choice" | "score")) => {
+            decode_judge_reply(method, val)?;
         }
-        ("exec", "run") => {
-            decode_exec_run(val)?;
+        ("judge", "check_command") => {
+            decode_judge_check_command(val)?;
+        }
+        ("exec", method @ ("run" | "bash" | "exec")) => {
+            decode_exec_reply(method, val)?;
         }
         ("transcript", "read") => {
             decode_transcript_read(val)?;
         }
-        ("transcript", "propose") => {
-            decode_transcript_propose(val)?;
+        ("transcript", "propose_edits") => {
+            decode_transcript_propose_edits(val)?;
+        }
+        ("transcript", "stats") => {
+            decode_transcript_stats(val)?;
         }
         ("clock", "now") => {
             decode_clock_now(val)?;
@@ -1606,7 +1951,7 @@ const VC_SUBMIT_ERRORS: &[&str] = &[
     "brain_unreachable",
 ];
 
-/// Complete static table of all 53 `(capability, method)` wire endpoints matching `tine_std::cx`.
+/// Complete static table of all 61 `(capability, method)` wire endpoints matching `tine_std::cx`.
 pub const WIRE_METHOD_SPECS: &[WireMethodSpec] = &[
     // repo (read-only Dir + FileCap)
     WireMethodSpec {
@@ -1832,16 +2177,65 @@ pub const WIRE_METHOD_SPECS: &[WireMethodSpec] = &[
     WireMethodSpec {
         capability: "judge",
         method: "ask",
-        args_shape: "{ state: string, questions: [string] }",
-        ok_value_shape: "{ verdicts: [{ question: string, answer: bool, reason: string }] }",
+        args_shape: "{ input: Value, questions: [JudgeQuestion], opts?: BTreeMap<String, Value> }",
+        ok_value_shape: "JudgeResponse",
+        error_codes: JUDGE_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "judge",
+        method: "judge",
+        args_shape: "{ input: Value, questions: [JudgeQuestion], opts?: BTreeMap<String, Value> }",
+        ok_value_shape: "JudgeResponse",
+        error_codes: JUDGE_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "judge",
+        method: "noul",
+        args_shape: "{ input: Value, questions: [JudgeQuestion], opts?: BTreeMap<String, Value> }",
+        ok_value_shape: "JudgeResponse",
+        error_codes: JUDGE_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "judge",
+        method: "choice",
+        args_shape: "{ input: Value, questions: [JudgeQuestion], opts?: BTreeMap<String, Value> }",
+        ok_value_shape: "JudgeResponse",
+        error_codes: JUDGE_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "judge",
+        method: "score",
+        args_shape: "{ input: Value, questions: [JudgeQuestion], opts?: BTreeMap<String, Value> }",
+        ok_value_shape: "JudgeResponse",
+        error_codes: JUDGE_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "judge",
+        method: "check_command",
+        args_shape: "{ command: string }",
+        ok_value_shape: "CommandCheckResult",
         error_codes: JUDGE_ERRORS,
     },
     // exec
     WireMethodSpec {
         capability: "exec",
         method: "run",
-        args_shape: "{ cmd: string, timeout_s: u64 }",
-        ok_value_shape: "{ exit_code: i32, stdout: string, stderr: string }",
+        args_shape: "{ command: string, opts?: ExecOpts }",
+        ok_value_shape: "ExecResult",
+        error_codes: EXEC_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "exec",
+        method: "bash",
+        args_shape: "{ command: string, opts?: ExecOpts }",
+        ok_value_shape: "ExecResult",
+        error_codes: EXEC_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "exec",
+        method: "exec",
+        args_shape: "{ command: string, opts?: ExecOpts }",
+        ok_value_shape: "ExecResult",
         error_codes: EXEC_ERRORS,
     },
     // transcript
@@ -1849,14 +2243,21 @@ pub const WIRE_METHOD_SPECS: &[WireMethodSpec] = &[
         capability: "transcript",
         method: "read",
         args_shape: "{}",
-        ok_value_shape: "string",
+        ok_value_shape: "[TranscriptTurn] | string",
         error_codes: TRANSCRIPT_ERRORS,
     },
     WireMethodSpec {
         capability: "transcript",
-        method: "propose",
-        args_shape: "{ new_json: string }",
-        ok_value_shape: "bool",
+        method: "propose_edits",
+        args_shape: "{ arg: [TranscriptTurn] }",
+        ok_value_shape: "{ status: string, sha256: string }",
+        error_codes: TRANSCRIPT_ERRORS,
+    },
+    WireMethodSpec {
+        capability: "transcript",
+        method: "stats",
+        args_shape: "{}",
+        ok_value_shape: "TranscriptStats",
         error_codes: TRANSCRIPT_ERRORS,
     },
     // clock
@@ -2029,8 +2430,8 @@ mod tests {
     }
 
     #[test]
-    fn wire_method_specs_covers_all_53_endpoints_uniquely() {
-        assert_eq!(WIRE_METHOD_SPECS.len(), 53);
+    fn wire_method_specs_covers_all_61_endpoints_uniquely() {
+        assert_eq!(WIRE_METHOD_SPECS.len(), 61);
         let mut seen = std::collections::BTreeSet::new();
         for spec in WIRE_METHOD_SPECS {
             assert!(
@@ -2188,47 +2589,120 @@ mod tests {
         .unwrap();
         assert!(!valid_rep_false.ok);
 
-        // JudgeAsk must require `answer: bool` (never default to false)
+        // JudgeAsk must require `answers` entries with `prob` and `type`
         assert!(
             decode_judge_ask(&json!({
-                "verdicts": [{ "question": "q?", "reason": "r" }]
+                "answers": {
+                    "q1": { "id": "q1", "type": "noul", "answer": "yes", "calibrated": true }
+                },
+                "calibrated": true,
+                "backend": "sim",
+                "cached": false,
+                "latency_ms": 1
+            }))
+            .unwrap_err()
+            .is_bad_reply()
+        );
+        assert!(
+            decode_judge_check_command(&json!({
+                "decision": "bogus",
+                "allowed": false,
+                "fast_path": true,
+                "cached": false,
+                "latency_us": 5
             }))
             .unwrap_err()
             .is_bad_reply()
         );
 
-        // ExecRun: no default -1, no truncating `as i32`, no float coercion
-        assert!(
-            decode_exec_run(&json!({ "stdout": "", "stderr": "" }))
-                .unwrap_err()
-                .is_bad_reply()
-        );
+        // ExecRun: no default, no truncating `as i32`, no float coercion
         assert!(
             decode_exec_run(&json!({
-                "exit_code": i64::from(i32::MAX) + 1,
-                "stdout": "",
-                "stderr": ""
+                "job_id": "j1",
+                "duration_ms": 1,
+                "output": "",
+                "lines": 0,
+                "truncated": false,
+                "files_changed": []
             }))
             .unwrap_err()
             .is_bad_reply()
         );
         assert!(
             decode_exec_run(&json!({
-                "exit_code": 0.0,
-                "stdout": "",
-                "stderr": ""
+                "job_id": "j1",
+                "status": i64::from(i32::MAX) + 1,
+                "duration_ms": 1,
+                "output": "",
+                "lines": 0,
+                "truncated": false,
+                "files_changed": []
+            }))
+            .unwrap_err()
+            .is_bad_reply()
+        );
+        assert!(
+            decode_exec_run(&json!({
+                "job_id": "j1",
+                "status": 0.0,
+                "duration_ms": 1,
+                "output": "",
+                "lines": 0,
+                "truncated": false,
+                "files_changed": []
             }))
             .unwrap_err()
             .is_bad_reply()
         );
         assert!(
             decode_exec_run(&TineValue::Object(BTreeMap::from([
-                ("exit_code".into(), TineValue::Float(0.0)),
-                ("stdout".into(), TineValue::String(String::new())),
-                ("stderr".into(), TineValue::String(String::new())),
+                ("job_id".into(), TineValue::String("j1".into())),
+                ("status".into(), TineValue::Float(0.0)),
+                ("duration_ms".into(), TineValue::Int(1)),
+                ("output".into(), TineValue::String(String::new())),
+                ("lines".into(), TineValue::Int(0)),
+                ("truncated".into(), TineValue::Bool(false)),
+                ("files_changed".into(), TineValue::Array(Vec::new())),
             ])))
             .unwrap_err()
             .is_bad_reply()
+        );
+
+        // TranscriptRead: accepts array OR canonical JSON array string; rejects invalid string/role/parts
+        let arr_turns = decode_transcript_read(&json!([
+            { "id": "t1", "role": "user", "parts": ["hi"] }
+        ]))
+        .unwrap();
+        assert_eq!(arr_turns.len(), 1);
+        let str_turns =
+            decode_transcript_read(&json!(r#"[{"id":"t1","role":"tool","parts":[{"k":1}]}]"#))
+                .unwrap();
+        assert_eq!(str_turns[0].role, "tool");
+        assert!(decode_transcript_read(&json!("{}")).unwrap_err().is_bad_reply());
+        assert!(decode_transcript_read(&json!("not-json")).unwrap_err().is_bad_reply());
+        assert!(
+            decode_transcript_read(&json!([
+                { "id": "t1", "role": "system", "parts": [] }
+            ]))
+            .unwrap_err()
+            .is_bad_reply()
+        );
+
+        // TranscriptProposeEdits: handles { status, sha256 }, { ok: false, error }, and rejects invalid status
+        let adopted =
+            decode_transcript_propose_edits(&json!({ "status": "adopted", "sha256": "abc" }))
+                .unwrap();
+        assert!(adopted.is_adopted());
+        let guest_err = decode_transcript_propose_edits(&json!({
+            "ok": false,
+            "error": { "code": "cas_mismatch", "message": "stale" }
+        }))
+        .unwrap_err();
+        assert!(matches!(guest_err, ReplyDecodeError::GuestError { .. }));
+        assert!(
+            decode_transcript_propose_edits(&json!({ "status": "other", "sha256": "abc" }))
+                .unwrap_err()
+                .is_bad_reply()
         );
 
         // u32 overflow rejected (no truncating `as u32`)
@@ -2401,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_host_reply_exercises_all_53_wire_endpoints() {
+    fn validate_host_reply_exercises_all_61_wire_endpoints() {
         let rep = json!({
             "found": false,
             "summary": "s",
@@ -2409,6 +2883,52 @@ mod tests {
             "status": "ok",
             "ok": true,
             "data": null
+        });
+        let judge_resp = json!({
+            "answers": {
+                "q1": {
+                    "id": "q1",
+                    "type": "noul",
+                    "answer": "yes",
+                    "prob": 0.99,
+                    "calibrated": true
+                }
+            },
+            "calibrated": true,
+            "backend": "sim",
+            "cached": false,
+            "latency_ms": 2
+        });
+        let cmd_check = json!({
+            "decision": "allow",
+            "allowed": true,
+            "fast_path": true,
+            "cached": false,
+            "fail_closed": null,
+            "latency_us": 12,
+            "reason": null,
+            "metadata": { "prompt_injection": false, "parse_error": false }
+        });
+        let exec_res = json!({
+            "job_id": "j1",
+            "status": 0,
+            "duration_ms": 5,
+            "output": "ok",
+            "lines": 1,
+            "truncated": false,
+            "out_file": null,
+            "files_changed": []
+        });
+        let transcript_turns = json!([
+            { "id": "t1", "role": "user", "parts": ["hello"] }
+        ]);
+        let transcript_propose = json!({ "status": "adopted", "sha256": "deadbeef" });
+        let transcript_stats = json!({
+            "invalidated_tokens": 0,
+            "preserved_prefix_tokens": 128,
+            "estimated_recache_microusd": 0,
+            "stats": { "turns": 1 },
+            "formatted": "preserved=128"
         });
         let valid_replies: Vec<(&str, &str, serde_json::Value, bool, ReplyValidateOpts)> = vec![
             ("repo", "glob", json!(["a.rs"]), false, ReplyValidateOpts::default()),
@@ -2442,10 +2962,18 @@ mod tests {
             ("agents", "wait", rep.clone(), false, ReplyValidateOpts::default()),
             ("agents", "join_all", json!([{"ok": true, "report": rep.clone()}]), false, ReplyValidateOpts { expected_count: Some(1), ..Default::default() }),
             ("agents", "join_any", json!({"index": 0, "report": rep}), false, ReplyValidateOpts { remaining_count: Some(1), ..Default::default() }),
-            ("judge", "ask", json!({"verdicts": [{"question": "q", "answer": true, "reason": "r"}]}), false, ReplyValidateOpts::default()),
-            ("exec", "run", json!({"exit_code": 0, "stdout": "ok", "stderr": ""}), false, ReplyValidateOpts::default()),
-            ("transcript", "read", json!("{}"), false, ReplyValidateOpts::default()),
-            ("transcript", "propose", json!(true), false, ReplyValidateOpts::default()),
+            ("judge", "ask", judge_resp.clone(), false, ReplyValidateOpts::default()),
+            ("judge", "judge", judge_resp.clone(), false, ReplyValidateOpts::default()),
+            ("judge", "noul", judge_resp.clone(), false, ReplyValidateOpts::default()),
+            ("judge", "choice", judge_resp.clone(), false, ReplyValidateOpts::default()),
+            ("judge", "score", judge_resp, false, ReplyValidateOpts::default()),
+            ("judge", "check_command", cmd_check, false, ReplyValidateOpts::default()),
+            ("exec", "run", exec_res.clone(), false, ReplyValidateOpts::default()),
+            ("exec", "bash", exec_res.clone(), false, ReplyValidateOpts::default()),
+            ("exec", "exec", exec_res, false, ReplyValidateOpts::default()),
+            ("transcript", "read", transcript_turns, false, ReplyValidateOpts::default()),
+            ("transcript", "propose_edits", transcript_propose, false, ReplyValidateOpts::default()),
+            ("transcript", "stats", transcript_stats, false, ReplyValidateOpts::default()),
             ("clock", "now", json!(1700000000000u64), false, ReplyValidateOpts::default()),
             ("rand", "u64", json!("123"), false, ReplyValidateOpts::default()),
             ("rand", "range", json!(4), false, ReplyValidateOpts { rand_range_bounds: Some((0, 10)), ..Default::default() }),

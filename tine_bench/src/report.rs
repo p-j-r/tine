@@ -7,23 +7,13 @@ use tine_oracle::prebuilt_tine_std;
 
 use crate::error::BenchError;
 use crate::fixture::{TaskCodeMetrics, discover_fixtures, load_fixture};
-use crate::runners::{
-    BaselineRunnerOutput, RustcRunnerOutput, VmRunnerOutput, run_bash_baseline, run_js_baseline,
-    run_tine_rustc, run_tine_vm,
-};
+use crate::runners::{RustcRunnerOutput, VmRunnerOutput, run_tine_rustc, run_tine_vm};
 
-/// §4.5 pure helper promotion threshold: single-call fuel >= 10M.
-pub const SECTION_4_5_MIN_CALL_FUEL: u64 = 10_000_000;
-/// §4.5 pure helper promotion threshold: pure fuel share >= 50%.
-pub const SECTION_4_5_MIN_RUN_SHARE: f64 = 0.50;
-
-/// Identifier for one of the four benchmark runners.
+/// Identifier for one of the two Tine benchmark runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunnerKind {
     TineVm,
     TineRustc,
-    JsNode,
-    BashEh,
 }
 
 /// Aggregated metrics for a single runner across the suite.
@@ -45,26 +35,19 @@ pub struct RunnerSummary {
     pub mean_code_bytes: f64,
     pub total_tokens: usize,
     pub mean_tokens: f64,
-    pub token_ratio_vs_js: f64,
-    pub token_ratio_vs_bash: f64,
-    pub byte_ratio_vs_js: f64,
-    pub byte_ratio_vs_bash: f64,
 }
 
-/// §7 target evaluation against first-try check, pass-rate gap, and token budget targets.
+/// Target evaluation comparing Tine VM against `rustc` + `SimHost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Section7TargetCheck {
     pub tine_first_try_check_pct: f64,
     pub meets_check_target_ge_85pct: bool,
     pub tine_vm_pass_rate_pct: f64,
-    pub best_baseline_name: String,
-    pub best_baseline_pass_rate_pct: f64,
-    pub pass_rate_gap_pp: f64,
-    pub within_5pp_of_best_baseline: bool,
-    pub token_ratio_vs_js: f64,
-    pub token_ratio_vs_bash: f64,
-    pub meets_token_le_1_0x_vs_bash: bool,
-    pub meets_token_le_1_0x_vs_js: bool,
+    pub tine_rustc_pass_rate_pct: Option<f64>,
+    pub pass_rate_gap_pp: Option<f64>,
+    pub within_5pp_of_rustc: bool,
+    pub stdout_parity_pct: Option<f64>,
+    pub work_files_parity_pct: Option<f64>,
     pub overall_passed: bool,
 }
 
@@ -75,34 +58,24 @@ pub struct CategorySummary {
     pub task_count: usize,
     pub vm_passed: usize,
     pub rustc_passed: Option<usize>,
-    pub js_passed: usize,
-    pub bash_passed: usize,
     pub mean_vm_check_us: f64,
     pub mean_vm_run_us: f64,
     pub mean_vm_fuel: f64,
-    pub mean_pure_fuel_share_pct: f64,
     pub mean_tine_tokens: f64,
-    pub mean_js_tokens: f64,
-    pub mean_bash_tokens: f64,
 }
 
-/// T7 / Q5 VM fuel & §4.5 pure-fastpath threshold profile for a single task.
+/// Per-task VM fuel & memory profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskFuelProfile {
     pub task_id: String,
     pub category: String,
     pub total_fuel: u64,
-    pub pure_eligible_fuel: u64,
-    pub pure_fuel_share_pct: f64,
     pub max_single_call_fuel: u64,
-    pub top_pure_fn: Option<String>,
-    pub crosses_10m_call_threshold: bool,
-    pub crosses_50pct_share_threshold: bool,
-    pub crosses_either_4_5_threshold: bool,
+    pub top_fn: Option<String>,
     pub peak_memory_bytes: u64,
 }
 
-/// Complete per-task benchmark result across all enabled runners.
+/// Complete per-task benchmark result across enabled runners.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskBenchResult {
     pub id: String,
@@ -110,15 +83,11 @@ pub struct TaskBenchResult {
     pub code_metrics: TaskCodeMetrics,
     pub tine_vm: VmRunnerOutput,
     pub tine_rustc: Option<RustcRunnerOutput>,
-    pub js_node: BaselineRunnerOutput,
-    pub bash_eh: BaselineRunnerOutput,
-    pub stdout_parity_all_runners: bool,
+    pub stdout_parity_vm_vs_rustc: Option<bool>,
     pub work_files_parity_vm_vs_rustc: Option<bool>,
-    pub work_files_parity_vm_vs_js: bool,
-    pub work_files_parity_vm_vs_bash: bool,
 }
 
-/// Complete §7 learning benchmark report across all discovered task fixtures.
+/// Complete benchmark report across all discovered task fixtures.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
     pub fixtures_dir: String,
@@ -155,21 +124,13 @@ pub fn run_suite(fixtures_dir: &Path, include_rustc: bool) -> Result<BenchReport
         } else {
             None
         };
-        let js_node = run_js_baseline(&fixture)?;
-        let bash_eh = run_bash_baseline(&fixture)?;
 
-        let stdout_parity_rustc = tine_rustc
+        let stdout_parity_vm_vs_rustc = tine_rustc
             .as_ref()
-            .is_none_or(|rc| rc.stdout.as_bytes() == tine_vm.stdout.as_bytes());
-        let stdout_parity_all_runners = stdout_parity_rustc
-            && js_node.stdout.as_bytes() == tine_vm.stdout.as_bytes()
-            && bash_eh.stdout.as_bytes() == tine_vm.stdout.as_bytes();
-
+            .map(|rc| rc.stdout.as_bytes() == tine_vm.stdout.as_bytes());
         let work_files_parity_vm_vs_rustc = tine_rustc
             .as_ref()
             .map(|rc| rc.work_files == tine_vm.work_files);
-        let work_files_parity_vm_vs_js = js_node.work_files == tine_vm.work_files;
-        let work_files_parity_vm_vs_bash = bash_eh.work_files == tine_vm.work_files;
 
         tasks.push(TaskBenchResult {
             id: fixture.id,
@@ -177,17 +138,13 @@ pub fn run_suite(fixtures_dir: &Path, include_rustc: bool) -> Result<BenchReport
             code_metrics: fixture.code_metrics,
             tine_vm,
             tine_rustc,
-            js_node,
-            bash_eh,
-            stdout_parity_all_runners,
+            stdout_parity_vm_vs_rustc,
             work_files_parity_vm_vs_rustc,
-            work_files_parity_vm_vs_js,
-            work_files_parity_vm_vs_bash,
         });
     }
 
     let runner_summaries = build_runner_summaries(&tasks, include_rustc);
-    let section7_target = build_section7_target(&runner_summaries);
+    let section7_target = build_section7_target(&tasks, &runner_summaries);
     let category_summaries = build_category_summaries(&tasks, include_rustc);
     let fuel_profiles = build_fuel_profiles(&tasks);
 
@@ -207,10 +164,6 @@ fn build_runner_summaries(tasks: &[TaskBenchResult], include_rustc: bool) -> Vec
     let total = tasks.len();
     let total_tine_bytes: usize = tasks.iter().map(|t| t.code_metrics.tine_bytes).sum();
     let total_tine_tokens: usize = tasks.iter().map(|t| t.code_metrics.tine_tokens).sum();
-    let total_js_bytes: usize = tasks.iter().map(|t| t.code_metrics.js_bytes).sum();
-    let total_js_tokens: usize = tasks.iter().map(|t| t.code_metrics.js_tokens).sum();
-    let total_bash_bytes: usize = tasks.iter().map(|t| t.code_metrics.bash_bytes).sum();
-    let total_bash_tokens: usize = tasks.iter().map(|t| t.code_metrics.bash_tokens).sum();
 
     let mut summaries = Vec::new();
 
@@ -237,10 +190,6 @@ fn build_runner_summaries(tasks: &[TaskBenchResult], include_rustc: bool) -> Vec
         mean_code_bytes: mean_usize(total_tine_bytes, total),
         total_tokens: total_tine_tokens,
         mean_tokens: mean_usize(total_tine_tokens, total),
-        token_ratio_vs_js: ratio(total_tine_tokens, total_js_tokens),
-        token_ratio_vs_bash: ratio(total_tine_tokens, total_bash_tokens),
-        byte_ratio_vs_js: ratio(total_tine_bytes, total_js_bytes),
-        byte_ratio_vs_bash: ratio(total_tine_bytes, total_bash_bytes),
     });
 
     // 2. Tine rustc + SimHost
@@ -268,108 +217,62 @@ fn build_runner_summaries(tasks: &[TaskBenchResult], include_rustc: bool) -> Vec
             mean_code_bytes: mean_usize(total_tine_bytes, rc_total),
             total_tokens: total_tine_tokens,
             mean_tokens: mean_usize(total_tine_tokens, rc_total),
-            token_ratio_vs_js: ratio(total_tine_tokens, total_js_tokens),
-            token_ratio_vs_bash: ratio(total_tine_tokens, total_bash_tokens),
-            byte_ratio_vs_js: ratio(total_tine_bytes, total_js_bytes),
-            byte_ratio_vs_bash: ratio(total_tine_bytes, total_bash_bytes),
         });
     }
-
-    // 3. JavaScript (Node)
-    let js_passed = tasks.iter().filter(|t| t.js_node.pass).count();
-    let js_runs: Vec<u64> = tasks.iter().map(|t| t.js_node.run_us).collect();
-    summaries.push(RunnerSummary {
-        runner: RunnerKind::JsNode,
-        runner_name: "JS (Node)".to_string(),
-        total,
-        passed: js_passed,
-        pass_rate_pct: pct(js_passed, total),
-        first_try_check_passed: None,
-        first_try_check_rate_pct: None,
-        mean_check_us: None,
-        p95_check_us: None,
-        mean_compile_us: None,
-        mean_run_us: mean_u64(&js_runs),
-        p95_run_us: p95_u64(&js_runs),
-        total_code_bytes: total_js_bytes,
-        mean_code_bytes: mean_usize(total_js_bytes, total),
-        total_tokens: total_js_tokens,
-        mean_tokens: mean_usize(total_js_tokens, total),
-        token_ratio_vs_js: 1.0,
-        token_ratio_vs_bash: ratio(total_js_tokens, total_bash_tokens),
-        byte_ratio_vs_js: 1.0,
-        byte_ratio_vs_bash: ratio(total_js_bytes, total_bash_bytes),
-    });
-
-    // 4. Bash (eh stub CLI)
-    let sh_passed = tasks.iter().filter(|t| t.bash_eh.pass).count();
-    let sh_runs: Vec<u64> = tasks.iter().map(|t| t.bash_eh.run_us).collect();
-    summaries.push(RunnerSummary {
-        runner: RunnerKind::BashEh,
-        runner_name: "Bash (eh)".to_string(),
-        total,
-        passed: sh_passed,
-        pass_rate_pct: pct(sh_passed, total),
-        first_try_check_passed: None,
-        first_try_check_rate_pct: None,
-        mean_check_us: None,
-        p95_check_us: None,
-        mean_compile_us: None,
-        mean_run_us: mean_u64(&sh_runs),
-        p95_run_us: p95_u64(&sh_runs),
-        total_code_bytes: total_bash_bytes,
-        mean_code_bytes: mean_usize(total_bash_bytes, total),
-        total_tokens: total_bash_tokens,
-        mean_tokens: mean_usize(total_bash_tokens, total),
-        token_ratio_vs_js: ratio(total_bash_tokens, total_js_tokens),
-        token_ratio_vs_bash: 1.0,
-        byte_ratio_vs_js: ratio(total_bash_bytes, total_js_bytes),
-        byte_ratio_vs_bash: 1.0,
-    });
 
     summaries
 }
 
-fn build_section7_target(summaries: &[RunnerSummary]) -> Section7TargetCheck {
+fn build_section7_target(
+    tasks: &[TaskBenchResult],
+    summaries: &[RunnerSummary],
+) -> Section7TargetCheck {
     let vm = summaries
         .iter()
         .find(|s| s.runner == RunnerKind::TineVm)
         .expect("TineVm summary always present");
-    let js = summaries
-        .iter()
-        .find(|s| s.runner == RunnerKind::JsNode)
-        .expect("JsNode summary always present");
-    let bash = summaries
-        .iter()
-        .find(|s| s.runner == RunnerKind::BashEh)
-        .expect("BashEh summary always present");
-
-    let (best_name, best_rate) = if js.pass_rate_pct >= bash.pass_rate_pct {
-        (js.runner_name.clone(), js.pass_rate_pct)
-    } else {
-        (bash.runner_name.clone(), bash.pass_rate_pct)
-    };
+    let rustc = summaries.iter().find(|s| s.runner == RunnerKind::TineRustc);
 
     let check_pct = vm.first_try_check_rate_pct.unwrap_or(0.0);
     let meets_check = check_pct >= 85.0;
-    let gap_pp = best_rate - vm.pass_rate_pct;
-    let within_5pp = gap_pp <= 5.0;
-    let le_bash = vm.token_ratio_vs_bash <= 1.0;
-    let le_js = vm.token_ratio_vs_js <= 1.0;
+    let (rustc_rate, gap_pp, within_5pp, stdout_parity_pct, work_files_parity_pct, rustc_ok) =
+        if let Some(rc) = rustc {
+            let total = tasks.len();
+            let stdout_matches = tasks
+                .iter()
+                .filter(|t| t.stdout_parity_vm_vs_rustc == Some(true))
+                .count();
+            let work_matches = tasks
+                .iter()
+                .filter(|t| t.work_files_parity_vm_vs_rustc == Some(true))
+                .count();
+            let gap = rc.pass_rate_pct - vm.pass_rate_pct;
+            let within = gap <= 5.0;
+            let sp = pct(stdout_matches, total);
+            let wp = pct(work_matches, total);
+            let ok = rc.passed == rc.total && stdout_matches == total && work_matches == total;
+            (
+                Some(rc.pass_rate_pct),
+                Some(gap),
+                within,
+                Some(sp),
+                Some(wp),
+                ok,
+            )
+        } else {
+            (None, None, true, None, None, true)
+        };
 
     Section7TargetCheck {
         tine_first_try_check_pct: check_pct,
         meets_check_target_ge_85pct: meets_check,
         tine_vm_pass_rate_pct: vm.pass_rate_pct,
-        best_baseline_name: best_name,
-        best_baseline_pass_rate_pct: best_rate,
+        tine_rustc_pass_rate_pct: rustc_rate,
         pass_rate_gap_pp: gap_pp,
-        within_5pp_of_best_baseline: within_5pp,
-        token_ratio_vs_js: vm.token_ratio_vs_js,
-        token_ratio_vs_bash: vm.token_ratio_vs_bash,
-        meets_token_le_1_0x_vs_bash: le_bash,
-        meets_token_le_1_0x_vs_js: le_js,
-        overall_passed: meets_check && within_5pp && (le_bash || le_js),
+        within_5pp_of_rustc: within_5pp,
+        stdout_parity_pct,
+        work_files_parity_pct,
+        overall_passed: meets_check && within_5pp && vm.passed == vm.total && rustc_ok,
     }
 }
 
@@ -416,33 +319,20 @@ fn build_category_summaries(
         } else {
             None
         };
-        let js_passed = items.iter().filter(|t| t.js_node.pass).count();
-        let bash_passed = items.iter().filter(|t| t.bash_eh.pass).count();
         let checks: Vec<u64> = items.iter().map(|t| t.tine_vm.check_us).collect();
         let runs: Vec<u64> = items.iter().map(|t| t.tine_vm.run_us).collect();
         let fuels: Vec<u64> = items.iter().map(|t| t.tine_vm.fuel_used).collect();
-        let shares_sum: f64 = items
-            .iter()
-            .map(|t| t.tine_vm.pure_fuel_share * 100.0)
-            .sum();
         let tine_tok: usize = items.iter().map(|t| t.code_metrics.tine_tokens).sum();
-        let js_tok: usize = items.iter().map(|t| t.code_metrics.js_tokens).sum();
-        let bash_tok: usize = items.iter().map(|t| t.code_metrics.bash_tokens).sum();
 
         out.push(CategorySummary {
             category: cat,
             task_count: count,
             vm_passed,
             rustc_passed,
-            js_passed,
-            bash_passed,
             mean_vm_check_us: mean_u64(&checks),
             mean_vm_run_us: mean_u64(&runs),
             mean_vm_fuel: mean_u64(&fuels),
-            mean_pure_fuel_share_pct: shares_sum / count as f64,
             mean_tine_tokens: mean_usize(tine_tok, count),
-            mean_js_tokens: mean_usize(js_tok, count),
-            mean_bash_tokens: mean_usize(bash_tok, count),
         });
     }
     out
@@ -451,37 +341,23 @@ fn build_category_summaries(
 fn build_fuel_profiles(tasks: &[TaskBenchResult]) -> Vec<TaskFuelProfile> {
     tasks
         .iter()
-        .map(|t| {
-            let total_fuel = t.tine_vm.fuel_used;
-            let pure_eligible_fuel = t.tine_vm.pure_eligible_fuel;
-            let max_single_call_fuel = t.tine_vm.max_single_call_fuel;
-            let pure_fuel_share_pct = t.tine_vm.pure_fuel_share * 100.0;
-            let crosses_10m = max_single_call_fuel >= SECTION_4_5_MIN_CALL_FUEL;
-            let crosses_50pct =
-                total_fuel > 0 && t.tine_vm.pure_fuel_share >= SECTION_4_5_MIN_RUN_SHARE;
-            TaskFuelProfile {
-                task_id: t.id.clone(),
-                category: t.category.clone(),
-                total_fuel,
-                pure_eligible_fuel,
-                pure_fuel_share_pct,
-                max_single_call_fuel,
-                top_pure_fn: t.tine_vm.top_pure_fn.clone(),
-                crosses_10m_call_threshold: crosses_10m,
-                crosses_50pct_share_threshold: crosses_50pct,
-                crosses_either_4_5_threshold: crosses_10m || crosses_50pct,
-                peak_memory_bytes: t.tine_vm.peak_memory_bytes,
-            }
+        .map(|t| TaskFuelProfile {
+            task_id: t.id.clone(),
+            category: t.category.clone(),
+            total_fuel: t.tine_vm.fuel_used,
+            max_single_call_fuel: t.tine_vm.max_single_call_fuel,
+            top_fn: t.tine_vm.top_fn.clone(),
+            peak_memory_bytes: t.tine_vm.peak_memory_bytes,
         })
         .collect()
 }
 
-/// Renders a complete human-readable Markdown report covering runner summaries, §7 target checks,
-/// category breakdowns, T7/Q5 fuel profiles, and per-task rows.
+/// Renders a complete human-readable Markdown report covering runner summaries, target checks,
+/// category breakdowns, VM fuel profiles, and per-task rows.
 pub fn render_markdown(report: &BenchReport) -> String {
     let mut out = String::with_capacity(8192);
 
-    let _ = writeln!(out, "# Tine §7 Benchmark & Learning Report");
+    let _ = writeln!(out, "# Tine Benchmark & Parity Report");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -492,7 +368,7 @@ pub fn render_markdown(report: &BenchReport) -> String {
     let _ = writeln!(out);
 
     let s7 = &report.section7_target;
-    let _ = writeln!(out, "## §7 Target Check");
+    let _ = writeln!(out, "## Target Check");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -504,38 +380,31 @@ pub fn render_markdown(report: &BenchReport) -> String {
             "FAIL"
         }
     );
-    let _ = writeln!(
-        out,
-        "- Tine VM pass rate: **{:.1}%** vs best baseline `{}` (**{:.1}%**, gap `{:+.1}pp`, target `<= 5.0pp`: **{}**)",
-        s7.tine_vm_pass_rate_pct,
-        s7.best_baseline_name,
-        s7.best_baseline_pass_rate_pct,
+    if let (Some(rc_rate), Some(gap), Some(sp), Some(wp)) = (
+        s7.tine_rustc_pass_rate_pct,
         s7.pass_rate_gap_pp,
-        if s7.within_5pp_of_best_baseline {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+        s7.stdout_parity_pct,
+        s7.work_files_parity_pct,
+    ) {
+        let _ = writeln!(
+            out,
+            "- Tine VM pass rate: **{:.1}%** vs `rustc` (**{:.1}%**, gap `{:+.1}pp`, target `<= 5.0pp`: **{}**)",
+            s7.tine_vm_pass_rate_pct,
+            rc_rate,
+            gap,
+            if s7.within_5pp_of_rustc { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            out,
+            "- VM vs `rustc` bit-exact parity: stdout **{:.1}%**, `work/` **{:.1}%**",
+            sp, wp
+        );
+    } else {
+        let _ = writeln!(out, "- Tine VM pass rate: **{:.1}%**", s7.tine_vm_pass_rate_pct);
+    }
     let _ = writeln!(
         out,
-        "- Token ratio (Tine vs Bash `eh`): **{:.3}x** (`<= 1.0x`: **{}**) | (Tine vs JS): **{:.3}x** (`<= 1.0x`: **{}**)",
-        s7.token_ratio_vs_bash,
-        if s7.meets_token_le_1_0x_vs_bash {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        s7.token_ratio_vs_js,
-        if s7.meets_token_le_1_0x_vs_js {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "- Overall §7 target status: **{}**",
+        "- Overall target status: **{}**",
         if s7.overall_passed { "PASS" } else { "FAIL" }
     );
     let _ = writeln!(out);
@@ -544,11 +413,11 @@ pub fn render_markdown(report: &BenchReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Runner | Pass | Pass % | Check Mean (us) | Check p95 (us) | Compile Mean (us) | Run Mean (us) | Run p95 (us) | Mean Bytes | Mean Tokens | Ratio vs JS | Ratio vs Bash |"
+        "| Runner | Pass | Pass % | Check Mean (us) | Check p95 (us) | Compile Mean (us) | Run Mean (us) | Run p95 (us) | Mean Bytes | Mean Tokens |"
     );
     let _ = writeln!(
         out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for r in &report.runner_summaries {
         let check_mean = r
@@ -562,7 +431,7 @@ pub fn render_markdown(report: &BenchReport) -> String {
             .map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
         let _ = writeln!(
             out,
-            "| {} | {}/{} | {:.1}% | {} | {} | {} | {:.1} | {} | {:.1} | {:.1} | {:.3}x | {:.3}x |",
+            "| {} | {}/{} | {:.1}% | {} | {} | {} | {:.1} | {} | {:.1} | {:.1} |",
             r.runner_name,
             r.passed,
             r.total,
@@ -574,8 +443,6 @@ pub fn render_markdown(report: &BenchReport) -> String {
             r.p95_run_us,
             r.mean_code_bytes,
             r.mean_tokens,
-            r.token_ratio_vs_js,
-            r.token_ratio_vs_bash
         );
     }
     let _ = writeln!(out);
@@ -584,11 +451,11 @@ pub fn render_markdown(report: &BenchReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Category | Tasks | VM | Rustc | JS | Bash | VM Check Mean (us) | VM Run Mean (us) | Mean Fuel | Pure Share % | Mean Tokens (Tine / JS / Bash) |"
+        "| Category | Tasks | VM | Rustc | VM Check Mean (us) | VM Run Mean (us) | Mean Fuel | Mean Tokens |"
     );
     let _ = writeln!(
         out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---:|---:|---:|---:|---:|---:|"
     );
     for c in &report.category_summaries {
         let rc_str = c
@@ -596,28 +463,21 @@ pub fn render_markdown(report: &BenchReport) -> String {
             .map_or_else(|| "-".to_string(), |n| format!("{n}/{}", c.task_count));
         let _ = writeln!(
             out,
-            "| {} | {} | {}/{} | {} | {}/{} | {}/{} | {:.1} | {:.1} | {:.0} | {:.1}% | {:.1} / {:.1} / {:.1} |",
+            "| {} | {} | {}/{} | {} | {:.1} | {:.1} | {:.0} | {:.1} |",
             c.category,
             c.task_count,
             c.vm_passed,
             c.task_count,
             rc_str,
-            c.js_passed,
-            c.task_count,
-            c.bash_passed,
-            c.task_count,
             c.mean_vm_check_us,
             c.mean_vm_run_us,
             c.mean_vm_fuel,
-            c.mean_pure_fuel_share_pct,
             c.mean_tine_tokens,
-            c.mean_js_tokens,
-            c.mean_bash_tokens
         );
     }
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "## T7 / Q5 Fuel Profile — `pure_compute` (Tasks 45–50)");
+    let _ = writeln!(out, "## VM Fuel Profile — `pure_compute` (Tasks 45–50)");
     let _ = writeln!(out);
     write_fuel_table(
         &mut out,
@@ -628,7 +488,7 @@ pub fn render_markdown(report: &BenchReport) -> String {
     );
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "## T7 / Q5 Fuel Profile — All Tasks");
+    let _ = writeln!(out, "## VM Fuel Profile — All Tasks");
     let _ = writeln!(out);
     write_fuel_table(&mut out, report.fuel_profiles.iter());
     let _ = writeln!(out);
@@ -637,11 +497,11 @@ pub fn render_markdown(report: &BenchReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Task | Category | VM | Check (us) | VM Run (us) | Fuel | Rustc | Compile (us) | JS | Bash | Tokens (Tine/JS/Bash) | Stdout Parity |"
+        "| Task | Category | VM | Check (us) | VM Run (us) | Fuel | Rustc | Compile (us) | Rustc Run (us) | Tokens | Parity |"
     );
     let _ = writeln!(
         out,
-        "|---|---|---|---:|---:|---:|---|---:|---|---|---|---:|"
+        "|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|"
     );
     for t in &report.tasks {
         let rc_pass = t
@@ -652,9 +512,18 @@ pub fn render_markdown(report: &BenchReport) -> String {
             .tine_rustc
             .as_ref()
             .map_or("-".to_string(), |r| r.compile_us.to_string());
+        let rc_run = t
+            .tine_rustc
+            .as_ref()
+            .map_or("-".to_string(), |r| r.run_us.to_string());
+        let parity = match (t.stdout_parity_vm_vs_rustc, t.work_files_parity_vm_vs_rustc) {
+            (Some(true), Some(true)) => "MATCH",
+            (Some(_), Some(_)) => "DIFF",
+            _ => "-",
+        };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             t.id,
             t.category,
             pass_str(t.tine_vm.pass),
@@ -663,16 +532,9 @@ pub fn render_markdown(report: &BenchReport) -> String {
             t.tine_vm.fuel_used,
             rc_pass,
             rc_comp,
-            pass_str(t.js_node.pass),
-            pass_str(t.bash_eh.pass),
+            rc_run,
             t.code_metrics.tine_tokens,
-            t.code_metrics.js_tokens,
-            t.code_metrics.bash_tokens,
-            if t.stdout_parity_all_runners {
-                "MATCH"
-            } else {
-                "DIFF"
-            }
+            parity
         );
     }
 
@@ -685,34 +547,22 @@ where
 {
     let _ = writeln!(
         out,
-        "| Task | Category | Total Fuel | Pure Fuel | Pure Share % | Max Call Fuel | >=10M/call | >=50% share | Peak Mem (B) | Top Pure Fn |"
+        "| Task | Category | Total Fuel | Max Call Fuel | Peak Mem (B) | Top Fn |"
     );
     let _ = writeln!(
         out,
-        "|---|---|---:|---:|---:|---:|---|---|---:|---|"
+        "|---|---|---:|---:|---:|---|"
     );
     for f in rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {:.1}% | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             f.task_id,
             f.category,
             f.total_fuel,
-            f.pure_eligible_fuel,
-            f.pure_fuel_share_pct,
             f.max_single_call_fuel,
-            if f.crosses_10m_call_threshold {
-                "yes"
-            } else {
-                "no"
-            },
-            if f.crosses_50pct_share_threshold {
-                "yes"
-            } else {
-                "no"
-            },
             f.peak_memory_bytes,
-            f.top_pure_fn.as_deref().unwrap_or("-")
+            f.top_fn.as_deref().unwrap_or("-")
         );
     }
 }
@@ -755,13 +605,5 @@ fn mean_usize(total_sum: usize, count: usize) -> f64 {
         0.0
     } else {
         total_sum as f64 / count as f64
-    }
-}
-
-fn ratio(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        num as f64 / den as f64
     }
 }

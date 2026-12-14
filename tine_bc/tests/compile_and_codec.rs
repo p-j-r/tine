@@ -887,7 +887,6 @@ fn decode_rejects_corrupt_truncated_and_oom_inputs_without_panic() {
     bad_char.push(b'f');
     bad_char.push(0); // is_closure
     bad_char.push(0); // is_async
-    bad_char.push(0); // is_pure_fastpath_eligible
     bad_char.extend_from_slice(&0u16.to_be_bytes()); // param_count
     bad_char.extend_from_slice(&0u16.to_be_bytes()); // capture_count
     bad_char.extend_from_slice(&1u16.to_be_bytes()); // reg_count
@@ -914,7 +913,6 @@ fn decode_rejects_corrupt_truncated_and_oom_inputs_without_panic() {
     bad_spans.extend_from_slice(&0u32.to_be_bytes()); // id
     bad_spans.extend_from_slice(&1u32.to_be_bytes()); // name len = 1
     bad_spans.push(b'f');
-    bad_spans.push(0);
     bad_spans.push(0);
     bad_spans.push(0);
     bad_spans.extend_from_slice(&0u16.to_be_bytes());

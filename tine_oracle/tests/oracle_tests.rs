@@ -811,7 +811,7 @@ fn targeted_host_call_log_replay_and_allow_exec() {
 use tine_std::prelude::*;
 
 pub async fn run(cx: Cx) -> Result<()> {
-    let exec_err = cx.exec.run("echo hi", 5).await;
+    let exec_err = cx.exec.run("echo hi", None).await;
     assert!(exec_err.is_err());
 
     let txt = cx.repo.read_to_string("notes.txt").await?;
@@ -819,13 +819,20 @@ pub async fn run(cx: Cx) -> Result<()> {
     let r = cx.rand.u64().await?;
     let mut items = vec![10i64, 20, 30];
     cx.rand.shuffle(&mut items).await?;
-    let cur = cx.transcript.read().await?;
-    let accepted = cx.transcript.propose("{\"v\":2}".to_string()).await?;
+    let mut cur = cx.transcript.read().await?;
+    let cur_len = cur.len();
+    cur.push(TranscriptTurn::new(
+        "t2",
+        "assistant",
+        vec![JsonValue::Int(2)],
+    ));
+    let prop = cx.transcript.propose_edits(cur).await?;
+    let accepted = prop.is_adopted();
     let h = cx.agents.spawn(Task::new("check")).await?;
     cx.agents.send(&h, "go".to_string()).await?;
     let rep = cx.agents.wait(&h).await?;
 
-    println!("{txt}|{t}|{r}|{items:?}|{cur}|{accepted}|{}", rep.summary());
+    println!("{txt}|{t}|{r}|{items:?}|{cur_len}|{accepted}|{}|{}", prop.sha256, rep.summary());
     Ok(())
 }
 "#;
@@ -842,8 +849,25 @@ pub async fn run(cx: Cx) -> Result<()> {
     rand_args_2.insert("high".to_string(), JsonValue::String("2".into()));
     rand_args_2.insert("low".to_string(), JsonValue::String("0".into()));
 
+    let mut turn1 = BTreeMap::new();
+    turn1.insert("id".to_string(), JsonValue::String("t1".into()));
+    turn1.insert("parts".to_string(), JsonValue::Array(vec![JsonValue::Int(1)]));
+    turn1.insert("role".to_string(), JsonValue::String("user".into()));
+
+    let mut turn2 = BTreeMap::new();
+    turn2.insert("id".to_string(), JsonValue::String("t2".into()));
+    turn2.insert("parts".to_string(), JsonValue::Array(vec![JsonValue::Int(2)]));
+    turn2.insert("role".to_string(), JsonValue::String("assistant".into()));
+
     let mut prop_args = BTreeMap::new();
-    prop_args.insert("new_json".to_string(), JsonValue::String("{\"v\":2}".into()));
+    prop_args.insert(
+        "arg".to_string(),
+        JsonValue::Array(vec![JsonValue::Object(turn1.clone()), JsonValue::Object(turn2)]),
+    );
+
+    let mut prop_ret = BTreeMap::new();
+    prop_ret.insert("sha256".to_string(), JsonValue::String("sha-v2".into()));
+    prop_ret.insert("status".to_string(), JsonValue::String("adopted".into()));
 
     let mut spawn_args = BTreeMap::new();
     spawn_args.insert("grants".to_string(), JsonValue::Array(Vec::new()));
@@ -903,13 +927,13 @@ pub async fn run(cx: Cx) -> Result<()> {
                 capability: "transcript".into(),
                 method: "read".into(),
                 args: JsonValue::Object(BTreeMap::new()),
-                result: Ok(JsonValue::String("{\"v\":1}".into())),
+                result: Ok(JsonValue::Array(vec![JsonValue::Object(turn1)])),
             },
             HostCallRecord {
                 capability: "transcript".into(),
-                method: "propose".into(),
+                method: "propose_edits".into(),
                 args: JsonValue::Object(prop_args),
-                result: Ok(JsonValue::Bool(true)),
+                result: Ok(JsonValue::Object(prop_ret)),
             },
             HostCallRecord {
                 capability: "agents".into(),
@@ -944,7 +968,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(report.vm.host_log, log);
     assert_eq!(
         report.vm.stdout,
-        "hello-repo|1700000000001|123456789|[30, 20, 10]|{\"v\":1}|true|done\n"
+        "hello-repo|1700000000001|123456789|[30, 20, 10]|1|true|sha-v2|done\n"
     );
 }
 
@@ -2994,3 +3018,740 @@ fn wave2_p13_bad_reply_vs_guest_error_oracle() {
         other => panic!("expected OracleError::VmInternalError(BadReply), got {other:?}"),
     }
 }
+
+#[test]
+fn phase2a_bugs_1_3_4_differential_oracle() {
+    // Bug 1: Box<dyn Trait> drop decrements captured Rc<RefCell<...>> strong_count identically to rustc.
+    // Bug 3: .copied() / .cloned() strips exactly one reference layer (including DerefStr / nested &str).
+    // Bug 4: Generic struct & enum trait impls preserve owner_args in vtable / generic dispatch.
+    let src = r#"
+use tine_std::prelude::*;
+use std::rc::Rc;
+use std::cell::RefCell;
+
+trait Step {
+    fn step(&self) -> i32;
+    fn kind_label(&self) -> &str {
+        "step"
+    }
+}
+
+struct RcStep {
+    acc: Rc<RefCell<i32>>,
+    delta: i32,
+}
+
+impl Step for RcStep {
+    fn step(&self) -> i32 {
+        *self.acc.borrow_mut() += self.delta;
+        *self.acc.borrow()
+    }
+}
+
+struct Wrapper<T> {
+    inner: T,
+}
+
+impl<T: Step> Step for Wrapper<T> {
+    fn step(&self) -> i32 {
+        self.inner.step() + 100
+    }
+}
+
+enum Choice<T> {
+    Single(T),
+    Double(T, i32),
+}
+
+impl<T: Step> Step for Choice<T> {
+    fn step(&self) -> i32 {
+        match self {
+            Choice::Single(x) => x.step(),
+            Choice::Double(x, bonus) => x.step() + *bonus,
+        }
+    }
+}
+
+fn call_generic<S: Step>(s: &S) -> String {
+    format!("{}={}", s.kind_label(), s.step())
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+
+    // Bug 1: Rc strong_count across Box<dyn Step>, Vec<Box<dyn Step>>, Option<Box<dyn Step>>
+    let shared = Rc::new(RefCell::new(0i32));
+    let sc0 = Rc::strong_count(&shared);
+    let mut sc1 = 0usize;
+    {
+        let b: Box<dyn Step> = Box::new(RcStep {
+            acc: Rc::clone(&shared),
+            delta: 5,
+        });
+        let _ = b.step();
+        sc1 = Rc::strong_count(&shared);
+    }
+    let sc2 = Rc::strong_count(&shared);
+    let mut sc3 = 0usize;
+    {
+        let items: Vec<Box<dyn Step>> = vec![
+            Box::new(RcStep {
+                acc: Rc::clone(&shared),
+                delta: 2,
+            }),
+            Box::new(Wrapper {
+                inner: RcStep {
+                    acc: Rc::clone(&shared),
+                    delta: 3,
+                },
+            }),
+            Box::new(Choice::Double(
+                RcStep {
+                    acc: Rc::clone(&shared),
+                    delta: 4,
+                },
+                50,
+            )),
+        ];
+        for it in &items {
+            println!("dyn:{}={}", it.kind_label(), it.step());
+        }
+        let opt_box: Option<Box<dyn Step>> = Some(Box::new(RcStep {
+            acc: Rc::clone(&shared),
+            delta: 1,
+        }));
+        sc3 = Rc::strong_count(&shared);
+        let _ = opt_box.as_ref().map(|o| o.step());
+    }
+    let sc4 = Rc::strong_count(&shared);
+    let g1 = call_generic(&Wrapper {
+        inner: RcStep {
+            acc: Rc::clone(&shared),
+            delta: 10,
+        },
+    });
+    let g2 = call_generic(&Choice::Single(RcStep {
+        acc: Rc::clone(&shared),
+        delta: 20,
+    }));
+    let sc5 = Rc::strong_count(&shared);
+    println!(
+        "rc=({sc0},{sc1},{sc2},{sc3},{sc4},{sc5})|acc={}|gen=({g1},{g2})",
+        *shared.borrow()
+    );
+
+    // Bug 3: .copied() / .cloned() single-layer peeling
+    let n1: u32 = 11;
+    let n2: u32 = 22;
+    let r1 = &n1;
+    let r2 = &n2;
+    let v_ref: Vec<&u32> = vec![r1, r2];
+    let c_ref: Vec<&u32> = v_ref.iter().copied().collect();
+    let sum_ref: u32 = c_ref.iter().map(|p| **p).sum();
+
+    let v_ref2: Vec<&&u32> = vec![&r1, &r2];
+    let c_ref2: Vec<&&u32> = v_ref2.iter().copied().collect();
+    let sum_ref2: u32 = c_ref2.iter().map(|pp| ***pp).sum();
+
+    let owned_s = String::from("owned-val");
+    let sub_s: &str = &owned_s[0..5];
+    let v_str: Vec<&str> = vec!["lit-val", &owned_s, sub_s];
+    let copied_v_str: Vec<&str> = v_str.iter().copied().collect();
+
+    let mut hs_own: HashSet<String> = HashSet::new();
+    hs_own.insert(String::from("one"));
+    hs_own.insert(String::from("two"));
+    let cloned_hs_own: Vec<String> = hs_own.iter().cloned().collect();
+
+    let deref_str: &str = &owned_s;
+    let once_copied: Vec<&str> = std::iter::once(&deref_str).copied().collect();
+
+    println!(
+        "copied=({sum_ref},{sum_ref2},{:?},{:?},{:?})",
+        copied_v_str, cloned_hs_own, once_copied
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("phase2a_bugs_1_3_4_differential_oracle", src);
+}
+
+#[test]
+fn phase2a_set_algebra_and_sort_unstable_by_differential_oracle() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+
+    // 1. HashSet<i32> set algebra + tie-breaking intersection
+    let mut ha: HashSet<i32> = HashSet::new();
+    for x in [30, 10, 20, 40] {
+        ha.insert(x);
+    }
+    let mut hb: HashSet<i32> = HashSet::new();
+    for x in [20, 50, 10, 60] {
+        hb.insert(x);
+    }
+    let hu: Vec<i32> = ha.union(&hb).copied().collect();
+    let hi_tie: Vec<i32> = ha.intersection(&hb).copied().collect();
+    let hd: Vec<i32> = ha.difference(&hb).copied().collect();
+    let hs: Vec<i32> = ha.symmetric_difference(&hb).copied().collect();
+
+    // Break tie: make ha larger than hb so intersection iterates hb
+    ha.insert(70);
+    let hi_larger_a: Vec<i32> = ha.intersection(&hb).copied().collect();
+    let hi_smaller_b: Vec<i32> = hb.intersection(&ha).copied().collect();
+
+    // 2. HashSet<String> set algebra with .cloned()
+    let mut hso1: HashSet<String> = HashSet::new();
+    hso1.insert(String::from("k1"));
+    hso1.insert(String::from("k2"));
+    let mut hso2: HashSet<String> = HashSet::new();
+    hso2.insert(String::from("k2"));
+    hso2.insert(String::from("k3"));
+    let hso_u: Vec<String> = hso1.union(&hso2).cloned().collect();
+    let hso_i: Vec<String> = hso1.intersection(&hso2).cloned().collect();
+    let hso_d: Vec<String> = hso1.difference(&hso2).cloned().collect();
+    let hso_s: Vec<String> = hso1.symmetric_difference(&hso2).cloned().collect();
+    let hso_s_cnt: usize = hso1.symmetric_difference(&hso2).count();
+
+    // 3. BTreeSet<i32> & BTreeSet<String>: union & symmetric_difference must be globally sorted!
+    let mut ba: BTreeSet<i32> = BTreeSet::new();
+    for x in [40, 10, 30] {
+        ba.insert(x);
+    }
+    let mut bb: BTreeSet<i32> = BTreeSet::new();
+    for x in [25, 10, 50, 5] {
+        bb.insert(x);
+    }
+    let bu: Vec<i32> = ba.union(&bb).copied().collect();
+    let bi: Vec<i32> = ba.intersection(&bb).copied().collect();
+    let bd: Vec<i32> = ba.difference(&bb).copied().collect();
+    let bs: Vec<i32> = ba.symmetric_difference(&bb).copied().collect();
+    let self_u: Vec<i32> = ba.union(&ba).copied().collect();
+    let self_s: usize = ba.symmetric_difference(&ba).count();
+
+    let mut bsa: BTreeSet<String> = BTreeSet::new();
+    bsa.insert(String::from("zebra"));
+    bsa.insert(String::from("apple"));
+    let mut bsb: BTreeSet<String> = BTreeSet::new();
+    bsb.insert(String::from("mango"));
+    bsb.insert(String::from("apple"));
+    let bsu: Vec<String> = bsa.union(&bsb).cloned().collect();
+    let bss: Vec<String> = bsa.symmetric_difference(&bsb).cloned().collect();
+
+    // 4. sort_unstable_by and sort_unstable_by_key on Vec and &mut [T]
+    let mut nums = vec![5i32, 2, 9, 1, 7, 3];
+    nums.sort_unstable_by(|a, b| b.cmp(a));
+    let mut sub = vec![10i32, 4, 2, 8, 6, 1];
+    sub[1..5].sort_unstable_by_key(|x| *x);
+
+    println!(
+        "hu={hu:?}|hi_tie={hi_tie:?}|hd={hd:?}|hs={hs:?}|hi_ab=({hi_larger_a:?},{hi_smaller_b:?})"
+    );
+    println!(
+        "hso=({hso_u:?},{hso_i:?},{hso_d:?},{hso_s:?},{hso_s_cnt})"
+    );
+    println!(
+        "bt=({bu:?},{bi:?},{bd:?},{bs:?},{self_u:?},{self_s})|bts=({bsu:?},{bss:?})"
+    );
+    println!("sort=({nums:?},{sub:?})");
+    Ok(())
+}
+"#;
+    assert_ok_differential("phase2a_set_algebra_and_sort_unstable_by_differential_oracle", src);
+}
+
+#[test]
+fn phase2b_box_dyn_fn_and_fn_mut_differential_oracle() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn takes_str_cb(cb: Box<dyn Fn(String) -> usize>) -> usize {
+    cb(String::from("abcdef"))
+}
+
+fn make_adder(k: i64) -> Box<dyn Fn(i64) -> i64> {
+    Box::new(move |x| x + k)
+}
+
+fn named_mul3(x: i64) -> i64 {
+    x * 3
+}
+
+fn owned_str_fn(s: String) -> usize {
+    s.len() * 2 + 1
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // 1. Unannotated Box::new(|x| ...) inside Vec, push, function arg, return value, omitted `-> ()`
+    let mut cbs: Vec<Box<dyn Fn(i64) -> i64>> = vec![
+        Box::new(|x| x + 1),
+        Box::new(|x| x * 2),
+    ];
+    let bonus = 5i64;
+    cbs.push(Box::new(move |x| x + bonus));
+
+    let arg_res = takes_str_cb(Box::new(|s| s.len() + 10));
+    let adder = make_adder(42);
+    let pair_fn: Box<dyn Fn(i64, i64) -> i64 + 'static> = Box::new(|a, b| a * 100 + b);
+
+    let log_cell = Rc::new(RefCell::new(Vec::new()));
+    let log_cap = Rc::clone(&log_cell);
+    let log_fn: Box<dyn Fn(i64)> = Box::new(move |v| {
+        log_cap.borrow_mut().push(v);
+    });
+    log_fn(11);
+    (&*log_fn)(22);
+    (*log_fn)(33);
+
+    // 2. Box<dyn Fn> captured inside ANOTHER closure and returned/called
+    let base_fn: Box<dyn Fn(i64) -> i64> = Box::new(|x| x + 100);
+    let wrapped: Box<dyn Fn(i64) -> i64> = Box::new(move |x| base_fn(x) + base_fn(x * 2));
+
+    // 3. Bare fn items boxed as Box<dyn Fn>
+    let boxed_named: Box<dyn Fn(i64) -> i64> = Box::new(named_mul3);
+    let boxed_str: Box<dyn Fn(String) -> usize> = Box::new(owned_str_fn);
+
+    // 4. Box<dyn FnMut> mutating owned captured state across multiple calls
+    let mut acc = 10i64;
+    let mut hist: Vec<i64> = Vec::new();
+    let mut step_mut: Box<dyn FnMut(i64) -> i64> = Box::new(move |d| {
+        acc += d;
+        hist.push(acc);
+        acc * 10 + (hist.len() as i64)
+    });
+    let m1 = step_mut(3);
+    let m2 = (&mut *step_mut)(7);
+    let m3 = (*step_mut)(5);
+
+    // 5. Upcasting Box<dyn Fn> -> Box<dyn FnMut> -> Box<dyn FnOnce>
+    let pure_fn: Box<dyn Fn(i64) -> i64> = Box::new(|x| x * 7);
+    let mut up_mut: Box<dyn FnMut(i64) -> i64> = pure_fn;
+    let u1 = up_mut(2);
+    let up_once: Box<dyn FnOnce(i64) -> i64> = up_mut;
+    let u2 = up_once(3);
+
+    let vec_vals: Vec<i64> = cbs.iter().map(|f| f(10)).collect();
+    println!(
+        "vec={vec_vals:?}|arg={arg_res}|add={}|pair={}|log={:?}|wrap={}|fn=({},{})|mut=({m1},{m2},{m3})|up=({u1},{u2})",
+        adder(8),
+        pair_fn(4, 9),
+        *log_cell.borrow(),
+        wrapped(5),
+        boxed_named(9),
+        boxed_str(String::from("tine")),
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("phase2b_box_dyn_fn_and_fn_mut_differential_oracle", src);
+}
+
+#[test]
+fn phase2b_box_dyn_fn_once_and_rc_drop_parity_oracle() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // 1. Box<dyn FnOnce> CALLED: Rc strong_count before, inside, and after call
+    let rc_call = Rc::new(RefCell::new(10i64));
+    let sc0 = Rc::strong_count(&rc_call);
+
+    let rc_in1 = Rc::clone(&rc_call);
+    let rc_in2 = Rc::clone(&rc_call);
+    let obs = Rc::new(RefCell::new(0usize));
+    let obs_cap = Rc::clone(&obs);
+    let s_own = String::from("hello-fn-once");
+
+    let fo_called: Box<dyn FnOnce() -> usize> = Box::new(move || {
+        *rc_in1.borrow_mut() += 5;
+        let sc_inside = Rc::strong_count(&rc_in2);
+        *obs_cap.borrow_mut() = sc_inside;
+        s_own.len()
+    });
+    let sc_boxed = Rc::strong_count(&rc_call);
+    let ret_len = fo_called();
+    let sc_after_call = Rc::strong_count(&rc_call);
+    let val_after_call = *rc_call.borrow();
+    let sc_inside_observed = *obs.borrow();
+
+    // 2. Box<dyn FnOnce> DROPPED UNCALLED: Rc strong_count must drop deterministically!
+    let rc_drop = Rc::new(99i64);
+    let d0 = Rc::strong_count(&rc_drop);
+    let d_in = Rc::clone(&rc_drop);
+    let fo_uncalled: Box<dyn FnOnce() -> i64> = Box::new(move || *d_in + 1);
+    let d_boxed = Rc::strong_count(&rc_drop);
+    drop(fo_uncalled);
+    let d_after_drop = Rc::strong_count(&rc_drop);
+
+    // 3. Scope drop uncalled for Box<dyn Fn> & Box<dyn FnMut> holding Rc
+    let rc_scope = Rc::new(1i64);
+    {
+        let s1 = Rc::clone(&rc_scope);
+        let s2 = Rc::clone(&rc_scope);
+        let f_fn: Box<dyn Fn() -> i64> = Box::new(move || *s1);
+        let mut f_mut: Box<dyn FnMut() -> i64> = Box::new(move || *s2);
+        println!(
+            "inside_scope=({},{},{})",
+            f_fn() + f_fn(),
+            f_mut(),
+            Rc::strong_count(&rc_scope)
+        );
+    }
+    let sc_after_scope = Rc::strong_count(&rc_scope);
+
+    // 4. Upcasted Box<dyn Fn> -> Box<dyn FnOnce> both called and dropped uncalled!
+    let rc_up = Rc::new(7i64);
+    {
+        let u1 = Rc::clone(&rc_up);
+        let u2 = Rc::clone(&rc_up);
+        let fn_up_call: Box<dyn Fn() -> i64> = Box::new(move || *u1 * 2);
+        let once_up_call: Box<dyn FnOnce() -> i64> = fn_up_call;
+        let fn_up_drop: Box<dyn Fn() -> i64> = Box::new(move || *u2 * 3);
+        let once_up_drop: Box<dyn FnOnce() -> i64> = fn_up_drop;
+        let up_mid = Rc::strong_count(&rc_up);
+        let up_val = once_up_call();
+        let up_after_one = Rc::strong_count(&rc_up);
+        drop(once_up_drop);
+        let up_after_both = Rc::strong_count(&rc_up);
+        println!("up_rc=({up_mid},{up_val},{up_after_one},{up_after_both})");
+    }
+    let sc_up_end = Rc::strong_count(&rc_up);
+
+    // 5. Non-`move` closure consuming owned local value coerced into Box<dyn FnOnce>
+    let moved_vec = vec![10i64, 20, 30];
+    let rc_nonmove = Rc::new(5i64);
+    let rc_nm_cap = Rc::clone(&rc_nonmove);
+    let fo_nonmove: Box<dyn FnOnce() -> i64> = Box::new(|| {
+        let local_v = moved_vec;
+        let local_rc = rc_nm_cap;
+        local_v.into_iter().sum::<i64>() + *local_rc
+    });
+    let nm_before = Rc::strong_count(&rc_nonmove);
+    let nm_res = fo_nonmove();
+    let nm_after = Rc::strong_count(&rc_nonmove);
+
+    println!(
+        "called=({sc0},{sc_boxed},{sc_inside_observed},{sc_after_call},{val_after_call},{ret_len})|uncalled=({d0},{d_boxed},{d_after_drop})|scope={sc_after_scope}|up_end={sc_up_end}|nonmove=({nm_before},{nm_res},{nm_after})"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("phase2b_box_dyn_fn_once_and_rc_drop_parity_oracle", src);
+}
+
+#[test]
+fn phase3a_judge_exec_transcript_methods_differential_parity() {
+    use tine_std::host::{
+        CommandCheckReplyRule, ExecReplyRule, JudgeReplyRule, SimFixture, SimTranscriptStats,
+    };
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut opts_map = BTreeMap::new();
+    opts_map.insert("model".to_string(), JsonValue::String("fast".to_string()));
+
+    let q_noul = JudgeQuestion::noul("q1", "did checks pass?");
+    let q_choice = JudgeQuestion::choice(
+        "q2",
+        "severity level?",
+        vec!["low".to_string(), "high".to_string()],
+    );
+    let q_score = JudgeQuestion::score("q3", "confidence?");
+    let ask_resp = cx
+        .judge
+        .ask(
+            JsonValue::String("state ok".to_string()),
+            vec![q_noul.clone(), q_choice, q_score],
+            Some(opts_map.clone()),
+        )
+        .await?;
+    let a1 = ask_resp.get("q1").unwrap();
+    let a2 = ask_resp.get("q2").unwrap();
+    let a3 = ask_resp.get("q3").unwrap();
+    let ask_summary = format!(
+        "{}:{}:{}:{:?}:{:?}:{:?}:{}:{}:{}",
+        ask_resp.len(),
+        ask_resp.is_empty(),
+        ask_resp.all_yes(),
+        a1.is_yes(),
+        a2.as_str(),
+        a3.as_i64(),
+        ask_resp.any_yes(),
+        a3.as_f64().unwrap(),
+        ask_resp.backend
+    );
+
+    let judge_alias = cx
+        .judge
+        .judge(
+            JsonValue::String("state ok".to_string()),
+            vec![q_noul],
+            None,
+        )
+        .await?;
+    let noul_resp = cx
+        .judge
+        .noul(JsonValue::String("state ok".to_string()), "did checks pass?", None)
+        .await?;
+    let choice_resp = cx
+        .judge
+        .choice(
+            JsonValue::String("state ok".to_string()),
+            "severity level?",
+            vec!["low".to_string(), "high".to_string()],
+            None,
+        )
+        .await?;
+    let score_resp = cx
+        .judge
+        .score(JsonValue::String("state ok".to_string()), "confidence?", None)
+        .await?;
+
+    let cc_ok = cx.judge.check_command("echo hello").await?;
+    let cc_block = cx.judge.check_command("rm -rf /danger").await?;
+
+    let e_opts = ExecOpts::new()
+        .cwd("/repo")
+        .timeout_ms(2500)
+        .env("RUST_LOG", "info");
+    let r_run = cx.exec.run("echo hello", Some(e_opts)).await?;
+    let r_bash = cx.exec.bash("echo bash", None).await?;
+    let r_exec = cx.exec.exec("echo exec", None).await?;
+
+    let mut turns = cx.transcript.read().await?;
+    let init_len = turns.len();
+    turns.push(TranscriptTurn::new(
+        "t2",
+        "assistant",
+        vec![JsonValue::String("summary".to_string())],
+    ));
+    let prop1 = cx.transcript.propose_edits(turns.clone()).await?;
+    let prop_same = cx.transcript.propose_edits(turns).await?;
+    let st = cx.transcript.stats().await?;
+
+    println!(
+        "ask={ask_summary}|aliases={},{},{:?},{:?}|cc={}:{},{}|exec={}:{},{}:{},{}|tx={}:{},{},{},{}:{}",
+        judge_alias.all_yes(),
+        noul_resp.all_yes(),
+        choice_resp.get("q1").unwrap().as_str(),
+        score_resp.get("q1").unwrap().as_i64(),
+        cc_ok.is_allowed(),
+        cc_block.is_allowed(),
+        cc_block.decision,
+        r_run.success(),
+        r_run.output,
+        r_bash.success(),
+        r_exec.success(),
+        r_run.files_changed.len(),
+        init_len,
+        prop1.is_adopted(),
+        prop_same.status,
+        prop1.sha256 == prop_same.sha256,
+        st.preserved_prefix_tokens,
+        st.formatted,
+    );
+    Ok(())
+}
+"#;
+
+    let fixture = SimFixture {
+        allow_exec: true,
+        transcript_initial: r#"[{"id":"t1","role":"user","parts":["start"]}]"#.to_string(),
+        transcript_accept_propose: true,
+        transcript_stats: Some(SimTranscriptStats {
+            invalidated_tokens: 4,
+            preserved_prefix_tokens: 256,
+            estimated_recache_microusd: 12,
+            stats: BTreeMap::from([("turns".to_string(), JsonValue::Int(2))]),
+            formatted: "ok-stats".to_string(),
+        }),
+        judge: vec![
+            JudgeReplyRule {
+                question_contains: "did checks pass".to_string(),
+                kind: "noul".to_string(),
+                answer: true,
+                answer_value: Some(JsonValue::String("yes".to_string())),
+                prob: Some(0.98),
+                ..Default::default()
+            },
+            JudgeReplyRule {
+                question_contains: "severity".to_string(),
+                kind: "choice".to_string(),
+                answer: false,
+                answer_value: Some(JsonValue::String("low".to_string())),
+                prob: Some(0.87),
+                ..Default::default()
+            },
+            JudgeReplyRule {
+                question_contains: "confidence".to_string(),
+                kind: "score".to_string(),
+                answer: false,
+                answer_value: Some(JsonValue::Float(9.0)),
+                prob: Some(0.9),
+                ..Default::default()
+            },
+        ],
+        check_command: vec![
+            CommandCheckReplyRule {
+                cmd_contains: "rm -rf".to_string(),
+                decision: "block".to_string(),
+                allowed: false,
+                fast_path: true,
+                cached: false,
+                latency_us: 15,
+                reason: Some(JsonValue::String("destructive".to_string())),
+                ..Default::default()
+            },
+            CommandCheckReplyRule {
+                cmd_contains: "echo".to_string(),
+                decision: "allow".to_string(),
+                allowed: true,
+                fast_path: true,
+                cached: false,
+                latency_us: 5,
+                ..Default::default()
+            },
+        ],
+        exec: vec![ExecReplyRule {
+            cmd_contains: "echo".to_string(),
+            status: Some(0),
+            job_id: "j-sim".to_string(),
+            duration_ms: Some(3),
+            output: Some("ok-out".to_string()),
+            files_changed: vec!["a.txt".to_string()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let report = run_differential_sim(src, tmp.path(), fixture)
+        .expect("phase 3a judge/exec/transcript differential parity");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert!(report.vm.stdout.contains("ask=3:false:false:true:Some(\"low\"):Some(9):true:9:sim"));
+    assert!(report.vm.stdout.contains("aliases=true,true,Some(\"low\"),Some(9)"));
+    assert!(report.vm.stdout.contains("cc=true:false,block"));
+    assert!(report.vm.stdout.contains("exec=true:ok-out,true:true,1"));
+    assert!(report.vm.stdout.contains("tx=1:true,unchanged,true,256:ok-stats"));
+}
+
+#[test]
+fn phase3a_transcript_string_read_propose_err_and_bad_reply_parity() {
+    // 1. Canonical JSON string reply on transcript.read + { ok: false, error } on propose_edits
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let turns = cx.transcript.read().await?;
+    let err = cx.transcript.propose_edits(turns.clone()).await;
+    let is_conflict = matches!(err, Err(TineError::Conflict(_)));
+    println!("len={};role={};is_conflict={}", turns.len(), turns[0].role, is_conflict);
+    Ok(())
+}
+"#;
+    let turns_str = r#"[{"id":"t1","role":"tool","parts":[{"tool":"bash"}]}]"#.to_string();
+    let mut turn_map = BTreeMap::new();
+    turn_map.insert("id".to_string(), JsonValue::String("t1".into()));
+    let mut part_map = BTreeMap::new();
+    part_map.insert("tool".to_string(), JsonValue::String("bash".into()));
+    turn_map.insert("parts".to_string(), JsonValue::Array(vec![JsonValue::Object(part_map)]));
+    turn_map.insert("role".to_string(), JsonValue::String("tool".into()));
+    let mut prop_args = BTreeMap::new();
+    prop_args.insert(
+        "arg".to_string(),
+        JsonValue::Array(vec![JsonValue::Object(turn_map)]),
+    );
+    let mut err_obj = BTreeMap::new();
+    err_obj.insert("code".to_string(), JsonValue::String("cas_mismatch".into()));
+    err_obj.insert("message".to_string(), JsonValue::String("stale hash".into()));
+    let mut propose_err_val = BTreeMap::new();
+    propose_err_val.insert("ok".to_string(), JsonValue::Bool(false));
+    propose_err_val.insert("error".to_string(), JsonValue::Object(err_obj));
+
+    let log = HostCallLog {
+        records: vec![
+            HostCallRecord {
+                capability: "transcript".into(),
+                method: "read".into(),
+                args: JsonValue::Object(BTreeMap::new()),
+                result: Ok(JsonValue::String(turns_str)),
+            },
+            HostCallRecord {
+                capability: "transcript".into(),
+                method: "propose_edits".into(),
+                args: JsonValue::Object(prop_args),
+                result: Ok(JsonValue::Object(propose_err_val)),
+            },
+        ],
+    };
+    let report = run_differential_with_options(src, log, OracleOptions::default())
+        .expect("string transcript.read and propose_edits GuestError parity");
+    assert_eq!(report.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(report.vm.stdout, "len=1;role=tool;is_conflict=true\n");
+
+    // 2. Invalid transcript.read JSON string returns VmInternalError (bad host reply) in VM
+    // and panics with bad_reply in tine_std::Cx.
+    let bad_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.transcript.read().await?;
+    Ok(())
+}
+"#;
+    let bad_log = HostCallLog {
+        records: vec![HostCallRecord {
+            capability: "transcript".into(),
+            method: "read".into(),
+            args: JsonValue::Object(BTreeMap::new()),
+            result: Ok(JsonValue::String(r#"[{"id":"t1","role":"invalid","parts":[]}]"#.into())),
+        }],
+    };
+    let bad_err = run_differential_with_options(bad_src, bad_log.clone(), OracleOptions::default())
+        .expect_err("bad_reply must reject on VM");
+    let bad_err_s = bad_err.to_string();
+    assert!(
+        bad_err_s.contains("bad host reply: transcript.read:"),
+        "unexpected bad_reply error: {bad_err_s}"
+    );
+    let cx_bad = tine_std::cx::Cx::from_backend(std::sync::Arc::new(
+        tine_std::host::ReplayHost::new(bad_log),
+    ));
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tine_std::host::block_on(cx_bad.transcript.read())
+    }));
+    assert!(panic_res.is_err(), "tine_std must panic on bad_reply");
+
+    // 3. Exec::{run, bash, exec} all return Err(PermissionDenied) without host_call when allow_exec == false
+    let exec_deny_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let d1 = matches!(cx.exec.run("echo 1", None).await, Err(TineError::PermissionDenied(_)));
+    let d2 = matches!(cx.exec.bash("echo 2", None).await, Err(TineError::PermissionDenied(_)));
+    let d3 = matches!(cx.exec.exec("echo 3", None).await, Err(TineError::PermissionDenied(_)));
+    println!("denied={d1},{d2},{d3}");
+    Ok(())
+}
+"#;
+    let deny_rep = run_differential_with_options(
+        exec_deny_src,
+        HostCallLog::default(),
+        OracleOptions {
+            allow_exec: false,
+            ..OracleOptions::default()
+        },
+    )
+    .expect("exec deny differential parity");
+    assert_eq!(deny_rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(deny_rep.vm.stdout, "denied=true,true,true\n");
+    assert!(deny_rep.vm.host_log.records.is_empty());
+}
+

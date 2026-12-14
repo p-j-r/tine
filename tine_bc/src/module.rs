@@ -98,7 +98,6 @@ pub struct BcFunction {
     pub name: String,
     pub is_closure: bool,
     pub is_async: bool,
-    pub is_pure_fastpath_eligible: bool,
     pub param_count: u16,
     pub capture_count: u16,
     pub reg_count: u16,

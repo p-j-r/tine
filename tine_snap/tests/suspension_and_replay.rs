@@ -39,7 +39,7 @@ fn compile_tine(src: &str) -> BcModule {
     compile_program(&check_out.program).expect("compile_program should succeed")
 }
 
-fn assert_ok_unit(vm: &Vm<'_>, outcome: VmOutcome) {
+fn assert_ok_unit(vm: &Vm, outcome: VmOutcome) {
     match outcome {
         VmOutcome::Finished(Value::Heap(hid)) => match vm.heap.get(hid).expect("heap") {
             HeapObj::Result(Ok(Value::Unit)) => {}
@@ -1134,3 +1134,172 @@ fn replay_jsonl_provenance_header_roundtrip_and_vm_replay() {
     assert_eq!(vm_replay.stdout, vm_live.stdout);
     assert_eq!(vm_replay.fuel_used, vm_live.fuel_used);
 }
+
+#[test]
+fn set_algebra_mid_loop_survives_v3_snapshot_and_restore() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut ha: HashSet<i32> = HashSet::new();
+    for x in [30, 10, 20, 40] {
+        ha.insert(x);
+    }
+    let mut hb: HashSet<i32> = HashSet::new();
+    for x in [20, 50, 10, 60] {
+        hb.insert(x);
+    }
+
+    let mut ba: BTreeSet<i32> = BTreeSet::new();
+    for x in [30, 10, 20, 40] {
+        ba.insert(x);
+    }
+    let mut bb: BTreeSet<i32> = BTreeSet::new();
+    for x in [20, 50, 10, 60] {
+        bb.insert(x);
+    }
+
+    let mut out_hu: Vec<i32> = Vec::new();
+    for x in ha.union(&hb).copied() {
+        let t = cx.clock.now().await?;
+        out_hu.push(x + (t as i32));
+    }
+
+    let mut out_hi: Vec<i32> = Vec::new();
+    for x in ha.intersection(&hb).copied() {
+        let t = cx.clock.now().await?;
+        out_hi.push(x + (t as i32));
+    }
+
+    let mut out_hd: Vec<i32> = Vec::new();
+    for x in ha.difference(&hb).copied() {
+        let t = cx.clock.now().await?;
+        out_hd.push(x + (t as i32));
+    }
+
+    let mut out_hs: Vec<i32> = Vec::new();
+    for x in ha.symmetric_difference(&hb).copied() {
+        let t = cx.clock.now().await?;
+        out_hs.push(x + (t as i32));
+    }
+
+    let mut out_bu: Vec<i32> = Vec::new();
+    for x in ba.union(&bb).copied() {
+        let t = cx.clock.now().await?;
+        out_bu.push(x + (t as i32));
+    }
+
+    let mut out_bs: Vec<i32> = Vec::new();
+    for x in ba.symmetric_difference(&bb).copied() {
+        let t = cx.clock.now().await?;
+        out_bs.push(x + (t as i32));
+    }
+
+    println!(
+        "hu={out_hu:?}|hi={out_hi:?}|hd={out_hd:?}|hs={out_hs:?}|bu={out_bu:?}|bs={out_bs:?}"
+    );
+    Ok(())
+}
+"#;
+    let module = Arc::new(compile_tine(src));
+
+    // Uninterrupted run
+    let mut vm_plain = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut clock_plain = 100i64;
+    let mut out_plain = vm_plain.run();
+    while let VmOutcome::HostCall(_) = out_plain {
+        let reply = Ok(JsonValue::Int(clock_plain));
+        clock_plain += 1;
+        out_plain = vm_plain.resume(reply);
+    }
+    assert_ok_unit(&vm_plain, out_plain);
+
+    // Snapshot & restore after EVERY single host call mid-iteration across all 4 ops
+    let mut vm = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut clock_snap = 100i64;
+    let mut snap_count = 0usize;
+    let mut out = vm.run();
+    while let VmOutcome::HostCall(_) = out {
+        snap_count += 1;
+        let bytes = snapshot_vm(&vm).expect("snapshot set algebra mid-loop");
+        assert_eq!(inspect(&bytes).expect("inspect").version, VERSION_V3);
+        let mut restored = restore_vm(&bytes, Arc::clone(&module)).expect("restore V3");
+        let reply = Ok(JsonValue::Int(clock_snap));
+        clock_snap += 1;
+        out = restored.resume(reply);
+        vm = restored;
+    }
+    assert!(snap_count >= 20, "expected >= 20 mid-loop snapshots, got {snap_count}");
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout, vm_plain.stdout);
+    assert_eq!(vm.fuel_used, vm_plain.fuel_used);
+}
+
+#[test]
+fn box_dyn_fn_mid_loop_survives_v3_snapshot_and_restore() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let mut fns: Vec<Box<dyn Fn(i64) -> i64>> = vec![
+        Box::new(|x| x + 10),
+        Box::new(|x| x * 3),
+    ];
+    let offset = 7i64;
+    fns.push(Box::new(move |x| x + offset));
+
+    let mut acc = 100i64;
+    let mut counter: Box<dyn FnMut() -> i64> = Box::new(move || {
+        acc += 5;
+        acc
+    });
+
+    let mut sum = 0i64;
+    let mut step = 0i64;
+    while step < 6 {
+        let tick = cx.clock.now().await?;
+        let f_idx = (step as usize) % fns.len();
+        let val = fns[f_idx](step);
+        let c = counter();
+        sum += val + c + ((tick % 10) as i64);
+        println!("step={step} tick={tick} val={val} c={c} sum={sum}");
+        step += 1;
+    }
+    println!("final={sum}");
+    Ok(())
+}
+"#;
+
+    let module = Arc::new(compile_tine(src));
+
+    // Plain uninterrupted run for exact stdout + fuel comparison
+    let mut vm_plain = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut clock = 1000i64;
+    let mut plain_out = vm_plain.run();
+    while let VmOutcome::HostCall(_) = plain_out {
+        clock += 7;
+        plain_out = vm_plain.resume(Ok(JsonValue::Int(clock)));
+    }
+    assert_ok_unit(&vm_plain, plain_out);
+
+    // Snapshot & restore after every HostCall across VERSION_V3
+    let mut vm = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut clock2 = 1000i64;
+    let mut snap_count = 0usize;
+    let mut out = vm.run();
+    while let VmOutcome::HostCall(_) = out {
+        let bytes = snapshot_vm(&vm).expect("snapshot mid box<dyn Fn>");
+        let meta = inspect(&bytes).expect("inspect V3 snapshot");
+        assert_eq!(meta.version, VERSION_V3);
+        vm = restore_vm(&bytes, Arc::clone(&module)).expect("restore mid box<dyn Fn>");
+        snap_count += 1;
+        clock2 += 7;
+        out = vm.resume(Ok(JsonValue::Int(clock2)));
+    }
+
+    assert_eq!(snap_count, 6);
+    assert_ok_unit(&vm, out);
+    assert_eq!(vm.stdout, vm_plain.stdout);
+    assert_eq!(vm.fuel_used, vm_plain.fuel_used);
+}
+

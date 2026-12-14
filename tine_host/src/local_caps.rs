@@ -13,7 +13,7 @@ use tine_std::json::Value;
 
 use crate::overlay::{CommitStats, OverlayDiffEntry, OverlayFs, OverlayManifest};
 
-pub use tine_proto::{DEFAULT_CLOCK_SEED, DEFAULT_RAND_SEED};
+pub use tine_proto::{CompiledFsGrant, DEFAULT_CLOCK_SEED, DEFAULT_RAND_SEED, FsGrantConfig};
 
 /// Returns `true` for capabilities handled locally in `tine_host` (Appendix A.4).
 pub fn is_local_capability(capability: &str) -> bool {
@@ -52,6 +52,7 @@ pub struct LocalCaps {
     repo_root: Option<PathBuf>,
     work_root: Option<PathBuf>,
     work_overlay: Option<OverlayFs>,
+    fs_grant: Option<CompiledFsGrant>,
     clock_ms: u64,
     rng_state: u64,
     allow_clock: bool,
@@ -75,6 +76,7 @@ impl LocalCaps {
             repo_root,
             work_root,
             work_overlay: None,
+            fs_grant: None,
             clock_ms: config.clock_seed,
             rng_state: config.rand_seed,
             allow_clock: config.allow_clock,
@@ -147,6 +149,128 @@ impl LocalCaps {
     pub fn with_work_overlay(mut self, overlay: OverlayFs) -> Self {
         self.work_overlay = Some(overlay);
         self
+    }
+
+    /// Attaches an optional [`FsGrantConfig`] (`ro`/`rw`/`deny`) enforced monotonically across
+    /// `cx.repo` and `cx.work` (including `work_overlay`).
+    pub fn with_fs_grant(mut self, fs: Option<FsGrantConfig>) -> Result<Self> {
+        self.fs_grant = match fs {
+            Some(cfg) => Some(cfg.compile().map_err(TineError::InvalidInput)?),
+            None => None,
+        };
+        Ok(self)
+    }
+
+    /// Returns the active [`FsGrantConfig`], if configured.
+    pub fn fs_grant(&self) -> Option<&FsGrantConfig> {
+        self.fs_grant.as_ref().map(CompiledFsGrant::config)
+    }
+
+    /// Returns the precompiled [`CompiledFsGrant`], if configured.
+    pub fn compiled_fs_grant(&self) -> Option<&CompiledFsGrant> {
+        self.fs_grant.as_ref()
+    }
+
+    /// Validates whether a child `Grant::Dir { capability, root, writable }` is permitted by
+    /// this session's local capability roots and optional [`FsGrantConfig`].
+    pub fn authorize_grant_dir(&self, capability: &str, root: &str, writable: bool) -> Result<()> {
+        let base = match capability {
+            "repo" => {
+                if writable {
+                    return Err(TineError::PermissionDenied(
+                        "cannot grant writable access to read-only cx.repo".into(),
+                    ));
+                }
+                self.repo_root.as_deref().ok_or_else(|| {
+                    TineError::PermissionDenied("cx.repo is not granted for this session".into())
+                })?
+            }
+            "work" => {
+                if let Some(ov) = self.work_overlay.as_ref() {
+                    let norm = validate_relative_path(root)?;
+                    let _ = LocalCaps::resolve_confined(ov.base_root(), ".", &norm)?;
+                    let logical = to_fs_norm(&norm);
+                    let canon = canonical_rel_path(ov.base_root(), &ov.base_root().join(&norm))?;
+                    let fs = self.fs_grant.as_ref();
+                    check_fs_subdir(fs, &logical, &canon)?;
+                    if writable && !fs_dir_writable(fs, &logical, &canon) {
+                        return Err(TineError::PermissionDenied(format!(
+                            "fs grant forbids writable subdir grant `{root}`"
+                        )));
+                    }
+                    return Ok(());
+                }
+                self.work_root.as_deref().ok_or_else(|| {
+                    TineError::PermissionDenied("cx.work is not granted for this session".into())
+                })?
+            }
+            other => {
+                return Err(TineError::PermissionDenied(format!(
+                    "unknown local grant capability `{other}`"
+                )));
+            }
+        };
+
+        let target = LocalCaps::resolve_confined(base, ".", root)?;
+        let logical = to_fs_norm(&validate_relative_path(root)?);
+        let canon = canonical_rel_path(base, &target)?;
+        let fs = self.fs_grant.as_ref();
+        check_fs_subdir(fs, &logical, &canon)?;
+        if writable && !fs_dir_writable(fs, &logical, &canon) {
+            return Err(TineError::PermissionDenied(format!(
+                "fs grant forbids writable dir grant `{root}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates whether a child `Grant::File { capability, path, writable }` is permitted by
+    /// this session's local capability roots and optional [`FsGrantConfig`].
+    pub fn authorize_grant_file(&self, capability: &str, path: &str, writable: bool) -> Result<()> {
+        let base = match capability {
+            "repo" => {
+                if writable {
+                    return Err(TineError::PermissionDenied(
+                        "cannot grant writable access to read-only cx.repo".into(),
+                    ));
+                }
+                self.repo_root.as_deref().ok_or_else(|| {
+                    TineError::PermissionDenied("cx.repo is not granted for this session".into())
+                })?
+            }
+            "work" => {
+                if let Some(ov) = self.work_overlay.as_ref() {
+                    let norm = validate_relative_path(path)?;
+                    let _ = LocalCaps::resolve_confined(ov.base_root(), ".", &norm)?;
+                    let logical = to_fs_norm(&norm);
+                    let canon = canonical_rel_path(ov.base_root(), &ov.base_root().join(&norm))?;
+                    let fs = self.fs_grant.as_ref();
+                    check_fs_read(fs, &logical, &canon)?;
+                    if writable {
+                        check_fs_write(fs, &logical, &canon)?;
+                    }
+                    return Ok(());
+                }
+                self.work_root.as_deref().ok_or_else(|| {
+                    TineError::PermissionDenied("cx.work is not granted for this session".into())
+                })?
+            }
+            other => {
+                return Err(TineError::PermissionDenied(format!(
+                    "unknown local grant capability `{other}`"
+                )));
+            }
+        };
+
+        let target = LocalCaps::resolve_confined(base, ".", path)?;
+        let logical = to_fs_norm(&validate_relative_path(path)?);
+        let canon = canonical_rel_path(base, &target)?;
+        let fs = self.fs_grant.as_ref();
+        check_fs_read(fs, &logical, &canon)?;
+        if writable {
+            check_fs_write(fs, &logical, &canon)?;
+        }
+        Ok(())
     }
 
     pub fn work_overlay(&self) -> Option<&OverlayFs> {
@@ -231,18 +355,22 @@ impl LocalCaps {
                         "cx.repo is not granted for this session".into(),
                     ));
                 };
-                handle_fs(root, false, &req.method, &req.args)
+                handle_fs(root, false, self.fs_grant.as_ref(), &req.method, &req.args)
             }
             "work" => {
                 if let Some(ref mut overlay) = self.work_overlay {
-                    return overlay.handle_fs(&req.method, &req.args);
+                    return overlay.handle_fs_with_grant(
+                        &req.method,
+                        &req.args,
+                        self.fs_grant.as_ref(),
+                    );
                 }
                 let Some(ref root) = self.work_root else {
                     return Err(TineError::PermissionDenied(
                         "cx.work is not granted for this session".into(),
                     ));
                 };
-                handle_fs(root, true, &req.method, &req.args)
+                handle_fs(root, true, self.fs_grant.as_ref(), &req.method, &req.args)
             }
             "clock" => {
                 if !self.allow_clock {
@@ -473,14 +601,217 @@ fn decode_u64_arg(v: &Value, name: &str) -> Result<u64> {
         .ok_or_else(|| TineError::InvalidInput(format!("missing or invalid {name}")))
 }
 
-fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<Value> {
+pub(crate) fn to_fs_norm(norm_dot: &str) -> String {
+    if norm_dot == "." {
+        String::new()
+    } else {
+        norm_dot.to_string()
+    }
+}
+
+pub(crate) fn join_norm(dir: &str, name: &str) -> String {
+    if dir.is_empty() || dir == "." {
+        name.to_string()
+    } else if name.is_empty() || name == "." {
+        dir.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn path_to_slash_norm(rel: &Path) -> String {
+    let raw = rel.to_string_lossy().replace('\\', "/");
+    if raw == "." {
+        String::new()
+    } else {
+        raw.trim_matches('/').to_string()
+    }
+}
+
+pub(crate) fn canonical_rel_path(base: &Path, target: &Path) -> Result<String> {
+    if fs::symlink_metadata(target).is_ok() {
+        let canon = fs::canonicalize(target).map_err(|_| {
+            TineError::PermissionDenied("target symlink escapes capability root".into())
+        })?;
+        let rel = canon.strip_prefix(base).map_err(|_| {
+            TineError::PermissionDenied("path resolves outside capability root".into())
+        })?;
+        return Ok(path_to_slash_norm(rel));
+    }
+
+    let mut cur: &Path = target;
+    let mut suffix_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    while fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+            return Err(TineError::PermissionDenied(
+                "path resolves outside capability root".into(),
+            ));
+        };
+        suffix_parts.push(name);
+        let Some(parent) = cur.parent() else {
+            return Err(TineError::PermissionDenied(
+                "path resolves outside capability root".into(),
+            ));
+        };
+        cur = parent;
+    }
+
+    let canon_anc = fs::canonicalize(cur).map_err(|_| {
+        TineError::PermissionDenied("ancestor symlink escapes capability root".into())
+    })?;
+    if !canon_anc.starts_with(base) {
+        return Err(TineError::PermissionDenied(
+            "ancestor symlink escapes capability root".into(),
+        ));
+    }
+    let mut resolved = canon_anc;
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    let rel = resolved.strip_prefix(base).map_err(|_| {
+        TineError::PermissionDenied("path resolves outside capability root".into())
+    })?;
+    Ok(path_to_slash_norm(rel))
+}
+
+pub(crate) fn check_fs_read(
+    fs_grant: Option<&CompiledFsGrant>,
+    logical: &str,
+    canon: &str,
+) -> Result<()> {
+    if let Some(g) = fs_grant
+        && (!g.allows_read(logical) || !g.allows_read(canon))
+    {
+        return Err(TineError::PermissionDenied(format!(
+            "path `{logical}` is denied or outside fs read grant"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_fs_write(
+    fs_grant: Option<&CompiledFsGrant>,
+    logical: &str,
+    canon: &str,
+) -> Result<()> {
+    if let Some(g) = fs_grant
+        && (!g.allows_write(logical) || !g.allows_write(canon))
+    {
+        return Err(TineError::PermissionDenied(format!(
+            "path `{logical}` is denied or outside fs write grant"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_fs_subdir(
+    fs_grant: Option<&CompiledFsGrant>,
+    logical: &str,
+    canon: &str,
+) -> Result<()> {
+    if let Some(g) = fs_grant
+        && (!g.allows_subdir(logical) || !g.allows_subdir(canon))
+    {
+        return Err(TineError::PermissionDenied(format!(
+            "directory `{logical}` is denied or outside fs grant"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn fs_dir_writable(
+    fs_grant: Option<&CompiledFsGrant>,
+    logical: &str,
+    canon: &str,
+) -> bool {
+    fs_grant.is_none_or(|g| g.allows_write_in_subtree(logical) && g.allows_write_in_subtree(canon))
+}
+
+pub(crate) fn fs_file_writable(
+    fs_grant: Option<&CompiledFsGrant>,
+    logical: &str,
+    canon: &str,
+) -> bool {
+    fs_grant.is_none_or(|g| g.allows_write(logical) && g.allows_write(canon))
+}
+
+fn check_disk_dir_rename_writable(
+    base: &Path,
+    dir: &Path,
+    logical_from: &str,
+    canon_from: &str,
+    logical_to: &str,
+    canon_to: &str,
+    fs_grant: &CompiledFsGrant,
+) -> Result<()> {
+    if fs_grant.has_deny_inside_dir(logical_from)
+        || fs_grant.has_deny_inside_dir(canon_from)
+        || fs_grant.has_deny_inside_dir(logical_to)
+        || fs_grant.has_deny_inside_dir(canon_to)
+    {
+        return Err(TineError::PermissionDenied(format!(
+            "cannot rename directory `{logical_from}` containing denied paths"
+        )));
+    }
+
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        let canon_cur = fs::canonicalize(&cur).map_err(|_| {
+            TineError::PermissionDenied("directory symlink escapes capability root".into())
+        })?;
+        if !canon_cur.starts_with(base) || !visited.insert(canon_cur) {
+            continue;
+        }
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let ep = entry.path();
+            let meta = fs::symlink_metadata(&ep)?;
+            if meta.file_type().is_symlink() {
+                let canon_ep = fs::canonicalize(&ep).map_err(|_| {
+                    TineError::PermissionDenied("symlink escapes capability root".into())
+                })?;
+                if !canon_ep.starts_with(base) {
+                    return Err(TineError::PermissionDenied(
+                        "symlink escapes capability root".into(),
+                    ));
+                }
+            }
+            let rel_under_from = ep
+                .strip_prefix(dir)
+                .map_err(|_| TineError::PermissionDenied("path outside rename source".into()))?;
+            let sub_rel = path_to_slash_norm(rel_under_from);
+            let old_logical = join_norm(logical_from, &sub_rel);
+            let old_canon = canonical_rel_path(base, &ep)?;
+            let new_logical = join_norm(logical_to, &sub_rel);
+            let new_canon = join_norm(canon_to, &sub_rel);
+            check_fs_write(Some(fs_grant), &old_logical, &old_canon)?;
+            check_fs_write(Some(fs_grant), &new_logical, &new_canon)?;
+            if meta.is_dir() {
+                stack.push(ep);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_fs(
+    base: &Path,
+    writable: bool,
+    fs_grant: Option<&CompiledFsGrant>,
+    method: &str,
+    args: &Value,
+) -> Result<Value> {
     let root = args["root"].as_str().unwrap_or(".");
     match method {
         "glob" => {
             let pattern = args["pattern"].as_str().unwrap_or("*");
             let norm_root = validate_relative_path(root)?;
             let norm_pattern = validate_relative_path(pattern)?;
-            let _ = LocalCaps::resolve_confined(base, ".", &norm_root)?;
+            let target_root = LocalCaps::resolve_confined(base, ".", &norm_root)?;
+            let logical_root = to_fs_norm(&norm_root);
+            let canon_root = canonical_rel_path(base, &target_root)?;
+            check_fs_subdir(fs_grant, &logical_root, &canon_root)?;
 
             let glob = Glob::new(&norm_pattern)
                 .map_err(|e| TineError::InvalidInput(e.to_string()))?
@@ -488,7 +819,7 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
 
             let mut matches = Vec::new();
             let mut visited = HashSet::new();
-            collect_files_confined(base, base, &mut visited, &mut matches)?;
+            collect_files_confined_with_grant(base, base, fs_grant, &mut visited, &mut matches)?;
             matches.sort();
 
             let filtered: Vec<Value> = matches
@@ -506,12 +837,18 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
         "read_to_string" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
             let s = fs::read_to_string(target)?;
             Ok(Value::String(s))
         }
         "read" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
             let bytes = fs::read(target)?;
             Ok(Value::Array(
                 bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
@@ -520,6 +857,9 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
         "metadata" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
             let meta = fs::metadata(target)?;
             let mut obj = BTreeMap::new();
             obj.insert("is_file".to_string(), Value::Bool(meta.is_file()));
@@ -530,34 +870,52 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
         "exists" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
             Ok(Value::Bool(target.exists()))
         }
         "read_dir" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_subdir(fs_grant, &logical, &canon)?;
             let mut entries = Vec::new();
             for entry in fs::read_dir(&target)? {
                 let entry = entry?;
                 let entry_path = entry.path();
-                // Skip symlinks that point outside the capability root.
-                if let Ok(meta) = fs::symlink_metadata(&entry_path)
-                    && meta.file_type().is_symlink()
-                {
-                    match fs::canonicalize(&entry_path) {
-                        Ok(canon) if canon.starts_with(base) => {}
-                        _ => continue,
-                    }
-                }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let rel = entry_path
-                    .strip_prefix(base)
-                    .unwrap_or(&entry_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let entry_logical = path_to_slash_norm(entry_path.strip_prefix(base).unwrap_or(&entry_path));
                 let ft = entry.file_type()?;
+                let (entry_canon, _is_file, is_dir) = if ft.is_symlink() {
+                    let Ok(canon_ep) = fs::canonicalize(&entry_path) else {
+                        continue;
+                    };
+                    let Ok(rel_canon) = canon_ep.strip_prefix(base) else {
+                        continue;
+                    };
+                    let (is_f, is_d) = match fs::metadata(&entry_path) {
+                        Ok(m) => (m.is_file(), m.is_dir()),
+                        Err(_) => continue,
+                    };
+                    (path_to_slash_norm(rel_canon), is_f, is_d)
+                } else {
+                    (join_norm(&canon, &name), ft.is_file(), ft.is_dir())
+                };
+
+                let allowed = if is_dir {
+                    check_fs_subdir(fs_grant, &entry_logical, &entry_canon).is_ok()
+                } else {
+                    check_fs_read(fs_grant, &entry_logical, &entry_canon).is_ok()
+                };
+                if !allowed {
+                    continue;
+                }
+
                 let mut obj = BTreeMap::new();
                 obj.insert("name".to_string(), Value::String(name.clone()));
-                obj.insert("path".to_string(), Value::String(rel));
+                obj.insert("path".to_string(), Value::String(entry_logical));
                 obj.insert("is_file".to_string(), Value::Bool(ft.is_file()));
                 obj.insert("is_dir".to_string(), Value::Bool(ft.is_dir()));
                 entries.push((name, Value::Object(obj)));
@@ -567,21 +925,39 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
         }
         "file" => {
             let p = req_str(args, "path")?;
-            let _ = LocalCaps::resolve_confined(base, root, p)?;
+            let target = LocalCaps::resolve_confined(base, root, p)?;
+            let norm_p = validate_relative_path(p)?;
+            let logical = to_fs_norm(&norm_p);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
+            let arg_writable = args
+                .get("writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let eff_writable = writable && arg_writable && fs_file_writable(fs_grant, &logical, &canon);
             let mut obj = BTreeMap::new();
-            obj.insert("path".to_string(), Value::String(validate_relative_path(p)?));
-            obj.insert("writable".to_string(), Value::Bool(writable));
+            obj.insert("path".to_string(), Value::String(norm_p));
+            obj.insert("writable".to_string(), Value::Bool(eff_writable));
             Ok(Value::Object(obj))
         }
         "subdir" => {
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let norm_p = validate_relative_path(p)?;
+            let logical = to_fs_norm(&norm_p);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_subdir(fs_grant, &logical, &canon)?;
             if !target.is_dir() {
                 return Err(TineError::NotFound(format!("directory not found: {p}")));
             }
+            let arg_writable = args
+                .get("writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let eff_writable = writable && arg_writable && fs_dir_writable(fs_grant, &logical, &canon);
             let mut obj = BTreeMap::new();
-            obj.insert("root".to_string(), Value::String(validate_relative_path(p)?));
-            obj.insert("writable".to_string(), Value::Bool(writable));
+            obj.insert("root".to_string(), Value::String(norm_p));
+            obj.insert("writable".to_string(), Value::Bool(eff_writable));
             Ok(Value::Object(obj))
         }
         "write" => {
@@ -595,6 +971,9 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
                 .as_str()
                 .ok_or_else(|| TineError::InvalidInput("missing contents".into()))?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_write(fs_grant, &logical, &canon)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -620,6 +999,9 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
                 bytes.push(b);
             }
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_write(fs_grant, &logical, &canon)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -634,6 +1016,9 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
             }
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_write(fs_grant, &logical, &canon)?;
             fs::create_dir_all(target)?;
             Ok(Value::Null)
         }
@@ -645,6 +1030,9 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
             }
             let p = req_str(args, "path")?;
             let target = LocalCaps::resolve_confined(base, root, p)?;
+            let logical = to_fs_norm(&validate_relative_path(p)?);
+            let canon = canonical_rel_path(base, &target)?;
+            check_fs_write(fs_grant, &logical, &canon)?;
             fs::remove_file(target)?;
             Ok(Value::Null)
         }
@@ -658,6 +1046,25 @@ fn handle_fs(base: &Path, writable: bool, method: &str, args: &Value) -> Result<
             let to = req_str(args, "to")?;
             let t_from = LocalCaps::resolve_confined(base, root, from)?;
             let t_to = LocalCaps::resolve_confined(base, root, to)?;
+            let logical_from = to_fs_norm(&validate_relative_path(from)?);
+            let logical_to = to_fs_norm(&validate_relative_path(to)?);
+            let canon_from = canonical_rel_path(base, &t_from)?;
+            let canon_to = canonical_rel_path(base, &t_to)?;
+            check_fs_write(fs_grant, &logical_from, &canon_from)?;
+            check_fs_write(fs_grant, &logical_to, &canon_to)?;
+            if let Some(g) = fs_grant
+                && t_from.is_dir()
+            {
+                check_disk_dir_rename_writable(
+                    base,
+                    &t_from,
+                    &logical_from,
+                    &canon_from,
+                    &logical_to,
+                    &canon_to,
+                    g,
+                )?;
+            }
             if let Some(parent) = t_to.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -680,10 +1087,33 @@ pub(crate) fn collect_files_confined(
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) -> Result<()> {
+    collect_files_confined_with_grant(root, dir, None, visited, out)
+}
+
+pub(crate) fn collect_files_confined_with_grant(
+    root: &Path,
+    dir: &Path,
+    fs_grant: Option<&CompiledFsGrant>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let Ok(canon_dir) = fs::canonicalize(dir) else {
         return Ok(());
     };
-    if !canon_dir.starts_with(root) || !visited.insert(canon_dir) {
+    let Ok(canon_dir_rel_path) = canon_dir.strip_prefix(root) else {
+        return Ok(());
+    };
+    let logical_dir_rel = dir
+        .strip_prefix(root)
+        .map(path_to_slash_norm)
+        .unwrap_or_default();
+    let canon_dir_rel = path_to_slash_norm(canon_dir_rel_path);
+    if let Some(g) = fs_grant
+        && (!g.allows_subdir(&logical_dir_rel) || !g.allows_subdir(&canon_dir_rel))
+    {
+        return Ok(());
+    }
+    if !visited.insert(canon_dir) {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
@@ -696,22 +1126,43 @@ pub(crate) fn collect_files_confined(
             let Ok(canon) = fs::canonicalize(&path) else {
                 continue;
             };
-            if !canon.starts_with(root) {
+            let Ok(canon_rel_p) = canon.strip_prefix(root) else {
                 continue;
-            }
+            };
+            let Some(logical_rel_p) = path.strip_prefix(root).ok() else {
+                continue;
+            };
+            let logical_rel = path_to_slash_norm(logical_rel_p);
+            let canon_rel = path_to_slash_norm(canon_rel_p);
             if canon.is_dir() {
-                collect_files_confined(root, &path, visited, out)?;
-            } else if canon.is_file()
-                && let Ok(rel) = path.strip_prefix(root)
-            {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                if let Some(g) = fs_grant
+                    && (!g.allows_subdir(&logical_rel) || !g.allows_subdir(&canon_rel))
+                {
+                    continue;
+                }
+                collect_files_confined_with_grant(root, &path, fs_grant, visited, out)?;
+            } else if canon.is_file() {
+                if let Some(g) = fs_grant
+                    && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_rel))
+                {
+                    continue;
+                }
+                out.push(logical_rel);
             }
         } else if meta.is_dir() {
-            collect_files_confined(root, &path, visited, out)?;
+            collect_files_confined_with_grant(root, &path, fs_grant, visited, out)?;
         } else if meta.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
+            && let Ok(rel_p) = path.strip_prefix(root)
         {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
+            let logical_rel = path_to_slash_norm(rel_p);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let canon_file_rel = join_norm(&canon_dir_rel, &name);
+            if let Some(g) = fs_grant
+                && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_file_rel))
+            {
+                continue;
+            }
+            out.push(logical_rel);
         }
     }
     Ok(())

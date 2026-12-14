@@ -514,7 +514,6 @@ fn encode_function(e: &mut Encoder, f: &BcFunction) {
     e.str(&f.name);
     e.bool(f.is_closure);
     e.bool(f.is_async);
-    e.bool(f.is_pure_fastpath_eligible);
     e.u16(f.param_count);
     e.u16(f.capture_count);
     e.u16(f.reg_count);
@@ -531,7 +530,6 @@ fn decode_function(d: &mut Decoder<'_>) -> Result<BcFunction, CodecError> {
     let name = d.string()?;
     let is_closure = d.bool()?;
     let is_async = d.bool()?;
-    let is_pure_fastpath_eligible = d.bool()?;
     let param_count = d.u16()?;
     let capture_count = d.u16()?;
     let reg_count = d.u16()?;
@@ -552,7 +550,6 @@ fn decode_function(d: &mut Decoder<'_>) -> Result<BcFunction, CodecError> {
         name,
         is_closure,
         is_async,
-        is_pure_fastpath_eligible,
         param_count,
         capture_count,
         reg_count,
@@ -614,8 +611,6 @@ fn encode_cap_ty_kind(e: &mut Encoder, c: &CapTyKind) {
         CapTyKind::Task => 9,
         CapTyKind::AgentHandle => 10,
         CapTyKind::Report => 11,
-        CapTyKind::Verdicts => 12,
-        CapTyKind::Verdict => 13,
         CapTyKind::ExecResult => 14,
         CapTyKind::Metadata => 15,
         CapTyKind::DirEntry => 16,
@@ -635,6 +630,15 @@ fn encode_cap_ty_kind(e: &mut Encoder, c: &CapTyKind) {
         CapTyKind::CheckRun => 30,
         CapTyKind::SubmitStatus => 31,
         CapTyKind::ChangeStatus => 32,
+        CapTyKind::JudgeQuestion => 33,
+        CapTyKind::JudgeAnswer => 34,
+        CapTyKind::JudgeResponse => 35,
+        CapTyKind::CommandCheckMetadata => 36,
+        CapTyKind::CommandCheckResult => 37,
+        CapTyKind::ExecOpts => 38,
+        CapTyKind::TranscriptTurn => 39,
+        CapTyKind::TranscriptProposeResult => 40,
+        CapTyKind::TranscriptStats => 41,
     };
     e.u8(tag);
 }
@@ -653,8 +657,6 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, CodecError> {
         9 => Ok(CapTyKind::Task),
         10 => Ok(CapTyKind::AgentHandle),
         11 => Ok(CapTyKind::Report),
-        12 => Ok(CapTyKind::Verdicts),
-        13 => Ok(CapTyKind::Verdict),
         14 => Ok(CapTyKind::ExecResult),
         15 => Ok(CapTyKind::Metadata),
         16 => Ok(CapTyKind::DirEntry),
@@ -674,6 +676,15 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, CodecError> {
         30 => Ok(CapTyKind::CheckRun),
         31 => Ok(CapTyKind::SubmitStatus),
         32 => Ok(CapTyKind::ChangeStatus),
+        33 => Ok(CapTyKind::JudgeQuestion),
+        34 => Ok(CapTyKind::JudgeAnswer),
+        35 => Ok(CapTyKind::JudgeResponse),
+        36 => Ok(CapTyKind::CommandCheckMetadata),
+        37 => Ok(CapTyKind::CommandCheckResult),
+        38 => Ok(CapTyKind::ExecOpts),
+        39 => Ok(CapTyKind::TranscriptTurn),
+        40 => Ok(CapTyKind::TranscriptProposeResult),
+        41 => Ok(CapTyKind::TranscriptStats),
         tag => Err(CodecError::InvalidTag {
             kind: "CapTyKind",
             tag,
@@ -3102,7 +3113,6 @@ mod tests {
                 name: "run".to_owned(),
                 is_closure: false,
                 is_async: true,
-                is_pure_fastpath_eligible: false,
                 param_count: 1,
                 capture_count: 0,
                 reg_count: 12,

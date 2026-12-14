@@ -19,15 +19,17 @@
   "exec": [
     {
       "cmd_contains": "tine-lint",
-      "exit_code": 0,
-      "stdout": "0 warnings",
-      "stderr": ""
+      "job_id": "job-lint",
+      "status": 0,
+      "duration_ms": 20,
+      "output": "0 warnings"
     },
     {
       "cmd_contains": "cargo test --smoke",
-      "exit_code": 0,
-      "stdout": "4 passed",
-      "stderr": ""
+      "job_id": "job-smoke",
+      "status": 0,
+      "duration_ms": 45,
+      "output": "4 passed"
     }
   ],
   "checker": {

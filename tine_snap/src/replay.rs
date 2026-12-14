@@ -279,7 +279,7 @@ impl ReplaySession {
     /// Advances `vm` by one execution segment:
     /// - If `vm` is currently suspended on a host call, supplies the next recorded reply and resumes.
     /// - Otherwise runs `vm` until completion, panic, limit, or next host call suspension.
-    pub fn step_vm(&self, vm: &mut Vm<'_>) -> Result<VmOutcome, SnapError> {
+    pub fn step_vm(&self, vm: &mut Vm) -> Result<VmOutcome, SnapError> {
         if let Some(pending) = vm.pending_host_call.as_ref() {
             let reply = self.next_reply(&pending.request)?;
             Ok(vm.resume(reply))
@@ -289,7 +289,7 @@ impl ReplaySession {
     }
 
     /// Drives `vm` until it finishes, panics, hits a limit, or errors, validating all host calls.
-    pub fn run_vm(&self, vm: &mut Vm<'_>) -> Result<VmOutcome, SnapError> {
+    pub fn run_vm(&self, vm: &mut Vm) -> Result<VmOutcome, SnapError> {
         loop {
             match self.step_vm(vm)? {
                 VmOutcome::HostCall(_) => continue,

@@ -5,8 +5,9 @@ use tine_syntax::ast::UnaryOp;
 use crate::diag::Diagnostic;
 use crate::hir::{
     CaptureMode, CheckedBlock, CheckedClosure, CheckedEnum, CheckedExpr, CheckedExprKind,
-    CheckedFn, CheckedPat, CheckedPatKind, CheckedProgram, CheckedStmt, CheckedStruct, CheckedTy,
-    MethodReceiverKind, MethodTarget, VarId,
+    CheckedFn, CheckedPat, CheckedPatKind, CheckedProgram, CheckedStmt, CheckedStruct,
+    CheckedTrait, CheckedTy, ClosureId, ClosureKind, MethodReceiverKind, MethodTarget,
+    UnsizeKind, VarId,
 };
 use crate::types::is_checked_ty_copy;
 
@@ -16,7 +17,10 @@ pub fn borrow_check_program(program: &CheckedProgram, diags: &mut Vec<Diagnostic
     let mut checker = BorrowChecker {
         structs: &program.structs,
         enums: &program.enums,
+        traits: &program.traits,
         closures: &program.closures,
+        closure_non_static_captures: BTreeMap::new(),
+        closure_actual_kind: BTreeMap::new(),
         diags,
     };
     for func in &program.functions {
@@ -27,7 +31,10 @@ pub fn borrow_check_program(program: &CheckedProgram, diags: &mut Vec<Diagnostic
 struct BorrowChecker<'a> {
     structs: &'a [CheckedStruct],
     enums: &'a [CheckedEnum],
+    traits: &'a [CheckedTrait],
     closures: &'a [CheckedClosure],
+    closure_non_static_captures: BTreeMap<ClosureId, Vec<String>>,
+    closure_actual_kind: BTreeMap<ClosureId, ClosureKind>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
@@ -86,6 +93,8 @@ struct ActiveBorrow {
     origin: BorrowOrigin,
     /// Borrow is active until sequence > `end_seq` (or until `owner_scope` ends if `holder` is None).
     end_seq: usize,
+    /// Two-phase mutable borrow reservation (conflicts with `&mut` borrows during arg evaluation).
+    reserved: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +131,8 @@ struct FnBorrowCtx<'a, 'b> {
     self_var: Option<VarId>,
     check_self_return: bool,
     loop_stack: Vec<LoopEnv>,
+    capture_vars: BTreeSet<VarId>,
+    moved_non_copy_capture: bool,
 }
 
 struct LoopEnv {
@@ -213,6 +224,8 @@ impl<'a> BorrowChecker<'a> {
             self_var,
             check_self_return,
             loop_stack: Vec::new(),
+            capture_vars: BTreeSet::new(),
+            moved_non_copy_capture: false,
         };
 
         for p in &func.params {
@@ -283,6 +296,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                             holder: Some(*var_id),
                             origin: orig.clone(),
                             end_seq: end,
+                            reserved: false,
                         });
                     }
                 }
@@ -428,6 +442,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                                         holder: Some(vid),
                                         origin: orig.clone(),
                                         end_seq: end,
+                                        reserved: false,
                                     });
                                 }
                             }
@@ -453,7 +468,9 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
         if let Some(tail) = &block.tail_expr {
             tail_origins = self.visit_expr(tail, true);
             // If tail yields a borrow of a local created inside this block scope, check T0203!
-            if block.ty.contains_ref() {
+            if block.ty.contains_ref()
+                || (!tail_origins.is_empty() && matches!(block.ty, CheckedTy::Iterator { .. }))
+            {
                 self.check_outlives_scope(&tail_origins, block_scope.saturating_sub(1), block.span);
             }
         }
@@ -585,6 +602,9 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             .unwrap_or("value");
 
         for b in &self.state.active_borrows {
+            if b.reserved && !is_mut {
+                continue;
+            }
             if !b.origin.place.overlaps(place) {
                 continue;
             }
@@ -719,6 +739,9 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             self.check_place_readable(place, span);
             return;
         }
+        if self.capture_vars.contains(&place.root) {
+            self.moved_non_copy_capture = true;
+        }
         // Moving behind Deref or Index of non-Copy value is invalid unless moving out of Box
         let Some(info) = self.state.locals.get(&place.root).cloned() else {
             return;
@@ -817,6 +840,15 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
             }
             CheckedExprKind::Ref { is_mut, expr: inner }
             | CheckedExprKind::AutoRef { is_mut, expr: inner } => {
+                if !*is_mut
+                    && let CheckedExprKind::AutoDeref(base) = &inner.kind
+                    && matches!(base.ty, CheckedTy::Ref { is_mut: false, .. })
+                {
+                    let base_origins = self.visit_expr(base, false);
+                    if !base_origins.is_empty() {
+                        return base_origins;
+                    }
+                }
                 if let Some(place) = extract_place(inner) {
                     let scope = self
                         .state
@@ -1002,6 +1034,15 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
 
             CheckedExprKind::Ref { is_mut, expr: inner }
             | CheckedExprKind::AutoRef { is_mut, expr: inner } => {
+                if !*is_mut
+                    && let CheckedExprKind::AutoDeref(base) = &inner.kind
+                    && matches!(base.ty, CheckedTy::Ref { is_mut: false, .. })
+                {
+                    let base_origins = self.visit_expr(base, false);
+                    if !base_origins.is_empty() {
+                        return base_origins;
+                    }
+                }
                 if let Some(place) = extract_place(inner) {
                     self.check_place_readable(&place, inner.span);
                     if *is_mut {
@@ -1047,8 +1088,50 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                     self.visit_expr(inner, consume_by_value)
                 }
             }
-            CheckedExprKind::Unsize { expr: inner, .. }
-            | CheckedExprKind::Await(inner) => self.visit_expr(inner, consume_by_value),
+            CheckedExprKind::Unsize { expr: inner, kind } => {
+                let origins = self.visit_expr(inner, consume_by_value);
+                if matches!(kind, UnsizeKind::BoxToDyn { .. })
+                    && let CheckedTy::Box(inner_box) = &expr.ty
+                    && let CheckedTy::DynTrait(tid) = &**inner_box
+                    && let Some(target_kind) =
+                        self.checker.traits.get(tid.0).and_then(|t| t.fn_trait_kind)
+                    && let CheckedTy::Box(concrete_box) = &inner.ty
+                    && let CheckedTy::Closure { id: cid, .. } = &**concrete_box
+                {
+                    if let Some(bad_caps) = self.checker.closure_non_static_captures.get(cid)
+                        && let Some(first_cap) = bad_caps.first()
+                    {
+                        self.emit(
+                            "T0202",
+                            format!(
+                                "closure may outlive the current function, but it borrows `{first_cap}` which does not live for `'static`"
+                            ),
+                            expr.span,
+                            "capture owned values with `move || ...` instead of borrowing local references",
+                        );
+                    }
+                    let actual_kind = self
+                        .checker
+                        .closure_actual_kind
+                        .get(cid)
+                        .copied()
+                        .unwrap_or_else(|| self.checker.closures[cid.0].kind);
+                    if !actual_kind.can_upcast_to(target_kind) {
+                        self.emit(
+                            "T0105",
+                            format!(
+                                "expected a closure that implements `{}`, but this closure only implements `{}`",
+                                target_kind.trait_name(),
+                                actual_kind.trait_name()
+                            ),
+                            expr.span,
+                            "use `Box<dyn FnOnce(...)>` for closures that move out captured values, or `Box<dyn FnMut(...)>` for closures that mutate captures",
+                        );
+                    }
+                }
+                origins
+            }
+            CheckedExprKind::Await(inner) => self.visit_expr(inner, consume_by_value),
 
             CheckedExprKind::Try { expr: inner, .. } => {
                 let origins = self.visit_expr(inner, consume_by_value);
@@ -1115,6 +1198,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                                     holder: Some(place.root),
                                     origin: orig.clone(),
                                     end_seq: end,
+                                    reserved: false,
                                 });
                             }
                         }
@@ -1142,6 +1226,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                                     is_self_rooted: orig.is_self_rooted,
                                 },
                                 end_seq: usize::MAX,
+                                reserved: false,
                             };
                             self.state.active_borrows.push(ab);
                             pop_count += 1;
@@ -1164,9 +1249,14 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                 target,
                 args,
             } => {
-                // Two-phase borrow: check receiver readability/mutability (without reserving &mut
-                // conflict across args unless explicit &mut), evaluate args, then activate receiver borrow!
-                let recv_place = extract_place(receiver);
+                // Two-phase borrow: check receiver readability/mutability (reserving two-phase &mut
+                // against other &mut borrows across args), evaluate args, then activate receiver borrow!
+                let direct_recv_place = extract_place(receiver);
+                let mut_recv_place = direct_recv_place.clone().or_else(|| match &receiver.kind {
+                    CheckedExprKind::AutoRef { expr: inner, .. }
+                    | CheckedExprKind::Ref { expr: inner, .. } => extract_place(inner),
+                    _ => None,
+                });
                 let recv_origins = match receiver_kind {
                     MethodReceiverKind::Value => {
                         if matches!(
@@ -1180,10 +1270,27 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                     }
                     MethodReceiverKind::Ref => self.visit_expr(receiver, false),
                     MethodReceiverKind::RefMut => {
-                        if let Some(p) = &recv_place {
+                        if let Some(p) = &mut_recv_place {
                             self.check_place_readable(p, receiver.span);
                             self.check_place_mutable(p, receiver.span, false);
-                            self.borrow_place_origin(receiver)
+                            self.check_borrow_conflict(p, true, receiver.span);
+                            let owner_scope = self
+                                .state
+                                .locals
+                                .get(&p.root)
+                                .map(|l| l.scope_depth)
+                                .unwrap_or(self.scope_depth);
+                            let is_self_rooted = self.is_place_self_rooted(p);
+                            let mut origs = self.borrow_place_origin(receiver);
+                            if origs.is_empty() {
+                                origs.push(BorrowOrigin {
+                                    place: p.clone(),
+                                    is_mut: true,
+                                    owner_scope,
+                                    is_self_rooted,
+                                });
+                            }
+                            origs
                         } else {
                             self.visit_expr(receiver, false)
                         }
@@ -1191,59 +1298,107 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                     MethodReceiverKind::None => Vec::new(),
                 };
 
+                let mut pushed_reserved_mut = 0usize;
+                if *receiver_kind == MethodReceiverKind::RefMut
+                    && let Some(p) = &mut_recv_place
+                {
+                    let owner_scope = self
+                        .state
+                        .locals
+                        .get(&p.root)
+                        .map(|l| l.scope_depth)
+                        .unwrap_or(self.scope_depth);
+                    let is_self_rooted = self.is_place_self_rooted(p);
+                    self.state.active_borrows.push(ActiveBorrow {
+                        holder: None,
+                        origin: BorrowOrigin {
+                            place: p.clone(),
+                            is_mut: true,
+                            owner_scope,
+                            is_self_rooted,
+                        },
+                        end_seq: usize::MAX,
+                        reserved: true,
+                    });
+                    pushed_reserved_mut = 1;
+                }
+
                 let mut pushed_arg_borrows = 0usize;
+                let mut all_arg_origins = Vec::new();
                 for arg in args {
                     let origs = self.visit_expr(arg, true);
                     if let CheckedTy::Ref { is_mut, .. } = arg.ty {
-                        for orig in origs {
+                        for orig in &origs {
                             self.state.active_borrows.push(ActiveBorrow {
                                 holder: None,
                                 origin: BorrowOrigin {
-                                    place: orig.place,
+                                    place: orig.place.clone(),
                                     is_mut,
                                     owner_scope: orig.owner_scope,
                                     is_self_rooted: orig.is_self_rooted,
                                 },
                                 end_seq: usize::MAX,
+                                reserved: false,
                             });
                             pushed_arg_borrows += 1;
                         }
+                        all_arg_origins.extend(origs);
                     }
-                }
-
-                if *receiver_kind == MethodReceiverKind::RefMut
-                    && let Some(p) = &recv_place
-                {
-                    // Prune borrows whose last use happened inside `args` (e.g. `v.push(r.len())`)
-                    self.state.prune_expired(self.cur_seq + 1);
-                    self.check_borrow_conflict(p, true, receiver.span);
                 }
 
                 let new_len = self
                     .state
                     .active_borrows
                     .len()
-                    .saturating_sub(pushed_arg_borrows);
+                    .saturating_sub(pushed_arg_borrows + pushed_reserved_mut);
                 self.state.active_borrows.truncate(new_len);
 
-                if expr.ty.contains_ref() {
-                    if let Some(p) = recv_place {
-                        let owner_scope = self
-                            .state
-                            .locals
-                            .get(&p.root)
-                            .map(|l| l.scope_depth)
-                            .unwrap_or(self.scope_depth);
-                        let is_self_rooted = self.is_place_self_rooted(&p);
-                        vec![BorrowOrigin {
-                            place: p,
-                            is_mut: *receiver_kind == MethodReceiverKind::RefMut,
-                            owner_scope,
-                            is_self_rooted,
-                        }]
+                if *receiver_kind == MethodReceiverKind::RefMut
+                    && let Some(p) = &mut_recv_place
+                {
+                    // Prune borrows whose last use happened inside `args` (e.g. `v.push(r.len())`)
+                    self.state.prune_expired(self.cur_seq + 1);
+                    self.check_borrow_conflict(p, true, receiver.span);
+                }
+
+                let is_dual_borrow_iter = matches!(
+                    target,
+                    MethodTarget::Builtin { owner, method, .. }
+                        if (matches!(owner.as_str(), "BTreeSet" | "HashSet")
+                            && matches!(
+                                method.as_str(),
+                                "union" | "intersection" | "difference" | "symmetric_difference"
+                            ))
+                            || (owner == "Iterator" && matches!(method.as_str(), "chain" | "zip"))
+                );
+
+                if expr.ty.contains_ref() || matches!(expr.ty, CheckedTy::Iterator { .. }) {
+                    let mut out = if let Some(p) = direct_recv_place {
+                        if matches!(receiver.ty, CheckedTy::Ref { .. }) && !recv_origins.is_empty()
+                        {
+                            recv_origins
+                        } else {
+                            let owner_scope = self
+                                .state
+                                .locals
+                                .get(&p.root)
+                                .map(|l| l.scope_depth)
+                                .unwrap_or(self.scope_depth);
+                            let is_self_rooted = self.is_place_self_rooted(&p);
+                            vec![BorrowOrigin {
+                                place: p,
+                                is_mut: *receiver_kind == MethodReceiverKind::RefMut,
+                                owner_scope,
+                                is_self_rooted,
+                            }]
+                        }
                     } else {
                         recv_origins
+                    };
+                    if is_dual_borrow_iter {
+                        out.extend(all_arg_origins);
                     }
+                    out
                 } else {
                     Vec::new()
                 }
@@ -1259,6 +1414,8 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
 
             CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
                 let mut capture_origins = Vec::new();
+                let mut non_static_caps = Vec::new();
+                let mut by_value_mut = BTreeSet::new();
                 let closures = self.checker.closures;
                 if let Some(cl) = closures.get(cid.0) {
                     for cap in &cl.captures {
@@ -1266,18 +1423,33 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                             root: cap.outer_var,
                             proj: Vec::new(),
                         };
-                        let owner_scope = self
-                            .state
-                            .locals
-                            .get(&cap.outer_var)
+                        let outer_info = self.state.locals.get(&cap.outer_var);
+                        let owner_scope = outer_info
                             .map(|l| l.scope_depth)
                             .unwrap_or(self.scope_depth);
+                        let outer_is_mut = outer_info.is_some_and(|l| l.is_mut);
+                        let outer_has_borrows = outer_info.is_some_and(|l| !l.borrows_held.is_empty());
                         let is_self_rooted = self.is_place_self_rooted(&place);
                         match cap.mode {
                             CaptureMode::ByValue => {
+                                if outer_is_mut {
+                                    by_value_mut.insert(cap.outer_var);
+                                }
+                                let inner_non_static = if let CheckedTy::Closure { id: icid, .. } = &cap.ty {
+                                    self.checker
+                                        .closure_non_static_captures
+                                        .get(icid)
+                                        .is_some_and(|v| !v.is_empty())
+                                } else {
+                                    false
+                                };
+                                if outer_has_borrows || inner_non_static {
+                                    non_static_caps.push(cap.name.clone());
+                                }
                                 self.move_place(&place, &cap.ty, cap.span);
                             }
                             CaptureMode::ByRef => {
+                                non_static_caps.push(cap.name.clone());
                                 self.check_place_readable(&place, cap.span);
                                 self.check_borrow_conflict(&place, false, cap.span);
                                 capture_origins.push(BorrowOrigin {
@@ -1288,6 +1460,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                                 });
                             }
                             CaptureMode::ByRefMut => {
+                                non_static_caps.push(cap.name.clone());
                                 self.check_place_readable(&place, cap.span);
                                 self.check_place_mutable(&place, cap.span, false);
                                 self.check_borrow_conflict(&place, true, cap.span);
@@ -1300,8 +1473,11 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                             }
                         }
                     }
+                    self.checker
+                        .closure_non_static_captures
+                        .insert(*cid, non_static_caps);
                     // Recursively borrow-check closure body!
-                    self.checker.check_closure(cl);
+                    self.checker.check_closure(cl, &by_value_mut);
                 }
                 capture_origins
             }
@@ -1456,6 +1632,7 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
                         holder: None,
                         origin: orig.clone(),
                         end_seq: usize::MAX,
+                        reserved: false,
                     });
                 }
                 self.enter_loop(label.clone());
@@ -1648,12 +1825,14 @@ impl<'a, 'b> FnBorrowCtx<'a, 'b> {
 }
 
 impl<'a> BorrowChecker<'a> {
-    fn check_closure(&mut self, cl: &'a CheckedClosure) {
+    fn check_closure(&mut self, cl: &'a CheckedClosure, by_value_mut: &BTreeSet<VarId>) {
         let mut last_use = BTreeMap::new();
         let mut expr_seq = BTreeMap::new();
         let mut declared = BTreeSet::new();
+        let mut capture_vars = BTreeSet::new();
         for cap in &cl.captures {
             declared.insert(cap.inner_var);
+            capture_vars.insert(cap.inner_var);
         }
         for p in &cl.params {
             declared.insert(p.var_id);
@@ -1671,12 +1850,17 @@ impl<'a> BorrowChecker<'a> {
         let mut locals = BTreeMap::new();
         for cap in &cl.captures {
             let is_copy = is_checked_ty_copy(&cap.ty, self.structs, self.enums);
+            let cap_is_mut = match cap.mode {
+                CaptureMode::ByRefMut => true,
+                CaptureMode::ByValue => by_value_mut.contains(&cap.outer_var),
+                CaptureMode::ByRef => false,
+            };
             locals.insert(
                 cap.inner_var,
                 LocalInfo {
                     name: cap.name.as_str(),
                     ty: &cap.ty,
-                    is_mut: cap.mode == CaptureMode::ByRefMut,
+                    is_mut: cap_is_mut,
                     scope_depth: 0,
                     is_copy,
                     init: InitState::Init,
@@ -1732,12 +1916,33 @@ impl<'a> BorrowChecker<'a> {
             self_var: None,
             check_self_return: false,
             loop_stack: Vec::new(),
+            capture_vars,
+            moved_non_copy_capture: false,
         };
 
         for p in &cl.params {
-            ctx.bind_pat(&p.pat, Vec::new(), 0);
+            let init_origin = if matches!(p.ty, CheckedTy::Ref { .. }) {
+                vec![BorrowOrigin {
+                    place: Place {
+                        root: p.var_id,
+                        proj: Vec::new(),
+                    },
+                    is_mut: matches!(p.ty, CheckedTy::Ref { is_mut: true, .. }),
+                    owner_scope: 0,
+                    is_self_rooted: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            ctx.bind_pat(&p.pat, init_origin, 0);
         }
         let _ = ctx.visit_expr(&cl.body, true);
+        let actual_kind = if ctx.moved_non_copy_capture {
+            ClosureKind::FnOnce
+        } else {
+            cl.kind
+        };
+        self.closure_actual_kind.insert(cl.id, actual_kind);
     }
 }
 

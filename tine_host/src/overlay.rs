@@ -16,7 +16,9 @@ use tine_std::host::HostCallLog;
 use tine_std::json::Value;
 
 use crate::local_caps::{
-    LocalCaps, collect_files_confined, validate_relative_path, verify_path_chain,
+    CompiledFsGrant, LocalCaps, canonical_rel_path, check_fs_read, check_fs_subdir, check_fs_write,
+    collect_files_confined, collect_files_confined_with_grant, fs_dir_writable, fs_file_writable,
+    join_norm, to_fs_norm, validate_relative_path, verify_path_chain,
 };
 
 pub use tine_proto::{
@@ -490,20 +492,32 @@ impl OverlayFs {
         commit_manifest_to(self.store.as_ref(), &self.manifest(), target_dir)
     }
 
-    /// Serves all `cx.work` filesystem methods (`glob`, `read`, `write`, `rename`, etc.).
+    /// Serves all `cx.work` filesystem methods (`glob`, `read`, `write`, `rename`, etc.)
+    /// without an additional [`FsGrantConfig`].
     pub fn handle_fs(&mut self, method: &str, args: &Value) -> Result<Value> {
+        self.handle_fs_with_grant(method, args, None)
+    }
+
+    /// Serves all `cx.work` filesystem methods while monotonically enforcing an optional
+    /// [`CompiledFsGrant`] (`ro`/`rw`/`deny`) across both overlay entries and base-root files.
+    pub fn handle_fs_with_grant(
+        &mut self,
+        method: &str,
+        args: &Value,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<Value> {
         let root = args["root"].as_str().unwrap_or(".");
         match method {
-            "glob" => self.op_glob(root, args),
+            "glob" => self.op_glob(root, args, fs_grant),
             "read_to_string" => {
                 let p = req_str(args, "path")?;
-                let bytes = self.op_read_bytes(root, p)?;
+                let bytes = self.op_read_bytes(root, p, fs_grant)?;
                 let s = String::from_utf8(bytes).map_err(|e| TineError::Io(e.to_string()))?;
                 Ok(Value::String(s))
             }
             "read" => {
                 let p = req_str(args, "path")?;
-                let bytes = self.op_read_bytes(root, p)?;
+                let bytes = self.op_read_bytes(root, p, fs_grant)?;
                 Ok(Value::Array(
                     bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
                 ))
@@ -511,6 +525,7 @@ impl OverlayFs {
             "metadata" => {
                 let p = req_str(args, "path")?;
                 let norm = self.resolve_confined_rel(root, p)?;
+                self.check_read_path(&norm, fs_grant)?;
                 let mut obj = TineBTreeMap::new();
                 match self.virtual_kind(&norm)? {
                     VirtualKind::File { len, .. } => {
@@ -532,29 +547,44 @@ impl OverlayFs {
             "exists" => {
                 let p = req_str(args, "path")?;
                 let norm = self.resolve_confined_rel(root, p)?;
+                self.check_read_path(&norm, fs_grant)?;
                 Ok(Value::Bool(self.virtual_kind(&norm)? != VirtualKind::Missing))
             }
             "read_dir" => {
                 let p = req_str(args, "path")?;
-                self.op_read_dir(root, p)
+                self.op_read_dir(root, p, fs_grant)
             }
             "file" => {
                 let p = req_str(args, "path")?;
                 let norm = self.resolve_confined_rel(root, p)?;
+                let (logical, canon) = self.logical_and_canon(&norm)?;
+                check_fs_read(fs_grant, &logical, &canon)?;
+                let arg_writable = args
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let eff_writable = arg_writable && fs_file_writable(fs_grant, &logical, &canon);
                 let mut obj = TineBTreeMap::new();
                 obj.insert("path".to_string(), Value::String(norm));
-                obj.insert("writable".to_string(), Value::Bool(true));
+                obj.insert("writable".to_string(), Value::Bool(eff_writable));
                 Ok(Value::Object(obj))
             }
             "subdir" => {
                 let p = req_str(args, "path")?;
                 let norm = self.resolve_confined_rel(root, p)?;
+                let (logical, canon) = self.logical_and_canon(&norm)?;
+                check_fs_subdir(fs_grant, &logical, &canon)?;
                 if self.virtual_kind(&norm)? != VirtualKind::Dir {
                     return Err(TineError::NotFound(format!("directory not found: {p}")));
                 }
+                let arg_writable = args
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let eff_writable = arg_writable && fs_dir_writable(fs_grant, &logical, &canon);
                 let mut obj = TineBTreeMap::new();
                 obj.insert("root".to_string(), Value::String(norm));
-                obj.insert("writable".to_string(), Value::Bool(true));
+                obj.insert("writable".to_string(), Value::Bool(eff_writable));
                 Ok(Value::Object(obj))
             }
             "write" => {
@@ -562,7 +592,7 @@ impl OverlayFs {
                 let contents = args["contents"]
                     .as_str()
                     .ok_or_else(|| TineError::InvalidInput("missing contents".into()))?;
-                self.op_write_bytes(root, p, contents.as_bytes())?;
+                self.op_write_bytes(root, p, contents.as_bytes(), fs_grant)?;
                 Ok(Value::Null)
             }
             "write_bytes" => {
@@ -578,23 +608,23 @@ impl OverlayFs {
                         .ok_or_else(|| TineError::InvalidInput("invalid byte".into()))?;
                     bytes.push(b);
                 }
-                self.op_write_bytes(root, p, &bytes)?;
+                self.op_write_bytes(root, p, &bytes, fs_grant)?;
                 Ok(Value::Null)
             }
             "create_dir_all" => {
                 let p = req_str(args, "path")?;
-                self.op_create_dir_all(root, p)?;
+                self.op_create_dir_all(root, p, fs_grant)?;
                 Ok(Value::Null)
             }
             "remove_file" => {
                 let p = req_str(args, "path")?;
-                self.op_remove_file(root, p)?;
+                self.op_remove_file(root, p, fs_grant)?;
                 Ok(Value::Null)
             }
             "rename" => {
                 let from = req_str(args, "from")?;
                 let to = req_str(args, "to")?;
-                self.op_rename(root, from, to)?;
+                self.op_rename(root, from, to, fs_grant)?;
                 Ok(Value::Null)
             }
             _ => Err(TineError::Host(format!("unknown fs method: {method}"))),
@@ -604,6 +634,41 @@ impl OverlayFs {
     fn resolve_confined_rel(&self, root: &str, rel_path: &str) -> Result<String> {
         let _ = LocalCaps::resolve_confined(&self.base_root, root, rel_path)?;
         validate_relative_path(rel_path)
+    }
+
+    fn logical_and_canon(&self, norm: &str) -> Result<(String, String)> {
+        let logical = to_fs_norm(norm);
+        let target = if norm == "." {
+            self.base_root.clone()
+        } else {
+            self.base_root.join(norm)
+        };
+        let canon = canonical_rel_path(&self.base_root, &target)?;
+        Ok((logical, canon))
+    }
+
+    fn check_read_path(&self, norm: &str, fs_grant: Option<&CompiledFsGrant>) -> Result<()> {
+        if fs_grant.is_some() {
+            let (logical, canon) = self.logical_and_canon(norm)?;
+            check_fs_read(fs_grant, &logical, &canon)?;
+        }
+        Ok(())
+    }
+
+    fn check_write_path(&self, norm: &str, fs_grant: Option<&CompiledFsGrant>) -> Result<()> {
+        if fs_grant.is_some() {
+            let (logical, canon) = self.logical_and_canon(norm)?;
+            check_fs_write(fs_grant, &logical, &canon)?;
+        }
+        Ok(())
+    }
+
+    fn check_subdir_path(&self, norm: &str, fs_grant: Option<&CompiledFsGrant>) -> Result<()> {
+        if fs_grant.is_some() {
+            let (logical, canon) = self.logical_and_canon(norm)?;
+            check_fs_subdir(fs_grant, &logical, &canon)?;
+        }
+        Ok(())
     }
 
     fn virtual_kind(&self, norm_path: &str) -> Result<VirtualKind> {
@@ -700,8 +765,14 @@ impl OverlayFs {
         Ok(is_regular_file(&target))
     }
 
-    fn op_read_bytes(&self, root: &str, path: &str) -> Result<Vec<u8>> {
+    fn op_read_bytes(
+        &self,
+        root: &str,
+        path: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<Vec<u8>> {
         let norm = self.resolve_confined_rel(root, path)?;
+        self.check_read_path(&norm, fs_grant)?;
         match self.virtual_kind(&norm)? {
             VirtualKind::File {
                 in_overlay: true, ..
@@ -722,8 +793,15 @@ impl OverlayFs {
         }
     }
 
-    fn op_write_bytes(&mut self, root: &str, path: &str, bytes: &[u8]) -> Result<()> {
+    fn op_write_bytes(
+        &mut self,
+        root: &str,
+        path: &str,
+        bytes: &[u8],
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<()> {
         let norm = self.resolve_confined_rel(root, path)?;
+        self.check_write_path(&norm, fs_grant)?;
         if norm == "." {
             return Err(TineError::Io("cannot write to directory `.`".into()));
         }
@@ -780,8 +858,14 @@ impl OverlayFs {
         Ok(())
     }
 
-    fn op_create_dir_all(&mut self, root: &str, path: &str) -> Result<()> {
+    fn op_create_dir_all(
+        &mut self,
+        root: &str,
+        path: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<()> {
         let norm = self.resolve_confined_rel(root, path)?;
+        self.check_write_path(&norm, fs_grant)?;
         if norm == "." {
             return Ok(());
         }
@@ -821,8 +905,14 @@ impl OverlayFs {
         Ok(())
     }
 
-    fn op_remove_file(&mut self, root: &str, path: &str) -> Result<()> {
+    fn op_remove_file(
+        &mut self,
+        root: &str,
+        path: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<()> {
         let norm = self.resolve_confined_rel(root, path)?;
+        self.check_write_path(&norm, fs_grant)?;
         match self.virtual_kind(&norm)? {
             VirtualKind::Missing => {
                 return Err(TineError::NotFound(format!("file not found: {path}")));
@@ -855,9 +945,17 @@ impl OverlayFs {
         Ok(())
     }
 
-    fn op_rename(&mut self, root: &str, from: &str, to: &str) -> Result<()> {
+    fn op_rename(
+        &mut self,
+        root: &str,
+        from: &str,
+        to: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<()> {
         let norm_from = self.resolve_confined_rel(root, from)?;
         let norm_to = self.resolve_confined_rel(root, to)?;
+        self.check_write_path(&norm_from, fs_grant)?;
+        self.check_write_path(&norm_to, fs_grant)?;
         let from_kind = self.virtual_kind(&norm_from)?;
 
         match from_kind {
@@ -991,7 +1089,7 @@ impl OverlayFs {
                     BTreeMap::new(); // rel_suffix -> (existing_hash, len, exists_in_base_under_from)
                 let mut live_dirs: BTreeSet<String> = BTreeSet::new();
 
-                for base_rel in self.collect_live_base_files()? {
+                for base_rel in self.collect_live_base_files(None)? {
                     if let Some(suffix) = base_rel.strip_prefix(&from_prefix) {
                         let target = LocalCaps::resolve_confined(&self.base_root, ".", &base_rel)?;
                         let len = fs::metadata(&target)?.len();
@@ -1015,6 +1113,26 @@ impl OverlayFs {
                                 live_files.remove(suffix);
                             }
                         }
+                    }
+                }
+
+                if let Some(g) = fs_grant {
+                    let (lf, cf) = self.logical_and_canon(&norm_from)?;
+                    let (lt, ct) = self.logical_and_canon(&norm_to)?;
+                    if g.has_deny_inside_dir(&lf)
+                        || g.has_deny_inside_dir(&cf)
+                        || g.has_deny_inside_dir(&lt)
+                        || g.has_deny_inside_dir(&ct)
+                    {
+                        return Err(TineError::PermissionDenied(format!(
+                            "cannot rename directory `{from}` containing denied paths"
+                        )));
+                    }
+                    for suffix in live_files.keys().chain(live_dirs.iter()) {
+                        let old_rel = join_norm(&norm_from, suffix);
+                        let new_rel = join_norm(&norm_to, suffix);
+                        self.check_write_path(&old_rel, Some(g))?;
+                        self.check_write_path(&new_rel, Some(g))?;
                     }
                 }
 
@@ -1110,36 +1228,55 @@ impl OverlayFs {
     }
 
     fn dir_is_empty(&self, norm_dir: &str) -> Result<bool> {
-        let entries = self.read_dir_items(norm_dir)?;
+        let entries = self.read_dir_items(norm_dir, None)?;
         Ok(entries.is_empty())
     }
 
-    fn op_read_dir(&self, root: &str, path: &str) -> Result<Value> {
+    fn op_read_dir(
+        &self,
+        root: &str,
+        path: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<Value> {
         let norm = self.resolve_confined_rel(root, path)?;
+        self.check_subdir_path(&norm, fs_grant)?;
         if self.virtual_kind(&norm)? != VirtualKind::Dir {
             return Err(TineError::NotFound(format!("directory not found: {path}")));
         }
-        let items = self.read_dir_items(&norm)?;
-        let out: Vec<Value> = items
-            .into_iter()
-            .map(|(name, (is_file, is_dir))| {
-                let rel = if norm == "." {
-                    name.clone()
+        let items = self.read_dir_items(&norm, fs_grant)?;
+        let mut out = Vec::new();
+        for (name, (is_file, is_dir)) in items {
+            let rel = if norm == "." {
+                name.clone()
+            } else {
+                format!("{norm}/{name}")
+            };
+            if let Some(g) = fs_grant {
+                let (logical, canon) = self.logical_and_canon(&rel)?;
+                let ok = if is_dir {
+                    check_fs_subdir(Some(g), &logical, &canon).is_ok()
                 } else {
-                    format!("{norm}/{name}")
+                    check_fs_read(Some(g), &logical, &canon).is_ok()
                 };
-                let mut obj = TineBTreeMap::new();
-                obj.insert("name".to_string(), Value::String(name));
-                obj.insert("path".to_string(), Value::String(rel));
-                obj.insert("is_file".to_string(), Value::Bool(is_file));
-                obj.insert("is_dir".to_string(), Value::Bool(is_dir));
-                Value::Object(obj)
-            })
-            .collect();
+                if !ok {
+                    continue;
+                }
+            }
+            let mut obj = TineBTreeMap::new();
+            obj.insert("name".to_string(), Value::String(name));
+            obj.insert("path".to_string(), Value::String(rel));
+            obj.insert("is_file".to_string(), Value::Bool(is_file));
+            obj.insert("is_dir".to_string(), Value::Bool(is_dir));
+            out.push(Value::Object(obj));
+        }
         Ok(Value::Array(out))
     }
 
-    fn read_dir_items(&self, norm: &str) -> Result<BTreeMap<String, (bool, bool)>> {
+    fn read_dir_items(
+        &self,
+        norm: &str,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<BTreeMap<String, (bool, bool)>> {
         let mut children: BTreeMap<String, (bool, bool)> = BTreeMap::new();
 
         if self.base_is_live_dir(norm)? {
@@ -1152,24 +1289,39 @@ impl OverlayFs {
                 for entry in fs::read_dir(&base_dir)? {
                     let entry = entry?;
                     let entry_path = entry.path();
-                    if let Ok(meta) = fs::symlink_metadata(&entry_path)
-                        && meta.file_type().is_symlink()
-                    {
-                        match fs::canonicalize(&entry_path) {
-                            Ok(canon) if canon.starts_with(&self.base_root) => {}
-                            _ => continue,
-                        }
-                    }
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    let entry_logical = join_norm(norm, &name);
                     let ft = entry.file_type()?;
-                    let (is_file, is_dir) = if ft.is_symlink() {
-                        match fs::metadata(&entry_path) {
+                    let (entry_canon, is_file, is_dir) = if ft.is_symlink() {
+                        let Ok(canon) = fs::canonicalize(&entry_path) else {
+                            continue;
+                        };
+                        let Ok(canon_rel) = canon.strip_prefix(&self.base_root) else {
+                            continue;
+                        };
+                        let (is_f, is_d) = match fs::metadata(&entry_path) {
                             Ok(m) => (m.is_file(), m.is_dir()),
                             Err(_) => continue,
-                        }
+                        };
+                        (
+                            to_fs_norm(&canon_rel.to_string_lossy().replace('\\', "/")),
+                            is_f,
+                            is_d,
+                        )
                     } else {
-                        (ft.is_file(), ft.is_dir())
+                        let (_, parent_canon) = self.logical_and_canon(norm)?;
+                        (join_norm(&parent_canon, &name), ft.is_file(), ft.is_dir())
                     };
+                    if let Some(g) = fs_grant {
+                        let allowed = if is_dir {
+                            check_fs_subdir(Some(g), &entry_logical, &entry_canon).is_ok()
+                        } else {
+                            check_fs_read(Some(g), &entry_logical, &entry_canon).is_ok()
+                        };
+                        if !allowed {
+                            continue;
+                        }
+                    }
                     children.insert(name, (is_file, is_dir));
                 }
             }
@@ -1212,40 +1364,56 @@ impl OverlayFs {
         Ok(children)
     }
 
-    fn op_glob(&self, root: &str, args: &Value) -> Result<Value> {
+    fn op_glob(
+        &self,
+        root: &str,
+        args: &Value,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<Value> {
         let pattern = args["pattern"].as_str().unwrap_or("*");
         let norm_root = validate_relative_path(root)?;
         let norm_pattern = validate_relative_path(pattern)?;
         let _ = LocalCaps::resolve_confined(&self.base_root, ".", &norm_root)?;
+        self.check_subdir_path(&norm_root, fs_grant)?;
 
         let glob = Glob::new(&norm_pattern)
             .map_err(|e| TineError::InvalidInput(e.to_string()))?
             .compile_matcher();
 
-        let mut live = self.collect_live_base_files()?;
+        let mut live = self.collect_live_base_files(fs_grant)?;
         for (path, entry) in &self.entries {
             if matches!(entry, OverlayEntry::File { .. }) {
                 live.insert(path.clone());
             }
         }
 
-        let filtered: Vec<Value> = live
-            .into_iter()
-            .filter(|rel| {
-                (norm_root == "."
-                    || rel == &norm_root
-                    || rel.starts_with(&format!("{norm_root}/")))
-                    && glob.is_match(rel)
-            })
-            .map(Value::String)
-            .collect();
+        let mut filtered = Vec::new();
+        for rel in live {
+            if (norm_root == "."
+                || rel == norm_root
+                || rel.starts_with(&format!("{norm_root}/")))
+                && glob.is_match(&rel)
+                && self.check_read_path(&rel, fs_grant).is_ok()
+            {
+                filtered.push(Value::String(rel));
+            }
+        }
         Ok(Value::Array(filtered))
     }
 
-    fn collect_live_base_files(&self) -> Result<BTreeSet<String>> {
+    fn collect_live_base_files(
+        &self,
+        fs_grant: Option<&CompiledFsGrant>,
+    ) -> Result<BTreeSet<String>> {
         let mut visited = std::collections::HashSet::new();
         let mut base_files = Vec::new();
-        collect_files_confined(&self.base_root, &self.base_root, &mut visited, &mut base_files)?;
+        collect_files_confined_with_grant(
+            &self.base_root,
+            &self.base_root,
+            fs_grant,
+            &mut visited,
+            &mut base_files,
+        )?;
 
         let mut live = BTreeSet::new();
         for rel in base_files {

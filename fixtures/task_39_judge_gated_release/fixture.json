@@ -1,7 +1,7 @@
 {
   "id": "task_39_judge_gated_release",
   "category": "coordination",
-  "prompt": "Narrow `cx.repo.subdir(\"release\")`, read `manifest.json` and `changelog.md`, call `cx.judge.ask` with 2 release-gate questions, record `cx.clock.now()`, write `release_gate.json` in `cx.work`, and print `approved=<all_yes> ts=<now>`.",
+  "prompt": "Narrow `cx.repo.subdir(\"release\")`, read `manifest.json` and `changelog.md`, call `cx.judge.ask` with 2 `JudgeQuestion::noul` questions, record `cx.clock.now()`, write `release_gate.json` in `cx.work`, and print `approved=<all_yes> ts=<now>`.",
   "clock_seed": 1700000005000,
   "rand_seed": 139,
   "allow_exec": false,

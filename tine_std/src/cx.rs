@@ -47,6 +47,20 @@ fn unwrap_bad_reply<T>(res: std::result::Result<T, crate::reply_schema::ReplyDec
     }
 }
 
+fn unwrap_schema_result<T>(
+    res: std::result::Result<T, crate::reply_schema::ReplyDecodeError>,
+) -> Result<T> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err @ crate::reply_schema::ReplyDecodeError::GuestError { .. }) => {
+            Err(err.into_tine_error())
+        }
+        Err(crate::reply_schema::ReplyDecodeError::BadReply(msg)) => {
+            panic!("bad_reply: {msg}");
+        }
+    }
+}
+
 /// Root capability bundle passed to every Tine program's `pub async fn run(cx: Cx) -> Result<()>`.
 pub struct Cx {
     pub repo: Dir,
@@ -934,43 +948,156 @@ pub async fn join_any<T: JoinAnyItem>(
     T::join_any_items(items).await
 }
 
-/// Individual verdict entry from [`Judge::ask`].
+/// Question descriptor passed to [`Judge::ask`] or [`Judge::judge`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Verdict {
-    pub question: String,
-    pub answer: bool,
-    pub reason: String,
+pub struct JudgeQuestion {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
 }
 
-/// Collection of verdicts returned by [`Judge::ask`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Verdicts {
-    pub verdicts: Vec<Verdict>,
+impl JudgeQuestion {
+    pub fn noul(id: &str, prompt: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            kind: "noul".to_string(),
+            prompt: prompt.to_string(),
+            options: None,
+        }
+    }
+
+    pub fn choice(id: &str, prompt: &str, options: Vec<String>) -> Self {
+        Self {
+            id: id.to_string(),
+            kind: "choice".to_string(),
+            prompt: prompt.to_string(),
+            options: Some(options),
+        }
+    }
+
+    pub fn score(id: &str, prompt: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            kind: "score".to_string(),
+            prompt: prompt.to_string(),
+            options: None,
+        }
+    }
+
+    fn to_wire_value(&self) -> Value {
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), Value::String(self.id.clone()));
+        m.insert("type".to_string(), Value::String(self.kind.clone()));
+        m.insert("prompt".to_string(), Value::String(self.prompt.clone()));
+        if let Some(options) = &self.options {
+            m.insert(
+                "options".to_string(),
+                Value::Array(options.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        Value::Object(m)
+    }
 }
 
-impl Verdicts {
+/// Individual answer entry inside [`JudgeResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeAnswer {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub answer: Value,
+    pub prob: f64,
+    pub calibrated: bool,
+}
+
+impl JudgeAnswer {
+    pub fn as_str(&self) -> Option<&str> {
+        self.answer.as_str()
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        self.answer.as_bool()
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        self.answer.as_f64()
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        self.answer.as_i64()
+    }
+
+    pub fn is_yes(&self) -> bool {
+        matches!(&self.answer, Value::Bool(true))
+            || matches!(&self.answer, Value::String(s) if s == "yes")
+    }
+}
+
+/// Response returned by `cx.judge` evaluation methods.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeResponse {
+    pub answers: BTreeMap<String, JudgeAnswer>,
+    pub calibrated: bool,
+    pub backend: String,
+    pub cached: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+impl JudgeResponse {
+    pub fn get(&self, id: &str) -> Option<&JudgeAnswer> {
+        self.answers.get(id)
+    }
+
     pub fn all_yes(&self) -> bool {
-        !self.verdicts.is_empty() && self.verdicts.iter().all(|v| v.answer)
+        !self.answers.is_empty() && self.answers.values().all(JudgeAnswer::is_yes)
     }
 
     pub fn any_yes(&self) -> bool {
-        self.verdicts.iter().any(|v| v.answer)
-    }
-
-    pub fn get(&self, index: usize) -> Option<&Verdict> {
-        self.verdicts.get(index)
-    }
-
-    pub fn items(&self) -> &[Verdict] {
-        &self.verdicts
+        self.answers.values().any(JudgeAnswer::is_yes)
     }
 
     pub fn len(&self) -> usize {
-        self.verdicts.len()
+        self.answers.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.verdicts.is_empty()
+        self.answers.is_empty()
+    }
+}
+
+/// Optional safety flags attached to [`CommandCheckResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCheckMetadata {
+    #[serde(default)]
+    pub prompt_injection: Option<bool>,
+    #[serde(default)]
+    pub parse_error: Option<bool>,
+}
+
+/// Command safety classification returned by [`Judge::check_command`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandCheckResult {
+    pub decision: String,
+    pub allowed: bool,
+    pub fast_path: bool,
+    pub cached: bool,
+    #[serde(default)]
+    pub fail_closed: Option<bool>,
+    pub latency_us: u64,
+    #[serde(default)]
+    pub reason: Option<Value>,
+    #[serde(default)]
+    pub metadata: Option<CommandCheckMetadata>,
+}
+
+impl CommandCheckResult {
+    pub fn is_allowed(&self) -> bool {
+        self.allowed
     }
 }
 
@@ -980,38 +1107,204 @@ pub struct Judge {
 }
 
 impl Judge {
-    /// Ask binary verification questions about `state`.
-    pub async fn ask(&self, state: &str, questions: Vec<String>) -> Result<Verdicts> {
-        let mut args = BTreeMap::new();
-        args.insert("state".to_string(), Value::String(state.to_string()));
-        args.insert(
-            "questions".to_string(),
-            Value::Array(questions.into_iter().map(Value::String).collect()),
-        );
-        let val = call_host_async(
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
             &self.backend,
             HostRequest {
                 capability: "judge".to_string(),
-                method: "ask".to_string(),
-                args: Value::Object(args),
+                method: method.to_string(),
+                args,
             },
         )
-        .await?;
-        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_ask(&val)))
+        .await
+    }
+
+    fn build_eval_args(
+        input: Value,
+        questions: Vec<JudgeQuestion>,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Value {
+        let mut args = BTreeMap::new();
+        args.insert("input".to_string(), input);
+        args.insert(
+            "questions".to_string(),
+            Value::Array(questions.iter().map(JudgeQuestion::to_wire_value).collect()),
+        );
+        if let Some(opts) = opts {
+            args.insert("opts".to_string(), Value::Object(opts));
+        }
+        Value::Object(args)
+    }
+
+    /// Evaluate structured questions against `input`.
+    pub async fn ask(
+        &self,
+        input: Value,
+        questions: Vec<JudgeQuestion>,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Result<JudgeResponse> {
+        let val = self
+            .call_async("ask", Self::build_eval_args(input, questions, opts))
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_reply(
+            "ask", &val,
+        )))
+    }
+
+    /// Alias for [`Judge::ask`].
+    pub async fn judge(
+        &self,
+        input: Value,
+        questions: Vec<JudgeQuestion>,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Result<JudgeResponse> {
+        let val = self
+            .call_async("judge", Self::build_eval_args(input, questions, opts))
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_reply(
+            "judge", &val,
+        )))
+    }
+
+    /// Ask a single binary/noul question (`q1`) about `input`.
+    pub async fn noul(
+        &self,
+        input: Value,
+        prompt: &str,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Result<JudgeResponse> {
+        let val = self
+            .call_async(
+                "noul",
+                Self::build_eval_args(input, vec![JudgeQuestion::noul("q1", prompt)], opts),
+            )
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_reply(
+            "noul", &val,
+        )))
+    }
+
+    /// Ask a single multiple-choice question (`q1`) about `input`.
+    pub async fn choice(
+        &self,
+        input: Value,
+        prompt: &str,
+        options: Vec<String>,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Result<JudgeResponse> {
+        let val = self
+            .call_async(
+                "choice",
+                Self::build_eval_args(
+                    input,
+                    vec![JudgeQuestion::choice("q1", prompt, options)],
+                    opts,
+                ),
+            )
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_reply(
+            "choice", &val,
+        )))
+    }
+
+    /// Ask a single scalar score question (`q1`) about `input`.
+    pub async fn score(
+        &self,
+        input: Value,
+        prompt: &str,
+        opts: Option<BTreeMap<String, Value>>,
+    ) -> Result<JudgeResponse> {
+        let val = self
+            .call_async(
+                "score",
+                Self::build_eval_args(input, vec![JudgeQuestion::score("q1", prompt)], opts),
+            )
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_judge_reply(
+            "score", &val,
+        )))
+    }
+
+    /// Check whether a shell `command` is allowed by host safety policy.
+    pub async fn check_command(&self, command: &str) -> Result<CommandCheckResult> {
+        let mut args = BTreeMap::new();
+        args.insert("command".to_string(), Value::String(command.to_string()));
+        let val = self.call_async("check_command", Value::Object(args)).await?;
+        Ok(unwrap_bad_reply(
+            crate::reply_schema::decode_judge_check_command(&val),
+        ))
     }
 }
 
-/// Output from [`Exec::run`].
+/// Optional execution configuration passed to [`Exec::run`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecOpts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+impl ExecOpts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cwd(mut self, cwd: &str) -> Self {
+        self.cwd = Some(cwd.to_string());
+        self
+    }
+
+    pub fn timeout_ms(mut self, ms: u64) -> Self {
+        self.timeout_ms = Some(ms);
+        self
+    }
+
+    pub fn env(mut self, k: &str, v: &str) -> Self {
+        self.env
+            .get_or_insert_with(BTreeMap::new)
+            .insert(k.to_string(), v.to_string());
+        self
+    }
+
+    fn to_wire_value(&self) -> Value {
+        let mut m = BTreeMap::new();
+        if let Some(cwd) = &self.cwd {
+            m.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+        if let Some(timeout_ms) = self.timeout_ms {
+            m.insert("timeout_ms".to_string(), Value::Int(timeout_ms as i64));
+        }
+        if let Some(env) = &self.env {
+            let obj = env
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            m.insert("env".to_string(), Value::Object(obj));
+        }
+        Value::Object(m)
+    }
+}
+
+/// Output from [`Exec::run`], [`Exec::bash`], or [`Exec::exec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
+    pub job_id: String,
+    pub status: i32,
+    pub duration_ms: u64,
+    pub output: String,
+    pub lines: u64,
+    pub truncated: bool,
+    #[serde(default)]
+    pub out_file: Option<String>,
+    pub files_changed: Vec<String>,
 }
 
 impl ExecResult {
     pub fn success(&self) -> bool {
-        self.exit_code == 0
+        self.status == 0
     }
 }
 
@@ -1022,66 +1315,170 @@ pub struct Exec {
 }
 
 impl Exec {
-    /// Run a shell command in the host execution pool with a timeout in seconds.
-    pub async fn run(&self, cmd: &str, timeout_s: u64) -> Result<ExecResult> {
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
+            &self.backend,
+            HostRequest {
+                capability: "exec".to_string(),
+                method: method.to_string(),
+                args,
+            },
+        )
+        .await
+    }
+
+    fn ensure_allowed(&self) -> Result<()> {
         if !self.allowed {
             return Err(TineError::PermissionDenied(
                 "cx.exec is not granted at Tier 0".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn build_run_args(command: &str, opts: Option<ExecOpts>) -> Value {
         let mut args = BTreeMap::new();
-        args.insert("cmd".to_string(), Value::String(cmd.to_string()));
-        args.insert("timeout_s".to_string(), Value::Int(timeout_s as i64));
-        let val = call_host_async(
-            &self.backend,
-            HostRequest {
-                capability: "exec".to_string(),
-                method: "run".to_string(),
-                args: Value::Object(args),
-            },
-        )
-        .await?;
-        Ok(unwrap_bad_reply(crate::reply_schema::decode_exec_run(&val)))
+        args.insert("command".to_string(), Value::String(command.to_string()));
+        if let Some(opts) = opts {
+            args.insert("opts".to_string(), opts.to_wire_value());
+        }
+        Value::Object(args)
+    }
+
+    /// Run a shell command in the host execution pool.
+    pub async fn run(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult> {
+        self.ensure_allowed()?;
+        let val = self
+            .call_async("run", Self::build_run_args(command, opts))
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_exec_reply(
+            "run", &val,
+        )))
+    }
+
+    /// Alias for [`Exec::run`].
+    pub async fn bash(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult> {
+        self.ensure_allowed()?;
+        let val = self
+            .call_async("bash", Self::build_run_args(command, opts))
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_exec_reply(
+            "bash", &val,
+        )))
+    }
+
+    /// Alias for [`Exec::run`].
+    pub async fn exec(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult> {
+        self.ensure_allowed()?;
+        let val = self
+            .call_async("exec", Self::build_run_args(command, opts))
+            .await?;
+        Ok(unwrap_bad_reply(crate::reply_schema::decode_exec_reply(
+            "exec", &val,
+        )))
     }
 }
 
-/// Transcript inspection and proposal capability (`cx.transcript`).
+/// Single conversation turn in a host transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptTurn {
+    pub id: String,
+    pub role: String,
+    pub parts: Vec<Value>,
+}
+
+impl TranscriptTurn {
+    pub fn new(id: &str, role: &str, parts: Vec<Value>) -> Self {
+        Self {
+            id: id.to_string(),
+            role: role.to_string(),
+            parts,
+        }
+    }
+
+    fn to_wire_value(&self) -> Value {
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), Value::String(self.id.clone()));
+        m.insert("role".to_string(), Value::String(self.role.clone()));
+        m.insert("parts".to_string(), Value::Array(self.parts.clone()));
+        Value::Object(m)
+    }
+}
+
+/// Outcome of [`Transcript::propose_edits`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptProposeResult {
+    pub status: String,
+    pub sha256: String,
+}
+
+impl TranscriptProposeResult {
+    pub fn is_adopted(&self) -> bool {
+        self.status == "adopted"
+    }
+}
+
+/// Token and prefix-cache impact metrics returned by [`Transcript::stats`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptStats {
+    pub invalidated_tokens: u64,
+    pub preserved_prefix_tokens: u64,
+    pub estimated_recache_microusd: u64,
+    pub stats: BTreeMap<String, Value>,
+    pub formatted: String,
+}
+
+/// Transcript inspection, editing, and metrics capability (`cx.transcript`).
 pub struct Transcript {
     backend: Arc<dyn HostBackend>,
 }
 
 impl Transcript {
-    /// Read the current `transcript.json` contents.
-    pub async fn read(&self) -> Result<String> {
-        let val = call_host_async(
+    async fn call_async(&self, method: &str, args: Value) -> Result<Value> {
+        call_host_async(
             &self.backend,
             HostRequest {
                 capability: "transcript".to_string(),
-                method: "read".to_string(),
-                args: Value::Object(BTreeMap::new()),
+                method: method.to_string(),
+                args,
             },
         )
-        .await?;
+        .await
+    }
+
+    /// Read the current transcript turns from the host.
+    pub async fn read(&self) -> Result<Vec<TranscriptTurn>> {
+        let val = self
+            .call_async("read", Value::Object(BTreeMap::new()))
+            .await?;
         Ok(unwrap_bad_reply(
             crate::reply_schema::decode_transcript_read(&val),
         ))
     }
 
-    /// Propose an updated `transcript.json`; returns whether the host accepted it.
-    pub async fn propose(&self, new_json: String) -> Result<bool> {
+    /// Propose updated transcript turns to the host.
+    pub async fn propose_edits(
+        &self,
+        arg: Vec<TranscriptTurn>,
+    ) -> Result<TranscriptProposeResult> {
         let mut args = BTreeMap::new();
-        args.insert("new_json".to_string(), Value::String(new_json));
-        let val = call_host_async(
-            &self.backend,
-            HostRequest {
-                capability: "transcript".to_string(),
-                method: "propose".to_string(),
-                args: Value::Object(args),
-            },
-        )
-        .await?;
+        args.insert(
+            "arg".to_string(),
+            Value::Array(arg.iter().map(TranscriptTurn::to_wire_value).collect()),
+        );
+        let val = self
+            .call_async("propose_edits", Value::Object(args))
+            .await?;
+        unwrap_schema_result(crate::reply_schema::decode_transcript_propose_edits(&val))
+    }
+
+    /// Read prefix-cache and token invalidation statistics for the transcript.
+    pub async fn stats(&self) -> Result<TranscriptStats> {
+        let val = self
+            .call_async("stats", Value::Object(BTreeMap::new()))
+            .await?;
         Ok(unwrap_bad_reply(
-            crate::reply_schema::decode_transcript_propose(&val),
+            crate::reply_schema::decode_transcript_stats(&val),
         ))
     }
 }

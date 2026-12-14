@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value as JsonValue, json};
 use tine_bc::compile_program;
 use tine_check::{CheckOptions, check_source};
-use tine_host::{FrameCodec, PROTOCOL_NAME, PROTOCOL_VERSION};
+use tine_host::{FrameCodec, PROTOCOL_NAME};
 #[cfg(unix)]
 use tine_host::{FrameLimits, WireEncoding};
 use tine_snap::{encode_v1, restore_vm};
@@ -146,7 +146,17 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(bad_parsed["ok"], false);
     assert!(bad_parsed["bytecode_hash"].is_null());
     let diags = bad_parsed["diagnostics"].as_array().unwrap();
-    assert!(diags.iter().any(|d| d["code"] == "T0001"));
+    let d0 = diags.iter().find(|d| d["code"] == "T0001").unwrap();
+    assert_eq!(d0["severity"], "error");
+    assert!(d0["span"]["start"].is_u64());
+    assert!(d0["span"]["end"].is_u64());
+    assert_eq!(d0["span"]["start_line"], 2);
+    assert!(d0["span"]["start_col"].as_u64().unwrap() >= 1);
+    assert_eq!(d0["span"]["end_line"], 2);
+    assert!(d0["span"]["end_col"].as_u64().unwrap() > d0["span"]["start_col"].as_u64().unwrap());
+    assert!(d0["snippet"].as_str().unwrap().contains("unsafe"));
+    assert_eq!(d0["suggestion"], d0["help"]);
+    assert!(!d0["suggestion"].as_str().unwrap().is_empty());
 
     // 4. --lint-only skips typechecking (type error passes lint, unsafe fails lint)
     let type_err_file = tmp.path().join("type_err.rs");
@@ -297,6 +307,7 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(fs_wot.status.code(), Some(1));
     let fs_wot_json: JsonValue = serde_json::from_str(&stdout_str(&fs_wot)).unwrap();
     let fs_wot_help = fs_wot_json["diagnostics"][0]["help"].as_str().unwrap();
+    assert_eq!(fs_wot_json["diagnostics"][0]["suggestion"].as_str().unwrap(), fs_wot_help);
     assert!(
         fs_wot_help.contains("cx.vc"),
         "expected Wot help mentioning cx.vc, got: {fs_wot_help}"
@@ -615,13 +626,13 @@ fn cli_serve_framed_protocol_over_stdio_pipes() {
     codec
         .write_frame(
             &mut writer,
-            &json!({"op": "hello", "vsn": PROTOCOL_VERSION}),
+            &json!({"op": "hello", "vsn": WireEncoding::Json.protocol_version()}),
             &[],
         )
         .unwrap();
     let welcome = codec.read_frame(&mut reader).unwrap();
     assert_eq!(welcome.op(), Some("welcome"));
-    assert_eq!(welcome.header["vsn"], PROTOCOL_VERSION);
+    assert_eq!(welcome.header["vsn"], WireEncoding::Json.protocol_version());
     assert_eq!(welcome.header["protocol"], PROTOCOL_NAME);
 
     // 2. `check` -> assert `checked` (passing `"profile": "local"` since solution.rs uses `cx.repo`)
@@ -852,8 +863,9 @@ if out_stdout != b"":
         s
     }
 
-    for encoding in [WireEncoding::Json, WireEncoding::Etf] {
+    for encoding in [WireEncoding::Json, WireEncoding::Cbor] {
         let label = encoding.as_str();
+        let vsn = encoding.protocol_version();
         let out_path = tmp.path().join(format!("out_{label}.bin"));
 
         let json_codec = FrameCodec::new(FrameLimits::default());
@@ -861,7 +873,7 @@ if out_stdout != b"":
 
         let hello_wire = json_codec
             .encode_frame(
-                &json!({"op": "hello", "vsn": PROTOCOL_VERSION, "encoding": label}),
+                &json!({"op": "hello", "vsn": vsn, "encoding": label}),
                 &[],
             )
             .unwrap();
@@ -907,7 +919,7 @@ if out_stdout != b"":
 
         let welcome = json_codec.read_frame(&mut cursor).unwrap();
         assert_eq!(welcome.op(), Some("welcome"));
-        assert_eq!(welcome.header["vsn"], PROTOCOL_VERSION);
+        assert_eq!(welcome.header["vsn"], vsn);
         assert_eq!(welcome.header["protocol"], PROTOCOL_NAME);
         assert_eq!(welcome.header["encoding"], label);
 
@@ -1155,7 +1167,7 @@ fn cli_run_fixture_allow_exec_vs_denied_exec() {
         serde_json::to_string_pretty(&json!({
             "id": "exec_test",
             "allow_exec": false,
-            "exec": [{"cmd_contains": "echo", "exit_code": 0, "stdout": "ok-exec\n", "stderr": ""}]
+            "exec": [{"cmd_contains": "echo", "status": 0, "output": "ok-exec\n"}]
         }))
         .unwrap(),
     )
@@ -1166,8 +1178,8 @@ fn cli_run_fixture_allow_exec_vs_denied_exec() {
         r#"
 use tine_std::prelude::*;
 pub async fn run(cx: Cx) -> Result<()> {
-    let res = cx.exec.run("echo hi", 5).await?;
-    print!("{}", res.stdout);
+    let res = cx.exec.run("echo hi", None).await?;
+    print!("{}", res.output);
     Ok(())
 }
 "#,
@@ -1435,7 +1447,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     let welcome = codec.client_handshake(&mut reader, &mut writer).unwrap();
     assert_eq!(welcome["protocol"], PROTOCOL_NAME);
-    assert_eq!(welcome["vsn"], PROTOCOL_VERSION);
+    assert_eq!(welcome["vsn"], WireEncoding::Json.protocol_version());
 
     codec
         .write_frame(
@@ -1689,8 +1701,16 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(parsed_ok["stdout"], "hello-out\n");
     assert_eq!(parsed_ok["stderr"], "hello-err\n");
     assert!(parsed_ok.get("error").is_none());
-    assert!(parsed_ok["fuel"].as_u64().unwrap() > 0);
+    assert!(parsed_ok.get("paused").is_none());
+    assert!(parsed_ok["fuel_used"].as_u64().unwrap() > 0);
+    assert_eq!(parsed_ok["fuel_limit"], 100_000_000);
     assert!(parsed_ok["peak_memory_bytes"].is_u64());
+    assert!(
+        parsed_ok["bytecode_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("blake3:")
+    );
 
     // 2. Guest Err(TineError) JSON output
     let err_prog = tmp.path().join("guest_err.rs");
@@ -1714,6 +1734,14 @@ pub async fn run(_cx: Cx) -> Result<()> {
         parsed_err["error"]["message"],
         "repository not found: billing"
     );
+    assert!(parsed_err["fuel_used"].is_u64());
+    assert_eq!(parsed_err["fuel_limit"], 100_000_000);
+    assert!(
+        parsed_err["bytecode_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("blake3:")
+    );
 
     // 3. LimitExceeded JSON output
     let loop_prog = tmp.path().join("loop.rs");
@@ -1734,8 +1762,16 @@ pub async fn run(_cx: Cx) -> Result<()> {
     assert_eq!(stderr_str(&lim_json), "");
     let parsed_lim: JsonValue = serde_json::from_str(&stdout_str(&lim_json)).unwrap();
     assert_eq!(parsed_lim["ok"], false);
-    assert_eq!(parsed_lim["error"]["kind"], "limit");
-    assert_eq!(parsed_lim["error"]["limit_kind"], "fuel");
+    assert_eq!(parsed_lim["error"]["kind"], "fuel_exhausted");
+    assert_eq!(parsed_lim["error"]["limit_kind"], "fuel_exhausted");
+    assert_eq!(parsed_lim["fuel_limit"], 15);
+    assert!(parsed_lim["fuel_used"].is_u64());
+    assert!(
+        parsed_lim["bytecode_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("blake3:")
+    );
     assert!(
         parsed_lim["error"]["message"]
             .as_str()
@@ -1765,6 +1801,10 @@ pub async fn run(_cx: Cx) -> Result<()> {
     let parsed_bad: JsonValue = serde_json::from_str(&stdout_str(&bad_json)).unwrap();
     assert_eq!(parsed_bad["ok"], false);
     assert_eq!(parsed_bad["error"]["kind"], "check");
+    assert_eq!(parsed_bad["fuel_used"], 0);
+    assert_eq!(parsed_bad["fuel_limit"], 100_000_000);
+    assert_eq!(parsed_bad["peak_memory_bytes"], 0);
+    assert_eq!(parsed_bad["bytecode_hash"], "");
 
     // 5. Panic on `tine run` and `tine run --json`
     let panic_prog = tmp.path().join("panic_prog.rs");
@@ -1798,7 +1838,14 @@ pub async fn run(_cx: Cx) -> Result<()> {
 
 #[test]
 fn cli_help_profiles_matrix_and_compiled_feature_truth() {
-    for sub in [&[][..], &["check"][..], &["run"][..], &["replay"][..], &["serve"][..]] {
+    for sub in [
+        &[][..],
+        &["check"][..],
+        &["run"][..],
+        &["resume"][..],
+        &["replay"][..],
+        &["serve"][..],
+    ] {
         let mut args = sub.to_vec();
         args.push("--help");
         let out = run_tine(&args);
@@ -1846,10 +1893,8 @@ fn cli_help_profiles_matrix_and_compiled_feature_truth() {
         assert!(run_help.contains("sim=disabled"));
         assert!(!run_help.contains("--vc <NAME=SPEC>"));
     }
-    #[cfg(not(feature = "wasm-fastpath"))]
-    assert!(run_help.contains("wasm-fastpath=disabled"));
-    #[cfg(feature = "wasm-fastpath")]
-    assert!(run_help.contains("wasm-fastpath=enabled"));
+    assert!(!run_help.contains("wasm-fastpath"));
+    assert!(!run_help.contains("--fast-path"));
 
     // Invalid profile error lists presets and capability tokens
     let tmp = TestDir::new("bad_profile");
@@ -1949,56 +1994,6 @@ pub async fn run(cx: Cx) -> Result<()> {
     let v_err = stderr_str(&hc_ok_v);
     assert!(v_err.contains("host_calls: 3 / 5"), "stderr: {v_err}");
     assert!(v_err.contains("max_depth: 512"), "stderr: {v_err}");
-}
-
-#[cfg(not(feature = "wasm-fastpath"))]
-#[test]
-fn cli_fastpath_without_wasm_feature_fails_cleanly_and_native_reports_stats() {
-    let tmp = TestDir::new("fp_no_wasm");
-    let prog = tmp.path().join("fp.rs");
-    fs::write(
-        &prog,
-        r#"
-use tine_std::prelude::*;
-fn add_one(x: i64) -> i64 { x + 1 }
-pub async fn run(_cx: Cx) -> Result<()> {
-    println!("{}", add_one(41));
-    Ok(())
-}
-"#,
-    )
-    .unwrap();
-
-    // `tine run --fast-path` without `wasm-fastpath` and without `--fast-path-native` fails cleanly
-    let run_err = run_tine(&["run", prog.to_str().unwrap(), "--fast-path"]);
-    assert_eq!(run_err.status.code(), Some(1));
-    let msg = stderr_str(&run_err);
-    assert!(msg.contains("wasm-fastpath"), "stderr: {msg}");
-    assert!(msg.contains("--fast-path-native"), "stderr: {msg}");
-
-    // `tine serve --fast-path` fails cleanly too
-    let serve_err = run_tine(&["serve", "--fast-path"]);
-    assert_eq!(serve_err.status.code(), Some(1));
-    assert!(stderr_str(&serve_err).contains("wasm-fastpath"));
-
-    // Opting into `--fast-path --fast-path-native -v` runs and reports fastpath stats
-    let cache_dir = tmp.path().join("fp_cache");
-    let run_ok = run_tine(&[
-        "run",
-        prog.to_str().unwrap(),
-        "--fast-path",
-        "--fast-path-native",
-        "--fast-path-cache",
-        cache_dir.to_str().unwrap(),
-        "--verbose",
-    ]);
-    assert!(run_ok.status.success(), "stderr: {}", stderr_str(&run_ok));
-    assert_eq!(stdout_str(&run_ok), "42\n");
-    assert!(
-        stderr_str(&run_ok).contains("fastpath: enabled=true"),
-        "stderr: {}",
-        stderr_str(&run_ok)
-    );
 }
 
 #[test]
@@ -2317,4 +2312,529 @@ pub async fn run(cx: Cx) -> Result<()> {
         let rejected = run_tine(&cmd_args);
         assert_eq!(rejected.status.code(), Some(2));
     }
+}
+
+#[test]
+fn cli_check_json_diagnostics_schema_and_actionable_suggestions() {
+    let tmp = TestDir::new("check_json_schema");
+    let prog = tmp.path().join("bad_deps.rs");
+    fs::write(
+        &prog,
+        r#"use serde::Deserialize;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::fs;
+use tine_std::prelude::*;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let _m: HashMap<String, i64> = HashMap::new();
+    let _ = fs::read_to_string("a.txt");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_tine(&["check", prog.to_str().unwrap(), "--json", "--profile", "local"]);
+    assert_eq!(out.status.code(), Some(1));
+    let parsed: JsonValue = serde_json::from_str(&stdout_str(&out)).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["bytecode_hash"].is_null());
+    let diags = parsed["diagnostics"].as_array().unwrap();
+    assert!(diags.len() >= 4, "expected at least 4 diagnostics, got: {parsed}");
+
+    for d in diags {
+        assert_eq!(d["severity"], "error");
+        assert!(d["code"].as_str().unwrap().starts_with('T'));
+        assert!(!d["message"].as_str().unwrap().is_empty());
+        assert!(d["span"]["start"].is_u64());
+        assert!(d["span"]["end"].is_u64());
+        assert!(d["span"]["start_line"].as_u64().unwrap() >= 1);
+        assert!(d["span"]["start_col"].as_u64().unwrap() >= 1);
+        assert!(d["span"]["end_line"].as_u64().unwrap() >= d["span"]["start_line"].as_u64().unwrap());
+        assert!(d["span"]["end_col"].as_u64().unwrap() >= 1);
+        assert!(!d["snippet"].as_str().unwrap().is_empty());
+    }
+
+    let has_sugg = |needle: &str| {
+        diags.iter().any(|d| {
+            d["suggestion"]
+                .as_str()
+                .unwrap_or("")
+                .contains(needle)
+        })
+    };
+    assert!(has_sugg("tine_std::json::{to_json, from_json"));
+    assert!(has_sugg("tine_std::Result<T>"));
+    assert!(has_sugg("tine_std::collections::HashMap"));
+    assert!(has_sugg("cx.repo.read_to_string"));
+}
+
+#[test]
+fn cli_run_canonical_flags_seed_fuel_limit_mem_bytes_and_timeout_ms() {
+    let tmp = TestDir::new("canon_flags");
+
+    // 1. `--seed` produces identical random numbers and `--fuel-limit` / `--mem-bytes` enforce limits
+    let rand_prog = tmp.path().join("rand.rs");
+    fs::write(
+        &rand_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let a = cx.rand.u64().await?;
+    let b = cx.rand.u64().await?;
+    println!("{a}:{b}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let r1 = run_tine(&[
+        "run",
+        rand_prog.to_str().unwrap(),
+        "--seed",
+        "424242",
+        "--fuel-limit",
+        "100000",
+        "--mem-bytes",
+        "1048576",
+        "--json",
+    ]);
+    let r2 = run_tine(&[
+        "run",
+        rand_prog.to_str().unwrap(),
+        "--rand-seed",
+        "424242",
+        "--fuel",
+        "100000",
+        "--mem",
+        "1048576",
+        "--json",
+    ]);
+    assert!(r1.status.success(), "stderr: {}", stderr_str(&r1));
+    assert!(r2.status.success(), "stderr: {}", stderr_str(&r2));
+    let j1: JsonValue = serde_json::from_str(&stdout_str(&r1)).unwrap();
+    let j2: JsonValue = serde_json::from_str(&stdout_str(&r2)).unwrap();
+    assert_eq!(j1["stdout"], j2["stdout"]);
+    assert_eq!(j1["fuel_limit"], 100000);
+
+    // 2. `--mem-bytes` tight limit fails with `mem_exhausted`
+    let alloc_prog = tmp.path().join("alloc.rs");
+    fs::write(
+        &alloc_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut v = Vec::new();
+    let mut i = 0i64;
+    while i < 2000 { v.push(i); i += 1; }
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let mem_fail = run_tine(&[
+        "run",
+        alloc_prog.to_str().unwrap(),
+        "--mem-bytes",
+        "256",
+        "--json",
+    ]);
+    assert_eq!(mem_fail.status.code(), Some(1));
+    let mem_json: JsonValue = serde_json::from_str(&stdout_str(&mem_fail)).unwrap();
+    assert_eq!(mem_json["ok"], false);
+    assert_eq!(mem_json["error"]["kind"], "mem_exhausted");
+
+    // 3. `--timeout-ms` preempts infinite guest loop cleanly with `error.kind == "timeout"`
+    let inf_prog = tmp.path().join("inf.rs");
+    fs::write(
+        &inf_prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut i = 0u64;
+    loop {
+        i = i.wrapping_add(1);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let timeout_out = run_tine(&[
+        "run",
+        inf_prog.to_str().unwrap(),
+        "--fuel-limit",
+        "10000000000",
+        "--timeout-ms",
+        "25",
+        "--json",
+    ]);
+    assert_eq!(timeout_out.status.code(), Some(1));
+    assert_eq!(stderr_str(&timeout_out), "");
+    let timeout_json: JsonValue = serde_json::from_str(&stdout_str(&timeout_out)).unwrap();
+    assert_eq!(timeout_json["ok"], false);
+    assert_eq!(timeout_json["error"]["kind"], "timeout");
+    assert!(
+        timeout_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("25 ms"),
+        "unexpected timeout message: {}",
+        timeout_json["error"]["message"]
+    );
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_pause_at_and_resume_bit_exact_with_work_vc_and_limit_boost() {
+    let tmp = TestDir::new("pause_resume");
+
+    // Create a real Git repo for `--vc up=git:<dir>`
+    let git_dir = tmp.path().join("git_repo");
+    fs::create_dir_all(&git_dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&git_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(git_dir.join("seed.txt"), "v1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    // Fixture with agents + transcript rules
+    let fx_dir = tmp.path().join("fx");
+    fs::create_dir_all(&fx_dir).unwrap();
+    fs::write(
+        fx_dir.join("fixture.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "pause_resume_e2e",
+            "clock_seed": 5000,
+            "rand_seed": 777,
+            "transcript_initial": "[{\"id\":\"t0\",\"role\":\"user\",\"parts\":[{\"text\":\"start\"}]}]",
+            "transcript_accept_propose": true,
+            "agents": [{
+                "prompt_contains": "worker",
+                "found": true,
+                "summary": "worker-done",
+                "text": "ok",
+                "status": "ok",
+                "ok": true,
+                "data": null
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let prog = tmp.path().join("multi.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    // Pre-pause operations across clock, rand, agents, transcript, work, and git vc
+    let t1 = cx.clock.now().await?;
+    let r1 = cx.rand.u64().await?;
+    let worker = cx.agents.spawn(Task::new("run worker task")).await?;
+    cx.work.create_dir_all("sub").await?;
+    cx.work.write("sub/pre.txt", &format!("pre:{t1}:{r1}")).await?;
+
+    let mut updated = cx.transcript.read().await?;
+    updated.push(TranscriptTurn::new(
+        "t1",
+        "assistant",
+        vec![JsonValue::String("checkpoint".to_string())],
+    ));
+    let prop = cx.transcript.propose_edits(updated).await?;
+
+    let tree = cx.vc.repo("up").await?.at("main@tip").await?;
+    let rev = tree.commit(CommitReq {
+        base_rev: "main@tip".to_string(),
+        change_id: "chg-pre".to_string(),
+        expected_change_rev: String::new(),
+        edits: vec![VcEdit {
+            path: "seed.txt".to_string(),
+            content: Some(b"v2-in-mem\n".to_vec()),
+        }],
+        description: "pre-pause edit".to_string(),
+    }).await?;
+
+    println!("before-pause:t1={t1}:r1={r1}:prop={}", prop.status);
+
+    // Second `clock.now` is the pause point!
+    let t2 = cx.clock.now().await?;
+    let r2 = cx.rand.u64().await?;
+    let joined = join_all(vec![worker]).await;
+    let summary = match &joined[0] {
+        Ok(rep) => rep.summary().to_string(),
+        Err(e) => format!("err:{e}"),
+    };
+    let pre_work = cx.work.read_to_string("sub/pre.txt").await?;
+    let post_vc_bytes = cx.vc.repo("up").await?.at(&rev.rev_id).await?.read("seed.txt").await?;
+    let post_vc_matches = tine_std::hash::blake3(&post_vc_bytes) == tine_std::hash::blake3(b"v2-in-mem\n");
+    let tr_after = cx.transcript.read().await?;
+    cx.work.write("sub/post.txt", &format!("post:{t2}:{r2}:{summary}")).await?;
+
+    // Burn enough fuel after pause so resuming without a fuel boost fails, while boosting succeeds!
+    let mut acc = 0u64;
+    let mut i = 0u64;
+    while i < 8000 {
+        acc = acc.wrapping_add(i);
+        i += 1;
+    }
+
+    println!(
+        "after-resume:t2={t2}:r2={r2}:agent={summary}:tr_len={}:pre={pre_work}:vc_ok={post_vc_matches}:acc={acc}",
+        tr_after.len(),
+    );
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Uninterrupted baseline run with generous fuel
+    let unint_work = tmp.path().join("unint_work");
+    let unint_out = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--fixture",
+        fx_dir.to_str().unwrap(),
+        "--vc",
+        &format!("up=git:{}", git_dir.display()),
+        "--work",
+        unint_work.to_str().unwrap(),
+        "--fuel-limit",
+        "500000",
+    ]);
+    assert!(
+        unint_out.status.success(),
+        "uninterrupted run failed:\n{}",
+        stderr_str(&unint_out)
+    );
+    let expected_stdout = stdout_str(&unint_out);
+    assert!(expected_stdout.contains("before-pause:t1=5000:"));
+    assert!(expected_stdout.contains("after-resume:t2=5001:"));
+    assert!(expected_stdout.contains("vc_ok=true"));
+
+    // 2. Paused run at `clock.now:2` with tight fuel budget (`25000` suffices up to pause, fails if unboosted)
+    let snap_path = tmp.path().join("mid.snap");
+    let paused_out = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--fixture",
+        fx_dir.to_str().unwrap(),
+        "--vc",
+        &format!("up=git:{}", git_dir.display()),
+        "--fuel-limit",
+        "25000",
+        "--pause-at",
+        "clock.now:2",
+        "--snapshot-out",
+        snap_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        paused_out.status.code(),
+        Some(3),
+        "expected exit code 3 on pause, stdout:\n{}\nstderr:\n{}",
+        stdout_str(&paused_out),
+        stderr_str(&paused_out)
+    );
+    assert_eq!(stderr_str(&paused_out), "");
+    let paused_json: JsonValue = serde_json::from_str(&stdout_str(&paused_out)).unwrap();
+    assert_eq!(paused_json["ok"], false);
+    assert_eq!(paused_json["paused"], true);
+    assert!(paused_json.get("error").is_none());
+    assert_eq!(paused_json["paused_at"]["capability"], "clock");
+    assert_eq!(paused_json["paused_at"]["method"], "now");
+    assert_eq!(paused_json["paused_at"]["occurrence"], 2);
+    assert_eq!(paused_json["fuel_limit"], 25000);
+    assert!(paused_json["fuel_used"].as_u64().unwrap() > 0);
+    assert!(paused_json["bytecode_hash"].as_str().unwrap().starts_with("blake3:"));
+    assert!(snap_path.is_file());
+    assert!(tmp.path().join("mid.snap.host.json").is_file());
+
+    // 3. Resuming WITHOUT fuel boost hits `fuel_exhausted`
+    let unboosted_res = run_tine(&[
+        "resume",
+        prog.to_str().unwrap(),
+        snap_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(unboosted_res.status.code(), Some(1));
+    let unboosted_json: JsonValue = serde_json::from_str(&stdout_str(&unboosted_res)).unwrap();
+    assert_eq!(unboosted_json["error"]["kind"], "fuel_exhausted");
+
+    // 4. Resuming WITH `--fuel-limit 500000` succeeds with BIT-EXACT stdout and `cx.work` files!
+    let resumed_work = tmp.path().join("resumed_work");
+    let resumed_out = run_tine(&[
+        "resume",
+        prog.to_str().unwrap(),
+        snap_path.to_str().unwrap(),
+        "--fuel-limit",
+        "500000",
+        "--work",
+        resumed_work.to_str().unwrap(),
+    ]);
+    assert!(
+        resumed_out.status.success(),
+        "resume failed:\n{}",
+        stderr_str(&resumed_out)
+    );
+    assert_eq!(stdout_str(&resumed_out), expected_stdout);
+    assert_eq!(
+        fs::read_to_string(resumed_work.join("sub/pre.txt")).unwrap(),
+        fs::read_to_string(unint_work.join("sub/pre.txt")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(resumed_work.join("sub/post.txt")).unwrap(),
+        fs::read_to_string(unint_work.join("sub/post.txt")).unwrap()
+    );
+
+    // 5. Source drift between pause and resume fails with bytecode hash mismatch
+    let edited_prog = tmp.path().join("edited.rs");
+    fs::write(
+        &edited_prog,
+        "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { println!(\"drift\"); Ok(()) }\n",
+    )
+    .unwrap();
+    let drift_out = run_tine(&[
+        "resume",
+        edited_prog.to_str().unwrap(),
+        snap_path.to_str().unwrap(),
+    ]);
+    assert_eq!(drift_out.status.code(), Some(1));
+    assert!(stderr_str(&drift_out).contains("bytecode hash mismatch"));
+
+    // 6. Git HEAD drift on mounted `--vc git:<dir>` fails cleanly on resume
+    fs::write(git_dir.join("seed.txt"), "v2-disk\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "disk drift"]);
+    let git_drift_out = run_tine(&[
+        "resume",
+        prog.to_str().unwrap(),
+        snap_path.to_str().unwrap(),
+        "--fuel-limit",
+        "500000",
+    ]);
+    assert_eq!(git_drift_out.status.code(), Some(1));
+    assert!(stderr_str(&git_drift_out).contains("HEAD drifted"));
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_pause_at_and_resume_with_cow_overlay() {
+    let tmp = TestDir::new("pause_overlay");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("base.txt"), "base-v1").unwrap();
+    fs::write(repo_dir.join("remove.txt"), "bye").unwrap();
+
+    let prog = tmp.path().join("ov_pause.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let b = cx.work.read_to_string("base.txt").await?;
+    cx.work.write("base.txt", &format!("{b}+pre")).await?;
+    cx.work.remove_file("remove.txt").await?;
+    let t = cx.clock.now().await?;
+    let mid = cx.work.read_to_string("base.txt").await?;
+    cx.work.write("added.txt", &format!("{mid}+post@{t}")).await?;
+    println!("ov:{mid}:{t}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    let snap = tmp.path().join("ov.snap");
+    let pause_out = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--repo",
+        repo_dir.to_str().unwrap(),
+        "--overlay",
+        "--pause-at",
+        "clock.now:1",
+        "--snapshot-out",
+        snap.to_str().unwrap(),
+    ]);
+    assert_eq!(pause_out.status.code(), Some(3));
+    assert!(tmp.path().join("ov.snap.blobs").is_dir());
+
+    let work_out = tmp.path().join("work_out");
+    let resume_out = run_tine(&[
+        "resume",
+        prog.to_str().unwrap(),
+        snap.to_str().unwrap(),
+        "--work",
+        work_out.to_str().unwrap(),
+    ]);
+    assert!(
+        resume_out.status.success(),
+        "resume overlay failed: {}",
+        stderr_str(&resume_out)
+    );
+    assert_eq!(stdout_str(&resume_out), "ov:base-v1+pre:1700000000000\n");
+    assert_eq!(
+        fs::read_to_string(work_out.join("base.txt")).unwrap(),
+        "base-v1+pre"
+    );
+    assert_eq!(
+        fs::read_to_string(work_out.join("added.txt")).unwrap(),
+        "base-v1+pre+post@1700000000000"
+    );
+    assert!(!work_out.join("remove.txt").exists());
+    // Original repo remains untouched!
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("base.txt")).unwrap(),
+        "base-v1"
+    );
+    assert!(repo_dir.join("remove.txt").is_file());
+}
+
+#[cfg(not(feature = "sim"))]
+#[test]
+fn cli_no_sim_pause_exits_3_and_resume_reports_clear_error() {
+    let tmp = TestDir::new("no_sim_pause");
+    let prog = tmp.path().join("clk.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    println!("t={t}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let snap = tmp.path().join("nosim.snap");
+    let pause_out = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--pause-at",
+        "clock.now:1",
+        "--snapshot-out",
+        snap.to_str().unwrap(),
+    ]);
+    assert_eq!(pause_out.status.code(), Some(3));
+    assert!(snap.is_file());
+
+    let resume_out = run_tine(&["resume", prog.to_str().unwrap(), snap.to_str().unwrap()]);
+    assert_eq!(resume_out.status.code(), Some(1));
+    assert!(stderr_str(&resume_out).contains("sim"));
 }

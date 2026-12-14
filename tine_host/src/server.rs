@@ -5,14 +5,17 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tine_bc::BcModule;
 use tine_check::{CheckOptions, ModuleProvider, check_source_with_provider};
-pub use tine_proto::{CapProfile, CheckDiagnostic, GrantConfig, HostLimits, VcGrantConfig};
+pub use tine_proto::{
+    CapProfile, CheckDiagnostic, FsGrantConfig, GrantConfig, HostLimits, VcGrantConfig,
+};
+use tine_proto::protocol::DiagnosticSpan;
 use tine_proto::{
     CheckReq, ModuleReplyMsg, OverlayCommitReq, ReadFrameOutcome, RestoreReq, SessionIdReq,
     StartReq,
@@ -24,11 +27,10 @@ use tine_std::reply_schema::{
     ParsedHostReply, ReplyDecodeError, ReplyValidateOpts, validate_host_reply,
 };
 use tine_vm::{
-    CapTable, FnExecMode, HeapObj, LimitKind, MeteredHeap, PathTable, PendingHostCall,
-    PendingHostCallKind, Value, Vm, VmError, VmLimits, VmOutcome, VmSnapshotData, value::CapId,
+    HeapObj, LimitKind, MeteredHeap, PendingHostCall, PendingHostCallKind, Value, Vm, VmError,
+    VmLimits, VmOutcome,
 };
 
-use crate::fastpath::{FastPathConfig, FastPathManager, SourceBundle};
 use crate::frame::{FrameCodec, FrameError, FrameLimits, RawFrame};
 use crate::local_caps::{LocalCaps, LocalCapsConfig, is_local_capability};
 use crate::modules::{ModuleEntry, ModuleRegistry};
@@ -52,17 +54,9 @@ fn default_bytecode_cache_capacity() -> usize {
 #[serde(default)]
 pub struct HostServerConfig {
     pub frame_limits: FrameLimits,
-    #[serde(alias = "fast_path")]
-    pub fastpath: FastPathConfig,
     /// Optional content-addressed directory (`FsBlobStore`) for spilled CoW overlay blobs.
     /// When `None`, an in-memory [`MemoryBlobStore`] is used.
     pub blob_store_dir: Option<PathBuf>,
-    /// When `true`, `done` schedules off-critical-path background compilation (`§4.5`).
-    /// When `false`, fast-path promotion only occurs via explicit calls.
-    pub auto_promote_fastpath: bool,
-    /// When `true`, background fastpath compilation waits for completion before returning
-    /// (useful for deterministic tests); defaults to `false` (off critical path).
-    pub wait_fastpath_on_done: bool,
     /// Opt-in §6 replay mode: store only `{"object_id": "blake3:..."}` in `replay_log` for
     /// `vc.read` replies that include a BLAKE3 `object_id`, saving raw bytes in `blob_store`.
     pub vc_replay_by_object_id: bool,
@@ -81,10 +75,7 @@ impl Default for HostServerConfig {
     fn default() -> Self {
         Self {
             frame_limits: FrameLimits::default(),
-            fastpath: FastPathConfig::default(),
             blob_store_dir: None,
-            auto_promote_fastpath: false,
-            wait_fastpath_on_done: false,
             vc_replay_by_object_id: false,
             bytecode_cache_capacity: DEFAULT_BYTECODE_CACHE_CAPACITY,
             worker_threads: 0,
@@ -250,34 +241,22 @@ impl BytecodeCache {
 
 // ── Session State & Shared Server Context ────────────────────────────────
 
-enum SessionVm {
-    /// Standard VM execution when no functions in `PathTable` use `FnExecMode::Compiled`.
-    Direct(Vm<'static>),
-    /// Fast-path-enabled VM stored as detached `VmSnapshotData` between suspensions so a
-    /// scoped [`crate::fastpath::HostFastPathHandler`] can be attached during each run slice.
-    WithFastPath {
-        module: Arc<BcModule>,
-        data: VmSnapshotData,
-        fn_keys: HashMap<u32, String>,
-    },
-}
-
 struct SessionState {
-    vm: SessionVm,
+    vm: Vm,
     local_caps: LocalCaps,
     grant: GrantConfig,
     profile: CapProfile,
-    bundle: Option<SourceBundle>,
-    bytecode_hash: String,
     deadline: Option<Instant>,
     pending_brain_req: Option<tine_std::host::HostRequest>,
+    next_call_seq: u64,
+    active_call_id: Option<String>,
+    limit_exhausted: Option<LimitKind>,
 }
 
 #[derive(Clone, Copy)]
 struct ServerCtx<'a> {
     config: &'a HostServerConfig,
     modules: &'a ModuleRegistry,
-    fastpath: &'a FastPathManager,
     blob_store: &'a Arc<dyn OverlayBlobStore>,
     bytecode_cache: &'a Mutex<BytecodeCache>,
 }
@@ -287,33 +266,22 @@ pub struct HostServer {
     codec: FrameCodec,
     config: HostServerConfig,
     modules: ModuleRegistry,
-    fastpath: FastPathManager,
     blob_store: Arc<dyn OverlayBlobStore>,
     bytecode_cache: Arc<Mutex<BytecodeCache>>,
     sessions: HashMap<String, SessionState>,
 }
 
 impl HostServer {
-    /// Constructs a [`HostServer`], failing fast if fast-path config is invalid (e.g. `--fast-path`
-    /// requested without the `wasm-fastpath` feature or `allow_native_runner`).
+    /// Constructs a [`HostServer`] with the given configuration.
     pub fn try_new(config: HostServerConfig) -> Result<Self, String> {
-        let fastpath = FastPathManager::new(config.fastpath.clone())?;
-        Ok(Self::with_modules_and_fastpath(
-            config,
-            ModuleRegistry::new(),
-            fastpath,
-        ))
+        Ok(Self::new(config))
     }
 
     pub fn new(config: HostServerConfig) -> Self {
-        Self::try_new(config).unwrap_or_else(|e| panic!("HostServer::new failed: {e}"))
+        Self::with_modules(config, ModuleRegistry::new())
     }
 
-    pub fn with_modules_and_fastpath(
-        config: HostServerConfig,
-        modules: ModuleRegistry,
-        fastpath: FastPathManager,
-    ) -> Self {
+    pub fn with_modules(config: HostServerConfig, modules: ModuleRegistry) -> Self {
         let codec = FrameCodec::new(config.frame_limits);
         let blob_store: Arc<dyn OverlayBlobStore> = match &config.blob_store_dir {
             Some(dir) => Arc::new(FsBlobStore::new(dir.clone())),
@@ -324,7 +292,6 @@ impl HostServer {
             codec,
             config,
             modules,
-            fastpath,
             blob_store,
             bytecode_cache: Arc::new(Mutex::new(BytecodeCache::new(cache_cap))),
             sessions: HashMap::new(),
@@ -337,10 +304,6 @@ impl HostServer {
 
     pub fn modules(&self) -> &ModuleRegistry {
         &self.modules
-    }
-
-    pub fn fastpath(&self) -> &FastPathManager {
-        &self.fastpath
     }
 
     pub fn blob_store(&self) -> &Arc<dyn OverlayBlobStore> {
@@ -380,21 +343,13 @@ impl HostServer {
     pub fn session_bytecode_ref_count(&self, session_id: &str) -> Option<usize> {
         self.sessions
             .get(session_id)
-            .map(|sess| Arc::strong_count(sess.vm.module_arc()))
-    }
-
-    /// Returns `Some(true)` if an idle session holds a retained `SourceBundle`.
-    pub fn session_has_source_bundle(&self, session_id: &str) -> Option<bool> {
-        self.sessions
-            .get(session_id)
-            .map(|sess| sess.bundle.is_some())
+            .map(|sess| Arc::strong_count(&sess.vm.module))
     }
 
     fn ctx(&self) -> ServerCtx<'_> {
         ServerCtx {
             config: &self.config,
             modules: &self.modules,
-            fastpath: &self.fastpath,
             blob_store: &self.blob_store,
             bytecode_cache: &self.bytecode_cache,
         }
@@ -414,7 +369,6 @@ impl HostServer {
         let ctx = ServerCtx {
             config: &self.config,
             modules: &self.modules,
-            fastpath: &self.fastpath,
             blob_store: &self.blob_store,
             bytecode_cache: &self.bytecode_cache,
         };
@@ -444,6 +398,8 @@ impl HostServer {
             Resume {
                 sid: String,
                 sess: Box<SessionState>,
+                call_id: Option<String>,
+                id_hint: Option<JsonValue>,
                 raw_reply: JsonValue,
                 payload: Vec<u8>,
                 cancel: Arc<AtomicBool>,
@@ -712,7 +668,6 @@ impl HostServer {
                                     }
                                     Ok(sess) => {
                                         let (sess_opt, frame_opt) = drive_session_loop(
-                                            ctx,
                                             &sid,
                                             sess,
                                             None,
@@ -763,7 +718,6 @@ impl HostServer {
                                     }
                                     Ok(sess) => {
                                         let (sess_opt, frame_opt) = drive_session_loop(
-                                            ctx,
                                             &sid,
                                             sess,
                                             None,
@@ -792,6 +746,8 @@ impl HostServer {
                             WorkerJob::Resume {
                                 sid,
                                 mut sess,
+                                call_id,
+                                id_hint,
                                 raw_reply,
                                 payload,
                                 cancel,
@@ -800,15 +756,17 @@ impl HostServer {
                                     active_ref.lock().expect("active lock").remove(&sid);
                                     continue;
                                 }
-                                match resume_session_once(
+                                match resume_session_with_call_id(
                                     ctx,
                                     &sid,
                                     &mut sess,
+                                    call_id.as_deref(),
+                                    id_hint,
                                     &raw_reply,
                                     payload,
                                     Some(Arc::clone(&cancel)),
                                 ) {
-                                    Err(err_frame) => {
+                                    ResumeOutcome::Evict(err_frame) => {
                                         // Evict failed `Resume` session immediately — never
                                         // re-insert into `SessionSlot::Idle` after failure.
                                         active_ref.lock().expect("active lock").remove(&sid);
@@ -816,9 +774,20 @@ impl HostServer {
                                             let _ = worker_out.send(err_frame);
                                         }
                                     }
-                                    Ok(initial_outcome) => {
+                                    ResumeOutcome::KeepIdle(err_frame) => {
+                                        // Keep session intact and idle on call_id mismatch or limit_exhausted.
+                                        let mut guard = active_ref.lock().expect("active lock");
+                                        if cancel.load(Ordering::Acquire) {
+                                            guard.remove(&sid);
+                                            drop(guard);
+                                        } else {
+                                            guard.insert(sid, SessionSlot::Idle(sess));
+                                            drop(guard);
+                                            let _ = worker_out.send(err_frame);
+                                        }
+                                    }
+                                    ResumeOutcome::Continue(initial_outcome) => {
                                         let (sess_opt, frame_opt) = drive_session_loop(
-                                            ctx,
                                             &sid,
                                             *sess,
                                             Some(initial_outcome),
@@ -934,7 +903,7 @@ impl HostServer {
                         }
                         break Err(e);
                     }
-                    Ok(ReadFrameOutcome::Frame(mut frame)) => {
+                    Ok(ReadFrameOutcome::Frame(frame)) => {
                         let sid_hint = frame
                             .header
                             .get("session_id")
@@ -951,7 +920,10 @@ impl HostServer {
                             continue;
                         };
                         match op.as_str() {
-                            "stop" => {
+                            "ping" => {
+                                let _ = out_tx.send(pong_frame(&codec, id_hint));
+                            }
+                            "stop" | "stop_session" => {
                                 if let Some(sid) = sid_hint.as_deref() {
                                     let mut guard = active.lock().expect("active lock");
                                     match guard.get(sid) {
@@ -1034,7 +1006,7 @@ impl HostServer {
                             "overlay_commit" => {
                                 enqueue(WorkerJob::OverlayCommit { frame });
                             }
-                            "start" => {
+                            "start" | "start_session" => {
                                 let req: StartReq = match serde_json::from_value(frame.header) {
                                     Ok(r) => r,
                                     Err(e) => {
@@ -1115,28 +1087,14 @@ impl HostServer {
                                 });
                             }
                             "resume" => {
-                                let Some(sid) = sid_hint else {
-                                    let _ = out_tx.send(error_frame_with_id(
-                                        None,
-                                        id_hint,
-                                        "invalid_request",
-                                        "invalid resume request: missing string `session_id`",
-                                    ));
-                                    continue;
-                                };
-                                let Some(raw_reply) = frame
-                                    .header
-                                    .as_object_mut()
-                                    .and_then(|obj| obj.remove("reply"))
-                                else {
-                                    let _ = out_tx.send(error_frame_with_id(
-                                        Some(&sid),
-                                        id_hint,
-                                        "invalid_request",
-                                        "invalid resume request: missing field `reply`",
-                                    ));
-                                    continue;
-                                };
+                                let (sid, call_id, id_hint_res, raw_reply) =
+                                    match parse_resume_header(frame.header) {
+                                        Ok(parsed) => parsed,
+                                        Err(err_frame) => {
+                                            let _ = out_tx.send(err_frame);
+                                            continue;
+                                        }
+                                    };
                                 let cancel = Arc::new(AtomicBool::new(false));
                                 let taken_sess = {
                                     let mut guard = active.lock().expect("active lock");
@@ -1145,7 +1103,7 @@ impl HostServer {
                                             drop(guard);
                                             let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
-                                                id_hint,
+                                                id_hint_res,
                                                 "session_not_found",
                                                 format!(
                                                     "session `{sid}` not found or already terminated"
@@ -1157,7 +1115,7 @@ impl HostServer {
                                             drop(guard);
                                             let _ = out_tx.send(error_frame_with_id(
                                                 Some(&sid),
-                                                id_hint,
+                                                id_hint_res,
                                                 "session_busy",
                                                 format!("session `{sid}` is currently running"),
                                             ));
@@ -1179,6 +1137,8 @@ impl HostServer {
                                 enqueue(WorkerJob::Resume {
                                     sid,
                                     sess: taken_sess,
+                                    call_id,
+                                    id_hint: id_hint_res,
                                     raw_reply,
                                     payload: frame.payload,
                                     cancel,
@@ -1292,12 +1252,13 @@ impl HostServer {
         };
 
         match op {
+            "ping" => vec![pong_frame(&self.codec, frame.header.get("id").cloned())],
             "check" => vec![op_check_with_ctx(self.ctx(), frame, provider)],
-            "start" => vec![self.op_start(frame, provider)],
+            "start" | "start_session" => vec![self.op_start(frame, provider)],
             "resume" => vec![self.op_resume(frame)],
             "snapshot" => vec![self.op_snapshot(frame)],
             "restore" => vec![self.op_restore(frame, provider)],
-            "stop" => {
+            "stop" | "stop_session" => {
                 if let Some(sid) = frame.header.get("session_id").and_then(|v| v.as_str()) {
                     self.sessions.remove(sid);
                 }
@@ -1367,7 +1328,7 @@ impl HostServer {
             Ok(s) => s,
             Err(err_frame) => return err_frame,
         };
-        let (sess_opt, resp_opt) = drive_session_loop(ctx, &sid, sess, None, None);
+        let (sess_opt, resp_opt) = drive_session_loop(&sid, sess, None, None);
         match resp_opt {
             Some(resp) => {
                 if let Some(s) = sess_opt {
@@ -1379,32 +1340,10 @@ impl HostServer {
         }
     }
 
-    fn op_resume(&mut self, mut frame: RawFrame) -> RawFrame {
-        let id_hint = frame.header.get("id").cloned();
-        let Some(sid) = frame
-            .header
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-        else {
-            return error_frame_with_id(
-                None,
-                id_hint,
-                "invalid_request",
-                "invalid resume request: missing string `session_id`",
-            );
-        };
-        let Some(raw_reply) = frame
-            .header
-            .as_object_mut()
-            .and_then(|obj| obj.remove("reply"))
-        else {
-            return error_frame_with_id(
-                Some(&sid),
-                id_hint,
-                "invalid_request",
-                "invalid resume request: missing field `reply`",
-            );
+    fn op_resume(&mut self, frame: RawFrame) -> RawFrame {
+        let (sid, call_id, id_hint, raw_reply) = match parse_resume_header(frame.header) {
+            Ok(parsed) => parsed,
+            Err(err_frame) => return err_frame,
         };
 
         let Some(mut sess) = self.sessions.remove(&sid) else {
@@ -1417,12 +1356,25 @@ impl HostServer {
         };
 
         let ctx = self.ctx();
-        match resume_session_once(ctx, &sid, &mut sess, &raw_reply, frame.payload, None) {
-            // Do NOT re-insert `sess` into `self.sessions` on resume error (evict zombie session).
-            Err(err_frame) => err_frame,
-            Ok(initial_outcome) => {
+        match resume_session_with_call_id(
+            ctx,
+            &sid,
+            &mut sess,
+            call_id.as_deref(),
+            id_hint,
+            &raw_reply,
+            frame.payload,
+            None,
+        ) {
+            // Do NOT re-insert `sess` into `self.sessions` on fatal resume error (evict zombie session).
+            ResumeOutcome::Evict(err_frame) => err_frame,
+            ResumeOutcome::KeepIdle(err_frame) => {
+                self.sessions.insert(sid, sess);
+                err_frame
+            }
+            ResumeOutcome::Continue(initial_outcome) => {
                 let (sess_opt, resp_opt) =
-                    drive_session_loop(ctx, &sid, sess, Some(initial_outcome), None);
+                    drive_session_loop(&sid, sess, Some(initial_outcome), None);
                 match resp_opt {
                     Some(resp) => {
                         if let Some(s) = sess_opt {
@@ -1494,7 +1446,7 @@ impl HostServer {
             Ok(s) => s,
             Err(err_frame) => return err_frame,
         };
-        let (sess_opt, resp_opt) = drive_session_loop(ctx, &sid, sess, None, None);
+        let (sess_opt, resp_opt) = drive_session_loop(&sid, sess, None, None);
         match resp_opt {
             Some(resp) => {
                 if let Some(s) = sess_opt {
@@ -1594,16 +1546,13 @@ fn op_check_with_ctx(
             RawFrame::json(header)
         }
         Err(e) => {
-            let lc = out.source_map.line_col(e.span.start);
-            let snippet = line_or_span_snippet(&out.source_map, e.span, lc.line);
-            let errors = vec![CheckDiagnostic {
-                code: "T9000".to_string(),
-                message: e.message,
-                line: lc.line,
-                col: lc.col,
-                snippet,
-                help: None,
-            }];
+            let errors = vec![make_check_diagnostic(
+                &out.source_map,
+                e.span,
+                "T9000".to_string(),
+                e.message,
+                None,
+            )];
             let mut header = serde_json::json!({
                 "op": "checked",
                 "ok": false,
@@ -1842,6 +1791,7 @@ fn build_start_session(
         allow_rand: req.grant.allow_rand,
         record_replay_log,
     })
+    .and_then(|caps| caps.with_fs_grant(req.grant.fs.clone()))
     .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?;
 
     if let Some(ref ov_cfg) = req.grant.work_overlay {
@@ -1869,14 +1819,6 @@ fn build_start_session(
     }
 
     let vm_limits = host_limits_to_vm_limits(&req.limits);
-    let bundle = if ctx.fastpath.config().enabled {
-        req.source.map(|main_source| SourceBundle {
-            main_source,
-            lib_sources: ctx.modules.source_map(),
-        })
-    } else {
-        None
-    };
 
     let mut vm = Vm::new_with_profile(
         Arc::clone(&bc_module),
@@ -1887,40 +1829,22 @@ fn build_start_session(
     .map_err(|e| error_frame(Some(&sid), "vm_error", e.to_string()))?;
     vm.set_binary_vc_payload(true);
 
-    let (has_compiled, fn_keys) = if let Some(ref b) = bundle {
-        let (path_table, keys) = ctx.fastpath.build_path_table(&bc_module, b);
-        let compiled = path_table.modes.contains(&FnExecMode::Compiled);
-        vm.set_path_table(path_table);
-        (compiled, keys)
-    } else {
-        (false, HashMap::new())
-    };
-
-    let session_vm = if has_compiled {
-        let (module, data) = detach_vm_to_snapshot_data(vm, bytecode_hash.clone());
-        SessionVm::WithFastPath {
-            module,
-            data,
-            fn_keys,
-        }
-    } else {
-        SessionVm::Direct(vm)
-    };
-
     let deadline = req
         .limits
         .max_time_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
+    let _ = bytecode_hash;
     Ok(SessionState {
-        vm: session_vm,
+        vm,
         local_caps,
         grant: req.grant,
         profile,
-        bundle,
-        bytecode_hash,
         deadline,
         pending_brain_req: None,
+        next_call_seq: 0,
+        active_call_id: None,
+        limit_exhausted: None,
     })
 }
 
@@ -2031,7 +1955,7 @@ fn build_restore_session(
         snap_slice
     };
 
-    let mut vm: Vm<'static> =
+    let mut vm: Vm =
         tine_snap::restore_vm(snap_bytes, Arc::clone(&bc_module)).map_err(|e| {
             error_frame(
                 Some(&sid),
@@ -2040,6 +1964,19 @@ fn build_restore_session(
             )
         })?;
     vm.set_binary_vc_payload(true);
+    let restored_vm_limits = host_limits_to_vm_limits(&req.limits);
+    let limit_res = if vm.finished {
+        vm.resume_after_limit(restored_vm_limits)
+    } else {
+        vm.apply_restored_limits(restored_vm_limits)
+    };
+    limit_res.map_err(|e| {
+        error_frame(
+            Some(&sid),
+            "snapshot_mismatch",
+            format!("snapshot restore rejected: {e}"),
+        )
+    })?;
 
     let clock_ms = req.clock_ms.unwrap_or(req.clock_seed);
     let rng_state = req
@@ -2078,6 +2015,7 @@ fn build_restore_session(
         restored_log,
         record_replay_log,
     )
+    .and_then(|caps| caps.with_fs_grant(req.grant.fs.clone()))
     .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?;
 
     if req.work_overlay.is_some() || req.grant.work_overlay.is_some() {
@@ -2127,58 +2065,21 @@ fn build_restore_session(
         local_caps = local_caps.with_work_overlay(overlay);
     }
 
-    let bundle = if ctx.fastpath.config().enabled {
-        req.source.map(|main_source| SourceBundle {
-            main_source,
-            lib_sources: ctx.modules.source_map(),
-        })
-    } else {
-        None
-    };
-
-    let has_compiled = vm.path_table.modes.contains(&FnExecMode::Compiled);
-    let session_vm = if has_compiled {
-        let Some(ref b) = bundle else {
-            return Err(error_frame(
-                Some(&sid),
-                "snapshot_mismatch",
-                "restored fast-path snapshot requires source when fastpath is enabled",
-            ));
-        };
-        let fn_keys = ctx
-            .fastpath
-            .ensure_restored_path_table(&vm.path_table, &vm.module, b)
-            .map_err(|e| {
-                error_frame(
-                    Some(&sid),
-                    "snapshot_mismatch",
-                    format!("restored fast-path dependency unavailable: {e:?}"),
-                )
-            })?;
-        let (module, data) = detach_vm_to_snapshot_data(vm, actual_hash.clone());
-        SessionVm::WithFastPath {
-            module,
-            data,
-            fn_keys,
-        }
-    } else {
-        SessionVm::Direct(vm)
-    };
-
     let deadline = req
         .limits
         .max_time_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
     Ok(SessionState {
-        vm: session_vm,
+        vm,
         local_caps,
         grant: req.grant,
         profile,
-        bundle,
-        bytecode_hash: actual_hash,
         deadline,
         pending_brain_req: None,
+        next_call_seq: 0,
+        active_call_id: None,
+        limit_exhausted: None,
     })
 }
 
@@ -2213,6 +2114,208 @@ fn pending_reply_validate_opts(pending: &PendingHostCall) -> ReplyValidateOpts {
             }
         }
         _ => ReplyValidateOpts::default(),
+    }
+}
+
+enum ResumeOutcome {
+    Evict(RawFrame),
+    KeepIdle(RawFrame),
+    Continue(VmOutcome),
+}
+
+fn normalize_error_field(
+    err_val: Option<&JsonValue>,
+    obj: &serde_json::Map<String, JsonValue>,
+) -> JsonValue {
+    match err_val {
+        Some(JsonValue::String(msg)) => {
+            serde_json::json!({ "code": JsonValue::Null, "message": msg })
+        }
+        Some(JsonValue::Object(err_obj)) => {
+            let mut cloned = err_obj.clone();
+            if !cloned.contains_key("code")
+                && let Some(kind_val) = err_obj.get("kind")
+            {
+                cloned.insert("code".to_string(), kind_val.clone());
+            }
+            JsonValue::Object(cloned)
+        }
+        Some(JsonValue::Null) | None => {
+            if let Some(msg) = obj.get("message") {
+                let code = obj
+                    .get("code")
+                    .or_else(|| obj.get("kind"))
+                    .cloned()
+                    .unwrap_or(JsonValue::Null);
+                serde_json::json!({ "code": code, "message": msg })
+            } else {
+                JsonValue::Null
+            }
+        }
+        Some(other) => other.clone(),
+    }
+}
+
+fn normalize_legacy_reply(reply: &JsonValue) -> JsonValue {
+    if let Some(obj) = reply.as_object()
+        && obj.get("ok").and_then(|v| v.as_bool()) == Some(false)
+        && !obj.contains_key("error")
+        && let Some(msg) = obj.get("message")
+    {
+        let code = obj
+            .get("code")
+            .or_else(|| obj.get("kind"))
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let mut out = serde_json::Map::new();
+        out.insert("ok".to_string(), JsonValue::Bool(false));
+        out.insert(
+            "error".to_string(),
+            serde_json::json!({ "code": code, "message": msg }),
+        );
+        if let Some(val) = obj.get("value").filter(|v| !v.is_null()) {
+            out.insert("value".to_string(), val.clone());
+        }
+        return JsonValue::Object(out);
+    }
+    reply.clone()
+}
+
+fn normalize_flat_resume_reply(
+    ok_val: &JsonValue,
+    obj: &serde_json::Map<String, JsonValue>,
+) -> JsonValue {
+    match ok_val.as_bool() {
+        Some(true) => {
+            let value = obj
+                .get("result")
+                .or_else(|| obj.get("value"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            let mut out = serde_json::Map::new();
+            out.insert("ok".to_string(), JsonValue::Bool(true));
+            out.insert("value".to_string(), value);
+            if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+                out.insert("error".to_string(), err.clone());
+            }
+            JsonValue::Object(out)
+        }
+        Some(false) => {
+            let error = normalize_error_field(obj.get("error"), obj);
+            let mut out = serde_json::Map::new();
+            out.insert("ok".to_string(), JsonValue::Bool(false));
+            out.insert("error".to_string(), error);
+            if let Some(val) = obj
+                .get("result")
+                .or_else(|| obj.get("value"))
+                .filter(|v| !v.is_null())
+            {
+                out.insert("value".to_string(), val.clone());
+            }
+            JsonValue::Object(out)
+        }
+        None => serde_json::json!({ "ok": ok_val.clone() }),
+    }
+}
+
+fn parse_resume_header(
+    header: JsonValue,
+) -> Result<(String, Option<String>, Option<JsonValue>, JsonValue), RawFrame> {
+    let id_hint = header.get("id").cloned();
+    let Some(obj) = header.as_object() else {
+        return Err(error_frame_with_id(
+            None,
+            id_hint,
+            "invalid_request",
+            "resume frame header must be a JSON/CBOR map",
+        ));
+    };
+    let Some(sid) = obj
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+    else {
+        return Err(error_frame_with_id(
+            None,
+            id_hint,
+            "invalid_request",
+            "invalid resume request: missing string `session_id`",
+        ));
+    };
+    let call_id = match obj.get("call_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(error_frame_with_id(
+                Some(&sid),
+                id_hint,
+                "invalid_request",
+                "invalid resume request: `call_id` must be a string",
+            ));
+        }
+    };
+
+    let raw_reply = if let Some(reply_val) = obj.get("reply").filter(|v| !v.is_null()) {
+        normalize_legacy_reply(reply_val)
+    } else if let Some(ok_val) = obj.get("ok") {
+        normalize_flat_resume_reply(ok_val, obj)
+    } else {
+        return Err(error_frame_with_id(
+            Some(&sid),
+            id_hint,
+            "invalid_request",
+            "invalid resume request: missing `reply` or `ok`",
+        ));
+    };
+
+    Ok((sid, call_id, id_hint, raw_reply))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_session_with_call_id(
+    ctx: ServerCtx<'_>,
+    sid: &str,
+    sess: &mut SessionState,
+    call_id: Option<&str>,
+    id_hint: Option<JsonValue>,
+    raw_reply: &JsonValue,
+    payload: Vec<u8>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> ResumeOutcome {
+    if let Some(limit_kind) = sess.limit_exhausted {
+        return ResumeOutcome::KeepIdle(error_frame_with_id(
+            Some(sid),
+            id_hint,
+            "limit_exhausted",
+            format!(
+                "session `{sid}` stopped at recoverable `{}` limit; snapshot and restore with raised limits to continue",
+                limit_kind_str(limit_kind)
+            ),
+        ));
+    }
+    if let Some(req_call_id) = call_id
+        && sess.pending_vm_call().is_some()
+        && sess.active_call_id.as_deref() != Some(req_call_id)
+    {
+        let expected = sess.active_call_id.as_deref().unwrap_or("<none>");
+        return ResumeOutcome::KeepIdle(error_frame_with_id(
+            Some(sid),
+            id_hint,
+            "call_id_mismatch",
+            format!(
+                "resume call_id mismatch for session `{sid}`: expected `{expected}`, got `{req_call_id}`"
+            ),
+        ));
+    }
+    match resume_session_once(ctx, sid, sess, raw_reply, payload, cancel) {
+        Ok(outcome) => {
+            sess.active_call_id = None;
+            ResumeOutcome::Continue(outcome)
+        }
+        Err(mut err) => {
+            attach_optional_id(&mut err.header, id_hint);
+            ResumeOutcome::Evict(err)
+        }
     }
 }
 
@@ -2251,7 +2354,7 @@ fn resume_session_once(
                     .record_external(pending_req, guest_err.clone());
             }
             sess.pending_brain_req = None;
-            return Ok(sess.resume_vm_with_payload(guest_err, None, ctx.fastpath, cancel));
+            return Ok(sess.resume_vm_with_payload(guest_err, None, cancel));
         }
     };
 
@@ -2305,7 +2408,6 @@ fn resume_session_once(
             Ok(sess.resume_vm_with_payload(
                 Ok(TineJsonValue::Null),
                 Some(payload),
-                ctx.fastpath,
                 cancel,
             ))
         }
@@ -2357,23 +2459,13 @@ fn resume_session_once(
             }
             sess.pending_brain_req = None;
 
-            Ok(sess.resume_vm_with_payload(reply, None, ctx.fastpath, cancel))
+            Ok(sess.resume_vm_with_payload(reply, None, cancel))
         }
     }
 }
 
 fn build_snapshot_frame(sid: &str, sess: &SessionState) -> RawFrame {
-    let snap_bytes = match &sess.vm {
-        SessionVm::Direct(vm) => tine_snap::snapshot_vm(vm),
-        SessionVm::WithFastPath { module, data, .. } => {
-            match data.clone().into_vm(Arc::clone(module)) {
-                Ok(vm) => tine_snap::snapshot_vm(&vm),
-                Err(e) => return error_frame(Some(sid), "vm_error", e.to_string()),
-            }
-        }
-    };
-
-    let bytes = match snap_bytes {
+    let bytes = match tine_snap::snapshot_vm(&sess.vm) {
         Ok(b) => b,
         Err(e) => return error_frame(Some(sid), "snapshot_error", e.to_string()),
     };
@@ -2406,7 +2498,6 @@ fn build_snapshot_frame(sid: &str, sess: &SessionState) -> RawFrame {
 }
 
 fn drive_session_loop(
-    ctx: ServerCtx<'_>,
     sid: &str,
     mut sess: SessionState,
     mut next_outcome: Option<VmOutcome>,
@@ -2420,51 +2511,25 @@ fn drive_session_loop(
             && Instant::now() >= dl
         {
             let (fuel_used, peak_mem) = sess.fuel_and_peak_mem();
-            return (None, Some(limit_frame(sid, "time", fuel_used, peak_mem)));
+            return (
+                None,
+                Some(limit_frame(
+                    sid,
+                    limit_kind_str(LimitKind::Time),
+                    fuel_used,
+                    peak_mem,
+                )),
+            );
         }
 
         let outcome = if let Some(out) = next_outcome.take() {
             out
         } else {
-            match &mut sess.vm {
-                SessionVm::Direct(vm) => {
-                    vm.set_cancel_flag(cancel.clone());
-                    vm.set_deadline(sess.deadline);
-                    let out = vm.run();
-                    vm.set_cancel_flag(None);
-                    out
-                }
-                SessionVm::WithFastPath {
-                    module,
-                    data,
-                    fn_keys,
-                } => {
-                    let taken = std::mem::replace(data, dummy_snapshot_data());
-                    let mut vm = match taken.into_vm(Arc::clone(module)) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return (
-                                None,
-                                Some(error_frame(Some(sid), "vm_error", e.to_string())),
-                            );
-                        }
-                    };
-                    vm.set_binary_vc_payload(true);
-                    vm.set_cancel_flag(cancel.clone());
-                    vm.set_deadline(sess.deadline);
-                    let mut handler = ctx.fastpath.handler_for_session(
-                        Arc::clone(module),
-                        fn_keys.clone(),
-                        vm.limits.clone(),
-                    );
-                    vm.set_fastpath_handler(&mut handler);
-                    let out = vm.run();
-                    let (_, new_data) =
-                        detach_vm_to_snapshot_data(vm, sess.bytecode_hash.clone());
-                    *data = new_data;
-                    out
-                }
-            }
+            sess.vm.set_cancel_flag(cancel.clone());
+            sess.vm.set_deadline(sess.deadline);
+            let out = sess.vm.run();
+            sess.vm.set_cancel_flag(None);
+            out
         };
 
         match outcome {
@@ -2475,7 +2540,6 @@ fn drive_session_loop(
                     next_outcome = Some(sess.resume_vm_with_payload(
                         reply,
                         None,
-                        ctx.fastpath,
                         cancel.clone(),
                     ));
                     continue;
@@ -2485,8 +2549,12 @@ fn drive_session_loop(
                     "exec" if !sess.grant.allow_exec => {
                         Some("cx.exec is not granted at Tier 0".to_string())
                     }
-                    "agents" if !sess.grant.allow_agents => {
+                    "agents" if !sess.grant.allow_agents || !sess.profile.has(CapProfile::AGENTS) => {
                         Some("cx.agents is not granted for this session".to_string())
+                    }
+                    "agents" if req.method == "spawn" => {
+                        let args_json = req.args.to_serde_json();
+                        authorize_spawn_grants(&sess, &args_json).err()
                     }
                     "judge" if !sess.grant.allow_judge => {
                         Some("cx.judge is not granted for this session".to_string())
@@ -2530,11 +2598,15 @@ fn drive_session_loop(
                     next_outcome = Some(sess.resume_vm_with_payload(
                         err,
                         None,
-                        ctx.fastpath,
                         cancel.clone(),
                     ));
                     continue;
                 }
+
+                sess.next_call_seq += 1;
+                let call_id = format!("call-{}", sess.next_call_seq);
+                sess.active_call_id = Some(call_id.clone());
+                sess.limit_exhausted = None;
 
                 let args_json = req.args.to_serde_json();
                 let cap = req.capability.clone();
@@ -2553,6 +2625,7 @@ fn drive_session_loop(
                     serde_json::json!({
                         "op": "host_call",
                         "session_id": sid,
+                        "call_id": call_id,
                         "capability": cap,
                         "method": method,
                         "args": args_json,
@@ -2578,29 +2651,8 @@ fn drive_session_loop(
                 let replay_log = sess.local_caps.log().clone();
                 let overlay_manifest = sess.local_caps.overlay_manifest();
                 let overlay_diff = sess.local_caps.overlay_diff().ok().flatten();
-                let bundle = sess.bundle.clone();
-                let (module, stdout, stderr, fuel_used, peak_mem, fn_fuel_stats) =
+                let (_module, stdout, stderr, fuel_used, peak_mem, fn_fuel_stats) =
                     sess.finish_stats();
-                if ctx.config.auto_promote_fastpath
-                    && ctx.fastpath.config().enabled
-                    && let Some(ref b) = bundle
-                {
-                    if ctx.config.wait_fastpath_on_done {
-                        let _ = ctx.fastpath.promote_candidates_blocking(
-                            &module,
-                            b,
-                            &fn_fuel_stats,
-                            fuel_used,
-                        );
-                    } else {
-                        ctx.fastpath.schedule_candidates_background(
-                            &module,
-                            b,
-                            &fn_fuel_stats,
-                            fuel_used,
-                        );
-                    }
-                }
                 let mut header = serde_json::json!({
                     "op": "done",
                     "session_id": sid,
@@ -2630,10 +2682,27 @@ fn drive_session_loop(
             }
             VmOutcome::LimitExceeded(kind) => {
                 let (fuel_used, peak_mem) = sess.fuel_and_peak_mem();
-                return (
-                    None,
-                    Some(limit_frame(sid, limit_kind_str(kind), fuel_used, peak_mem)),
-                );
+                match kind {
+                    LimitKind::Fuel | LimitKind::Memory => {
+                        sess.active_call_id = None;
+                        sess.limit_exhausted = Some(kind);
+                        return (
+                            Some(sess),
+                            Some(recoverable_limit_frame(
+                                sid,
+                                limit_kind_str(kind),
+                                fuel_used,
+                                peak_mem,
+                            )),
+                        );
+                    }
+                    _ => {
+                        return (
+                            None,
+                            Some(limit_frame(sid, limit_kind_str(kind), fuel_used, peak_mem)),
+                        );
+                    }
+                }
             }
             VmOutcome::Panic(p) => {
                 let replay_log = sess.local_caps.log().clone();
@@ -2671,28 +2740,13 @@ fn drive_session_loop(
     }
 }
 
-impl SessionVm {
-    fn module_arc(&self) -> &Arc<BcModule> {
-        match self {
-            SessionVm::Direct(vm) => &vm.module,
-            SessionVm::WithFastPath { module, .. } => module,
-        }
-    }
-}
-
 impl SessionState {
     fn heap(&self) -> &MeteredHeap {
-        match &self.vm {
-            SessionVm::Direct(vm) => &vm.heap,
-            SessionVm::WithFastPath { data, .. } => &data.heap,
-        }
+        &self.vm.heap
     }
 
     fn pending_vm_call(&self) -> Option<&PendingHostCall> {
-        match &self.vm {
-            SessionVm::Direct(vm) => vm.pending_host_call.as_ref(),
-            SessionVm::WithFastPath { data, .. } => data.pending_host_call.as_ref(),
-        }
+        self.vm.pending_host_call.as_ref()
     }
 
     fn pending_vm_request(&self) -> Option<&tine_vm::HostCallRequest> {
@@ -2709,49 +2763,17 @@ impl SessionState {
         &mut self,
         reply: Result<TineJsonValue, TineError>,
         payload: Option<Vec<u8>>,
-        fastpath: &FastPathManager,
         cancel: Option<Arc<AtomicBool>>,
     ) -> VmOutcome {
-        match &mut self.vm {
-            SessionVm::Direct(vm) => {
-                vm.set_cancel_flag(cancel);
-                vm.set_deadline(self.deadline);
-                let out = vm.resume_with_payload(reply, payload);
-                vm.set_cancel_flag(None);
-                out
-            }
-            SessionVm::WithFastPath {
-                module,
-                data,
-                fn_keys,
-            } => {
-                let taken = std::mem::replace(data, dummy_snapshot_data());
-                let mut vm = match taken.into_vm(Arc::clone(module)) {
-                    Ok(v) => v,
-                    Err(e) => return VmOutcome::Error(e),
-                };
-                vm.set_binary_vc_payload(true);
-                vm.set_cancel_flag(cancel);
-                vm.set_deadline(self.deadline);
-                let mut handler = fastpath.handler_for_session(
-                    Arc::clone(module),
-                    fn_keys.clone(),
-                    vm.limits.clone(),
-                );
-                vm.set_fastpath_handler(&mut handler);
-                let out = vm.resume_with_payload(reply, payload);
-                let (_, new_data) = detach_vm_to_snapshot_data(vm, self.bytecode_hash.clone());
-                *data = new_data;
-                out
-            }
-        }
+        self.vm.set_cancel_flag(cancel);
+        self.vm.set_deadline(self.deadline);
+        let out = self.vm.resume_with_payload(reply, payload);
+        self.vm.set_cancel_flag(None);
+        out
     }
 
     fn fuel_and_peak_mem(&self) -> (u64, u64) {
-        match &self.vm {
-            SessionVm::Direct(vm) => (vm.fuel_used, vm.heap.peak_bytes),
-            SessionVm::WithFastPath { data, .. } => (data.fuel_used, data.heap.peak_bytes),
-        }
+        (self.vm.fuel_used, self.vm.heap.peak_bytes)
     }
 
     fn finish_stats(
@@ -2764,25 +2786,138 @@ impl SessionState {
         u64,
         Vec<tine_vm::FnFuelStats>,
     ) {
-        match self.vm {
-            SessionVm::Direct(vm) => (
-                vm.module,
-                vm.stdout,
-                vm.stderr,
-                vm.fuel_used,
-                vm.heap.peak_bytes,
-                vm.fn_fuel_stats,
-            ),
-            SessionVm::WithFastPath { module, data, .. } => (
-                module,
-                data.stdout,
-                data.stderr,
-                data.fuel_used,
-                data.heap.peak_bytes,
-                data.fn_fuel_stats,
-            ),
+        (
+            self.vm.module,
+            self.vm.stdout,
+            self.vm.stderr,
+            self.vm.fuel_used,
+            self.vm.heap.peak_bytes,
+            self.vm.fn_fuel_stats,
+        )
+    }
+}
+
+fn authorize_spawn_grants(sess: &SessionState, args: &JsonValue) -> Result<(), String> {
+    if let Some(fs_val) = args.get("fs")
+        && !fs_val.is_null()
+    {
+        let child_fs: FsGrantConfig = serde_json::from_value(fs_val.clone())
+            .map_err(|e| format!("invalid child fs grant in agents.spawn: {e}"))?;
+        let parent_fs = sess.grant.fs.clone().unwrap_or_default();
+        let _ = parent_fs.attenuate(&child_fs)?;
+    }
+
+    let Some(grants_val) = args.get("grants") else {
+        return Ok(());
+    };
+    if grants_val.is_null() {
+        return Ok(());
+    }
+    let grants = grants_val
+        .as_array()
+        .ok_or_else(|| "invalid `grants` array in agents.spawn".to_string())?;
+
+    for item in grants {
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing `kind` in agents.spawn grant".to_string())?;
+        match kind {
+            "dir" => {
+                let capability = item
+                    .get("capability")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing `capability` in dir grant".to_string())?;
+                let root = item
+                    .get("root")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing `root` in dir grant".to_string())?;
+                let writable = item
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match capability {
+                    "repo" if !sess.profile.has(CapProfile::REPO) => {
+                        return Err("cx.repo is not granted for this session".to_string());
+                    }
+                    "work" if !sess.profile.has(CapProfile::WORK) => {
+                        return Err("cx.work is not granted for this session".to_string());
+                    }
+                    "repo" | "work" => {}
+                    other => return Err(format!("unknown dir grant capability `{other}`")),
+                }
+                let _ = FsGrantConfig::normalize_rule(root)?;
+                sess.local_caps
+                    .authorize_grant_dir(capability, root, writable)
+                    .map_err(|e| e.to_string())?;
+            }
+            "file" => {
+                let capability = item
+                    .get("capability")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing `capability` in file grant".to_string())?;
+                let path = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing `path` in file grant".to_string())?;
+                let writable = item
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match capability {
+                    "repo" if !sess.profile.has(CapProfile::REPO) => {
+                        return Err("cx.repo is not granted for this session".to_string());
+                    }
+                    "work" if !sess.profile.has(CapProfile::WORK) => {
+                        return Err("cx.work is not granted for this session".to_string());
+                    }
+                    "repo" | "work" => {}
+                    other => return Err(format!("unknown file grant capability `{other}`")),
+                }
+                let _ = FsGrantConfig::normalize_rule(path)?;
+                sess.local_caps
+                    .authorize_grant_file(capability, path, writable)
+                    .map_err(|e| e.to_string())?;
+            }
+            "vc" => {
+                if !sess.grant.allow_vc || !sess.profile.has(CapProfile::VC) {
+                    return Err("cx.vc is not granted for this session".to_string());
+                }
+                let writable = item
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if writable && !sess.profile.allows_vc_write() {
+                    return Err(format!(
+                        "writable vc grant is disabled by capability profile `{}`",
+                        sess.profile
+                    ));
+                }
+                if let Some(ref vc_grant) = sess.grant.vc {
+                    if item.get("repo").and_then(|v| v.as_str()).is_some() {
+                        vc_grant.authorize("repo", item)?;
+                    }
+                    let root = item.get("root").and_then(|v| v.as_str()).unwrap_or(".");
+                    let norm_root = tine_proto::normalize_relative_path(root)?;
+                    if writable {
+                        vc_grant.authorize(
+                            "submit",
+                            &serde_json::json!({ "root": norm_root, "writable": true }),
+                        )?;
+                    } else if norm_root == "." {
+                        vc_grant.authorize("status", &serde_json::json!({ "root": "." }))?;
+                    } else {
+                        vc_grant
+                            .authorize("subdir", &serde_json::json!({ "path": norm_root }))?;
+                    }
+                }
+            }
+            other => {
+                return Err(format!("unsupported spawn grant kind `{other}`"));
+            }
         }
     }
+    Ok(())
 }
 
 /// Serves Appendix A.4 protocol over process `stdin` / `stdout` using §2.2 framing.
@@ -2818,94 +2953,6 @@ pub fn serve_nouse_stdio(server: &mut HostServer) -> Result<(), FrameError> {
 pub fn serve_stdio_default() -> Result<(), FrameError> {
     let mut server = HostServer::new(HostServerConfig::default());
     serve_stdio(&mut server)
-}
-
-fn empty_bc_module_arc() -> Arc<BcModule> {
-    static EMPTY: OnceLock<Arc<BcModule>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| {
-        Arc::new(BcModule {
-            format_version: tine_bc::FORMAT_VERSION,
-            entry_fn: None,
-            structs: Vec::new(),
-            enums: Vec::new(),
-            traits: Vec::new(),
-            vtables: Vec::new(),
-            functions: Vec::new(),
-            consts: Vec::new(),
-            strings: Vec::new(),
-            bytes_pool: Vec::new(),
-        })
-    }))
-}
-
-fn detach_vm_to_snapshot_data(
-    mut vm: Vm<'_>,
-    bytecode_hash: String,
-) -> (Arc<BcModule>, VmSnapshotData) {
-    let module = std::mem::replace(&mut vm.module, empty_bc_module_arc());
-    let path_table = std::mem::replace(&mut vm.path_table, PathTable::all_vm(0));
-    let caps = std::mem::replace(
-        &mut vm.caps,
-        CapTable {
-            entries: Vec::new(),
-            root_cx: CapId(0),
-            calls_by_capability: BTreeMap::new(),
-        },
-    );
-    let heap = std::mem::replace(&mut vm.heap, MeteredHeap::new(0));
-    let frames = std::mem::take(&mut vm.frames);
-    let const_vals = std::mem::take(&mut vm.const_vals);
-    let pending_host_call = vm.pending_host_call.take();
-    let stdout = std::mem::take(&mut vm.stdout);
-    let stderr = std::mem::take(&mut vm.stderr);
-    let fn_fuel_stats = std::mem::take(&mut vm.fn_fuel_stats);
-
-    let data = VmSnapshotData {
-        bytecode_hash,
-        hasher_id: tine_std::collections::HASHER_ID.to_string(),
-        path_table,
-        limits: vm.limits.clone(),
-        allow_exec: vm.allow_exec,
-        fuel_used: vm.fuel_used,
-        host_calls_used: vm.host_calls_used,
-        output_bytes_used: vm.output_bytes_used,
-        caps,
-        heap,
-        frames,
-        const_vals,
-        pending_host_call,
-        stdout,
-        stderr,
-        fn_fuel_stats,
-        finished: vm.finished,
-    };
-    (module, data)
-}
-
-fn dummy_snapshot_data() -> VmSnapshotData {
-    VmSnapshotData {
-        bytecode_hash: String::new(),
-        hasher_id: tine_std::collections::HASHER_ID.to_string(),
-        path_table: PathTable::all_vm(0),
-        limits: VmLimits::default(),
-        allow_exec: false,
-        fuel_used: 0,
-        host_calls_used: 0,
-        output_bytes_used: 0,
-        caps: CapTable {
-            entries: Vec::new(),
-            root_cx: CapId(0),
-            calls_by_capability: BTreeMap::new(),
-        },
-        heap: MeteredHeap::new(0),
-        frames: Vec::new(),
-        const_vals: Vec::new(),
-        pending_host_call: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        fn_fuel_stats: Vec::new(),
-        finished: false,
-    }
 }
 
 enum GuestUnitResult {
@@ -3001,20 +3048,46 @@ fn is_eof_or_broken_pipe(err: &FrameError) -> bool {
     }
 }
 
+fn make_check_diagnostic(
+    source_map: &tine_syntax::SourceMap,
+    span: tine_syntax::Span,
+    code: String,
+    message: String,
+    help: Option<String>,
+) -> CheckDiagnostic {
+    let (start_lc, end_lc) = source_map.span_lines(span);
+    let snippet = line_or_span_snippet(source_map, span, start_lc.line);
+    CheckDiagnostic {
+        severity: "error".to_string(),
+        code,
+        message,
+        span: Some(DiagnosticSpan {
+            start: span.start as usize,
+            end: span.end as usize,
+            start_line: start_lc.line,
+            start_col: start_lc.col,
+            end_line: end_lc.line,
+            end_col: end_lc.col,
+        }),
+        line: start_lc.line,
+        col: start_lc.col,
+        snippet,
+        suggestion: help.clone(),
+        help,
+    }
+}
+
 fn convert_diagnostics(out: &tine_check::CheckOutput) -> Vec<CheckDiagnostic> {
     out.diagnostics
         .iter()
         .map(|d| {
-            let (start_lc, _) = out.source_map.span_lines(d.span);
-            let snippet = line_or_span_snippet(&out.source_map, d.span, start_lc.line);
-            CheckDiagnostic {
-                code: d.code.clone(),
-                message: d.message.clone(),
-                line: start_lc.line,
-                col: start_lc.col,
-                snippet,
-                help: d.help.clone(),
-            }
+            make_check_diagnostic(
+                &out.source_map,
+                d.span,
+                d.code.clone(),
+                d.message.clone(),
+                d.help.clone(),
+            )
         })
         .collect()
 }
@@ -3039,14 +3112,25 @@ fn attach_optional_id(header: &mut JsonValue, id: Option<JsonValue>) {
     }
 }
 
+fn pong_frame(codec: &FrameCodec, id: Option<JsonValue>) -> RawFrame {
+    let mut header = serde_json::json!({
+        "op": "pong",
+        "vsn": codec.encoding.protocol_version(),
+        "protocol": crate::frame::PROTOCOL_NAME,
+        "encoding": codec.encoding.as_str(),
+    });
+    attach_optional_id(&mut header, id);
+    RawFrame::json(header)
+}
+
 fn limit_kind_str(kind: LimitKind) -> &'static str {
     match kind {
-        LimitKind::Fuel => "fuel",
-        LimitKind::Memory => "memory",
+        LimitKind::Fuel => "fuel_exhausted",
+        LimitKind::Memory => "mem_exhausted",
         LimitKind::RecursionDepth => "recursion_depth",
         LimitKind::Output => "output",
         LimitKind::HostCalls => "host_calls",
-        LimitKind::Time => "time",
+        LimitKind::Time => "timeout",
     }
 }
 
@@ -3055,6 +3139,23 @@ fn limit_frame(sid: &str, kind: &str, fuel_used: u64, peak_memory_bytes: u64) ->
         "op": "limit",
         "session_id": sid,
         "kind": kind,
+        "recoverable": false,
+        "fuel_used": fuel_used,
+        "peak_memory_bytes": peak_memory_bytes,
+    }))
+}
+
+fn recoverable_limit_frame(
+    sid: &str,
+    kind: &str,
+    fuel_used: u64,
+    peak_memory_bytes: u64,
+) -> RawFrame {
+    RawFrame::json(serde_json::json!({
+        "op": "limit",
+        "session_id": sid,
+        "kind": kind,
+        "recoverable": true,
         "fuel_used": fuel_used,
         "peak_memory_bytes": peak_memory_bytes,
     }))
@@ -3131,7 +3232,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         };
         let registry = ModuleRegistry::new();
         let mut sess = build_start_session(ctx, req, Vec::new(), &registry).unwrap();
-        let (sess_opt, hc1) = drive_session_loop(ctx, "s-prelog", sess, None, None);
+        let (sess_opt, hc1) = drive_session_loop("s-prelog", sess, None, None);
         sess = sess_opt.expect("paused on agents.spawn");
         assert_eq!(hc1.as_ref().unwrap().header["method"], "spawn");
         assert_eq!(sess.local_caps.log().records.len(), 1);
@@ -3152,7 +3253,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         let good1 = serde_json::json!({ "ok": true, "value": { "id": "a1" } });
         let out1 =
             resume_session_once(ctx, "s-prelog", &mut sess, &good1, Vec::new(), None).unwrap();
-        let (sess_opt, hc2) = drive_session_loop(ctx, "s-prelog", sess, Some(out1), None);
+        let (sess_opt, hc2) = drive_session_loop("s-prelog", sess, Some(out1), None);
         sess = sess_opt.expect("paused on agents.send");
         assert_eq!(hc2.as_ref().unwrap().header["method"], "send");
         assert_eq!(sess.local_caps.log().records.len(), 2);

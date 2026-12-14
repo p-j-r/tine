@@ -157,13 +157,13 @@ fn run_all_55_fixtures_end_to_end() {
         }
 
         if manifest.sim.category == "pure_compute" {
-            let has_pure_calls = vm
+            let has_helper_calls = vm
                 .fn_fuel_stats
                 .iter()
-                .any(|st| st.is_pure_fastpath_eligible && st.calls > 0 && st.total_fuel > 0);
+                .any(|st| st.name != "run" && st.calls > 0 && st.total_fuel > 0);
             assert!(
-                has_pure_calls,
-                "{name}: pure_compute task should record non-zero pure helper fuel stats"
+                has_helper_calls,
+                "{name}: pure_compute task should record non-zero helper fuel stats"
             );
             pure_tasks_with_stats += 1;
         }

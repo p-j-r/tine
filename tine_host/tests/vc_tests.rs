@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
-use tine_host::fastpath::FastPathConfig;
 use tine_host::frame::{FrameLimits, RawFrame};
 use tine_host::overlay::{FsBlobStore, hydrate_vc_replay_log};
 use tine_host::server::{HostServer, HostServerConfig, VcGrantConfig};
@@ -16,20 +15,12 @@ use tine_std::host::{HostCallLog, ReplayHost};
 use tine_vm::{Vm, VmLimits, VmOutcome};
 
 fn make_vc_server_cfg(
-    cache_dir: PathBuf,
     blob_store_dir: Option<PathBuf>,
     vc_replay_by_object_id: bool,
 ) -> HostServerConfig {
     HostServerConfig {
         frame_limits: FrameLimits::default(),
-        fastpath: FastPathConfig {
-            enabled: false,
-            cache_dir,
-            ..FastPathConfig::default()
-        },
         blob_store_dir,
-        auto_promote_fastpath: false,
-        wait_fastpath_on_done: false,
         vc_replay_by_object_id,
         ..HostServerConfig::default()
     }
@@ -89,8 +80,7 @@ where
 
 #[test]
 fn vc_zero_workspace_sql_audit_example_and_read_apis() {
-    let tmp = TempDir::new().unwrap();
-    let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
+    let mut srv = HostServer::new(make_vc_server_cfg(None, false));
 
     // Verbatim §4.4 SQL-audit example with zero local workspace (`repo_dir: None, work_dir: None`).
     let sql_audit_src = r#"
@@ -362,8 +352,7 @@ fn vc_double_check_enforcement_handle_and_host_grant() {
     // 2. End-to-end HostServer enforcement: handle-level + VcGrantConfig host checks
     // refuse out-of-scope repos/paths, deny patterns, ro-vs-rw writes, and protected paths
     // BEFORE any `host_call` reaches the brain.
-    let tmp = TempDir::new().unwrap();
-    let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
+    let mut srv = HostServer::new(make_vc_server_cfg(None, false));
 
     let src = r#"
 use tine_std::prelude::*;
@@ -520,8 +509,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 #[test]
 fn vc_wot_acl_denied_even_when_host_grant_allows() {
-    let tmp = TempDir::new().unwrap();
-    let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
+    let mut srv = HostServer::new(make_vc_server_cfg(None, false));
 
     let src = r#"
 use tine_std::prelude::*;
@@ -579,8 +567,6 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 #[test]
 fn vc_long_submit_hmac_snapshot_cross_server_restore_and_resume() {
-    let tmp = TempDir::new().unwrap();
-    let cache_dir = tmp.path().join("fp");
     let source = r#"
 use tine_std::prelude::*;
 
@@ -610,7 +596,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         }
     });
 
-    let mut srv1 = HostServer::new(make_vc_server_cfg(cache_dir.clone(), None, false));
+    let mut srv1 = HostServer::new(make_vc_server_cfg(None, false));
     let mut cur = srv1
         .handle_frame(&RawFrame::json(json!({
             "op": "start",
@@ -671,7 +657,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     tampered[0] ^= 0xff;
     assert!(!verify_snapshot(secret_key, &tampered, &hmac_tag));
 
-    let mut srv2 = HostServer::new(make_vc_server_cfg(cache_dir, None, false));
+    let mut srv2 = HostServer::new(make_vc_server_cfg(None, false));
     let restore_req = RawFrame::new(
         json!({
             "op": "restore",
@@ -729,11 +715,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 "#;
 
-    let mut srv = HostServer::new(make_vc_server_cfg(
-        tmp.path().join("fp"),
-        Some(blob_dir.clone()),
-        true,
-    ));
+    let mut srv = HostServer::new(make_vc_server_cfg(Some(blob_dir.clone()), true));
     let first = srv.handle_frame(&RawFrame::json(json!({
         "op": "start",
         "session_id": "vc-oid-replay",
@@ -798,8 +780,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 #[test]
 fn vc_memory_limits_and_all_wot_error_codes() {
-    let tmp = TempDir::new().unwrap();
-    let mut srv = HostServer::new(make_vc_server_cfg(tmp.path().join("fp"), None, false));
+    let mut srv = HostServer::new(make_vc_server_cfg(None, false));
 
     // 1a. Oversized vc.read triggers `limit: memory` cleanly without host OOM.
     let read_src = r#"
@@ -826,7 +807,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         }
     });
     assert_eq!(lim_r.op(), Some("limit"));
-    assert_eq!(lim_r.header["kind"], "memory");
+    assert_eq!(lim_r.header["kind"], "mem_exhausted");
 
     // 1b. Oversized vc.search triggers `limit: memory` cleanly.
     let search_src = r#"
@@ -856,7 +837,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         }
     });
     assert_eq!(lim_s.op(), Some("limit"));
-    assert_eq!(lim_s.header["kind"], "memory");
+    assert_eq!(lim_s.header["kind"], "mem_exhausted");
 
     // 2. All 12 §5 Wot error codes map to exact TineError variants preserving Wot's message.
     let err_cases: &[(&str, &str)] = &[

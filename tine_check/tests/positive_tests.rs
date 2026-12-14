@@ -350,7 +350,7 @@ fn test_all() -> Result<()> {
 }
 
 #[test]
-fn t7_module_provider_and_purity_analysis() {
+fn module_provider_resolves_helper_module() {
     let mut provider = MemoryModuleProvider::new();
     provider.insert(
         "helper",
@@ -414,44 +414,21 @@ pub async fn run(cx: Cx) -> Result<()> {
         out.render("main.rs")
     );
 
-    let is_pure = |name: &str| -> bool {
-        out.program
-            .functions
-            .iter()
-            .find(|f| f.name == name)
-            .unwrap_or_else(|| panic!("missing fn {name}"))
-            .is_pure_fastpath_eligible
-    };
-
-    assert!(is_pure("pure_owned"), "pure_owned should be fastpath-eligible");
-    assert!(
-        is_pure("lib::helper::pure_score"),
-        "lib::helper::pure_score should be fastpath-eligible"
-    );
-    assert!(
-        !is_pure("pure_takes_ref"),
-        "fn taking &str should not be fastpath-eligible"
-    );
-    assert!(
-        !is_pure("lib::helper::helper_slice"),
-        "fn taking &str should not be fastpath-eligible"
-    );
-    assert!(
-        !is_pure("impure_calls_noisy"),
-        "transitive callee calling println! should disqualify caller"
-    );
-    assert!(
-        !is_pure("impure_uses_println"),
-        "fn calling println! should not be fastpath-eligible"
-    );
-    assert!(
-        !is_pure("impure_takes_dir"),
-        "fn taking Dir capability should not be fastpath-eligible"
-    );
-    assert!(
-        !is_pure("run"),
-        "async entrypoint taking Cx should not be fastpath-eligible"
-    );
+    for name in [
+        "pure_owned",
+        "lib::helper::pure_score",
+        "pure_takes_ref",
+        "lib::helper::helper_slice",
+        "impure_calls_noisy",
+        "impure_uses_println",
+        "impure_takes_dir",
+        "run",
+    ] {
+        assert!(
+            out.program.functions.iter().any(|f| f.name == name),
+            "missing fn {name}"
+        );
+    }
 }
 
 #[test]
@@ -606,9 +583,44 @@ pub async fn run(cx: Cx) -> Result<()> {
     });
     cx.work.write("out.txt", "ok").await?;
     let _h = cx.agents.spawn(Task::new("sub")).await?;
-    let _v = cx.judge.ask("s", vec![String::from("ok?")]).await?;
-    let _e = cx.exec.run("echo ok", 5).await?;
-    let _tr = cx.transcript.read().await?;
+    let _v = cx
+        .judge
+        .ask(
+            JsonValue::String(String::from("s")),
+            vec![JudgeQuestion::noul("q1", "ok?")],
+            None,
+        )
+        .await?;
+    let _vj = cx
+        .judge
+        .judge(
+            JsonValue::String(String::from("s")),
+            vec![JudgeQuestion::choice("q2", "mode?", vec![String::from("a")])],
+            None,
+        )
+        .await?;
+    let _vn = cx.judge.noul(JsonValue::String(String::from("s")), "ok?", None).await?;
+    let _vc = cx
+        .judge
+        .choice(
+            JsonValue::String(String::from("s")),
+            "pick",
+            vec![String::from("x")],
+            None,
+        )
+        .await?;
+    let _vs = cx.judge.score(JsonValue::String(String::from("s")), "rate", None).await?;
+    let _cc = cx.judge.check_command("echo ok").await?;
+    let _e = cx
+        .exec
+        .run("echo ok", Some(ExecOpts::new().cwd(".").timeout_ms(5000).env("K", "V")))
+        .await?;
+    let _eb = cx.exec.bash("echo ok", None).await?;
+    let _ee = cx.exec.exec("echo ok", None).await?;
+    let mut tr = cx.transcript.read().await?;
+    tr.push(TranscriptTurn::new("t1", "user", vec![JsonValue::String(String::from("hi"))]));
+    let _pr = cx.transcript.propose_edits(tr).await?;
+    let _st = cx.transcript.stats().await?;
     let _now = cx.clock.now().await?;
     let _r = cx.rand.range(0, 10).await?;
     Ok(())
@@ -837,4 +849,139 @@ fn check_idioms() -> (Vec<String>, String, u64, i128, f64, Vec<i64>) {
         "expected String::from function value to lower cleanly"
     );
 }
+
+#[test]
+fn phase2a_sort_unstable_by_and_set_algebra_nll_pass() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn test_all() -> (Vec<i64>, Vec<i32>, usize) {
+    let mut a = vec![3i64, 1, 2];
+    a.sort_unstable_by(|x, y| y.cmp(x));
+    a.as_mut_slice().sort_unstable_by_key(|x| -(*x));
+
+    let mut s1: HashSet<i32> = HashSet::new();
+    let mut s2: HashSet<i32> = HashSet::new();
+    s1.insert(1);
+    s1.insert(2);
+    s2.insert(2);
+    s2.insert(3);
+
+    let it = s1.union(&s2).copied();
+    let count = it.count();
+    // NLL: both sets are mutable again after `it` is consumed
+    s1.insert(10);
+    s2.insert(20);
+
+    let mut b1: BTreeSet<i32> = BTreeSet::new();
+    let b2: BTreeSet<i32> = BTreeSet::new();
+    b1.insert(5);
+    let collected: Vec<i32> = b1.symmetric_difference(&b2).copied().collect();
+    (a, collected, count)
+}
+"#;
+    let out = assert_ok(src, lib_opts());
+    let f = out
+        .program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("test_all"))
+        .expect("test_all lowered");
+    let body_debug = format!("{:?}", f.body);
+    assert!(
+        !body_debug.contains("sort_unstable_by")
+            && body_debug.contains("method: \"sort_by\"")
+            && body_debug.contains("method: \"sort_by_key\""),
+        "expected sort_unstable_by/key to normalize to sort_by/sort_by_key, got:\n{body_debug}"
+    );
+}
+
+#[test]
+fn phase2b_box_dyn_fn_positive_inference_and_calls_pass() {
+    let src = r#"
+use tine_std::prelude::*;
+
+fn takes_cb(cb: Box<dyn Fn(String) -> usize>) -> usize {
+    cb(String::from("hello"))
+}
+
+fn make_adder(k: i64) -> Box<dyn Fn(i64) -> i64> {
+    Box::new(move |x| x + k)
+}
+
+fn named_double(x: i64) -> i64 {
+    x * 2
+}
+
+fn take_once(cb: Box<dyn FnOnce() -> i64>) -> i64 {
+    cb()
+}
+
+fn take_mut(mut cb: Box<dyn FnMut(i64) -> i64>) -> i64 {
+    cb(3) + cb(4)
+}
+
+fn upcast_from_fn(f: Box<dyn Fn(i64) -> i64>) -> (Box<dyn FnMut(i64) -> i64>, i64) {
+    let f2: Box<dyn Fn(i64) -> i64> = make_adder(10);
+    let as_once: Box<dyn FnOnce(i64) -> i64> = f2;
+    let r = as_once(5);
+    (f, r)
+}
+
+fn check_dyn_fn() -> i64 {
+    // 1. Expected-type propagation into Box::new(|x| ...) in let, vec!, push, args, return, Some
+    let f: Box<dyn Fn(i64) -> i64> = Box::new(|x| x + 1);
+    let mut funcs: Vec<Box<dyn Fn(i64) -> i64>> = vec![Box::new(|x| x * 2)];
+    let scale = 3i64;
+    funcs.push(Box::new(move |x| x + scale));
+
+    let opt: Option<Box<dyn Fn(i64) -> i64>> = Some(Box::new(|x| x - 1));
+    let cast_box = Box::new(|x: i64| x + 10) as Box<dyn Fn(i64) -> i64>;
+
+    // 2. Function args, return values, omitted -> (), multi-param, explicit + 'static
+    let len_res = takes_cb(Box::new(|s| s.len()));
+    let adder = make_adder(7);
+    let multi: Box<dyn Fn(i64, i64) -> i64 + 'static> = Box::new(|a, b| a * 10 + b);
+    let unit_fn: Box<dyn Fn(i64)> = Box::new(|_x| ());
+    unit_fn(1);
+
+    // 3. Bare fn item, constructor fn item, non-capturing closure coerced to fn ptr
+    let boxed_named: Box<dyn Fn(i64) -> i64> = Box::new(named_double);
+    let boxed_from: Box<dyn Fn(&str) -> String> = Box::new(String::from);
+    let plain_ptr: fn(i64) -> i64 = |x| x + 1;
+    let lit_static = "abc";
+    let cap_static: Box<dyn Fn() -> usize + 'static> = Box::new(move || lit_static.len());
+
+    // 4. Direct, (&*f)(...), (&mut *fm)(...), (*f)(...) calls + FnMut/FnOnce
+    let mut acc = 0i64;
+    let mut fm: Box<dyn FnMut(i64) -> i64 + 'static> = Box::new(move |d| {
+        acc += d;
+        acc
+    });
+    let r_mut1 = (&mut *fm)(5);
+    let r_mut2 = (*fm)(6);
+    let _ = take_mut(Box::new(|x| x + 1));
+
+    let owned_s = String::from("moved");
+    let fo: Box<dyn FnOnce() -> usize + 'static> = Box::new(|| {
+        let t = owned_s;
+        t.len()
+    });
+    let r_once = fo();
+
+    let (_, r_up) = upcast_from_fn(Box::new(|x| x + 2));
+    let r_up_once = take_once(Box::new(|| 9));
+
+    let mut total = (&*f)(4) + (*f)(5) + adder(1) + multi(2, 3) + boxed_named(4);
+    total += boxed_from("ok").len() as i64;
+    total += plain_ptr(1) + cap_static() as i64 + cast_box(1);
+    total += opt.as_ref().map(|cb| cb(10)).unwrap_or(0);
+    total += funcs[0](3) + funcs[1](3);
+    total += len_res as i64 + r_mut1 + r_mut2 + r_once as i64 + r_up + r_up_once;
+    total
+}
+"#;
+    assert_ok(src, lib_opts());
+}
+
 

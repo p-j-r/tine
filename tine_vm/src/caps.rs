@@ -453,6 +453,8 @@ pub enum PendingHostCallKind {
         join_frame_idx: usize,
         inner: Box<PendingHostCallKind>,
     },
+    JudgeCheckCommand,
+    TranscriptStats,
 }
 
 /// Helper to decode `u64` from JSON `Int` or decimal `String` (matching `tine_std::cx::decode_u64`).

@@ -17,7 +17,6 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check tool versions
         run: |
@@ -28,8 +27,6 @@ jobs:
           jq --version
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Run tine_host wasm-fastpath tests
-        run: cargo test -p tine_host --features wasm-fastpath
       - name: Run tine_cli no-default-features tests
         run: cargo test -p tine_cli --no-default-features
       - name: Check slim runtime dependencies
@@ -53,8 +50,6 @@ jobs:
           check_absent "tine_host (default)" "wasmtime|tempfile" "$host_tree"
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tine_host wasm-fastpath clippy
-        run: cargo clippy -p tine_host --features wasm-fastpath --all-targets -- -D warnings
       - name: Run tine_cli no-default-features clippy
         run: cargo clippy -p tine_cli --no-default-features --all-targets -- -D warnings
       - name: Check fuzz package

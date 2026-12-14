@@ -1,25 +1,32 @@
 # Tine Benchmark & Demo Fixtures (`fixtures/`)
 
-This directory contains **55 benchmark task fixtures** (`task_01_sql_audit` through `task_55_async_join_ten_reads`) spanning five categories for evaluating Tine against JavaScript (`baseline.js`) and Bash + `eh` CLI (`baseline.sh`), plus a runnable **`task_vc_demo`** fixture demonstrating `cx.vc`.
+This directory contains **56 fixtures**: **55 benchmark task fixtures** (`task_01_sql_audit` through `task_55_async_join_ten_reads`) spanning five categories for evaluating Tine VM against `rustc` (`solution.rs`), plus a runnable **`task_vc_demo`** fixture (`task.rs`) demonstrating `cx.vc`.
+
+> **Note (v0.3.0):** The JS and Bash baseline runners/scripts were retired in v0.3.0 and remain archived under git tag `archive/v0.2.0-fastpath-and-baselines`. `tine_bench` focuses on Tine VM vs `rustc` bit-exact parity (`stdout` and `work/`) and latency across all 55 `task_*` fixtures.
 
 ## Categories
 
-1. **`fanout_audit` (`01`–`12`)** — Fan-out code, security, config, SQL, and API contract audits using `cx.repo.glob`, attenuated `FileCap` grants (`read_only()`), `cx.agents.spawn`, and `join_all`.
+1. **`fanout_audit` (`01`–`12`, `55`)** — Fan-out code, security, config, SQL, API contract audits, and async fan-out reads using `cx.repo.glob`, attenuated `FileCap` grants (`read_only()`), `cx.agents.spawn`, `async ||` / `async move` futures, `join_all`, and `join_any`.
    - `task_01_sql_audit` models the exact §3.1 SQL audit example (`src/**/*.rs`).
-2. **`triage` (`13`–`24`)** — Log, issue, PR, crash, CVE, and operational triage and classification tasks combining deterministic scanning with selective child-agent triage.
-3. **`collect_summarize` (`25`–`36`)** — Data collection and deterministic synthesis exercising `tine_std::json`, `tine_std::csv`, `tine_std::regex`, `tine_std::diff`, `tine_std::hash` (`sha256_str`, `blake3_str`), and `tine_std::path`.
-4. **`coordination` (`37`–`44`)** — Multi-agent & capability coordination tasks exercising `join_all`, `join_any`, `agents.send`/`wait`, `judge.ask`, `exec.run`, `transcript.read`/`propose`, narrowed `cx.repo.subdir`/`file`, `cx.clock.now`, and `cx.rand.range`/`shuffle`.
-5. **`pure_compute` (`45`–`50`)** — Pure-compute-heavy tasks where an eligible pure Rust helper function (no `.await`, no `cx`, no `println!`, owned arguments & return) performs substantial deterministic work so `tine_bench` can profile pure-function fuel share for Q5/T7.
+2. **`triage` (`13`–`24`, `53`)** — Log, issue, PR, crash, CVE, alert-attribute, and operational triage tasks combining deterministic scanning with selective child-agent triage.
+3. **`collect_summarize` (`25`–`36`, `51`, `52`, `54`)** — Data collection and deterministic synthesis exercising `tine_std::{json, csv, regex, diff, hash, path}`, B1 numeric types + `std::error::Error` `?`, custom `Iterator`/`ops`/`fmt` impls, and `Rc`/`RefCell`/`Weak`/`Cell` trees.
+4. **`coordination` (`37`–`44`)** — Multi-agent & capability coordination tasks exercising `join_all`, `join_any`, `agents.send`/`wait`, `cx.judge` (`ask`/`noul`), `cx.exec.run` (`ExecOpts`), `cx.transcript` (`read`/`propose_edits`/`stats`), narrowed `cx.repo.subdir`/`file`, `cx.clock.now`, and `cx.rand.range`/`shuffle`.
+5. **`pure_compute` (`45`–`50`)** — Pure-compute-heavy tasks where helper functions perform substantial deterministic work so `tine_bench` can profile VM fuel usage and memory vs `rustc`.
 
 ## Fixture Layout
 
 Each `task_XX_<slug>/` directory contains:
 
-- `fixture.json` — Compatible with `tine_std::host::SimFixture` (`id`, `category`, `prompt`, `clock_seed`, `rand_seed`, `allow_exec`, `transcript_initial`, `transcript_accept_propose`, `agents`, `judge`, `exec`) plus a `checker` block (`stdout_contains`, `stdout_not_contains`, `work_files_exist`, `work_file_contains`).
-- `repo/` — Read-only repository input files served via `cx.repo` (or `$EH_REPO_DIR` in Bash).
-- `solution.rs` — Valid Rust 2024 Tine program (`use tine_std::prelude::*; pub async fn run(cx: Cx) -> Result<()>`), strictly adhering to the §2.2/§2.3 Tine subset.
-- `baseline.js` — Equivalent Node.js async baseline defining `async function run(cx)` and producing identical `stdout` and `cx.work` outputs.
-- `baseline.sh` — Equivalent Bash 3.2+ baseline using `$EH_REPO_DIR`, `$EH_WORK_DIR`, and `$EH_CLI` and producing identical `stdout` and work outputs.
+- `fixture.json` — Compatible with `tine_std::host::SimFixture` (`id`, `category`, `prompt`, `clock_seed`, `rand_seed`, `allow_exec`, `transcript_initial`, `transcript_accept_propose`, `transcript_stats`, `agents`, `judge`, `check_command`, `exec`, `vc`) plus a `checker` block (`stdout_contains`, `stdout_not_contains`, `work_files_exist`, `work_file_contains`).
+- `repo/` — Read-only repository input files served via `cx.repo`.
+- `solution.rs` — Valid Rust 2024 Tine program (`use tine_std::prelude::*; pub async fn run(cx: Cx) -> Result<()>`), strictly adhering to the Tine subset.
+
+Validate all 56 fixture manifests, relative paths, `repo/` trees, `vc.repos`, and entrypoints with:
+
+```sh
+cargo run -p tine_dev -- fixture validate fixtures
+cargo run -p tine_dev -- fixture validate fixtures --check-source
+```
 
 ## Task Index
 
@@ -63,95 +70,24 @@ Each `task_XX_<slug>/` directory contains:
 | `task_36_dedup_snapshot_index` | `collect_summarize` | Canonical JSON snapshot deduplication via `blake3_str` & `sha256_str` |
 | `task_37_race_first_verifier` | `coordination` | Mirror verification race using `join_any`, `join_all` & `repo.subdir` |
 | `task_38_interactive_agent_steer` | `coordination` | Interactive steering via `agents.spawn`, `agents.send`, `agents.wait` & `repo.file` |
-| `task_39_judge_gated_release` | `coordination` | Release gate using `repo.subdir`, `cx.judge.ask` & `cx.clock.now` |
-| `task_40_retry_until_tests_pass` | `coordination` | Build/test retry loop using `cx.exec.run`, `agents.spawn`/`wait` & `judge.ask` |
-| `task_41_transcript_consensus_loop` | `coordination` | Shared state negotiation using `transcript.read`/`propose`, `judge.ask` & `clock.now` |
+| `task_39_judge_gated_release` | `coordination` | Release gate using `repo.subdir`, `cx.judge.ask` (`JudgeQuestion::noul` -> `JudgeResponse`) & `cx.clock.now` |
+| `task_40_retry_until_tests_pass` | `coordination` | Build/test retry loop using `cx.exec.run` (`ExecOpts`, `ExecResult::success`), `agents.spawn`/`wait` & `cx.judge.noul` |
+| `task_41_transcript_consensus_loop` | `coordination` | Shared state negotiation using `transcript.read` (`Vec<TranscriptTurn>`), `transcript.propose_edits`, `transcript.stats`, `judge.ask` & `clock.now` |
 | `task_42_rand_canary_sample` | `coordination` | Deterministic shard selection via `rand.shuffle`, `rand.range`, `clock.now` & `join_all` |
-| `task_43_exec_diff_judge_pipeline` | `coordination` | `exec.run` + `repo.subdir` + `diff::apply_patch` + `judge.ask` verification pipeline |
-| `task_44_attenuated_worker_swarm` | `coordination` | Full attenuated subdir/file grant swarm with `send`/`wait`/`join_any`/`transcript`/`clock` |
+| `task_43_exec_diff_judge_pipeline` | `coordination` | `exec.run` (`ExecOpts`) + `repo.subdir` + `diff::apply_patch` + `judge.ask` (`JudgeQuestion::noul`) verification pipeline |
+| `task_44_attenuated_worker_swarm` | `coordination` | Full attenuated subdir/file grant swarm with `send`/`join_any`/`join_all`, `transcript.read`/`propose_edits` & `clock.now` |
 | `task_45_graph_shortest_paths` | `pure_compute` | Pure Floyd-Warshall all-pairs shortest paths & reachability matrix |
 | `task_46_hash_chain_verify` | `pure_compute` | Pure iterative SHA-256 chain verification & proof-of-work nonce search |
 | `task_47_dp_edit_distance_matrix` | `pure_compute` | Pure Levenshtein dynamic-programming scoring matrix across sequence pairs |
 | `task_48_prime_sieve_checksum` | `pure_compute` | Pure Sieve of Eratosthenes, twin-prime count & sliding-window checksum |
 | `task_49_csv_json_cross_join` | `pure_compute` | Pure relational CSV/JSON cross-join, multi-pass affinity & deterministic ranking |
 | `task_50_log_clustering` | `pure_compute` | Pure token normalization & integer-Jaccard log template clustering |
-
----
-
-## JavaScript Baseline Runtime Convention (`baseline.js`)
-
-Each `baseline.js` defines `async function run(cx)` (without `import`/`export` statements) against an injected async runtime providing:
-
-### `cx` Capabilities
-- `cx.repo` / `cx.work` (`Dir`):
-  - `await dir.glob(pattern)` -> `Promise<string[]>` (sorted relative paths)
-  - `await dir.read_to_string(relPath)` -> `Promise<string>`
-  - `await dir.read(relPath)` -> `Promise<number[]>`
-  - `await dir.metadata(relPath)` -> `Promise<{ is_file, is_dir, len }>`
-  - `await dir.exists(relPath)` -> `Promise<boolean>`
-  - `await dir.read_dir(relPath)` -> `Promise<Array<{ name, path, is_file, is_dir }>>`
-  - `await dir.file(relPath)` -> `Promise<FileCap>` (`.path()`, `.is_writable()`, `.read_only()`, `await .read_to_string()`, `await .read()`)
-  - `await dir.subdir(relPath)` -> `Promise<Dir>`
-  - `dir.read_only()` -> `Dir`
-  - `await cx.work.write(relPath, contents)` -> `Promise<void>`
-  - `await cx.work.write_bytes(relPath, bytes)` -> `Promise<void>`
-  - `await cx.work.create_dir_all(relPath)` -> `Promise<void>`
-  - `await cx.work.remove_file(relPath)` -> `Promise<void>`
-  - `await cx.work.rename(from, to)` -> `Promise<void>`
-- `Task`:
-  - `Task.new(prompt)` with `.budget_microusd(n)`, `.grant(g)`, `.profile(p)`
-- `cx.agents`:
-  - `await cx.agents.spawn(task)` -> `Promise<AgentHandle>` (`.id()`)
-  - `await cx.agents.send(handle, message)` -> `Promise<void>`
-  - `await cx.agents.wait(handle)` -> `Promise<Report>`
-  - `await join_all(handles)` -> `Promise<Array<{ ok: boolean, value?: Report, error?: string }>>`
-  - `await join_any(handles)` -> `Promise<[number, Report, AgentHandle[]]>`
-  - `Report` methods: `.found()`, `.summary()`, `.text()`, `.status()`, `.ok()`, `.data()`
-- `cx.judge`:
-  - `await cx.judge.ask(state, questions)` -> `Promise<Verdicts>` (`.all_yes()`, `.any_yes()`, `.get(i)`, `.items()`, `.len()`, `.is_empty()`, where each item has `{ question, answer, reason }`)
-- `cx.exec`:
-  - `await cx.exec.run(cmd, timeoutS)` -> `Promise<ExecResult>` (`{ exit_code, stdout, stderr, success() }`)
-- `cx.transcript`:
-  - `await cx.transcript.read()` -> `Promise<string>`
-  - `await cx.transcript.propose(newJson)` -> `Promise<boolean>`
-- `cx.clock`:
-  - `await cx.clock.now()` -> `Promise<number>`
-- `cx.rand`:
-  - `await cx.rand.u64()` -> `Promise<bigint>`
-  - `await cx.rand.range(low, high)` -> `Promise<number>`
-  - `await cx.rand.shuffle(items)` -> `Promise<void>` (in-place Fisher-Yates using `rand.range`)
-
-### Deterministic JS Stdlib Helpers
-- `TineJson`: `.parse(s)`, `.to_string(v)` (canonical sorted object keys), `.to_string_pretty(v)`
-- `TineCsv`: `.parse(s)`, `.parse_with_headers(s)`, `.to_csv(rows)`
-- `TineRegex`: `.new(pattern)` returning matcher with `.as_str()`, `.is_match(s)`, `.find(s)`, `.find_all(s)`, `.captures(s)`, `.captures_all(s)`, `.replace(s, rep)`, `.replace_all(s, rep)`, `.split(s)`
-- `TineDiff`: `.diff_lines(old, new)`, `.unified_diff(old, new, oldName, newName)`, `.apply_patch(base, patch)`
-- `TineHash`: `.sha256_str(s)`, `.blake3_str(s)`, `.sha256(bytes)`, `.blake3(bytes)`
-- `TinePath`: `.normalize(p)`, `.join(base, child)`, `.parent(p)`, `.file_name(p)`, `.extension(p)`, `.file_stem(p)`, `.glob_match(pattern, p)`
-
----
-
-## Bash Baseline Runtime Convention (`baseline.sh`)
-
-Each `baseline.sh` is POSIX/Bash 3.2 compatible (`set -euo pipefail`) and receives:
-
-- `EH_REPO_DIR`: Path to the read-only fixture `repo/` directory.
-- `EH_WORK_DIR`: Path to a fresh writable work directory.
-- `EH_CLI`: Path/command for the stub `eh` CLI (defaults to `eh`).
-
-### `$EH_CLI` Subcommands
-- `eh agents spawn --prompt <text> [--budget <microusd>] [--grant <spec>] [--profile <name>]` -> prints agent ID (e.g. `agent-1`)
-- `eh agents send --id <agent_id> --message <text>` -> records follow-up message
-- `eh agents wait --id <agent_id>` -> prints JSON `Report`: `{"found":bool,"summary":str,"text":str,"status":str,"ok":bool,"data":json}`
-- `eh agents join_all <agent_id>...` -> prints JSON array: `[{"ok":bool,"report":{...}}, ...]`
-- `eh agents join_any <agent_id>...` -> prints JSON object: `{"index":int,"report":{...},"remaining":[...]}`
-- `eh judge ask --state <text> --question <q> [--question <q>...]` -> prints JSON: `{"verdicts":[{"question":str,"answer":bool,"reason":str}, ...]}`
-- `eh exec run --cmd <cmd> [--timeout <secs>]` -> prints JSON: `{"exit_code":int,"stdout":str,"stderr":str}` (exits non-zero if `allow_exec == false`)
-- `eh transcript read` -> prints raw transcript JSON string
-- `eh transcript propose --json <new_json>` -> prints `true` or `false` (exit 0)
-- `eh clock now` -> prints current epoch millisecond integer and increments clock
-- `eh rand u64` -> prints deterministic SplitMix64 unsigned 64-bit integer
-- `eh rand range --low <u64> --high <u64>` -> prints deterministic integer in `[low, high)`
+| `task_51_numeric_types_and_error` | `collect_summarize` | Custom `std::error::Error` `?` conversion + `i8`/`i16`/`u16`/`isize`/`i128`/`u128`/`f32` aggregations |
+| `task_52_custom_iter_ops_fmt` | `collect_summarize` | Custom `RingLog` iterators, `std::ops` traits & `std::fmt::{Display, Debug}` formatting |
+| `task_53_harmless_attributes` | `triage` | Alert triage exercising harmless Rust attributes (`#[inline]`, `#[must_use]`, `#[cold]`, `#[allow]`, etc.) |
+| `task_54_rc_refcell_weak_tree` | `collect_summarize` | Shared `Rc<RefCell<TreeNode>>` + `Weak` parent pointers + `Cell<i64>` counters |
+| `task_55_async_join_ten_reads` | `fanout_audit` | 10 `async move` repo reads with `join_all` + `async ||` closure with `join_any` |
+| `task_vc_demo` | `vc_demo` | Runnable `cx.vc` demo (`task.rs`): `list`, `read`, `search`, `diff`, `log`, and in-memory `commit` |
 
 ---
 
@@ -172,7 +108,7 @@ tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo
 
 ## `fixture.json` Schema Reference (`#[serde(deny_unknown_fields)]`)
 
-All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `AgentReplyRule`, `JudgeReplyRule`, `ExecReplyRule`) reject unknown fields via `#[serde(deny_unknown_fields)]` to catch schema typos early. Benchmark suite fixtures (`task_01`–`task_55`) additionally embed a top-level `"checker"` object parsed by the benchmark runner envelope (`FixtureJsonFile`).
+All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `AgentReplyRule`, `JudgeReplyRule`, `CommandCheckReplyRule`, `ExecReplyRule`, `SimTranscriptStats`) reject unknown fields via `#[serde(deny_unknown_fields)]` to catch schema typos early. Benchmark suite fixtures (`task_01`–`task_55`) additionally embed a top-level `"checker"` object parsed by `tine_dev::FixtureJsonEnvelope` (`StrictCheckerSpec`).
 
 ### Top-Level `SimFixture` Fields
 
@@ -184,10 +120,12 @@ All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `Age
 | `clock_seed` | `u64` | `1700000000000` | Initial virtual clock timestamp (epoch ms) |
 | `rand_seed` | `u64` | `8388356651071860324` (`0x74696e6572616e64`) | Initial SplitMix64 PRNG seed |
 | `agents` | `AgentReplyRule[]` | `[]` | Ordered match rules for `cx.agents.spawn`/`wait`/`join_*` |
-| `judge` | `JudgeReplyRule[]` | `[]` | Ordered match rules for `cx.judge.ask` |
-| `exec` | `ExecReplyRule[]` | `[]` | Ordered match rules for `cx.exec.run` |
-| `transcript_initial` | `string` | `""` | Initial `cx.transcript` JSON payload |
-| `transcript_accept_propose` | `bool` | `true` | Whether `cx.transcript.propose` accepts updates |
+| `judge` | `JudgeReplyRule[]` | `[]` | Ordered match rules for `cx.judge.{ask,judge,noul,choice,score}` |
+| `check_command` | `CommandCheckReplyRule[]` | `[]` | Ordered match rules for `cx.judge.check_command` |
+| `exec` | `ExecReplyRule[]` | `[]` | Ordered match rules for `cx.exec.{run,bash,exec}` |
+| `transcript_initial` | `string` | `""` | Initial `cx.transcript` JSON turns payload |
+| `transcript_accept_propose` | `bool` | `true` | Whether `cx.transcript.propose_edits` adopts updates (`"adopted"` vs `"unchanged"`) |
+| `transcript_stats` | `SimTranscriptStats \| null` | `null` | Optional simulated `cx.transcript.stats` reply |
 | `allow_exec` | `bool` | `true` | Whether `cx.exec` is permitted for the run |
 | `vc` | `SimVcFixture` | `{"repos": {}}` | Simulated `cx.vc` repositories |
 
@@ -209,19 +147,56 @@ All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `Age
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `state_contains` | `string` | `""` | Substring matched against `cx.judge.ask` `state` (empty matches any state) |
-| `question_contains` | `string` | `""` | Substring matched against each question (empty matches any question) |
-| `answer` | `bool` | `false` | Verdict boolean answer |
-| `reason` | `string` | `""` | Verdict explanation |
+| `state_contains` | `string` | `""` | Substring matched against serialized `cx.judge` `input` (empty matches any input) |
+| `question_contains` | `string` | `""` | Substring matched against each question prompt (empty matches any question) |
+| `id_contains` | `string` | `""` | Substring matched against question `id` |
+| `kind` | `string` | `""` | Question `type` filter (`noul`, `choice`, `score`; empty matches any) |
+| `answer` | `bool` | `false` | Boolean verdict answer used when `answer_value` is `null` |
+| `answer_value` | `JsonValue \| null` | `null` | Optional explicit JSON answer value (`string`, `f64`, `bool`, etc.) |
+| `prob` | `f64 \| null` | `null` | Optional confidence probability |
+| `calibrated` | `bool` | `true` | `JudgeAnswer.calibrated` / `JudgeResponse.calibrated` flag |
+| `backend` | `string` | `""` | Reported judge backend identifier |
+| `reason` | `string` | `""` | Optional verdict reason metadata |
+
+#### `CommandCheckReplyRule`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `cmd_contains` | `string` | `""` | Substring matched against `command` |
+| `decision` | `string` | `"allow"` | `CommandCheckResult.decision` |
+| `allowed` | `bool` | `true` | `CommandCheckResult.allowed` |
+| `fast_path` | `bool` | `true` | `CommandCheckResult.fast_path` |
+| `cached` | `bool` | `false` | `CommandCheckResult.cached` |
+| `fail_closed` | `bool \| null` | `null` | Optional `CommandCheckResult.fail_closed` |
+| `latency_us` | `u64` | `0` | `CommandCheckResult.latency_us` |
+| `reason` | `JsonValue \| null` | `null` | Optional `CommandCheckResult.reason` |
+| `metadata` | `CommandCheckMetadata \| null` | `null` | Optional `{ prompt_injection?: bool, parse_error?: bool }` |
 
 #### `ExecReplyRule`
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `cmd_contains` | `string` | `""` | Substring matched against command string (empty matches any command) |
-| `exit_code` | `i32` | `0` | Process exit code |
-| `stdout` | `string` | `""` | Captured standard output |
-| `stderr` | `string` | `""` | Captured standard error |
+| `exit_code` | `i32` | `0` | Legacy fallback for `status` when `status` is `null` |
+| `stdout` | `string` | `""` | Legacy fallback when `output` is `null` |
+| `stderr` | `string` | `""` | Legacy fallback appended when `output` is `null` |
+| `job_id` | `string` | `""` | `ExecResult.job_id` |
+| `status` | `i32 \| null` | `null` | `ExecResult.status` (defaults to `exit_code`) |
+| `duration_ms` | `u64 \| null` | `null` | `ExecResult.duration_ms` |
+| `output` | `string \| null` | `null` | `ExecResult.output` (defaults to `stdout` / `stderr`) |
+| `truncated` | `bool` | `false` | `ExecResult.truncated` |
+| `out_file` | `string \| null` | `null` | Optional relative `ExecResult.out_file` |
+| `files_changed` | `string[]` | `[]` | Relative paths in `ExecResult.files_changed` |
+
+#### `SimTranscriptStats`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `invalidated_tokens` | `u64` | `0` | `TranscriptStats.invalidated_tokens` |
+| `preserved_prefix_tokens` | `u64` | `0` | `TranscriptStats.preserved_prefix_tokens` |
+| `estimated_recache_microusd` | `u64` | `0` | `TranscriptStats.estimated_recache_microusd` |
+| `stats` | `map<string, JsonValue>` | `{}` | Arbitrary metric map |
+| `formatted` | `string` | `""` | Human-readable summary string |
 
 ### `SimVcFixture` & `SimVcRepo` (`vc`)
 
@@ -255,14 +230,14 @@ All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `Age
 
 ### Benchmark `checker` Envelope (Optional Outside `SimFixture`)
 
-Used by `tine_bench`, `tine_vm`, and `tine_oracle` via `#[serde(flatten)] sim: SimFixture`:
+Used by `tine_bench`, `tine_dev`, `tine_vm`, and `tine_oracle` via `FixtureJsonEnvelope` (`StrictCheckerSpec`, `#[serde(deny_unknown_fields)]`):
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `stdout_contains` | `string[]` | `[]` | Substrings required in program `stdout` |
 | `stdout_not_contains` | `string[]` | `[]` | Substrings forbidden in program `stdout` |
 | `work_files_exist` | `string[]` | `[]` | Relative paths required inside `cx.work` |
-| `work_file_contains` | `map<string, string>` | `{}` | Map of `cx.work` relative path -> required substring |
+| `work_file_contains` | `map<string, string \| string[]>` | `{}` | Map of `cx.work` relative path -> required substring(s) |
 
 ### Minimal `fixture.json` Example (`cx.vc` + `agents`)
 

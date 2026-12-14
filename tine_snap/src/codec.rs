@@ -36,7 +36,7 @@ use tine_std::json::Value as JsonValue;
 use tine_vm::VmSnapshotData;
 use tine_vm::caps::{CapEntry, CapTable, PendingHostCall, PendingHostCallKind};
 use tine_vm::error::{FnFuelStats, HostCallRequest, VmLimits};
-use tine_vm::fastpath::{FnExecMode, PathTable};
+use tine_vm::snapshot::{FnExecMode, PathTable};
 use tine_vm::format_and_traits::{
     FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, MutSliceTarget,
 };
@@ -151,16 +151,16 @@ pub fn inspect(bytes: &[u8]) -> Result<SnapshotMeta, SnapError> {
 }
 
 /// Captures the state of a [`Vm`] and encodes it as a V3 binary snapshot.
-pub fn snapshot_vm(vm: &Vm<'_>) -> Result<Vec<u8>, SnapError> {
+pub fn snapshot_vm(vm: &Vm) -> Result<Vec<u8>, SnapError> {
     let data = VmSnapshotData::from_vm(vm);
     encode_v3(&data)
 }
 
 /// Restores a [`Vm`] from a V1, V2, or V3 binary snapshot, validating bytecode hash, hasher ID, and limits.
-pub fn restore_vm<'h>(
+pub fn restore_vm(
     bytes: &[u8],
     module: impl Into<Arc<BcModule>>,
-) -> Result<Vm<'h>, SnapError> {
+) -> Result<Vm, SnapError> {
     let module = module.into();
     let data = decode_and_migrate(bytes, module.functions.len())?;
     data.into_vm(module).map_err(SnapError::Vm)
@@ -738,18 +738,24 @@ fn encode_fn_fuel_stats(e: &mut Encoder, s: &FnFuelStats) -> Result<(), SnapErro
     e.u64(s.calls);
     e.u64(s.total_fuel);
     e.u64(s.max_single_call_fuel);
-    e.bool(s.is_pure_fastpath_eligible);
+    // Preserve V2/V3 binary format byte-for-byte (legacy fast-path eligibility bool).
+    e.bool(false);
     Ok(())
 }
 
 fn decode_fn_fuel_stats(d: &mut Decoder<'_>) -> Result<FnFuelStats, SnapError> {
+    let fn_idx = d.read_u32()?;
+    let name = d.read_string()?;
+    let calls = d.read_u64()?;
+    let total_fuel = d.read_u64()?;
+    let max_single_call_fuel = d.read_u64()?;
+    let _legacy_is_pure = d.read_bool()?;
     Ok(FnFuelStats {
-        fn_idx: d.read_u32()?,
-        name: d.read_string()?,
-        calls: d.read_u64()?,
-        total_fuel: d.read_u64()?,
-        max_single_call_fuel: d.read_u64()?,
-        is_pure_fastpath_eligible: d.read_bool()?,
+        fn_idx,
+        name,
+        calls,
+        total_fuel,
+        max_single_call_fuel,
     })
 }
 
@@ -1226,6 +1232,14 @@ fn encode_pending_host_call_kind(
             e.usize_u64(*join_frame_idx);
             encode_pending_host_call_kind(e, inner, depth + 1)?;
         }
+        PendingHostCallKind::JudgeCheckCommand => {
+            e.require_v3()?;
+            e.u8(39);
+        }
+        PendingHostCallKind::TranscriptStats => {
+            e.require_v3()?;
+            e.u8(40);
+        }
     }
     Ok(())
 }
@@ -1318,6 +1332,14 @@ fn decode_pending_host_call_kind(
                 inner: Box::new(decode_pending_host_call_kind(d, depth + 1)?),
             })
         }
+        39 => {
+            d.require_v3()?;
+            Ok(PendingHostCallKind::JudgeCheckCommand)
+        }
+        40 => {
+            d.require_v3()?;
+            Ok(PendingHostCallKind::TranscriptStats)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "PendingHostCallKind",
             tag,
@@ -1367,8 +1389,8 @@ fn decode_diff_tag(d: &mut Decoder<'_>) -> Result<DiffTagVal, SnapError> {
     }
 }
 
-fn encode_cap_ty_kind(e: &mut Encoder, k: CapTyKind) {
-    e.u8(match k {
+fn encode_cap_ty_kind(e: &mut Encoder, k: CapTyKind) -> Result<(), SnapError> {
+    let tag = match k {
         CapTyKind::Cx => 0,
         CapTyKind::Dir => 1,
         CapTyKind::FileCap => 2,
@@ -1381,8 +1403,6 @@ fn encode_cap_ty_kind(e: &mut Encoder, k: CapTyKind) {
         CapTyKind::Task => 9,
         CapTyKind::AgentHandle => 10,
         CapTyKind::Report => 11,
-        CapTyKind::Verdicts => 12,
-        CapTyKind::Verdict => 13,
         CapTyKind::ExecResult => 14,
         CapTyKind::Metadata => 15,
         CapTyKind::DirEntry => 16,
@@ -1402,7 +1422,45 @@ fn encode_cap_ty_kind(e: &mut Encoder, k: CapTyKind) {
         CapTyKind::CheckRun => 30,
         CapTyKind::SubmitStatus => 31,
         CapTyKind::ChangeStatus => 32,
-    });
+        CapTyKind::JudgeQuestion => {
+            e.require_v3()?;
+            33
+        }
+        CapTyKind::JudgeAnswer => {
+            e.require_v3()?;
+            34
+        }
+        CapTyKind::JudgeResponse => {
+            e.require_v3()?;
+            35
+        }
+        CapTyKind::CommandCheckMetadata => {
+            e.require_v3()?;
+            36
+        }
+        CapTyKind::CommandCheckResult => {
+            e.require_v3()?;
+            37
+        }
+        CapTyKind::ExecOpts => {
+            e.require_v3()?;
+            38
+        }
+        CapTyKind::TranscriptTurn => {
+            e.require_v3()?;
+            39
+        }
+        CapTyKind::TranscriptProposeResult => {
+            e.require_v3()?;
+            40
+        }
+        CapTyKind::TranscriptStats => {
+            e.require_v3()?;
+            41
+        }
+    };
+    e.u8(tag);
+    Ok(())
 }
 
 fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, SnapError> {
@@ -1419,8 +1477,6 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, SnapError> {
         9 => Ok(CapTyKind::Task),
         10 => Ok(CapTyKind::AgentHandle),
         11 => Ok(CapTyKind::Report),
-        12 => Ok(CapTyKind::Verdicts),
-        13 => Ok(CapTyKind::Verdict),
         14 => Ok(CapTyKind::ExecResult),
         15 => Ok(CapTyKind::Metadata),
         16 => Ok(CapTyKind::DirEntry),
@@ -1440,6 +1496,42 @@ fn decode_cap_ty_kind(d: &mut Decoder<'_>) -> Result<CapTyKind, SnapError> {
         30 => Ok(CapTyKind::CheckRun),
         31 => Ok(CapTyKind::SubmitStatus),
         32 => Ok(CapTyKind::ChangeStatus),
+        33 => {
+            d.require_v3()?;
+            Ok(CapTyKind::JudgeQuestion)
+        }
+        34 => {
+            d.require_v3()?;
+            Ok(CapTyKind::JudgeAnswer)
+        }
+        35 => {
+            d.require_v3()?;
+            Ok(CapTyKind::JudgeResponse)
+        }
+        36 => {
+            d.require_v3()?;
+            Ok(CapTyKind::CommandCheckMetadata)
+        }
+        37 => {
+            d.require_v3()?;
+            Ok(CapTyKind::CommandCheckResult)
+        }
+        38 => {
+            d.require_v3()?;
+            Ok(CapTyKind::ExecOpts)
+        }
+        39 => {
+            d.require_v3()?;
+            Ok(CapTyKind::TranscriptTurn)
+        }
+        40 => {
+            d.require_v3()?;
+            Ok(CapTyKind::TranscriptProposeResult)
+        }
+        41 => {
+            d.require_v3()?;
+            Ok(CapTyKind::TranscriptStats)
+        }
         tag => Err(SnapError::InvalidTag {
             kind: "CapTyKind",
             tag,
@@ -1996,7 +2088,7 @@ fn encode_value_key(e: &mut Encoder, vk: &ValueKey, depth: usize) -> Result<(), 
         }
         ValueKey::CapStruct { kind, fields } => {
             e.u8(21);
-            encode_cap_ty_kind(e, *kind);
+            encode_cap_ty_kind(e, *kind)?;
             e.btree_map(
                 fields,
                 |e, k| e.str(k),
@@ -2223,7 +2315,7 @@ fn encode_heap_obj(e: &mut Encoder, obj: &HeapObj) -> Result<(), SnapError> {
         }
         HeapObj::CapStruct { kind, fields } => {
             e.u8(6);
-            encode_cap_ty_kind(e, *kind);
+            encode_cap_ty_kind(e, *kind)?;
             e.btree_map(fields, |e, k| e.str(k), |e, v| encode_value(e, v, 0))?;
         }
         HeapObj::Grant(g) => {

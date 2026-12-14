@@ -308,6 +308,16 @@ pub enum InferTy {
         id: RawTraitId,
         args: Vec<InferTy>,
     },
+    DynFn {
+        kind: ClosureKind,
+        params: Vec<InferTy>,
+        ret: Box<InferTy>,
+    },
+    ImplFn {
+        kind: ClosureKind,
+        params: Vec<InferTy>,
+        ret: Box<InferTy>,
+    },
     FnDef {
         fn_id: RawFnId,
         type_args: Vec<InferTy>,
@@ -329,6 +339,7 @@ pub enum InferTy {
         params: Vec<InferTy>,
         ret: Box<InferTy>,
         kind: ClosureKind,
+        has_captures: bool,
     },
     Iterator {
         item: Box<InferTy>,
@@ -560,6 +571,16 @@ impl TypeCtx {
                 params: params.iter().map(|p| self.resolve_deep(p)).collect(),
                 ret: Box::new(self.resolve_deep(&ret)),
             },
+            InferTy::DynFn { kind, params, ret } => InferTy::DynFn {
+                kind,
+                params: params.iter().map(|p| self.resolve_deep(p)).collect(),
+                ret: Box::new(self.resolve_deep(&ret)),
+            },
+            InferTy::ImplFn { kind, params, ret } => InferTy::ImplFn {
+                kind,
+                params: params.iter().map(|p| self.resolve_deep(p)).collect(),
+                ret: Box::new(self.resolve_deep(&ret)),
+            },
             InferTy::FnPtr { params, ret } => InferTy::FnPtr {
                 params: params.iter().map(|p| self.resolve_deep(p)).collect(),
                 ret: Box::new(self.resolve_deep(&ret)),
@@ -569,11 +590,13 @@ impl TypeCtx {
                 params,
                 ret,
                 kind,
+                has_captures,
             } => InferTy::Closure {
                 id,
                 params: params.iter().map(|p| self.resolve_deep(p)).collect(),
                 ret: Box::new(self.resolve_deep(&ret)),
                 kind,
+                has_captures,
             },
             InferTy::Iterator {
                 item,
@@ -648,7 +671,10 @@ impl TypeCtx {
                     || params.iter().any(|p| self.occurs_in(var_id, p))
                     || self.occurs_in(var_id, &ret)
             }
-            InferTy::FnPtr { params, ret } | InferTy::Closure { params, ret, .. } => {
+            InferTy::FnPtr { params, ret }
+            | InferTy::DynFn { params, ret, .. }
+            | InferTy::ImplFn { params, ret, .. }
+            | InferTy::Closure { params, ret, .. } => {
                 params.iter().any(|p| self.occurs_in(var_id, p)) || self.occurs_in(var_id, &ret)
             }
             InferTy::Iterator { item, .. } | InferTy::ImplIter { item, .. } => {
@@ -834,6 +860,71 @@ impl TypeCtx {
             }
 
             (
+                InferTy::DynFn {
+                    kind: k1,
+                    params: p1,
+                    ret: r1,
+                },
+                InferTy::DynFn {
+                    kind: k2,
+                    params: p2,
+                    ret: r2,
+                },
+            ) if k1 == k2 => {
+                if p1.len() != p2.len() {
+                    return Err(format!(
+                        "function arity mismatch: expected {} params, found {}",
+                        p1.len(),
+                        p2.len()
+                    ));
+                }
+                for (x, y) in p1.iter().zip(p2.iter()) {
+                    self.unify(x, y)?;
+                }
+                self.unify(r1, r2)
+            }
+
+            (
+                InferTy::ImplFn {
+                    kind: k1,
+                    params: p1,
+                    ret: r1,
+                },
+                InferTy::ImplFn {
+                    kind: k2,
+                    params: p2,
+                    ret: r2,
+                },
+            ) if k1 == k2 => {
+                if p1.len() != p2.len() {
+                    return Err(format!(
+                        "function arity mismatch: expected {} params, found {}",
+                        p1.len(),
+                        p2.len()
+                    ));
+                }
+                for (x, y) in p1.iter().zip(p2.iter()) {
+                    self.unify(x, y)?;
+                }
+                self.unify(r1, r2)
+            }
+
+            (
+                InferTy::Closure {
+                    has_captures: true,
+                    ..
+                },
+                InferTy::FnPtr { .. },
+            )
+            | (
+                InferTy::FnPtr { .. },
+                InferTy::Closure {
+                    has_captures: true,
+                    ..
+                },
+            ) => Err("closures can only be coerced to `fn` types if they do not capture any variables".to_string()),
+
+            (
                 InferTy::FnPtr { params: p1, ret: r1 },
                 InferTy::FnPtr { params: p2, ret: r2 },
             )
@@ -841,6 +932,7 @@ impl TypeCtx {
                 InferTy::Closure {
                     params: p1,
                     ret: r1,
+                    has_captures: false,
                     ..
                 },
                 InferTy::FnPtr { params: p2, ret: r2 },
@@ -850,6 +942,7 @@ impl TypeCtx {
                 InferTy::Closure {
                     params: p2,
                     ret: r2,
+                    has_captures: false,
                     ..
                 },
             )
@@ -1048,12 +1141,44 @@ pub fn substitute_infer_ty(ty: &InferTy, generics: &[InferTy], self_ty: Option<&
                 .map(|a| substitute_infer_ty(a, generics, self_ty))
                 .collect(),
         },
+        InferTy::DynFn { kind, params, ret } => InferTy::DynFn {
+            kind: *kind,
+            params: params
+                .iter()
+                .map(|p| substitute_infer_ty(p, generics, self_ty))
+                .collect(),
+            ret: Box::new(substitute_infer_ty(ret, generics, self_ty)),
+        },
+        InferTy::ImplFn { kind, params, ret } => InferTy::ImplFn {
+            kind: *kind,
+            params: params
+                .iter()
+                .map(|p| substitute_infer_ty(p, generics, self_ty))
+                .collect(),
+            ret: Box::new(substitute_infer_ty(ret, generics, self_ty)),
+        },
         InferTy::FnPtr { params, ret } => InferTy::FnPtr {
             params: params
                 .iter()
                 .map(|p| substitute_infer_ty(p, generics, self_ty))
                 .collect(),
             ret: Box::new(substitute_infer_ty(ret, generics, self_ty)),
+        },
+        InferTy::Closure {
+            id,
+            params,
+            ret,
+            kind,
+            has_captures,
+        } => InferTy::Closure {
+            id: *id,
+            params: params
+                .iter()
+                .map(|p| substitute_infer_ty(p, generics, self_ty))
+                .collect(),
+            ret: Box::new(substitute_infer_ty(ret, generics, self_ty)),
+            kind: *kind,
+            has_captures: *has_captures,
         },
         InferTy::Iterator {
             item,
@@ -1183,6 +1308,32 @@ pub fn format_infer_ty(ty: &InferTy) -> String {
             }
         }
         InferTy::DynTrait { id, .. } => format!("dyn trait#{}", id.0),
+        InferTy::DynFn { kind, params, ret } => {
+            let p: Vec<String> = params.iter().map(format_infer_ty).collect();
+            if matches!(**ret, InferTy::Unit) {
+                format!("dyn {}({})", kind.trait_name(), p.join(", "))
+            } else {
+                format!(
+                    "dyn {}({}) -> {}",
+                    kind.trait_name(),
+                    p.join(", "),
+                    format_infer_ty(ret)
+                )
+            }
+        }
+        InferTy::ImplFn { kind, params, ret } => {
+            let p: Vec<String> = params.iter().map(format_infer_ty).collect();
+            if matches!(**ret, InferTy::Unit) {
+                format!("impl {}({})", kind.trait_name(), p.join(", "))
+            } else {
+                format!(
+                    "impl {}({}) -> {}",
+                    kind.trait_name(),
+                    p.join(", "),
+                    format_infer_ty(ret)
+                )
+            }
+        }
         InferTy::FnDef { params, ret, .. }
         | InferTy::BuiltinFnDef { params, ret, .. }
         | InferTy::FnPtr { params, ret } => {
@@ -1743,112 +1894,6 @@ pub fn is_checked_ty_copy(
         CheckedTy::Struct(sid) => structs.get(sid.0).is_some_and(|s| s.is_copy),
         CheckedTy::Enum(eid) => enums.get(eid.0).is_some_and(|e| e.is_copy),
         CheckedTy::OpaqueParam { is_copy, .. } => *is_copy,
-        _ => false,
-    }
-}
-
-/// Checks whether `ty` is owned & JSON/value-serializable for T7 compiled fastpath eligibility.
-pub fn is_checked_ty_owned_serializable(
-    ty: &CheckedTy,
-    structs: &[crate::hir::CheckedStruct],
-    enums: &[crate::hir::CheckedEnum],
-) -> bool {
-    let mut visited_s = BTreeSet::new();
-    let mut visited_e = BTreeSet::new();
-    is_owned_ser_rec(ty, structs, enums, &mut visited_s, &mut visited_e)
-}
-
-fn is_owned_ser_rec(
-    ty: &CheckedTy,
-    structs: &[crate::hir::CheckedStruct],
-    enums: &[crate::hir::CheckedEnum],
-    visited_s: &mut BTreeSet<usize>,
-    visited_e: &mut BTreeSet<usize>,
-) -> bool {
-    match ty {
-        CheckedTy::Bool
-        | CheckedTy::Char
-        | CheckedTy::I8
-        | CheckedTy::I16
-        | CheckedTy::I32
-        | CheckedTy::I64
-        | CheckedTy::I128
-        | CheckedTy::Isize
-        | CheckedTy::U8
-        | CheckedTy::U16
-        | CheckedTy::U32
-        | CheckedTy::U64
-        | CheckedTy::U128
-        | CheckedTy::Usize
-        | CheckedTy::F32
-        | CheckedTy::F64
-        | CheckedTy::Unit
-        | CheckedTy::String
-        | CheckedTy::Ordering
-        | CheckedTy::TineError
-        | CheckedTy::JsonValue
-        | CheckedTy::RegexMatch
-        | CheckedTy::Captures
-        | CheckedTy::DiffLine
-        | CheckedTy::DiffTag
-        | CheckedTy::FmtError
-        | CheckedTy::FmtAlignment => true,
-        CheckedTy::Cap(c) => !c.is_capability_handle(),
-        CheckedTy::Array { elem, .. }
-        | CheckedTy::Vec(elem)
-        | CheckedTy::Option(elem)
-        | CheckedTy::Box(elem)
-        | CheckedTy::BTreeSet(elem)
-        | CheckedTy::HashSet(elem) => is_owned_ser_rec(elem, structs, enums, visited_s, visited_e),
-        CheckedTy::Result { ok, err } => {
-            is_owned_ser_rec(ok, structs, enums, visited_s, visited_e)
-                && is_owned_ser_rec(err, structs, enums, visited_s, visited_e)
-        }
-        CheckedTy::BTreeMap { key, val } | CheckedTy::HashMap { key, val } => {
-            is_owned_ser_rec(key, structs, enums, visited_s, visited_e)
-                && is_owned_ser_rec(val, structs, enums, visited_s, visited_e)
-        }
-        CheckedTy::Tuple(elems) => elems
-            .iter()
-            .all(|e| is_owned_ser_rec(e, structs, enums, visited_s, visited_e)),
-        CheckedTy::Struct(sid) => {
-            if !visited_s.insert(sid.0) {
-                return true;
-            }
-            let ok = match structs.get(sid.0) {
-                Some(s) => match &s.kind {
-                    crate::hir::CheckedStructKind::Named(fields) => fields
-                        .iter()
-                        .all(|f| is_owned_ser_rec(&f.ty, structs, enums, visited_s, visited_e)),
-                    crate::hir::CheckedStructKind::Tuple(elems) => elems
-                        .iter()
-                        .all(|t| is_owned_ser_rec(t, structs, enums, visited_s, visited_e)),
-                    crate::hir::CheckedStructKind::Unit => true,
-                },
-                None => false,
-            };
-            visited_s.remove(&sid.0);
-            ok
-        }
-        CheckedTy::Enum(eid) => {
-            if !visited_e.insert(eid.0) {
-                return true;
-            }
-            let ok = match enums.get(eid.0) {
-                Some(e) => e.variants.iter().all(|v| match &v.kind {
-                    crate::hir::CheckedStructKind::Named(fields) => fields
-                        .iter()
-                        .all(|f| is_owned_ser_rec(&f.ty, structs, enums, visited_s, visited_e)),
-                    crate::hir::CheckedStructKind::Tuple(elems) => elems
-                        .iter()
-                        .all(|t| is_owned_ser_rec(t, structs, enums, visited_s, visited_e)),
-                    crate::hir::CheckedStructKind::Unit => true,
-                }),
-                None => false,
-            };
-            visited_e.remove(&eid.0);
-            ok
-        }
         _ => false,
     }
 }

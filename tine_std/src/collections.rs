@@ -642,6 +642,31 @@ impl<T: Eq + Hash> HashSet<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.map.keys()
     }
+
+    /// Visits values representing the union, i.e., all values in `self` followed by values in `other` not in `self`.
+    pub fn union<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a T> {
+        self.iter().chain(other.difference(self))
+    }
+
+    /// Visits values representing the intersection, iterating the smaller set first (tie-breaking on `self`).
+    pub fn intersection<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a T> {
+        let (small, large) = if self.len() <= other.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        small.iter().filter(move |item| large.contains(*item))
+    }
+
+    /// Visits values representing the difference, i.e., values in `self` that are not in `other`.
+    pub fn difference<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a T> {
+        self.iter().filter(move |item| !other.contains(*item))
+    }
+
+    /// Visits values representing the symmetric difference, i.e., `self.difference(other)` followed by `other.difference(self)`.
+    pub fn symmetric_difference<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a T> {
+        self.difference(other).chain(other.difference(self))
+    }
 }
 
 impl<T: fmt::Debug + Eq + Hash> fmt::Debug for HashSet<T> {

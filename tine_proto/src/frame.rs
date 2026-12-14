@@ -1,4 +1,4 @@
-//! §2.2 framed `eh-tine` wire protocol codec (JSON and optional ETF).
+//! §2.2 framed `eh-tine` wire protocol codec (Canonical RFC 8949 CBOR and UTF-8 JSON).
 //!
 //! Wire layout:
 //! `<<FrameLen:32/big-unsigned, HeaderLen:32/big-unsigned, Header:HeaderLen/binary, RawPayload/binary>>`
@@ -14,12 +14,16 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::etf::{decode_etf, encode_etf};
+use crate::cbor::{decode_cbor, encode_cbor, extract_best_effort_cbor_ids};
 
-/// Wire protocol identifier advertised in `welcome`.
+/// Wire protocol identifier advertised in `welcome` / `pong`.
 pub const PROTOCOL_NAME: &str = "eh-tine";
-/// Supported protocol version for `hello` / `welcome`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version for JSON fallback encoding.
+pub const PROTOCOL_VERSION_JSON: u32 = 1;
+/// Protocol version for canonical RFC 8949 CBOR encoding.
+pub const PROTOCOL_VERSION_CBOR: u32 = 2;
+/// Primary supported protocol version (`vsn: 2` CBOR).
+pub const PROTOCOL_VERSION: u32 = PROTOCOL_VERSION_CBOR;
 
 /// Default maximum control frame body size (4 MiB).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -47,13 +51,13 @@ impl Default for FrameLimits {
     }
 }
 
-/// Wire encoding negotiated during `hello` / `welcome`.
+/// Wire encoding negotiated during handshake (`hello`/`ping`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireEncoding {
     #[default]
     Json,
-    Etf,
+    Cbor,
 }
 
 impl WireEncoding {
@@ -61,7 +65,15 @@ impl WireEncoding {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Json => "json",
-            Self::Etf => "etf",
+            Self::Cbor => "cbor",
+        }
+    }
+
+    #[inline]
+    pub const fn protocol_version(self) -> u32 {
+        match self {
+            Self::Json => PROTOCOL_VERSION_JSON,
+            Self::Cbor => PROTOCOL_VERSION_CBOR,
         }
     }
 }
@@ -75,7 +87,7 @@ pub enum FrameError {
     FrameTooLarge { len: usize, max: usize },
     JsonNestingExceeded { depth: usize, max: usize },
     InvalidJson(String),
-    InvalidEtf(String),
+    InvalidCbor(String),
     InvalidHeader(String),
     ChunkTooLarge { len: usize, max: usize },
     HandshakeFailed(String),
@@ -97,7 +109,7 @@ impl FrameError {
             | Self::HandshakeFailed(_) => true,
             Self::JsonNestingExceeded { .. }
             | Self::InvalidJson(_)
-            | Self::InvalidEtf(_)
+            | Self::InvalidCbor(_)
             | Self::InvalidHeader(_)
             | Self::ChunkTooLarge { .. } => false,
         }
@@ -107,7 +119,7 @@ impl FrameError {
     pub const fn wire_kind(&self) -> &'static str {
         match self {
             Self::InvalidJson(_) => "invalid_json",
-            Self::InvalidEtf(_) => "invalid_etf",
+            Self::InvalidCbor(_) => "invalid_cbor",
             Self::FrameTooLarge { .. } => "frame_too_large",
             Self::JsonNestingExceeded { .. }
             | Self::InvalidHeader(_)
@@ -133,7 +145,7 @@ impl fmt::Display for FrameError {
                 write!(f, "JSON nesting depth {depth} exceeds maximum {max}")
             }
             Self::InvalidJson(msg) => write!(f, "invalid JSON header: {msg}"),
-            Self::InvalidEtf(msg) => write!(f, "invalid ETF header: {msg}"),
+            Self::InvalidCbor(msg) => write!(f, "invalid CBOR header: {msg}"),
             Self::InvalidHeader(msg) => write!(f, "invalid frame header: {msg}"),
             Self::ChunkTooLarge { len, max } => {
                 write!(f, "chunk frame length {len} exceeds maximum {max} bytes")
@@ -475,13 +487,14 @@ impl FrameCodec {
                     }
                 }
             }
-            WireEncoding::Etf => match decode_etf(header_bytes, self.limits.max_json_depth) {
+            WireEncoding::Cbor => match decode_cbor(header_bytes, self.limits.max_json_depth) {
                 Ok(val) => val,
                 Err(err) => {
+                    let (id, session_id) = extract_best_effort_cbor_ids(header_bytes);
                     return Err(RecoverableFrameError {
                         error: err,
-                        id: None,
-                        session_id: None,
+                        id,
+                        session_id,
                     });
                 }
             },
@@ -489,7 +502,7 @@ impl FrameCodec {
         if !header.is_object() {
             return Err(RecoverableFrameError {
                 error: FrameError::InvalidHeader(
-                    "frame header must be a JSON object or ETF map".into(),
+                    "frame header must be a JSON object or CBOR map".into(),
                 ),
                 id: None,
                 session_id: None,
@@ -555,7 +568,7 @@ impl FrameCodec {
             WireEncoding::Json => {
                 serde_json::to_vec(header).map_err(|e| FrameError::InvalidJson(e.to_string()))?
             }
-            WireEncoding::Etf => encode_etf(header)?,
+            WireEncoding::Cbor => encode_cbor(header)?,
         };
         assemble_wire_frame(&header_bytes, payload, max_frame_bytes)
     }
@@ -587,7 +600,7 @@ impl FrameCodec {
                 }
                 bytes
             }
-            WireEncoding::Etf => {
+            WireEncoding::Cbor => {
                 let val = serde_json::to_value(header)
                     .map_err(|e| FrameError::InvalidJson(e.to_string()))?;
                 if !val.is_object() {
@@ -595,7 +608,7 @@ impl FrameCodec {
                         "frame JsonHeader must be a JSON object".into(),
                     ));
                 }
-                encode_etf(&val)?
+                encode_cbor(&val)?
             }
         };
         assemble_wire_frame(&header_bytes, payload, max_frame_bytes)
@@ -641,62 +654,108 @@ impl FrameCodec {
         Ok(())
     }
 
-    /// Executes the server-side `hello` -> `welcome` handshake per §2.2, returning the
-    /// negotiated [`WireEncoding`] and updating `self.encoding`.
+    /// Executes the server-side `hello`/`ping` -> `welcome`/`pong` handshake per §2.2,
+    /// sniffing JSON vs CBOR on the first header, negotiating [`WireEncoding`],
+    /// and updating `self.encoding`.
     pub fn server_handshake_negotiate<R: Read, W: Write>(
         &mut self,
         reader: &mut R,
         writer: &mut W,
     ) -> Result<WireEncoding, FrameError> {
+        let Some(body) = read_raw_frame_body(reader, self.limits.max_frame_bytes)? else {
+            return Err(FrameError::UnexpectedEof);
+        };
+        if body.len() < 4 {
+            return Err(FrameError::HandshakeFailed(
+                "handshake frame body shorter than 4-byte HeaderLen".into(),
+            ));
+        }
+        let header_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        let Some(header_end) = 4usize.checked_add(header_len) else {
+            return Err(FrameError::HandshakeFailed(
+                "handshake HeaderLen overflow".into(),
+            ));
+        };
+        if header_end > body.len() {
+            return Err(FrameError::HandshakeFailed(format!(
+                "handshake HeaderLen {header_len} exceeds frame body length {}",
+                body.len()
+            )));
+        }
+        let header_bytes = &body[4..header_end];
+        let handshake_encoding = sniff_handshake_encoding(header_bytes)?;
         let frame = self
-            .read_frame_opt_with_encoding(reader, self.limits.max_frame_bytes, WireEncoding::Json)?
-            .ok_or(FrameError::UnexpectedEof)?;
+            .decode_frame_body_with_encoding(&body, self.limits.max_frame_bytes, handshake_encoding)
+            .map_err(|e| match e {
+                FrameError::FrameTooLarge { .. } => e,
+                other => FrameError::HandshakeFailed(other.to_string()),
+            })?;
         if !frame.payload.is_empty() {
             return Err(FrameError::HandshakeFailed(
-                "hello frame must not carry a binary payload".into(),
+                "handshake frame must not carry a binary payload".into(),
             ));
         }
         let op = frame.op().unwrap_or("");
-        if op != "hello" {
+        if op != "hello" && op != "ping" {
             return Err(FrameError::HandshakeFailed(format!(
-                "expected op `hello`, got `{op}`"
+                "expected op `hello` or `ping`, got `{op}`"
             )));
         }
-        let vsn = frame
-            .header
-            .get("vsn")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| FrameError::HandshakeFailed("missing integer `vsn` in hello".into()))?;
-        if vsn != u64::from(PROTOCOL_VERSION) {
+        let vsn = match frame.header.get("vsn") {
+            Some(v) => v.as_u64().ok_or_else(|| {
+                FrameError::HandshakeFailed("invalid non-integer `vsn` in handshake".into())
+            })?,
+            None if op == "ping" => u64::from(handshake_encoding.protocol_version()),
+            None => {
+                return Err(FrameError::HandshakeFailed(
+                    "missing integer `vsn` in hello".into(),
+                ));
+            }
+        };
+        if vsn != u64::from(PROTOCOL_VERSION_JSON) && vsn != u64::from(PROTOCOL_VERSION_CBOR) {
             return Err(FrameError::HandshakeFailed(format!(
-                "unsupported protocol version {vsn}, expected {PROTOCOL_VERSION}"
+                "unsupported protocol version {vsn}, expected {} or {}",
+                PROTOCOL_VERSION_JSON, PROTOCOL_VERSION_CBOR
             )));
         }
 
         let negotiated = match frame.header.get("encoding") {
-            None => WireEncoding::Json,
+            None => {
+                if vsn == u64::from(PROTOCOL_VERSION_CBOR) {
+                    WireEncoding::Cbor
+                } else {
+                    WireEncoding::Json
+                }
+            }
             Some(val) => match val.as_str() {
                 Some("json") => WireEncoding::Json,
-                Some("etf") => WireEncoding::Etf,
+                Some("cbor") => WireEncoding::Cbor,
                 _ => {
                     return Err(FrameError::HandshakeFailed(format!(
-                        "unsupported wire encoding `{val}` in hello"
+                        "unsupported wire encoding `{val}` in handshake"
                     )));
                 }
             },
         };
 
-        let welcome = serde_json::json!({
-            "op": "welcome",
-            "vsn": PROTOCOL_VERSION,
+        let resp_op = if op == "ping" { "pong" } else { "welcome" };
+        let resp_vsn = negotiated.protocol_version();
+        let mut welcome = serde_json::json!({
+            "op": resp_op,
+            "vsn": resp_vsn,
             "protocol": PROTOCOL_NAME,
             "encoding": negotiated.as_str(),
         });
+        if let Some(id) = frame.header.get("id").cloned()
+            && let Some(obj) = welcome.as_object_mut()
+        {
+            obj.insert("id".to_string(), id);
+        }
         let bytes = self.encode_frame_with_encoding(
             &welcome,
             &[],
             self.limits.max_frame_bytes,
-            WireEncoding::Json,
+            handshake_encoding,
         )?;
         writer.write_all(&bytes)?;
         writer.flush()?;
@@ -705,7 +764,7 @@ impl FrameCodec {
         Ok(negotiated)
     }
 
-    /// Executes the server-side `hello` -> `welcome` handshake per §2.2.
+    /// Executes the server-side `hello`/`ping` -> `welcome`/`pong` handshake per §2.2.
     pub fn server_handshake<R: Read, W: Write>(
         &mut self,
         reader: &mut R,
@@ -714,29 +773,32 @@ impl FrameCodec {
         self.server_handshake_negotiate(reader, writer).map(|_| ())
     }
 
-    /// Executes the client-side JSON `hello` -> `welcome` handshake per §2.2.
+    /// Executes the client-side `hello` -> `welcome` handshake using `self.encoding`.
     pub fn client_handshake<R: Read, W: Write>(
         &self,
         reader: &mut R,
         writer: &mut W,
     ) -> Result<JsonValue, FrameError> {
+        let enc = self.encoding;
+        let expected_vsn = enc.protocol_version();
         let hello = serde_json::json!({
             "op": "hello",
-            "vsn": PROTOCOL_VERSION,
+            "vsn": expected_vsn,
+            "encoding": enc.as_str(),
         });
         let bytes = self.encode_frame_with_encoding(
             &hello,
             &[],
             self.limits.max_frame_bytes,
-            WireEncoding::Json,
+            enc,
         )?;
         writer.write_all(&bytes)?;
         writer.flush()?;
 
         let frame = self
-            .read_frame_opt_with_encoding(reader, self.limits.max_frame_bytes, WireEncoding::Json)?
+            .read_frame_opt_with_encoding(reader, self.limits.max_frame_bytes, enc)?
             .ok_or(FrameError::UnexpectedEof)?;
-        validate_welcome(&frame)?;
+        validate_welcome(&frame, expected_vsn)?;
         Ok(frame.header)
     }
 
@@ -748,31 +810,32 @@ impl FrameCodec {
         writer: &mut W,
         encoding: WireEncoding,
     ) -> Result<JsonValue, FrameError> {
+        let expected_vsn = encoding.protocol_version();
         let hello = serde_json::json!({
             "op": "hello",
-            "vsn": PROTOCOL_VERSION,
+            "vsn": expected_vsn,
             "encoding": encoding.as_str(),
         });
         let bytes = self.encode_frame_with_encoding(
             &hello,
             &[],
             self.limits.max_frame_bytes,
-            WireEncoding::Json,
+            encoding,
         )?;
         writer.write_all(&bytes)?;
         writer.flush()?;
 
         let frame = self
-            .read_frame_opt_with_encoding(reader, self.limits.max_frame_bytes, WireEncoding::Json)?
+            .read_frame_opt_with_encoding(reader, self.limits.max_frame_bytes, encoding)?
             .ok_or(FrameError::UnexpectedEof)?;
-        validate_welcome(&frame)?;
+        validate_welcome(&frame, expected_vsn)?;
 
         match encoding {
-            WireEncoding::Etf => {
+            WireEncoding::Cbor => {
                 let server_enc = frame.header.get("encoding").and_then(|v| v.as_str());
-                if server_enc != Some("etf") {
+                if server_enc != Some("cbor") {
                     return Err(FrameError::HandshakeFailed(format!(
-                        "server did not accept `etf` encoding (welcome encoding: {server_enc:?})"
+                        "server did not accept `cbor` encoding (welcome encoding: {server_enc:?})"
                     )));
                 }
             }
@@ -792,7 +855,20 @@ impl FrameCodec {
     }
 }
 
-fn validate_welcome(frame: &RawFrame) -> Result<(), FrameError> {
+fn sniff_handshake_encoding(header_bytes: &[u8]) -> Result<WireEncoding, FrameError> {
+    let idx = skip_json_ws(header_bytes, 0);
+    if header_bytes.get(idx).copied() == Some(b'{') {
+        return Ok(WireEncoding::Json);
+    }
+    if matches!(header_bytes.first().copied(), Some(0xa0..=0xbf)) {
+        return Ok(WireEncoding::Cbor);
+    }
+    Err(FrameError::HandshakeFailed(
+        "handshake header must be a JSON object or CBOR map".into(),
+    ))
+}
+
+fn validate_welcome(frame: &RawFrame, expected_vsn: u32) -> Result<(), FrameError> {
     let op = frame.op().unwrap_or("");
     if op != "welcome" {
         return Err(FrameError::HandshakeFailed(format!(
@@ -800,9 +876,9 @@ fn validate_welcome(frame: &RawFrame) -> Result<(), FrameError> {
         )));
     }
     let vsn = frame.header.get("vsn").and_then(|v| v.as_u64()).unwrap_or(0);
-    if vsn != u64::from(PROTOCOL_VERSION) {
+    if vsn != u64::from(expected_vsn) {
         return Err(FrameError::HandshakeFailed(format!(
-            "welcome version mismatch: {vsn}"
+            "welcome version mismatch: expected {expected_vsn}, got {vsn}"
         )));
     }
     let proto = frame

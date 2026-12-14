@@ -38,20 +38,14 @@ pub struct LoadedFixture {
     pub sim_fixture: SimFixture,
     pub checker: CheckerSpec,
     pub solution_rs: String,
-    pub baseline_js: String,
-    pub baseline_sh: String,
     pub code_metrics: TaskCodeMetrics,
 }
 
-/// Code size and approximate token counts for all three task implementations.
+/// Code size and approximate token counts for the Tine solution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCodeMetrics {
     pub tine_bytes: usize,
     pub tine_tokens: usize,
-    pub js_bytes: usize,
-    pub js_tokens: usize,
-    pub bash_bytes: usize,
-    pub bash_tokens: usize,
 }
 
 /// Result of validating program stdout and `work/` outputs against [`CheckerSpec`].
@@ -107,8 +101,7 @@ pub fn discover_fixtures(fixtures_dir: &Path) -> Result<Vec<PathBuf>, BenchError
     Ok(dirs)
 }
 
-/// Loads a single benchmark fixture directory (`fixture.json`, `repo/`, `solution.rs`,
-/// `baseline.js`, `baseline.sh`).
+/// Loads a single benchmark fixture directory (`fixture.json`, `repo/`, `solution.rs`).
 pub fn load_fixture(task_dir: &Path) -> Result<LoadedFixture, BenchError> {
     let fixture_json_path = task_dir.join("fixture.json");
     let raw_json = fs::read_to_string(&fixture_json_path).map_err(|e| {
@@ -133,8 +126,6 @@ pub fn load_fixture(task_dir: &Path) -> Result<LoadedFixture, BenchError> {
     }
 
     let solution_rs = fs::read_to_string(task_dir.join("solution.rs"))?;
-    let baseline_js = fs::read_to_string(task_dir.join("baseline.js"))?;
-    let baseline_sh = fs::read_to_string(task_dir.join("baseline.sh"))?;
 
     let id = if parsed.sim.id.is_empty() {
         task_dir
@@ -154,10 +145,6 @@ pub fn load_fixture(task_dir: &Path) -> Result<LoadedFixture, BenchError> {
     let code_metrics = TaskCodeMetrics {
         tine_bytes: solution_rs.len(),
         tine_tokens: estimate_tokens(&solution_rs),
-        js_bytes: baseline_js.len(),
-        js_tokens: estimate_tokens(&baseline_js),
-        bash_bytes: baseline_sh.len(),
-        bash_tokens: estimate_tokens(&baseline_sh),
     };
 
     Ok(LoadedFixture {
@@ -168,8 +155,6 @@ pub fn load_fixture(task_dir: &Path) -> Result<LoadedFixture, BenchError> {
         sim_fixture: parsed.sim,
         checker: parsed.checker,
         solution_rs,
-        baseline_js,
-        baseline_sh,
         code_metrics,
     })
 }

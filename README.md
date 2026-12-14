@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/p-j-r/tine/actions/workflows/ci.yml/badge.svg)](https://github.com/p-j-r/tine/actions/workflows/ci.yml?query=branch%3Amain)
 
-Language models already write good Rust. Tine accepts a strict subset of it and runs it in a small virtual machine, so a coordinator can drive hundreds of agents without starting a process for each step. Checking a program takes about 3 ms; a typical coordination program from the benchmark runs in 1–2 ms.
+Language models already write good Rust. Tine accepts a strict subset of it and runs it in a pure interpreter-only bytecode virtual machine (no JIT, Wasm runtime, or external compiler), so a coordinator can drive hundreds of agents without starting a process for each step. Checking a program takes about 3 ms; a typical coordination program from the benchmark runs in 1–2 ms.
 
 A Tine program starts with nothing. Everything it may touch arrives as a handle on `cx`: a read-only view of a repository, a scratch folder, the right to spawn agents within a budget. Handles can be narrowed and passed on, but never forged.
 
@@ -12,30 +12,39 @@ And it stays Rust. Compile the same program with `rustc` and you get the same ou
 
 ## Install
 
-### Prebuilt binaries (recommended)
+### Installer script (recommended)
 
-Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) from [GitHub Releases](https://github.com/p-j-r/tine/releases), verify `SHA256SUMS.txt`, and unpack:
+[`scripts/install.sh`](scripts/install.sh) detects your OS/architecture (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`), downloads `SHA256SUMS.txt`, refuses unverified archives (fail-closed SHA-256 verification), and installs `tine` to `~/.local/bin`:
+
+```sh
+curl -fsSL https://github.com/p-j-r/tine/releases/latest/download/install.sh | sh
+```
+
+Pin a release tag or custom target directory with `TINE_VERSION` / `TINE_INSTALL_DIR` (or run `sh scripts/install.sh` from a checkout).
+
+### Manual release download
+
+Download `tine-v0.3.0-<target>.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/p-j-r/tine/releases), verify the checksum, and unpack:
 
 ```bash
-tar -xzf tine-v0.2.0-<target>.tar.gz
-cd tine-v0.2.0-<target>
+sha256sum -c SHA256SUMS.txt --ignore-missing   # or: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf tine-v0.3.0-<target>.tar.gz
+cd tine-v0.3.0-<target>
 ./tine --version
 ```
 
-**macOS:** The prebuilt binary is unsigned; if Gatekeeper blocks it on first run, clear the quarantine attribute after extracting:
+**macOS:** Release builds are Developer ID signed and notarized when Apple signing secrets are configured; if you download an unsigned build and Gatekeeper blocks it on first run, clear the quarantine attribute once after extracting:
 
 ```bash
 xattr -d com.apple.quarantine ./tine
 ```
 
-Each release archive is self-contained and bundles `tine`, this `README.md`, [`docs/wire-protocol.md`](docs/wire-protocol.md) (`wire-protocol.md`), [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md) (`rust_tool_doc.md`), [`docs/examples/serve_client.py`](docs/examples/serve_client.py), [`fixtures/task_01_sql_audit/`](fixtures/task_01_sql_audit), and [`fixtures/task_vc_demo/`](fixtures/task_vc_demo). Prebuilt binaries enable `sim` (`--fixture`, `--vc`) and omit `wasm-fastpath`.
+Each release archive is self-contained and bundles `tine`, this [`README.md`](README.md), [`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT), [`docs/wire-protocol.md`](docs/wire-protocol.md) (`wire-protocol.md`), [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md) (`rust_tool_doc.md`), [`fixtures/README.md`](fixtures/README.md), [`fixtures/task_01_sql_audit/`](fixtures/task_01_sql_audit), and [`fixtures/task_vc_demo/`](fixtures/task_vc_demo). Prebuilt binaries enable `sim` (`--fixture`, `--vc`, `tine resume`).
 
 ### From source
 
 ```bash
 cargo install --git https://github.com/p-j-r/tine tine_cli
-# Optional: enable Wasmtime compiled pure-helper fast path
-cargo install --git https://github.com/p-j-r/tine tine_cli --features wasm-fastpath
 ```
 
 ## Example
@@ -140,7 +149,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 ```
 
-While the agents work, the coordinator can be saved to bytes and resumed when their reports arrive (see [`docs/examples/serve_client.py`](docs/examples/serve_client.py) for an end-to-end `snapshot` / `restore` / `resume` example). Outside a live host, `tine run --fixture` plays the agents' part with scripted replies, so the program runs as-is: `tine run fixtures/task_01_sql_audit/solution.rs --fixture fixtures/task_01_sql_audit` prints `2 of 4 modules flagged`.
+While the agents work, the coordinator can be saved to bytes and resumed when their reports arrive (see [`docs/wire-protocol.md`](docs/wire-protocol.md) for the `snapshot` / `restore` / `resume` wire lifecycle). Outside a live host, `tine run --fixture` plays the agents' part with scripted replies, so the program runs as-is: `tine run fixtures/task_01_sql_audit/solution.rs --fixture fixtures/task_01_sql_audit` prints `2 of 4 modules flagged`.
 
 ## Guarantees
 
@@ -158,9 +167,9 @@ While the agents work, the coordinator can be saved to bytes and resumed when th
 | `cx.repo` | Read-only access to a local workspace (`glob`, `read`, `read_dir`, `file`, `subdir`; enabled by `--repo`, `--fixture`, `--profile local`, or `grant.repo_dir`) |
 | `cx.work` | A read-write scratch folder for the run |
 | `cx.agents` | Spawn child agents, send to them, wait for them (`join_all`, `join_any`) |
-| `cx.judge` | Quick yes/no questions to a small model |
-| `cx.exec` | Bash jobs in the host's execution pool, when the grant allows it |
-| `cx.transcript` | Read and propose edits to the session transcript |
+| `cx.judge` | Structured judge evaluations (`ask`, `judge`, `noul`, `choice`, `score`) and command safety checks (`check_command`) |
+| `cx.exec` | Shell job execution (`run`, `bash`, `exec`) in the host's execution pool, when the grant allows it |
+| `cx.transcript` | Read transcript turns (`read`), propose edits (`propose_edits`), and inspect prefix-cache `stats` |
 | `cx.clock`, `cx.rand` | Time and randomness, recorded for replay |
 
 The full, generated API reference is [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md).
@@ -184,8 +193,7 @@ The full, generated API reference is [`docs/generated/rust_tool_doc.md`](docs/ge
 ## Requirements
 
 - **Prebuilt binaries:** No Rust toolchain required.
-- **Building from source / `tine-dev oracle` / `--fast-path`:** Rust 1.100+ with edition 2024 (`rustc` on `PATH` for `tine-dev oracle` and compiled fast-path helpers).
-- **Examples & benchmarks:** Python 3 for [`docs/examples/serve_client.py`](docs/examples/serve_client.py); Node.js, Bash, `jq`, and Python 3 for `tine_bench`.
+- **Building from source / `tine-dev oracle` / `tine-dev bench`:** Rust 1.100+ with edition 2024 (`rustc` on `PATH` for `tine-dev oracle` and `tine_bench`).
 
 ## More commands
 
@@ -193,20 +201,29 @@ The full, generated API reference is [`docs/generated/rust_tool_doc.md`](docs/ge
 # From a checkout, install the slim `tine` binary
 cargo install --path tine_cli
 
-# Check a program (Wot `cx.vc` default, read-only Wot, or local `cx.repo`)
+# Check a program (Wot `cx.vc` default, JSON diagnostics, read-only Wot, or local `cx.repo`)
 tine check fixtures/task_vc_demo/task.rs
+tine check fixtures/task_vc_demo/task.rs --json
 tine check fixtures/task_vc_demo/task.rs --profile wot-ro
 tine check fixtures/task_01_sql_audit/solution.rs --profile local
 
-# Run against local/Git cx.vc mounts or a scripted fixture, emit JSON, and record a replay log
+# Run against local/Git cx.vc mounts or a scripted fixture, configure limits, emit JSON, and record a replay log
 tine run my_vc_task.rs --vc demo=./my-folder
 tine run my_vc_task.rs --vc demo=git:./my-git-repo
 tine run fixtures/task_01_sql_audit/solution.rs \
-  --fixture fixtures/task_01_sql_audit --record /tmp/sql_audit.jsonl --json
+  --fixture fixtures/task_01_sql_audit \
+  --seed 42 --fuel-limit 100000000 --mem-bytes 67108864 --timeout-ms 5000 \
+  --record /tmp/sql_audit.jsonl --json
+
+# Pause before a host call to save a snapshot, then resume with raised limits (`sim` enabled)
+tine run fixtures/task_01_sql_audit/solution.rs \
+  --fixture fixtures/task_01_sql_audit \
+  --pause-at clock.now --snapshot-out /tmp/audit.snap
+tine resume fixtures/task_01_sql_audit/solution.rs /tmp/audit.snap --fuel-limit 200000000
 
 # Control deterministic RNG/clock seeds, or use real wall-clock time (requires --record)
 tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo \
-  --rand-seed 42 --clock-ms 1700000000000
+  --seed 42 --clock-ms 1700000000000
 tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo \
   --clock real --record /tmp/real_run.jsonl
 
@@ -224,19 +241,19 @@ TINE_SNAP_KEY_HEX=<hex> tine snap verify state.snap --tag hmac-sha256:...
 
 # Serve the framed wire protocol ("eh-tine") for an Erlang Port (fds 3 & 4) or over stdin/stdout
 tine serve --nouse-stdio
-python3 docs/examples/serve_client.py
 ```
 
 Maintainer commands live in `tine-dev` (`cargo run -p tine_dev -- ...`):
 
 ```bash
-# Run the 55-task benchmark suite, differential oracle, or interface generator
+# Run the 55-task benchmark suite, differential oracle, fixture validator, or interface generator
 cargo run -p tine_dev -- bench --fixtures fixtures \
   --out docs/bench-report.md --json-out docs/bench-report.json
 cargo run -p tine_dev -- oracle fixtures/task_01_sql_audit/solution.rs \
   --fixture fixtures/task_01_sql_audit
 cargo run -p tine_dev -- replay fixtures/task_01_sql_audit/solution.rs \
   --log /tmp/sql_audit.jsonl --oracle
+cargo run -p tine_dev -- fixture validate fixtures --check-source
 cargo run -p tine_dev -- ifgen --check
 ```
 
@@ -244,7 +261,6 @@ cargo run -p tine_dev -- ifgen --check
 
 ```bash
 cargo test --workspace
-cargo test -p tine_host --features wasm-fastpath
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --manifest-path fuzz/Cargo.toml
 cargo run -p tine_dev -- ifgen --check   # generated files match tine_std/src/cx.rs
@@ -254,34 +270,33 @@ cargo run -p tine_dev -- ifgen --check   # generated files match tine_std/src/cx
 
 | Crate | Milestone | What it does |
 |---|---|---|
-| [`tine_proto`](https://github.com/p-j-r/tine/blob/main/tine_proto/src/lib.rs) | R2 | Dependency-light `"eh-tine"` wire codec (JSON & ETF), `CapProfile` bitmasks, request/grant schemas, and Wot path/error helpers |
-| [`tine_std`](https://github.com/p-j-r/tine/blob/main/tine_std/src/lib.rs) | T0 | The standard library and `Cx` capabilities (`cx.vc` Wot default, `cx.repo`, `cx.work`, ...); deterministic `HashMap`/`HashSet`; `json`, `regex`, `diff`, `path`, `csv`, `hash`; shared strict `reply_schema` validators; optional `sim` (`--vc` folder/Git & fixture hosts) |
-| [`tine_syntax`](https://github.com/p-j-r/tine/blob/main/tine_syntax/src/lib.rs) | T1 | Lossless, error-tolerant Rust 2024 parser (built on `ra_ap_syntax`) |
-| [`tine_ifgen`](https://github.com/p-j-r/tine/blob/main/tine_ifgen/src/lib.rs) | T0 | Generates the checker's capability table, the Erlang dispatch table, the tool reference, and the wire method table from `tine_std/src/cx.rs` and `tine_std/src/reply_schema.rs` |
-| [`tine_check`](https://github.com/p-j-r/tine/blob/main/tine_check/src/lib.rs) | T1, T2, T7 | Subset lints (`T0001`–`T0016`), type inference, traits, monomorphization, the local borrow checker (`T0201`–`T0205`), library modules, purity analysis |
-| [`tine_bc`](https://github.com/p-j-r/tine/blob/main/tine_bc/src/lib.rs) | T3 | Register bytecode (80+ opcodes), compiler, binary format (`TBC1`), `blake3:` hashes |
-| [`tine_vm`](https://github.com/p-j-r/tine/blob/main/tine_vm/src/lib.rs) | T3, T4, T7 | Non-recursive VM, metered heap with deterministic mark-and-sweep GC, fuel and per-function profiles, opaque capabilities, suspend and resume |
-| [`tine_snap`](https://github.com/p-j-r/tine/blob/main/tine_snap/src/lib.rs) | T5 | Snapshot format (V1, V2, V3 and migrations between them), checksums, HMAC helpers, JSONL replay logs with provenance headers |
-| [`tine_oracle`](https://github.com/p-j-r/tine/blob/main/tine_oracle/src/lib.rs) | T3, T5, T6 | Differential testing against `rustc --edition 2024 -C overflow-checks=yes` |
-| [`tine_host`](https://github.com/p-j-r/tine/blob/main/tine_host/src/lib.rs) | T4, T6, T7 | The Erlang Port / `"eh-tine"` protocol server: non-blocking Port multiplexing (`nouse_stdio`, JSON/ETF, `stop` preemption & `max_time_ms`), bounded `Arc<BcModule>` bytecode cache, confined local `repo`/`work`/`clock`/`rand`, CoW overlays, `cx.vc` grant narrowing and Wot error mapping, library modules, and opt-in compiled fast path (`wasmtime` via `wasm-fastpath`, 20-call shadow checks) |
-| [`tine_bench`](https://github.com/p-j-r/tine/blob/main/tine_bench/src/lib.rs) | T1, T4, T6 | The 55-task benchmark (Tine VM, Tine under `rustc`, Node.js, Bash) |
-| [`tine_cli`](https://github.com/p-j-r/tine/blob/main/tine_cli/src/main.rs) | T4–T7 | Slim shipping `tine` binary (`check`, `run`, `replay`, `snap`, `serve`) |
-| [`tine_dev`](https://github.com/p-j-r/tine/blob/main/tine_dev/src/main.rs) | T0–T7 | Maintainer `tine-dev` CLI (`ifgen`, `oracle`, `bench`, `replay --oracle`) |
-| [`fuzz`](https://github.com/p-j-r/tine/blob/main/fuzz/Cargo.toml) | T6 | `cargo-fuzz` targets for the parser, checker, bytecode, VM, snapshots and frames |
+| [`tine_proto`](tine_proto/src/lib.rs) | R2 | Dependency-light `"eh-tine"` wire codec (Canonical RFC 8949 CBOR `vsn: 2` & UTF-8 JSON `vsn: 1`), `CapProfile` bitmasks, request/`FsGrantConfig` schemas, and Wot path/error helpers |
+| [`tine_std`](tine_std/src/lib.rs) | T0 | The standard library and `Cx` capabilities (`cx.vc` Wot default, `cx.repo`, `cx.work`, ...); deterministic `HashMap`/`HashSet` (with set algebra); `json`, `regex`, `diff`, `path`, `csv`, `hash`; shared strict `reply_schema` validators; optional `sim` (`--vc` folder/Git & fixture hosts) |
+| [`tine_syntax`](tine_syntax/src/lib.rs) | T1 | Lossless, error-tolerant Rust 2024 parser (built on `ra_ap_syntax`) |
+| [`tine_ifgen`](tine_ifgen/src/lib.rs) | T0 | Generates the checker's capability table, the Erlang dispatch table, the tool reference, and the wire method table from `tine_std/src/cx.rs` and `tine_std/src/reply_schema.rs` |
+| [`tine_check`](tine_check/src/lib.rs) | T1, T2 | Subset lints (`T0001`–`T0015`), type inference, traits (`Box<dyn Fn*>`), monomorphization, the local borrow checker (`T0201`–`T0205`), library modules |
+| [`tine_bc`](tine_bc/src/lib.rs) | T3 | Register bytecode (80+ opcodes), compiler, binary format (`TBC1`), `blake3:` hashes |
+| [`tine_vm`](tine_vm/src/lib.rs) | T3, T4 | Pure interpreter-only non-recursive bytecode VM, pre-charged built-in fuel, metered heap with deterministic mark-and-sweep GC, opaque capabilities, suspend and resume |
+| [`tine_snap`](tine_snap/src/lib.rs) | T5 | Snapshot format (V1, V2, V3 and migrations between them), checksums, HMAC helpers, JSONL replay logs with provenance headers |
+| [`tine_oracle`](tine_oracle/src/lib.rs) | T3, T5, T6 | Differential testing against `rustc --edition 2024 -C overflow-checks=yes` |
+| [`tine_host`](tine_host/src/lib.rs) | T4, T6 | The Erlang Port / `"eh-tine"` protocol server: non-blocking Port multiplexing (`nouse_stdio`, CBOR `vsn: 2` / JSON `vsn: 1`, `ping`/`pong`, `start_session`/`stop_session`, `call_id`, recoverable `fuel_exhausted`/`mem_exhausted` snapshots, `max_time_ms`), bounded `Arc<BcModule>` bytecode cache, confined local `repo`/`work`/`clock`/`rand` with `fs` `ro`/`rw`/`deny` grants, CoW overlays, `cx.vc` grant narrowing and Wot error mapping, and library modules |
+| [`tine_bench`](tine_bench/src/lib.rs) | T1, T4, T6 | The 55-task benchmark (Tine VM vs Tine under `rustc` parity and latency) |
+| [`tine_cli`](tine_cli/src/main.rs) | T4–T7 | Slim shipping `tine` binary (`check`, `run`, `resume`, `replay`, `snap`, `serve`) |
+| [`tine_dev`](tine_dev/src/main.rs) | T0–T7 | Maintainer `tine-dev` CLI (`ifgen`, `oracle`, `bench`, `replay --oracle`, `fixture validate`) |
+| [`fuzz`](fuzz/Cargo.toml) | T6 | `cargo-fuzz` targets for the parser, checker, bytecode, VM, snapshots and frames |
 
 ## Status
 
-All milestones (T0–T7) are implemented (`v0.2.0`). `tine_cli` is the sole `default-members` slim shipping binary (built on `tine_proto`, with `sim` enabled by default for local/fixture runs and `wasm-fastpath` opt-in via `--features wasm-fastpath`). Wot (`cx.vc`) is the default capability profile (`CapProfile`), while local/Git repositories remain configurable (`--vc`, `--repo`, `--fixture`, `--profile local`, `grant.repo_dir`). `tine serve` supports Erlang `--nouse-stdio` (fds 3 & 4), optional ETF framing, zero-copy `RawPayload` VC transfers, strict host-reply validation (`bad_reply`), recoverable header-decode errors, a bounded LRU `Arc<BcModule>` bytecode cache across lean paused sessions, and non-blocking worker-pool Port multiplexing (`stop` cancellation and `max_time_ms`). When `--fast-path` is enabled with `wasm-fastpath`, pure helpers compile to `wasm32` in Wasmtime with fuel, memory and timeout limits and a private `0700` BLAKE3-verified cache (an opt-in native runner is available via `--fast-path-native`).
+Tine v0.3.0 runs as a pure interpreter-only bytecode VM (`tine_cli` is the sole `default-members` slim shipping binary, with `sim` enabled by default for local/fixture runs and `--no-default-features` free of `sim`/`tempfile`). Wot (`cx.vc`) is the default capability profile (`CapProfile`), while local/Git repositories remain configurable (`--vc`, `--repo`, `--fixture`, `--profile local`, `grant.repo_dir`, `grant.fs`). `tine serve` supports Erlang `--nouse-stdio` (fds 3 & 4), Canonical RFC 8949 CBOR (`vsn: 2`) primary + UTF-8 JSON (`vsn: 1`) fallback framing, `ping`/`pong`, `start_session`/`stop_session`, per-call `call_id` correlation, recoverable `fuel_exhausted`/`mem_exhausted` snapshot retention, zero-copy `RawPayload` VC transfers, strict host-reply validation (`bad_reply`), recoverable header-decode errors (`invalid_cbor`/`invalid_json`), a bounded LRU `Arc<BcModule>` bytecode cache across lean paused sessions, and non-blocking worker-pool Port multiplexing (`stop_session` cancellation and `max_time_ms`).
 
 ## Documentation
 
 - [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md): generated `rust(code)` API and subset reference.
-- [`docs/wire-protocol.md`](docs/wire-protocol.md): concise `"eh-tine"` wire protocol reference (JSON/ETF framing, `--nouse-stdio`, `RawPayload`, `CapProfile`, strict reply validation, and Wot error mapping).
-- [`docs/examples/serve_client.py`](docs/examples/serve_client.py): minimal Python 3 reference client for `tine serve` (`start` -> `host_call` -> `snapshot` -> `restore` -> `resume` -> `done`).
-- [`fixtures/README.md`](fixtures/README.md): the 55 benchmark tasks, `task_vc_demo`, and `fixture.json` schema.
-- [`docs/tine-spec-v1.md`](https://github.com/p-j-r/tine/blob/main/docs/tine-spec-v1.md): the frozen v1 specification, with the decisions on open questions.
-- [`DECISIONS.md`](https://github.com/p-j-r/tine/blob/main/DECISIONS.md): the decision log.
-- [`docs/bench-report.md`](https://github.com/p-j-r/tine/blob/main/docs/bench-report.md): benchmark results and fuel profiles.
+- [`docs/wire-protocol.md`](docs/wire-protocol.md): concise `"eh-tine"` wire protocol reference (Canonical RFC 8949 CBOR `vsn: 2` / JSON `vsn: 1` framing, `--nouse-stdio`, `RawPayload`, `CapProfile`, `grant.fs`, strict reply validation, `fuel_exhausted`/`mem_exhausted` recovery, and Wot error mapping).
+- [`fixtures/README.md`](fixtures/README.md): the 56 fixtures (55 benchmark tasks + `task_vc_demo`), `fixture.json` schema, and `tine-dev fixture validate`.
+- [`docs/tine-spec-v1.md`](docs/tine-spec-v1.md): the v1 + v0.3.0 specification, with decisions on open questions.
+- [`DECISIONS.md`](DECISIONS.md): the decision and retirement log (including git archive restoration commands).
+- [`docs/bench-report.md`](docs/bench-report.md): benchmark results and fuel profiles.
 
 ## License
 

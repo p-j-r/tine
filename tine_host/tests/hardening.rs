@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -11,10 +10,9 @@ use serde_json::json;
 use tempfile::TempDir;
 use tine_bc::BcModule;
 use tine_check::{CheckOptions, check_source};
-use tine_host::fastpath::FastPathConfig;
 use tine_host::frame::{
-    DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_JSON_DEPTH, FrameCodec, FrameError, FrameLimits,
-    RawFrame, check_json_depth,
+    DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_JSON_DEPTH, FrameCodec, FrameError, RawFrame,
+    check_json_depth,
 };
 use tine_host::local_caps::{LocalCaps, LocalCapsConfig};
 use tine_host::server::{HostServer, HostServerConfig};
@@ -39,24 +37,12 @@ fn compile_tine(source: &str) -> BcModule {
     tine_bc::compile_program(&checked.program).expect("bytecode compile should succeed")
 }
 
-fn make_server_cfg(cache_dir: PathBuf) -> HostServerConfig {
-    HostServerConfig {
-        frame_limits: FrameLimits::default(),
-        fastpath: FastPathConfig {
-            enabled: false,
-            cache_dir,
-            ..FastPathConfig::default()
-        },
-        blob_store_dir: None,
-        auto_promote_fastpath: false,
-        wait_fastpath_on_done: false,
-        vc_replay_by_object_id: false,
-        ..HostServerConfig::default()
-    }
+fn make_server_cfg() -> HostServerConfig {
+    HostServerConfig::default()
 }
 
-fn new_server(tmp: &TempDir) -> HostServer {
-    HostServer::new(make_server_cfg(tmp.path().join("fp_cache")))
+fn new_server(_tmp: &TempDir) -> HostServer {
+    HostServer::new(make_server_cfg())
 }
 
 fn start_frame(
@@ -307,8 +293,14 @@ pub async fn run(_cx: Cx) -> Result<()> {
         let sid = format!("huge_{idx}");
         let resp = srv.handle_frame(&start_frame(&sid, src, json!({}), json!({})));
         assert_eq!(resp[0].op(), Some("limit"));
-        assert_eq!(resp[0].header["kind"], "memory");
+        assert_eq!(resp[0].header["kind"], "mem_exhausted");
+        assert_eq!(resp[0].header["recoverable"], true);
         assert!(resp[0].header["peak_memory_bytes"].as_u64().unwrap() < 1024 * 1024);
+        assert!(srv.has_session(&sid));
+        srv.handle_frame(&RawFrame::json(json!({
+            "op": "stop",
+            "session_id": sid
+        })));
         assert!(!srv.has_session(&sid));
     }
 }
@@ -364,7 +356,13 @@ pub async fn run(_cx: Cx) -> Result<()> {
             json!({ "max_fuel": 25_000 }),
         ));
         assert_eq!(resp[0].op(), Some("limit"));
-        assert_eq!(resp[0].header["kind"], "fuel");
+        assert_eq!(resp[0].header["kind"], "fuel_exhausted");
+        assert_eq!(resp[0].header["recoverable"], true);
+        assert!(srv.has_session(&sid));
+        srv.handle_frame(&RawFrame::json(json!({
+            "op": "stop",
+            "session_id": sid
+        })));
         assert!(!srv.has_session(&sid));
     }
 }
@@ -886,7 +884,7 @@ pub async fn run(cx: Cx) -> Result<()> {
     let r5 = cx.repo.write("repo_pwn.txt", "evil").await;
     assert!(matches!(r5, Err(TineError::PermissionDenied(_))));
 
-    let r6 = cx.exec.run("echo pwn", 5).await;
+    let r6 = cx.exec.run("echo pwn", None).await;
     assert!(matches!(r6, Err(TineError::PermissionDenied(_))));
 
     println!("attenuation_verified");
@@ -925,7 +923,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         ),
         (
             "allow_judge",
-            "let _ = cx.judge.ask(\"q\", vec![\"ok?\".to_string()]).await;",
+            "let _ = cx.judge.ask(JsonValue::String(\"q\".into()), vec![JudgeQuestion::noul(\"q1\", \"ok?\")], None).await;",
         ),
         ("allow_transcript", "let _ = cx.transcript.read().await;"),
     ];
@@ -1056,8 +1054,7 @@ fn escape_10_wire_frame_oversized_and_10000_deep_json_bomb_preparse() {
     // 3. Streaming HostServer::serve rejects fatal oversized FrameLen with Err(FrameTooLarge)
     //    AND recovers cleanly on post-read_exact 10,000-deep JSON nesting bombs (P19/F14).
     let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
-    let tmp = TempDir::new().unwrap();
-    let cfg = make_server_cfg(tmp.path().join("fp"));
+    let cfg = make_server_cfg();
     let t = thread::spawn(move || {
         let mut srv = HostServer::new(cfg);
         srv.serve(&mut s_r, &mut s_w)
@@ -1083,7 +1080,7 @@ fn escape_10_wire_frame_oversized_and_10000_deep_json_bomb_preparse() {
 
     // Recoverable JSON nesting bomb: emits `error` (`invalid_request`) and keeps serving!
     let ((mut c_r2, mut c_w2), (mut s_r2, mut s_w2)) = duplex_pipes();
-    let cfg2 = make_server_cfg(tmp.path().join("fp2"));
+    let cfg2 = make_server_cfg();
     let t2 = thread::spawn(move || {
         let mut srv = HostServer::new(cfg2);
         srv.serve(&mut s_r2, &mut s_w2)
@@ -1519,4 +1516,251 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(vm1_pauses[1], s2_a.payload);
     assert_eq!(vm1_pauses, vm2_pauses);
     assert_eq!(vm1_final, vm2_final);
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_grant_ro_rw_deny_symlinks_and_spawn_attenuation_enforced() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let work_dir = tmp.path().join("work");
+
+    std::fs::create_dir_all(repo_dir.join("docs/secret")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("other")).unwrap();
+    std::fs::write(repo_dir.join("docs/guide.md"), "public-guide").unwrap();
+    std::fs::write(repo_dir.join("docs/tls.key"), "KEY_DENIED").unwrap();
+    std::fs::write(repo_dir.join("docs/secret/token.txt"), "TOKEN_DENIED").unwrap();
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+    std::fs::write(repo_dir.join("src/notes.txt"), "outside-ro-glob").unwrap();
+    std::fs::write(repo_dir.join("other/secret.txt"), "OUTSIDE_RO").unwrap();
+    std::fs::write(repo_dir.join("root.key"), "ROOT_KEY_DENIED").unwrap();
+
+    // Symlinks INSIDE repo_dir pointing from allowed `docs/` into denied/outside paths
+    symlink(
+        repo_dir.join("docs/secret/token.txt"),
+        repo_dir.join("docs/link_to_secret"),
+    )
+    .unwrap();
+    symlink(
+        repo_dir.join("other/secret.txt"),
+        repo_dir.join("docs/link_to_other"),
+    )
+    .unwrap();
+    symlink(
+        repo_dir.join("docs/secret"),
+        repo_dir.join("docs/link_dir_secret"),
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(work_dir.join("docs/secret")).unwrap();
+    std::fs::create_dir_all(work_dir.join("out/locked")).unwrap();
+    std::fs::create_dir_all(work_dir.join("other")).unwrap();
+    std::fs::write(work_dir.join("docs/guide.md"), "work-ro-guide").unwrap();
+    std::fs::write(work_dir.join("docs/secret/k.txt"), "WORK_SECRET").unwrap();
+    std::fs::write(work_dir.join("out/existing.txt"), "work-rw").unwrap();
+    std::fs::write(work_dir.join("out/locked/x.txt"), "LOCKED").unwrap();
+    std::fs::write(work_dir.join("other/x.txt"), "OUTSIDE").unwrap();
+    symlink(
+        work_dir.join("docs/guide.md"),
+        work_dir.join("out/link_to_ro"),
+    )
+    .unwrap();
+
+    let guest_src = r#"
+use tine_std::prelude::*;
+
+fn is_denied<T>(res: &Result<T>) -> bool {
+    matches!(res, Err(TineError::PermissionDenied(_)))
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    // 1. cx.repo: reads allowed in `docs` and `src/*.rs`, blocked on `deny` and outside `ro`.
+    assert_eq!(cx.repo.read_to_string("docs/guide.md").await?, "public-guide");
+    assert_eq!(cx.repo.read_to_string("src/lib.rs").await?, "pub fn ok() {}");
+
+    assert!(is_denied(&cx.repo.read_to_string("docs/secret/token.txt").await));
+    assert!(is_denied(&cx.repo.read("docs/tls.key").await));
+    assert!(is_denied(&cx.repo.metadata("docs/secret/token.txt").await));
+    assert!(is_denied(&cx.repo.exists("docs/secret/token.txt").await));
+    assert!(is_denied(&cx.repo.exists("other/missing_probe.txt").await));
+    assert!(is_denied(&cx.repo.read_to_string("src/notes.txt").await));
+    assert!(is_denied(&cx.repo.read_to_string("other/secret.txt").await));
+
+    // Symlink bypasses inside repo_root must be blocked on canonical path!
+    assert!(is_denied(&cx.repo.read_to_string("docs/link_to_secret").await));
+    assert!(is_denied(&cx.repo.read_to_string("docs/link_to_other").await));
+    assert!(is_denied(&cx.repo.file("docs/link_to_secret").await));
+    assert!(is_denied(&cx.repo.subdir("docs/link_dir_secret").await));
+
+    // `subdir` / `file` / `read_dir` / `glob` enforcement & filtering on cx.repo
+    assert!(is_denied(&cx.repo.subdir("docs/secret").await));
+    assert!(is_denied(&cx.repo.subdir("other").await));
+    assert!(is_denied(&cx.repo.file("docs/secret/token.txt").await));
+    assert!(is_denied(&cx.repo.file("docs/tls.key").await));
+    assert!(is_denied(&cx.repo.file("other/secret.txt").await));
+    assert!(is_denied(&cx.repo.read_dir("docs/secret").await));
+    assert!(is_denied(&cx.repo.read_dir("other").await));
+
+    let root_entries = cx.repo.read_dir(".").await?;
+    let root_names: Vec<String> = root_entries.into_iter().map(|e| e.name).collect();
+    assert_eq!(root_names, vec!["docs".to_string(), "src".to_string()]);
+
+    let docs_entries = cx.repo.read_dir("docs").await?;
+    let docs_names: Vec<String> = docs_entries.into_iter().map(|e| e.name).collect();
+    assert_eq!(docs_names, vec!["guide.md".to_string()]);
+
+    let globbed = cx.repo.glob("**/*").await?;
+    assert_eq!(
+        globbed,
+        vec!["docs/guide.md".to_string(), "src/lib.rs".to_string()]
+    );
+
+    let docs_sub = cx.repo.subdir("docs").await?;
+    assert!(!docs_sub.is_writable());
+    assert!(is_denied(&docs_sub.read_to_string("secret/token.txt").await));
+    assert!(is_denied(&docs_sub.write("pwn.txt", "no").await));
+    let f_ro = docs_sub.file("guide.md").await?;
+    assert!(!f_ro.is_writable());
+    assert_eq!(f_ro.read_to_string().await?, "public-guide");
+
+    // 2. cx.work: writes allowed only in `rw` (`out`) and blocked in `ro` (`docs`), `deny`, or outside.
+    assert_eq!(cx.work.read_to_string("docs/guide.md").await?, "work-ro-guide");
+    assert!(is_denied(&cx.work.write("docs/guide.md", "overwrite").await));
+    assert!(is_denied(&cx.work.write_bytes("docs/new.bin", &[1, 2]).await));
+    assert!(is_denied(&cx.work.create_dir_all("docs/sub").await));
+    assert!(is_denied(&cx.work.remove_file("docs/guide.md").await));
+    assert!(is_denied(&cx.work.rename("docs/guide.md", "out/stolen.md").await));
+    assert!(is_denied(&cx.work.write("other/pwn.txt", "no").await));
+    assert!(is_denied(&cx.work.write("out/locked/pwn.txt", "no").await));
+    assert!(is_denied(&cx.work.write("out/app.key", "no").await));
+    assert!(is_denied(&cx.work.read_to_string("out/locked/x.txt").await));
+    assert!(is_denied(&cx.work.write("out/link_to_ro", "symlink-bypass").await));
+    assert!(is_denied(&cx.work.rename("out", "out_moved").await));
+
+    let work_docs = cx.work.subdir("docs").await?;
+    assert!(!work_docs.is_writable());
+    assert!(is_denied(&work_docs.write("pwn.txt", "no").await));
+    let work_ro_file = cx.work.file("docs/guide.md").await?;
+    assert!(!work_ro_file.is_writable());
+
+    let work_out_ro = cx.work.subdir("out").await?.read_only();
+    assert!(!work_out_ro.is_writable());
+    assert!(is_denied(&work_out_ro.write("ro_pwn.txt", "no").await));
+
+    cx.work.create_dir_all("out/sub").await?;
+    cx.work.write("out/sub/ok.txt", "written").await?;
+    cx.work.rename("out/sub/ok.txt", "out/sub/renamed.txt").await?;
+    assert_eq!(cx.work.read_to_string("out/sub/renamed.txt").await?, "written");
+
+    // 3. Forged/widened child grants in `agents.spawn` must be rejected by HostServer before brain.
+    assert!(is_denied(&cx.agents.spawn(
+        Task::new("widen-repo-rw").grant(Grant::Dir {
+            capability: "repo".to_string(),
+            root: "docs".to_string(),
+            writable: true,
+        })
+    ).await));
+    assert!(is_denied(&cx.agents.spawn(
+        Task::new("widen-work-ro-to-rw").grant(Grant::Dir {
+            capability: "work".to_string(),
+            root: "docs".to_string(),
+            writable: true,
+        })
+    ).await));
+    assert!(is_denied(&cx.agents.spawn(
+        Task::new("grant-denied-dir").grant(Grant::Dir {
+            capability: "work".to_string(),
+            root: "docs/secret".to_string(),
+            writable: false,
+        })
+    ).await));
+    assert!(is_denied(&cx.agents.spawn(
+        Task::new("widen-work-file-rw").grant(Grant::File {
+            capability: "work".to_string(),
+            path: "docs/guide.md".to_string(),
+            writable: true,
+        })
+    ).await));
+    assert!(is_denied(&cx.agents.spawn(
+        Task::new("grant-outside-ro-file").grant(Grant::File {
+            capability: "repo".to_string(),
+            path: "other/secret.txt".to_string(),
+            writable: false,
+        })
+    ).await));
+
+    // Valid attenuated child grants succeed and reach the brain.
+    let valid_dir = cx.work.subdir("out").await?;
+    let valid_file = cx.repo.file("docs/guide.md").await?.read_only();
+    let child = cx.agents.spawn(
+        Task::new("valid-child")
+            .grant(valid_dir)
+            .grant(valid_file)
+    ).await?;
+    let rep = cx.agents.wait(&child).await?;
+    println!("fs_grant_ok:{}", rep.summary());
+    Ok(())
+}
+"#;
+
+    let mut srv = new_server(&tmp);
+    let first = srv.handle_frame(&start_frame(
+        "fs-grant-hardening",
+        guest_src,
+        json!({
+            "profile": "local",
+            "repo_dir": repo_dir,
+            "work_dir": work_dir,
+            "host_extra_tag": "v1",
+            "fs": {
+                "ro": ["./docs/", "src/*.rs"],
+                "rw": ["out"],
+                "deny": ["docs/secret", "*.key", "out/locked/**"],
+                "unknown_meta": 123
+            }
+        }),
+        json!({}),
+    ));
+
+    // The ONLY `host_call` reaching the brain should be the final valid `agents.spawn` + `agents.wait`!
+    let hc1 = &first[0];
+    assert_eq!(hc1.op(), Some("host_call"), "unexpected frame: {hc1:?}");
+    assert_eq!(hc1.header["capability"], "agents");
+    assert_eq!(hc1.header["method"], "spawn");
+    assert_eq!(hc1.header["args"]["prompt"], "valid-child");
+
+    let r2 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "fs-grant-hardening",
+        "reply": { "ok": true, "value": { "id": "child-1" } }
+    })));
+    assert_eq!(r2[0].op(), Some("host_call"));
+    assert_eq!(r2[0].header["method"], "wait");
+
+    let done = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "fs-grant-hardening",
+        "reply": {
+            "ok": true,
+            "value": {
+                "found": true,
+                "summary": "all-checked",
+                "text": "",
+                "status": "ok",
+                "ok": true,
+                "data": null
+            }
+        }
+    })));
+    assert_eq!(done[0].op(), Some("done"), "unexpected done: {done:?}");
+    assert_eq!(done[0].header["stdout"], "fs_grant_ok:all-checked\n");
+    assert_eq!(
+        std::fs::read_to_string(work_dir.join("docs/guide.md")).unwrap(),
+        "work-ro-guide"
+    );
+    assert!(!work_dir.join("other/pwn.txt").exists());
+    assert!(!work_dir.join("out/app.key").exists());
 }

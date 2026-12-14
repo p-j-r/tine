@@ -39,11 +39,11 @@ methods(work) ->
 methods(agents) ->
     [spawn, send, wait, join_all, join_any];
 methods(judge) ->
-    [ask];
+    [ask, judge, noul, choice, score, check_command];
 methods(exec) ->
-    [run];
+    [run, bash, exec];
 methods(transcript) ->
-    [read, propose];
+    [read, propose_edits, stats];
 methods(clock) ->
     [now];
 methods(rand) ->
@@ -98,9 +98,17 @@ route(agents, wait) -> brain;
 route(agents, join_all) -> brain;
 route(agents, join_any) -> brain;
 route(judge, ask) -> brain;
+route(judge, judge) -> brain;
+route(judge, noul) -> brain;
+route(judge, choice) -> brain;
+route(judge, score) -> brain;
+route(judge, check_command) -> brain;
 route(exec, run) -> brain;
+route(exec, bash) -> brain;
+route(exec, exec) -> brain;
 route(transcript, read) -> brain;
-route(transcript, propose) -> brain;
+route(transcript, propose_edits) -> brain;
+route(transcript, stats) -> brain;
 route(clock, now) -> local;
 route(rand, u64) -> local;
 route(rand, range) -> local;

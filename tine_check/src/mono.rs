@@ -9,7 +9,7 @@ use crate::infer::*;
 use crate::resolve::{ModuleId, RawStructKind, ResolvedTraitTarget};
 use crate::types::{
     BuiltinTrait, InferTy, RawClosureId, RawEnumId, RawFnId, RawStructId, RawTraitId, TypeCtx,
-    is_checked_ty_copy, is_checked_ty_owned_serializable,
+    is_checked_ty_copy,
 };
 
 const MAX_MONO_DEPTH: usize = 64;
@@ -33,6 +33,10 @@ pub fn monomorphize_and_verify(
         enum_map: BTreeMap::new(),
         trait_map: BTreeMap::new(),
         vtable_map: BTreeMap::new(),
+        dyn_fn_traits: BTreeMap::new(),
+        dyn_fn_vtables: BTreeMap::new(),
+        dyn_fn_upcasts: BTreeMap::new(),
+        current_closure_map: BTreeMap::new(),
         fn_map: BTreeMap::new(),
         const_map: BTreeMap::new(),
         worklist: Vec::new(),
@@ -92,9 +96,6 @@ pub fn monomorphize_and_verify(
         program.entry_fn = find_entrypoint_id(&inferred, &program);
     }
 
-    // T7 Transitive Purity Analysis
-    compute_transitive_purity(&mut program);
-
     program
 }
 
@@ -121,6 +122,10 @@ struct Monomorphizer<'a> {
     enum_map: BTreeMap<(RawEnumId, Vec<CheckedTy>), EnumId>,
     trait_map: BTreeMap<RawTraitId, TraitId>,
     vtable_map: BTreeMap<(RawTraitId, CheckedTy), VtableId>,
+    dyn_fn_traits: BTreeMap<(ClosureKind, Vec<CheckedTy>, CheckedTy), TraitId>,
+    dyn_fn_vtables: BTreeMap<(TraitId, CheckedTy), VtableId>,
+    dyn_fn_upcasts: BTreeMap<(ClosureKind, ClosureKind, Vec<CheckedTy>, CheckedTy), FnId>,
+    current_closure_map: BTreeMap<RawClosureId, ClosureId>,
     fn_map: BTreeMap<(RawFnId, Vec<CheckedTy>, Option<CheckedTy>), FnId>,
     const_map: BTreeMap<crate::resolve::RawConstId, ConstId>,
     worklist: Vec<MonoWorkItem>,
@@ -170,6 +175,7 @@ impl<'a> Monomorphizer<'a> {
                 name: rtr.qual_name.clone(),
                 methods,
                 is_object_safe: rtr.is_object_safe,
+                fn_trait_kind: None,
                 span: rtr.span,
             });
         }
@@ -260,7 +266,6 @@ impl<'a> Monomorphizer<'a> {
             name,
             is_pub: f.is_pub,
             is_async: f.is_async,
-            is_pure_fastpath_eligible: false,
             params: Vec::new(),
             ret_ty: CheckedTy::Unit,
             locals: Vec::new(),
@@ -439,7 +444,12 @@ impl<'a> Monomorphizer<'a> {
 
         let ret_ty = self.lower_ty(&body_inf.ret_ty, subst, f_span);
         let prev_ret = self.current_ret_ty.replace(ret_ty.clone());
+        let prev_cl_map = std::mem::take(&mut self.current_closure_map);
         let body = self.lower_block(&body_inf.body, subst, &mut var_map, &mut next_var);
+        for l in &mut locals {
+            l.ty = remap_closure_ids_in_ty(&l.ty, &self.current_closure_map);
+        }
+        self.current_closure_map = prev_cl_map;
         self.current_ret_ty = prev_ret;
         // Append any new VarIds created inside pattern bindings during lowering
         for (&raw_vid, &mapped_vid) in &var_map {
@@ -473,7 +483,6 @@ impl<'a> Monomorphizer<'a> {
             name,
             is_pub,
             is_async,
-            is_pure_fastpath_eligible: false,
             params,
             ret_ty,
             locals,
@@ -730,21 +739,40 @@ impl<'a> Monomorphizer<'a> {
 
         let rtrait = self.inferred.raw.traits[rtid.0].clone();
         let mut method_fn_ids = Vec::new();
+        let mut matched_bindings = BTreeMap::new();
         let matching_impl = self
             .inferred
             .raw
             .trait_impls
             .iter()
             .find(|imp| {
-                imp.trait_target == ResolvedTraitTarget::User(rtid)
-                    && self.checked_matches_raw(&concrete_ty, &imp.self_ty)
+                if imp.trait_target != ResolvedTraitTarget::User(rtid) {
+                    return false;
+                }
+                let mut candidate = BTreeMap::new();
+                if self.match_checked_to_raw_impl(&concrete_ty, &imp.self_ty, &mut candidate) {
+                    matched_bindings = candidate;
+                    true
+                } else {
+                    false
+                }
             })
             .cloned();
 
         if let Some(imp) = matching_impl {
-            let owner_args = match &concrete_ty {
-                CheckedTy::Struct(_) | CheckedTy::Enum(_) => Vec::new(),
-                _ => Vec::new(),
+            let fallback_args = self.owner_args_for_checked(&concrete_ty);
+            let owner_args: Vec<CheckedTy> = if imp.generic_params.is_empty() {
+                Vec::new()
+            } else {
+                (0..imp.generic_params.len())
+                    .map(|idx| {
+                        matched_bindings
+                            .get(&idx)
+                            .cloned()
+                            .or_else(|| fallback_args.get(idx).cloned())
+                            .unwrap_or(CheckedTy::Unit)
+                    })
+                    .collect()
             };
             for m in &rtrait.methods {
                 if let Some(&fid) = imp.methods.get(&m.name) {
@@ -763,22 +791,439 @@ impl<'a> Monomorphizer<'a> {
         vid
     }
 
+    fn get_or_create_dyn_fn_trait(
+        &mut self,
+        kind: ClosureKind,
+        params: Vec<CheckedTy>,
+        ret_ty: CheckedTy,
+        span: Span,
+    ) -> TraitId {
+        let key = (kind, params.clone(), ret_ty.clone());
+        if let Some(&tid) = self.dyn_fn_traits.get(&key) {
+            return tid;
+        }
+        let tid = TraitId(self.traits.len());
+        let (mname, receiver) = match kind {
+            ClosureKind::Fn => ("call", MethodReceiverKind::Ref),
+            ClosureKind::FnMut => ("call_mut", MethodReceiverKind::RefMut),
+            ClosureKind::FnOnce => ("call_once", MethodReceiverKind::Value),
+        };
+        let name = format!(
+            "{}({}) -> {:?}",
+            kind.trait_name(),
+            format_checked_tys(&params),
+            ret_ty
+        );
+        self.traits.push(CheckedTrait {
+            id: tid,
+            name,
+            methods: vec![CheckedTraitMethodSig {
+                name: mname.to_string(),
+                receiver,
+                params,
+                ret_ty,
+            }],
+            is_object_safe: true,
+            fn_trait_kind: Some(kind),
+            span,
+        });
+        self.dyn_fn_traits.insert(key, tid);
+        tid
+    }
+
+    fn get_or_create_dyn_fn_vtable(
+        &mut self,
+        kind: ClosureKind,
+        params: Vec<CheckedTy>,
+        ret_ty: CheckedTy,
+        concrete_ty: CheckedTy,
+        span: Span,
+    ) -> VtableId {
+        let tid = self.get_or_create_dyn_fn_trait(kind, params.clone(), ret_ty.clone(), span);
+        let key = (tid, concrete_ty.clone());
+        if let Some(&vid) = self.dyn_fn_vtables.get(&key) {
+            return vid;
+        }
+        let fn_id = FnId(self.functions.len());
+        let self_param_ty = match kind {
+            ClosureKind::Fn => CheckedTy::Ref {
+                is_mut: false,
+                inner: Box::new(concrete_ty.clone()),
+            },
+            ClosureKind::FnMut => CheckedTy::Ref {
+                is_mut: true,
+                inner: Box::new(concrete_ty.clone()),
+            },
+            ClosureKind::FnOnce => concrete_ty.clone(),
+        };
+        let mut fn_params = Vec::with_capacity(params.len() + 1);
+        fn_params.push(CheckedParam {
+            var_id: VarId(0),
+            name: "__self_fn".to_string(),
+            ty: self_param_ty.clone(),
+            is_mut: false,
+            pat: CheckedPat {
+                kind: CheckedPatKind::Binding {
+                    var_id: VarId(0),
+                    name: "__self_fn".to_string(),
+                    by_ref: None,
+                    is_mut: false,
+                    subpat: None,
+                },
+                ty: self_param_ty.clone(),
+                span,
+            },
+            span,
+        });
+        let mut call_args = Vec::with_capacity(params.len());
+        for (i, pty) in params.iter().enumerate() {
+            let vid_p = VarId(1 + i);
+            let pname = format!("_a{i}");
+            fn_params.push(CheckedParam {
+                var_id: vid_p,
+                name: pname.clone(),
+                ty: pty.clone(),
+                is_mut: false,
+                pat: CheckedPat {
+                    kind: CheckedPatKind::Binding {
+                        var_id: vid_p,
+                        name: pname,
+                        by_ref: None,
+                        is_mut: false,
+                        subpat: None,
+                    },
+                    ty: pty.clone(),
+                    span,
+                },
+                span,
+            });
+            call_args.push(CheckedExpr {
+                kind: CheckedExprKind::Var(vid_p),
+                ty: pty.clone(),
+                span,
+            });
+        }
+        let body_expr = CheckedExpr {
+            kind: CheckedExprKind::CallClosure {
+                callee: Box::new(CheckedExpr {
+                    kind: CheckedExprKind::Var(VarId(0)),
+                    ty: self_param_ty,
+                    span,
+                }),
+                args: call_args,
+            },
+            ty: ret_ty.clone(),
+            span,
+        };
+        self.functions.push(CheckedFn {
+            id: fn_id,
+            name: format!("__dyn_fn_trampoline_{}", fn_id.0),
+            is_pub: false,
+            is_async: false,
+            params: fn_params,
+            ret_ty: ret_ty.clone(),
+            locals: Vec::new(),
+            body: CheckedBlock {
+                label: None,
+                stmts: Vec::new(),
+                tail_expr: Some(Box::new(body_expr)),
+                ty: ret_ty,
+                span,
+            },
+            span,
+        });
+        let vid = VtableId(self.vtables.len());
+        self.vtables.push(CheckedVtable {
+            id: vid,
+            trait_id: tid,
+            concrete_ty,
+            methods: vec![fn_id],
+        });
+        self.dyn_fn_vtables.insert(key, vid);
+        vid
+    }
+
+    fn get_or_create_dyn_fn_upcast(
+        &mut self,
+        from_kind: ClosureKind,
+        to_kind: ClosureKind,
+        params: Vec<CheckedTy>,
+        ret_ty: CheckedTy,
+        span: Span,
+    ) -> FnId {
+        let key = (from_kind, to_kind, params.clone(), ret_ty.clone());
+        if let Some(&fid) = self.dyn_fn_upcasts.get(&key) {
+            return fid;
+        }
+        let src_tid = self.get_or_create_dyn_fn_trait(from_kind, params.clone(), ret_ty.clone(), span);
+        let dst_tid = self.get_or_create_dyn_fn_trait(to_kind, params.clone(), ret_ty.clone(), span);
+        let src_box_ty = CheckedTy::Box(Box::new(CheckedTy::DynTrait(src_tid)));
+        let dst_box_ty = CheckedTy::Box(Box::new(CheckedTy::DynTrait(dst_tid)));
+
+        let cid = ClosureId(self.closures.len());
+        let mut cl_params = Vec::with_capacity(params.len());
+        let mut call_args = Vec::with_capacity(params.len());
+        for (i, pty) in params.iter().enumerate() {
+            let vid_p = VarId(1 + i);
+            let pname = format!("_a{i}");
+            cl_params.push(CheckedParam {
+                var_id: vid_p,
+                name: pname.clone(),
+                ty: pty.clone(),
+                is_mut: false,
+                pat: CheckedPat {
+                    kind: CheckedPatKind::Binding {
+                        var_id: vid_p,
+                        name: pname,
+                        by_ref: None,
+                        is_mut: false,
+                        subpat: None,
+                    },
+                    ty: pty.clone(),
+                    span,
+                },
+                span,
+            });
+            call_args.push(CheckedExpr {
+                kind: CheckedExprKind::Var(vid_p),
+                ty: pty.clone(),
+                span,
+            });
+        }
+
+        let from_is_mut = from_kind == ClosureKind::FnMut;
+        let from_recv_kind = if from_is_mut {
+            MethodReceiverKind::RefMut
+        } else {
+            MethodReceiverKind::Ref
+        };
+        let recv_expr = CheckedExpr {
+            kind: CheckedExprKind::AutoRef {
+                is_mut: from_is_mut,
+                expr: Box::new(CheckedExpr {
+                    kind: CheckedExprKind::AutoDeref(Box::new(CheckedExpr {
+                        kind: CheckedExprKind::Var(VarId(0)),
+                        ty: src_box_ty.clone(),
+                        span,
+                    })),
+                    ty: CheckedTy::DynTrait(src_tid),
+                    span,
+                }),
+            },
+            ty: CheckedTy::Ref {
+                is_mut: from_is_mut,
+                inner: Box::new(CheckedTy::DynTrait(src_tid)),
+            },
+            span,
+        };
+        let cl_body = CheckedExpr {
+            kind: CheckedExprKind::CallMethod {
+                receiver: Box::new(recv_expr),
+                receiver_kind: from_recv_kind,
+                target: MethodTarget::TraitDyn {
+                    trait_id: src_tid,
+                    method_idx: 0,
+                },
+                args: call_args,
+            },
+            ty: ret_ty.clone(),
+            span,
+        };
+        self.closures.push(CheckedClosure {
+            id: cid,
+            kind: from_kind,
+            is_move: true,
+            is_async: false,
+            captures: vec![CheckedCapture {
+                outer_var: VarId(0),
+                inner_var: VarId(0),
+                name: "__inner_fn".to_string(),
+                ty: src_box_ty.clone(),
+                mode: CaptureMode::ByValue,
+                span,
+            }],
+            params: cl_params,
+            ret_ty: ret_ty.clone(),
+            locals: Vec::new(),
+            body: cl_body,
+            span,
+        });
+
+        let closure_ty = CheckedTy::Closure {
+            id: cid,
+            params: params.clone(),
+            ret: Box::new(ret_ty.clone()),
+        };
+        let dst_vid = self.get_or_create_dyn_fn_vtable(to_kind, params, ret_ty, closure_ty.clone(), span);
+
+        let fn_id = FnId(self.functions.len());
+        let cl_expr = CheckedExpr {
+            kind: CheckedExprKind::Closure(cid),
+            ty: closure_ty.clone(),
+            span,
+        };
+        let boxed_cl = CheckedExpr {
+            kind: CheckedExprKind::CallBuiltin {
+                path: "Box::new".to_string(),
+                args: vec![cl_expr],
+                type_args: vec![closure_ty.clone()],
+            },
+            ty: CheckedTy::Box(Box::new(closure_ty)),
+            span,
+        };
+        let upcast_expr = CheckedExpr {
+            kind: CheckedExprKind::Unsize {
+                expr: Box::new(boxed_cl),
+                kind: UnsizeKind::BoxToDyn { vtable_id: dst_vid },
+            },
+            ty: dst_box_ty.clone(),
+            span,
+        };
+        self.functions.push(CheckedFn {
+            id: fn_id,
+            name: format!("__dyn_fn_upcast_{}", fn_id.0),
+            is_pub: false,
+            is_async: false,
+            params: vec![CheckedParam {
+                var_id: VarId(0),
+                name: "__inner_fn".to_string(),
+                ty: src_box_ty,
+                is_mut: from_is_mut,
+                pat: CheckedPat {
+                    kind: CheckedPatKind::Binding {
+                        var_id: VarId(0),
+                        name: "__inner_fn".to_string(),
+                        by_ref: None,
+                        is_mut: from_is_mut,
+                        subpat: None,
+                    },
+                    ty: CheckedTy::Box(Box::new(CheckedTy::DynTrait(src_tid))),
+                    span,
+                },
+                span,
+            }],
+            ret_ty: dst_box_ty.clone(),
+            locals: Vec::new(),
+            body: CheckedBlock {
+                label: None,
+                stmts: Vec::new(),
+                tail_expr: Some(Box::new(upcast_expr)),
+                ty: dst_box_ty,
+                span,
+            },
+            span,
+        });
+        self.dyn_fn_upcasts.insert(key, fn_id);
+        fn_id
+    }
+
     fn checked_matches_raw(&self, concrete: &CheckedTy, raw: &InferTy) -> bool {
+        let mut bindings = BTreeMap::new();
+        self.match_checked_to_raw_impl(concrete, raw, &mut bindings)
+    }
+
+    fn match_checked_to_raw_impl(
+        &self,
+        concrete: &CheckedTy,
+        raw: &InferTy,
+        bindings: &mut BTreeMap<usize, CheckedTy>,
+    ) -> bool {
         match (concrete, raw) {
-            (CheckedTy::Struct(sid), InferTy::Struct { id: rsid, .. }) => {
-                self.struct_map
-                    .iter()
-                    .any(|((k_sid, _), v_id)| k_sid == rsid && v_id == sid)
+            (c, InferTy::GenericParam { index, .. }) => {
+                if let Some(existing) = bindings.get(index) {
+                    existing == c
+                } else {
+                    bindings.insert(*index, c.clone());
+                    true
+                }
             }
-            (CheckedTy::Enum(eid), InferTy::Enum { id: reid, .. }) => {
-                self.enum_map
-                    .iter()
-                    .any(|((k_eid, _), v_id)| k_eid == reid && v_id == eid)
+            (CheckedTy::Struct(sid), InferTy::Struct { id: rsid, args: rargs }) => {
+                let Some(cargs) = self.struct_map.iter().find_map(|((k_sid, cargs), v_id)| {
+                    if k_sid == rsid && v_id == sid {
+                        Some(cargs)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return false;
+                };
+                if rargs.is_empty() {
+                    cargs.is_empty()
+                } else {
+                    cargs.len() == rargs.len()
+                        && cargs
+                            .iter()
+                            .zip(rargs.iter())
+                            .all(|(ca, ra)| self.match_checked_to_raw_impl(ca, ra, bindings))
+                }
+            }
+            (CheckedTy::Enum(eid), InferTy::Enum { id: reid, args: rargs }) => {
+                let Some(cargs) = self.enum_map.iter().find_map(|((k_eid, cargs), v_id)| {
+                    if k_eid == reid && v_id == eid {
+                        Some(cargs)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return false;
+                };
+                if rargs.is_empty() {
+                    cargs.is_empty()
+                } else {
+                    cargs.len() == rargs.len()
+                        && cargs
+                            .iter()
+                            .zip(rargs.iter())
+                            .all(|(ca, ra)| self.match_checked_to_raw_impl(ca, ra, bindings))
+                }
             }
             (
                 CheckedTy::Ref { is_mut: ma, inner: ia },
                 InferTy::Ref { is_mut: mb, inner: ib },
-            ) => ma == mb && self.checked_matches_raw(ia, ib),
+            ) => ma == mb && self.match_checked_to_raw_impl(ia, ib, bindings),
+            (CheckedTy::Slice(ca), InferTy::Slice(ra))
+            | (CheckedTy::Vec(ca), InferTy::Vec(ra))
+            | (CheckedTy::Option(ca), InferTy::Option(ra))
+            | (CheckedTy::Box(ca), InferTy::Box(ra))
+            | (CheckedTy::BTreeSet(ca), InferTy::BTreeSet(ra))
+            | (CheckedTy::HashSet(ca), InferTy::HashSet(ra))
+            | (CheckedTy::Rc(ca), InferTy::Rc(ra))
+            | (CheckedTy::Weak(ca), InferTy::Weak(ra))
+            | (CheckedTy::RefCell(ca), InferTy::RefCell(ra))
+            | (CheckedTy::Cell(ca), InferTy::Cell(ra))
+            | (CheckedTy::Range(ca), InferTy::Range(ra))
+            | (CheckedTy::RangeInclusive(ca), InferTy::RangeInclusive(ra)) => {
+                self.match_checked_to_raw_impl(ca, ra, bindings)
+            }
+            (
+                CheckedTy::Array { elem: ca, len: cl },
+                InferTy::Array { elem: ra, len: rl },
+            ) => cl == rl && self.match_checked_to_raw_impl(ca, ra, bindings),
+            (
+                CheckedTy::Result { ok: co, err: ce },
+                InferTy::Result { ok: ro, err: re },
+            ) => {
+                self.match_checked_to_raw_impl(co, ro, bindings)
+                    && self.match_checked_to_raw_impl(ce, re, bindings)
+            }
+            (
+                CheckedTy::BTreeMap { key: ck, val: cv },
+                InferTy::BTreeMap { key: rk, val: rv },
+            )
+            | (
+                CheckedTy::HashMap { key: ck, val: cv },
+                InferTy::HashMap { key: rk, val: rv },
+            ) => {
+                self.match_checked_to_raw_impl(ck, rk, bindings)
+                    && self.match_checked_to_raw_impl(cv, rv, bindings)
+            }
+            (CheckedTy::Tuple(ca), InferTy::Tuple(ra)) => {
+                ca.len() == ra.len()
+                    && ca
+                        .iter()
+                        .zip(ra.iter())
+                        .all(|(c, r)| self.match_checked_to_raw_impl(c, r, bindings))
+            }
             (CheckedTy::TineError, InferTy::TineError) => true,
             (CheckedTy::Bool, InferTy::Bool)
             | (CheckedTy::Char, InferTy::Char)
@@ -796,6 +1241,8 @@ impl<'a> Monomorphizer<'a> {
             | (CheckedTy::Usize, InferTy::Usize)
             | (CheckedTy::F32, InferTy::F32)
             | (CheckedTy::F64, InferTy::F64)
+            | (CheckedTy::Unit, InferTy::Unit)
+            | (CheckedTy::Str, InferTy::Str)
             | (CheckedTy::String, InferTy::String) => true,
             _ => false,
         }
@@ -937,6 +1384,15 @@ impl<'a> Monomorphizer<'a> {
                 }
             }
             InferTy::DynTrait { id, .. } => CheckedTy::DynTrait(self.trait_map[&id]),
+            InferTy::DynFn { kind, params, ret } | InferTy::ImplFn { kind, params, ret } => {
+                let cparams: Vec<CheckedTy> = params
+                    .iter()
+                    .map(|p| self.lower_ty(p, subst, span))
+                    .collect();
+                let cret = self.lower_ty(&ret, subst, span);
+                let tid = self.get_or_create_dyn_fn_trait(kind, cparams, cret, span);
+                CheckedTy::DynTrait(tid)
+            }
             InferTy::FnDef { params, ret, .. }
             | InferTy::BuiltinFnDef { params, ret, .. }
             | InferTy::FnPtr { params, ret } => CheckedTy::FnPtr {
@@ -947,7 +1403,11 @@ impl<'a> Monomorphizer<'a> {
                 ret: Box::new(self.lower_ty(&ret, subst, span)),
             },
             InferTy::Closure { id, params, ret, .. } => CheckedTy::Closure {
-                id: ClosureId(id.0),
+                id: self
+                    .current_closure_map
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(ClosureId(id.0)),
                 params: params
                     .iter()
                     .map(|p| self.lower_ty(p, subst, span))
@@ -1287,17 +1747,23 @@ impl<'a> Monomorphizer<'a> {
                     init,
                     else_branch,
                     span,
-                } => CheckedStmt::Let(CheckedLetStmt {
-                    pat: self.lower_pat(pat, subst, var_map, next_var),
-                    ty: self.lower_ty(ty, subst, *span),
-                    init: init
+                } => {
+                    let lowered_init = init
                         .as_ref()
-                        .map(|e| self.lower_expr(e, subst, var_map)),
-                    else_branch: else_branch
+                        .map(|e| self.lower_expr(e, subst, var_map));
+                    let lowered_else = else_branch
                         .as_ref()
-                        .map(|b| self.lower_block(b, subst, var_map, next_var)),
-                    span: *span,
-                }),
+                        .map(|b| self.lower_block(b, subst, var_map, next_var));
+                    let lowered_pat = self.lower_pat(pat, subst, var_map, next_var);
+                    let lowered_ty = self.lower_ty(ty, subst, *span);
+                    CheckedStmt::Let(CheckedLetStmt {
+                        pat: lowered_pat,
+                        ty: lowered_ty,
+                        init: lowered_init,
+                        else_branch: lowered_else,
+                        span: *span,
+                    })
+                }
                 InferredStmt::Expr { expr, has_semi } => CheckedStmt::Expr {
                     expr: self.lower_expr(expr, subst, var_map),
                     has_semi: *has_semi,
@@ -1370,7 +1836,11 @@ impl<'a> Monomorphizer<'a> {
                 fields,
                 has_rest,
             } => {
-                let c_sid = match &ty {
+                let mut base_ty = &ty;
+                while let CheckedTy::Ref { inner, .. } = base_ty {
+                    base_ty = inner;
+                }
+                let c_sid = match base_ty {
                     CheckedTy::Struct(id) => *id,
                     _ => self.mono_struct(*struct_id, Vec::new(), pat.span),
                 };
@@ -1401,7 +1871,11 @@ impl<'a> Monomorphizer<'a> {
                 fields,
                 has_rest,
             } => {
-                let c_eid = match &ty {
+                let mut base_ty = &ty;
+                while let CheckedTy::Ref { inner, .. } = base_ty {
+                    base_ty = inner;
+                }
+                let c_eid = match base_ty {
                     CheckedTy::Enum(id) => *id,
                     _ => self.mono_enum(*enum_id, Vec::new(), pat.span),
                 };
@@ -1613,7 +2087,7 @@ impl<'a> Monomorphizer<'a> {
                 CheckedExprKind::AutoDeref(Box::new(self.lower_expr(inner, subst, var_map)))
             }
             InferredExprKind::Unsize { expr: inner, kind } => {
-                let ckind = match kind {
+                match kind {
                     InferredUnsize::BoxToDyn {
                         trait_id,
                         concrete_ty,
@@ -1624,17 +2098,100 @@ impl<'a> Monomorphizer<'a> {
                         } else {
                             self.get_or_enqueue_vtable(*trait_id, cty)
                         };
-                        UnsizeKind::BoxToDyn { vtable_id: vid }
+                        CheckedExprKind::Unsize {
+                            expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                            kind: UnsizeKind::BoxToDyn { vtable_id: vid },
+                        }
                     }
-                    InferredUnsize::ArrayToSlice => UnsizeKind::ArrayToSlice,
-                    InferredUnsize::DerefStr => UnsizeKind::DerefStr,
-                    InferredUnsize::DerefSlice => UnsizeKind::DerefSlice,
-                    InferredUnsize::RefMutToRef => UnsizeKind::RefMutToRef,
-                    InferredUnsize::ToDynError => UnsizeKind::ToDynError,
-                };
-                CheckedExprKind::Unsize {
-                    expr: Box::new(self.lower_expr(inner, subst, var_map)),
-                    kind: ckind,
+                    InferredUnsize::BoxToDynFn {
+                        kind,
+                        params,
+                        ret,
+                        concrete_ty,
+                    } => {
+                        let lowered_inner = self.lower_expr(inner, subst, var_map);
+                        let actual_concrete = match &lowered_inner.ty {
+                            CheckedTy::Box(b) => (**b).clone(),
+                            _ => self.lower_ty(concrete_ty, subst, expr.span),
+                        };
+                        let vid = if subst.opaque_mode {
+                            VtableId(0)
+                        } else {
+                            let cparams: Vec<CheckedTy> = params
+                                .iter()
+                                .map(|p| self.lower_ty(p, subst, expr.span))
+                                .collect();
+                            let cret = self.lower_ty(ret, subst, expr.span);
+                            self.get_or_create_dyn_fn_vtable(
+                                *kind,
+                                cparams,
+                                cret,
+                                actual_concrete,
+                                expr.span,
+                            )
+                        };
+                        CheckedExprKind::Unsize {
+                            expr: Box::new(lowered_inner),
+                            kind: UnsizeKind::BoxToDyn { vtable_id: vid },
+                        }
+                    }
+                    InferredUnsize::UpcastDynFn {
+                        from_kind,
+                        to_kind,
+                        params,
+                        ret,
+                    } => {
+                        let lowered_inner = self.lower_expr(inner, subst, var_map);
+                        if subst.opaque_mode {
+                            CheckedExprKind::Unsize {
+                                expr: Box::new(lowered_inner),
+                                kind: UnsizeKind::BoxToDyn {
+                                    vtable_id: VtableId(0),
+                                },
+                            }
+                        } else {
+                            let cparams: Vec<CheckedTy> = params
+                                .iter()
+                                .map(|p| self.lower_ty(p, subst, expr.span))
+                                .collect();
+                            let cret = self.lower_ty(ret, subst, expr.span);
+                            let upcast_fid = self.get_or_create_dyn_fn_upcast(
+                                *from_kind,
+                                *to_kind,
+                                cparams,
+                                cret,
+                                expr.span,
+                            );
+                            return CheckedExpr {
+                                kind: CheckedExprKind::CallFn {
+                                    fn_id: upcast_fid,
+                                    args: vec![lowered_inner],
+                                },
+                                ty,
+                                span: expr.span,
+                            };
+                        }
+                    }
+                    InferredUnsize::ArrayToSlice => CheckedExprKind::Unsize {
+                        expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                        kind: UnsizeKind::ArrayToSlice,
+                    },
+                    InferredUnsize::DerefStr => CheckedExprKind::Unsize {
+                        expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                        kind: UnsizeKind::DerefStr,
+                    },
+                    InferredUnsize::DerefSlice => CheckedExprKind::Unsize {
+                        expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                        kind: UnsizeKind::DerefSlice,
+                    },
+                    InferredUnsize::RefMutToRef => CheckedExprKind::Unsize {
+                        expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                        kind: UnsizeKind::RefMutToRef,
+                    },
+                    InferredUnsize::ToDynError => CheckedExprKind::Unsize {
+                        expr: Box::new(self.lower_expr(inner, subst, var_map)),
+                        kind: UnsizeKind::ToDynError,
+                    },
                 }
             }
             InferredExprKind::Binary { op, lhs, rhs } => CheckedExprKind::Binary {
@@ -1743,17 +2300,32 @@ impl<'a> Monomorphizer<'a> {
                 path,
                 args,
                 type_args,
-            } => CheckedExprKind::CallBuiltin {
-                path: path.clone(),
-                args: args
-                    .iter()
-                    .map(|a| self.lower_expr(a, subst, var_map))
-                    .collect(),
-                type_args: type_args
-                    .iter()
-                    .map(|t| self.lower_ty(t, subst, expr.span))
-                    .collect(),
-            },
+            } => {
+                if path == "Box::new" && args.len() == 1 {
+                    let a0 = self.lower_expr(&args[0], subst, var_map);
+                    let box_ty = CheckedTy::Box(Box::new(a0.ty.clone()));
+                    return CheckedExpr {
+                        kind: CheckedExprKind::CallBuiltin {
+                            path: path.clone(),
+                            type_args: vec![a0.ty.clone()],
+                            args: vec![a0],
+                        },
+                        ty: box_ty,
+                        span: expr.span,
+                    };
+                }
+                CheckedExprKind::CallBuiltin {
+                    path: path.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| self.lower_expr(a, subst, var_map))
+                        .collect(),
+                    type_args: type_args
+                        .iter()
+                        .map(|t| self.lower_ty(t, subst, expr.span))
+                        .collect(),
+                }
+            }
             InferredExprKind::CallMethod {
                 receiver,
                 receiver_kind,
@@ -1904,14 +2476,31 @@ impl<'a> Monomorphizer<'a> {
                         is_async: *is_async,
                         host_method: host_method.clone(),
                     },
+                    InferredMethodTarget::DynFnCall { kind, params, ret } => {
+                        let cparams: Vec<CheckedTy> = params
+                            .iter()
+                            .map(|p| self.lower_ty(p, subst, expr.span))
+                            .collect();
+                        let cret = self.lower_ty(ret, subst, expr.span);
+                        let trait_id = self.get_or_create_dyn_fn_trait(*kind, cparams, cret, expr.span);
+                        MethodTarget::TraitDyn {
+                            trait_id,
+                            method_idx: 0,
+                        }
+                    }
                     InferredMethodTarget::Builtin {
                         owner,
                         method,
                         type_args,
                     } => MethodTarget::Builtin {
                         owner: owner.clone(),
-                        method: if owner == "Slice" && method == "sort_unstable" {
-                            "sort".to_string()
+                        method: if owner == "Slice" {
+                            match method.as_str() {
+                                "sort_unstable" => "sort".to_string(),
+                                "sort_unstable_by" => "sort_by".to_string(),
+                                "sort_unstable_by_key" => "sort_by_key".to_string(),
+                                _ => method.clone(),
+                            }
                         } else {
                             method.clone()
                         },
@@ -1967,10 +2556,24 @@ impl<'a> Monomorphizer<'a> {
             },
             InferredExprKind::Closure(rcid) => {
                 let cid = self.lower_closure(*rcid, subst, var_map);
-                CheckedExprKind::Closure(cid)
+                self.current_closure_map.insert(*rcid, cid);
+                let out_ty = match ty {
+                    CheckedTy::Closure { params, ret, .. } => CheckedTy::Closure {
+                        id: cid,
+                        params,
+                        ret,
+                    },
+                    other => other,
+                };
+                return CheckedExpr {
+                    kind: CheckedExprKind::Closure(cid),
+                    ty: out_ty,
+                    span: expr.span,
+                };
             }
             InferredExprKind::AsyncBlock(rcid) => {
                 let cid = self.lower_closure(*rcid, subst, var_map);
+                self.current_closure_map.insert(*rcid, cid);
                 CheckedExprKind::AsyncBlock(cid)
             }
             InferredExprKind::Range {
@@ -2259,7 +2862,7 @@ impl<'a> Monomorphizer<'a> {
         let mut inner_var_map = BTreeMap::new();
         let mut next_var = 0usize;
 
-        let captures: Vec<CheckedCapture> = rcl
+        let mut captures: Vec<CheckedCapture> = rcl
             .captures
             .iter()
             .map(|c| {
@@ -2332,6 +2935,9 @@ impl<'a> Monomorphizer<'a> {
         let ret_ty = self.lower_ty(&rcl.ret_ty, subst, rcl.span);
         let prev_ret = self.current_ret_ty.replace(ret_ty.clone());
         let body = self.lower_expr(&rcl.body, subst, &mut inner_var_map);
+        for l in &mut locals {
+            l.ty = remap_closure_ids_in_ty(&l.ty, &self.current_closure_map);
+        }
         self.current_ret_ty = prev_ret;
         for (&raw_vid, &mapped_vid) in &inner_var_map {
             if !locals.iter().any(|l| l.id == mapped_vid)
@@ -2349,10 +2955,26 @@ impl<'a> Monomorphizer<'a> {
             }
         }
 
+        let mut cl_kind = rcl.kind;
+        for cap in &mut captures {
+            if !is_checked_ty_copy(&cap.ty, &self.structs, &self.enums)
+                && expr_consumes_var(
+                    &body,
+                    cap.inner_var,
+                    &self.closures,
+                    &self.structs,
+                    &self.enums,
+                )
+            {
+                cap.mode = CaptureMode::ByValue;
+                cl_kind = ClosureKind::FnOnce;
+            }
+        }
+
         let cid = ClosureId(self.closures.len());
         self.closures.push(CheckedClosure {
             id: cid,
-            kind: rcl.kind,
+            kind: cl_kind,
             is_move: rcl.is_move,
             is_async: rcl.is_async,
             captures,
@@ -2363,6 +2985,233 @@ impl<'a> Monomorphizer<'a> {
             span: rcl.span,
         });
         cid
+    }
+}
+
+fn expr_consumes_var(
+    expr: &CheckedExpr,
+    target: VarId,
+    closures: &[CheckedClosure],
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+) -> bool {
+    expr_consumes_var_mode(expr, target, true, closures, structs, enums)
+}
+
+fn block_consumes_var(
+    block: &CheckedBlock,
+    target: VarId,
+    closures: &[CheckedClosure],
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+) -> bool {
+    for st in &block.stmts {
+        match st {
+            CheckedStmt::Let(ls) => {
+                if let Some(init) = &ls.init
+                    && expr_consumes_var_mode(init, target, true, closures, structs, enums)
+                {
+                    return true;
+                }
+                if let Some(eb) = &ls.else_branch
+                    && block_consumes_var(eb, target, closures, structs, enums)
+                {
+                    return true;
+                }
+            }
+            CheckedStmt::Expr { expr, has_semi } => {
+                let consume = *has_semi && !matches!(expr.kind, CheckedExprKind::Var(_));
+                if expr_consumes_var_mode(expr, target, consume, closures, structs, enums) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        expr_consumes_var_mode(tail, target, true, closures, structs, enums)
+    } else {
+        false
+    }
+}
+
+fn expr_consumes_var_mode(
+    expr: &CheckedExpr,
+    target: VarId,
+    consume: bool,
+    closures: &[CheckedClosure],
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+) -> bool {
+    match &expr.kind {
+        CheckedExprKind::Var(vid) => consume && *vid == target,
+        CheckedExprKind::Closure(cid) | CheckedExprKind::AsyncBlock(cid) => {
+            closures.get(cid.0).is_some_and(|cl| {
+                cl.captures
+                    .iter()
+                    .any(|c| c.outer_var == target && c.mode == CaptureMode::ByValue)
+            })
+        }
+        CheckedExprKind::Tuple(es)
+        | CheckedExprKind::Array(es)
+        | CheckedExprKind::VecLit(es) => es
+            .iter()
+            .any(|e| expr_consumes_var_mode(e, target, true, closures, structs, enums)),
+        CheckedExprKind::ArrayRepeat { value, .. } => {
+            expr_consumes_var_mode(value, target, true, closures, structs, enums)
+        }
+        CheckedExprKind::VecRepeat { value, count } => {
+            expr_consumes_var_mode(value, target, true, closures, structs, enums)
+                || expr_consumes_var_mode(count, target, true, closures, structs, enums)
+        }
+        CheckedExprKind::StructLit { fields, rest, .. } => {
+            fields
+                .iter()
+                .any(|(_, e)| expr_consumes_var_mode(e, target, true, closures, structs, enums))
+                || rest.as_ref().is_some_and(|r| {
+                    expr_consumes_var_mode(r, target, false, closures, structs, enums)
+                })
+        }
+        CheckedExprKind::CapStructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, e)| expr_consumes_var_mode(e, target, true, closures, structs, enums)),
+        CheckedExprKind::EnumVariantLit { fields, .. } => fields
+            .iter()
+            .any(|(_, e)| expr_consumes_var_mode(e, target, true, closures, structs, enums)),
+        CheckedExprKind::BuiltinVariantLit { fields, .. } => fields
+            .iter()
+            .any(|(_, e)| expr_consumes_var_mode(e, target, true, closures, structs, enums)),
+        CheckedExprKind::Field { base, .. } => {
+            let field_copy = is_checked_ty_copy(&expr.ty, structs, enums);
+            expr_consumes_var_mode(base, target, consume && !field_copy, closures, structs, enums)
+        }
+        CheckedExprKind::Index { base, index, .. } => {
+            let elem_copy = is_checked_ty_copy(&expr.ty, structs, enums);
+            expr_consumes_var_mode(base, target, consume && !elem_copy, closures, structs, enums)
+                || expr_consumes_var_mode(index, target, true, closures, structs, enums)
+        }
+        CheckedExprKind::Unary { op, expr: inner } => match op {
+            tine_syntax::ast::UnaryOp::Deref => {
+                let inner_copy = is_checked_ty_copy(&expr.ty, structs, enums);
+                expr_consumes_var_mode(
+                    inner,
+                    target,
+                    consume && !inner_copy && matches!(inner.ty, CheckedTy::Box(_)),
+                    closures,
+                    structs,
+                    enums,
+                )
+            }
+            _ => expr_consumes_var_mode(inner, target, false, closures, structs, enums),
+        },
+        CheckedExprKind::Ref { .. } | CheckedExprKind::AutoRef { .. } => false,
+        CheckedExprKind::AutoDeref(inner) => {
+            if matches!(inner.ty, CheckedTy::Ref { .. }) {
+                false
+            } else {
+                expr_consumes_var_mode(inner, target, consume, closures, structs, enums)
+            }
+        }
+        CheckedExprKind::Unsize { expr: inner, .. }
+        | CheckedExprKind::Try { expr: inner, .. }
+        | CheckedExprKind::Await(inner) => {
+            expr_consumes_var_mode(inner, target, consume, closures, structs, enums)
+        }
+        CheckedExprKind::Cast { expr: inner, .. } => {
+            expr_consumes_var_mode(inner, target, true, closures, structs, enums)
+        }
+        CheckedExprKind::Binary { op, lhs, rhs } => {
+            let c = !op.is_comparison();
+            expr_consumes_var_mode(lhs, target, c, closures, structs, enums)
+                || expr_consumes_var_mode(rhs, target, c, closures, structs, enums)
+        }
+        CheckedExprKind::Assign { value, .. } => {
+            expr_consumes_var_mode(value, target, true, closures, structs, enums)
+        }
+        CheckedExprKind::CallFn { args, .. } | CheckedExprKind::CallBuiltin { args, .. } => args
+            .iter()
+            .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums)),
+        CheckedExprKind::CallMethod {
+            receiver,
+            receiver_kind,
+            target: mtarget,
+            args,
+        } => {
+            let recv_consume = *receiver_kind == MethodReceiverKind::Value
+                && !matches!(
+                    mtarget,
+                    MethodTarget::Builtin { method, .. } if method == "clone"
+                );
+            expr_consumes_var_mode(receiver, target, recv_consume, closures, structs, enums)
+                || args
+                    .iter()
+                    .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums))
+        }
+        CheckedExprKind::CallClosure { callee, args } => {
+            expr_consumes_var_mode(callee, target, false, closures, structs, enums)
+                || args
+                    .iter()
+                    .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums))
+        }
+        CheckedExprKind::Block(b) => block_consumes_var(b, target, closures, structs, enums),
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_consumes_var_mode(cond, target, false, closures, structs, enums)
+                || block_consumes_var(then_branch, target, closures, structs, enums)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_consumes_var_mode(e, target, true, closures, structs, enums))
+        }
+        CheckedExprKind::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_consumes_var_mode(scrutinee, target, false, closures, structs, enums)
+                || block_consumes_var(then_branch, target, closures, structs, enums)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_consumes_var_mode(e, target, true, closures, structs, enums))
+        }
+        CheckedExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_consumes_var_mode(scrutinee, target, false, closures, structs, enums)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_consumes_var_mode(g, target, false, closures, structs, enums))
+                        || expr_consumes_var_mode(&arm.body, target, true, closures, structs, enums)
+                })
+        }
+        CheckedExprKind::While { cond, body, .. } => {
+            expr_consumes_var_mode(cond, target, false, closures, structs, enums)
+                || block_consumes_var(body, target, closures, structs, enums)
+        }
+        CheckedExprKind::WhileLet {
+            scrutinee, body, ..
+        } => {
+            expr_consumes_var_mode(scrutinee, target, false, closures, structs, enums)
+                || block_consumes_var(body, target, closures, structs, enums)
+        }
+        CheckedExprKind::Loop { body, .. } => block_consumes_var(body, target, closures, structs, enums),
+        CheckedExprKind::For { iter, body, .. } => {
+            expr_consumes_var_mode(iter, target, true, closures, structs, enums)
+                || block_consumes_var(body, target, closures, structs, enums)
+        }
+        CheckedExprKind::Break { value, .. } | CheckedExprKind::Return { value } => value
+            .as_ref()
+            .is_some_and(|v| expr_consumes_var_mode(v, target, true, closures, structs, enums)),
+        CheckedExprKind::Matches { expr: inner, guard, .. } => {
+            expr_consumes_var_mode(inner, target, false, closures, structs, enums)
+                || guard
+                    .as_ref()
+                    .is_some_and(|g| expr_consumes_var_mode(g, target, false, closures, structs, enums))
+        }
+        _ => false,
     }
 }
 
@@ -2457,6 +3306,8 @@ fn collect_ty_vars(tcx: &mut TypeCtx, ty: &InferTy, out: &mut Vec<usize>) {
         InferTy::FnDef { params, ret, .. }
         | InferTy::BuiltinFnDef { params, ret, .. }
         | InferTy::FnPtr { params, ret }
+        | InferTy::DynFn { params, ret, .. }
+        | InferTy::ImplFn { params, ret, .. }
         | InferTy::Closure { params, ret, .. } => {
             for p in &params {
                 collect_ty_vars(tcx, p, out);
@@ -2899,383 +3750,33 @@ fn verify_entrypoint(
     Some(fid)
 }
 
-fn compute_transitive_purity(program: &mut CheckedProgram) {
-    let n = program.functions.len();
-    let mut locally_pure = vec![false; n];
-    let mut callees: Vec<BTreeSet<FnId>> = vec![BTreeSet::new(); n];
-
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut uses_impure = f.is_async;
-        for p in &f.params {
-            if p.ty.contains_cap_handle() {
-                uses_impure = true;
-            }
-        }
-        if f.ret_ty.contains_cap_handle() {
-            uses_impure = true;
-        }
-        for l in &f.locals {
-            if l.ty.contains_cap_handle() {
-                uses_impure = true;
-            }
-        }
-        let mut fn_callees = BTreeSet::new();
-        scan_block_purity(
-            &f.body,
-            &program.closures,
-            &program.vtables,
-            &mut uses_impure,
-            &mut fn_callees,
-        );
-        locally_pure[idx] = !uses_impure;
-        callees[idx] = fn_callees;
+fn remap_closure_ids_in_ty(ty: &CheckedTy, map: &BTreeMap<RawClosureId, ClosureId>) -> CheckedTy {
+    if map.is_empty() {
+        return ty.clone();
     }
-
-    let mut trans_pure = locally_pure.clone();
-    loop {
-        let mut changed = false;
-        for idx in 0..n {
-            if !trans_pure[idx] {
-                continue;
-            }
-            for &callee in &callees[idx] {
-                if !trans_pure[callee.0] {
-                    trans_pure[idx] = false;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let structs = &program.structs;
-    let enums = &program.enums;
-    for (idx, f) in program.functions.iter_mut().enumerate() {
-        let owned_io = f
-            .params
-            .iter()
-            .all(|p| is_checked_ty_owned_serializable(&p.ty, structs, enums))
-            && is_checked_ty_owned_serializable(&f.ret_ty, structs, enums);
-        f.is_pure_fastpath_eligible = trans_pure[idx] && owned_io;
+    match ty {
+        CheckedTy::Closure { id, params, ret } => CheckedTy::Closure {
+            id: map.get(&RawClosureId(id.0)).copied().unwrap_or(*id),
+            params: params
+                .iter()
+                .map(|p| remap_closure_ids_in_ty(p, map))
+                .collect(),
+            ret: Box::new(remap_closure_ids_in_ty(ret, map)),
+        },
+        CheckedTy::Box(t) => CheckedTy::Box(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Option(t) => CheckedTy::Option(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Vec(t) => CheckedTy::Vec(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Tuple(ts) => CheckedTy::Tuple(
+            ts.iter()
+                .map(|t| remap_closure_ids_in_ty(t, map))
+                .collect(),
+        ),
+        CheckedTy::Result { ok, err } => CheckedTy::Result {
+            ok: Box::new(remap_closure_ids_in_ty(ok, map)),
+            err: Box::new(remap_closure_ids_in_ty(err, map)),
+        },
+        _ => ty.clone(),
     }
 }
 
-fn scan_block_purity(
-    block: &CheckedBlock,
-    closures: &[CheckedClosure],
-    vtables: &[CheckedVtable],
-    uses_impure: &mut bool,
-    callees: &mut BTreeSet<FnId>,
-) {
-    for stmt in &block.stmts {
-        match stmt {
-            CheckedStmt::Let(ls) => {
-                if ls.ty.contains_cap_handle() {
-                    *uses_impure = true;
-                }
-                if let Some(init) = &ls.init {
-                    scan_expr_purity(init, closures, vtables, uses_impure, callees);
-                }
-                if let Some(eb) = &ls.else_branch {
-                    scan_block_purity(eb, closures, vtables, uses_impure, callees);
-                }
-            }
-            CheckedStmt::Expr { expr, .. } => {
-                scan_expr_purity(expr, closures, vtables, uses_impure, callees);
-            }
-        }
-    }
-    if let Some(tail) = &block.tail_expr {
-        scan_expr_purity(tail, closures, vtables, uses_impure, callees);
-    }
-}
 
-fn scan_expr_purity(
-    expr: &CheckedExpr,
-    closures: &[CheckedClosure],
-    vtables: &[CheckedVtable],
-    uses_impure: &mut bool,
-    callees: &mut BTreeSet<FnId>,
-) {
-    if expr.ty.contains_cap_handle() {
-        *uses_impure = true;
-    }
-    match &expr.kind {
-        CheckedExprKind::Await(_) => {
-            *uses_impure = true;
-        }
-        CheckedExprKind::FormatCall {
-            kind: FormatMacroKind::Println | FormatMacroKind::Eprintln | FormatMacroKind::Print,
-            writer,
-            args,
-            ..
-        } => {
-            *uses_impure = true;
-            if let Some(w) = writer {
-                scan_expr_purity(w, closures, vtables, uses_impure, callees);
-            }
-            for a in args {
-                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::FormatCall { writer, args, .. } => {
-            if let Some(w) = writer {
-                scan_expr_purity(w, closures, vtables, uses_impure, callees);
-            }
-            for a in args {
-                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::FnRef(fid) => {
-            callees.insert(*fid);
-        }
-        CheckedExprKind::CallFn { fn_id, args } => {
-            callees.insert(*fn_id);
-            for a in args {
-                scan_expr_purity(a, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::CallBuiltin { path, args, .. } => {
-            if path.starts_with("tine_std::cx::") {
-                *uses_impure = true;
-            }
-            for a in args {
-                scan_expr_purity(a, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::CallMethod {
-            receiver,
-            target,
-            args,
-            ..
-        } => {
-            scan_expr_purity(receiver, closures, vtables, uses_impure, callees);
-            match target {
-                MethodTarget::Fn(fid) => {
-                    callees.insert(*fid);
-                }
-                MethodTarget::TraitDyn { trait_id, method_idx } => {
-                    for vt in vtables {
-                        if vt.trait_id == *trait_id
-                            && let Some(&fid) = vt.methods.get(*method_idx)
-                        {
-                            callees.insert(fid);
-                        }
-                    }
-                }
-                MethodTarget::CapMethod {
-                    cap_type, is_async, ..
-                } => {
-                    if *is_async
-                        || CapTyKind::from_name(cap_type).is_some_and(|c| c.is_capability_handle())
-                    {
-                        *uses_impure = true;
-                    }
-                }
-                MethodTarget::Builtin { .. } => {}
-            }
-            for a in args {
-                scan_expr_purity(a, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Closure(cid) => {
-            if let Some(cl) = closures.get(cid.0) {
-                for cap in &cl.captures {
-                    if cap.ty.contains_cap_handle() {
-                        *uses_impure = true;
-                    }
-                }
-                scan_expr_purity(&cl.body, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::AsyncBlock(cid) => {
-            *uses_impure = true;
-            if let Some(cl) = closures.get(cid.0) {
-                scan_expr_purity(&cl.body, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::CallClosure { callee, args } => {
-            scan_expr_purity(callee, closures, vtables, uses_impure, callees);
-            for a in args {
-                scan_expr_purity(a, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Tuple(es) | CheckedExprKind::Array(es) | CheckedExprKind::VecLit(es) => {
-            for e in es {
-                scan_expr_purity(e, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::ArrayRepeat { value, .. } => {
-            scan_expr_purity(value, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::VecRepeat { value, count } => {
-            scan_expr_purity(value, closures, vtables, uses_impure, callees);
-            scan_expr_purity(count, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::StructLit { fields, rest, .. } => {
-            for (_, v) in fields {
-                scan_expr_purity(v, closures, vtables, uses_impure, callees);
-            }
-            if let Some(r) = rest {
-                scan_expr_purity(r, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::CapStructLit { fields, .. } => {
-            for (_, v) in fields {
-                scan_expr_purity(v, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::EnumVariantLit { fields, .. } => {
-            for (_, v) in fields {
-                scan_expr_purity(v, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::BuiltinVariantLit { fields, .. } => {
-            for (_, v) in fields {
-                scan_expr_purity(v, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Field { base, .. }
-        | CheckedExprKind::Unary { expr: base, .. }
-        | CheckedExprKind::Ref { expr: base, .. }
-        | CheckedExprKind::AutoRef { expr: base, .. }
-        | CheckedExprKind::AutoDeref(base)
-        | CheckedExprKind::Unsize { expr: base, .. }
-        | CheckedExprKind::Cast { expr: base, .. }
-        | CheckedExprKind::Try { expr: base, .. } => {
-            scan_expr_purity(base, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Index { base, index, .. } => {
-            scan_expr_purity(base, closures, vtables, uses_impure, callees);
-            scan_expr_purity(index, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Binary { lhs, rhs, .. } => {
-            scan_expr_purity(lhs, closures, vtables, uses_impure, callees);
-            scan_expr_purity(rhs, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Assign { target, value, .. } => {
-            scan_expr_purity(target, closures, vtables, uses_impure, callees);
-            scan_expr_purity(value, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                scan_expr_purity(s, closures, vtables, uses_impure, callees);
-            }
-            if let Some(e) = end {
-                scan_expr_purity(e, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Block(b) | CheckedExprKind::Loop { body: b, .. } => {
-            scan_block_purity(b, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
-            scan_block_purity(then_branch, closures, vtables, uses_impure, callees);
-            if let Some(eb) = else_branch {
-                scan_expr_purity(eb, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::IfLet {
-            scrutinee,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
-            scan_block_purity(then_branch, closures, vtables, uses_impure, callees);
-            if let Some(eb) = else_branch {
-                scan_expr_purity(eb, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Let { scrutinee, .. } => {
-            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Match { scrutinee, arms } => {
-            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    scan_expr_purity(g, closures, vtables, uses_impure, callees);
-                }
-                scan_expr_purity(&arm.body, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::While { cond, body, .. } => {
-            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
-            scan_block_purity(body, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::WhileLet {
-            scrutinee, body, ..
-        } => {
-            scan_expr_purity(scrutinee, closures, vtables, uses_impure, callees);
-            scan_block_purity(body, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::For { iter, body, .. } => {
-            scan_expr_purity(iter, closures, vtables, uses_impure, callees);
-            scan_block_purity(body, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Break { value: Some(v), .. }
-        | CheckedExprKind::Return { value: Some(v) } => {
-            scan_expr_purity(v, closures, vtables, uses_impure, callees);
-        }
-        CheckedExprKind::Matches { expr: e, guard, .. } => {
-            scan_expr_purity(e, closures, vtables, uses_impure, callees);
-            if let Some(g) = guard {
-                scan_expr_purity(g, closures, vtables, uses_impure, callees);
-            }
-        }
-        CheckedExprKind::Assert { cond, message } => {
-            scan_expr_purity(cond, closures, vtables, uses_impure, callees);
-            if let Some((_, args)) = message {
-                for a in args {
-                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-                }
-            }
-        }
-        CheckedExprKind::AssertEq {
-            left,
-            right,
-            message,
-            ..
-        } => {
-            scan_expr_purity(left, closures, vtables, uses_impure, callees);
-            scan_expr_purity(right, closures, vtables, uses_impure, callees);
-            if let Some((_, args)) = message {
-                for a in args {
-                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-                }
-            }
-        }
-        CheckedExprKind::AssertMatches {
-            expr: e,
-            guard,
-            message,
-            ..
-        } => {
-            scan_expr_purity(e, closures, vtables, uses_impure, callees);
-            if let Some(g) = guard {
-                scan_expr_purity(g, closures, vtables, uses_impure, callees);
-            }
-            if let Some((_, args)) = message {
-                for a in args {
-                    scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-                }
-            }
-        }
-        CheckedExprKind::Panic {
-            message: Some((_, args)),
-            ..
-        } => {
-            for a in args {
-                scan_expr_purity(&a.expr, closures, vtables, uses_impure, callees);
-            }
-        }
-        _ => {}
-    }
-}

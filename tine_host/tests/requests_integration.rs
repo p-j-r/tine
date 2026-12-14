@@ -9,9 +9,9 @@ use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
 use tine_bc::BcModule;
 use tine_check::{CheckOptions, check_source};
-use tine_host::fastpath::{FastPathConfig, FastPathManager};
 use tine_host::frame::{
-    DEFAULT_MAX_CHUNK_BYTES, FrameCodec, FrameError, FrameLimits, RawFrame, WireEncoding,
+    DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_JSON_DEPTH, FrameCodec, FrameError, FrameLimits,
+    RawFrame, WireEncoding, cbor::{check_cbor_depth, decode_cbor, encode_cbor},
 };
 use tine_host::modules::ModuleRegistry;
 use tine_host::overlay::{FsBlobStore, hydrate_vc_replay_log};
@@ -75,101 +75,31 @@ fn duplex_pipes() -> ((ChannelReader, ChannelWriter), (ChannelReader, ChannelWri
     )
 }
 
-fn make_cfg(tmp: &TempDir) -> HostServerConfig {
-    HostServerConfig {
-        fastpath: FastPathConfig {
-            enabled: false,
-            cache_dir: tmp.path().join("fp"),
-            ..FastPathConfig::default()
-        },
-        ..HostServerConfig::default()
-    }
+fn make_cfg(_tmp: &TempDir) -> HostServerConfig {
+    HostServerConfig::default()
 }
 
-/// Validates raw ETF term bytes emitted by the server:
-/// - starts with ETF version `131`
-/// - uses ONLY builtin atoms (`nil`, `true`, `false`)
-/// - encodes all map keys as `BINARY_EXT` (`109`), never allocating new BEAM atoms.
-fn assert_etf_safe_atoms_and_keys(bytes: &[u8]) {
-    assert_eq!(bytes.first().copied(), Some(131), "missing ETF version 131");
-    let mut pos = 1usize;
-
-    fn read_u8(b: &[u8], pos: &mut usize) -> u8 {
-        let v = b[*pos];
-        *pos += 1;
-        v
-    }
-    fn read_u16(b: &[u8], pos: &mut usize) -> usize {
-        let v = u16::from_be_bytes([b[*pos], b[*pos + 1]]) as usize;
-        *pos += 2;
-        v
-    }
-    fn read_u32(b: &[u8], pos: &mut usize) -> usize {
-        let v = u32::from_be_bytes([b[*pos], b[*pos + 1], b[*pos + 2], b[*pos + 3]]) as usize;
-        *pos += 4;
-        v
-    }
-
-    fn walk(b: &[u8], pos: &mut usize, is_map_key: bool) {
-        let tag = read_u8(b, pos);
-        if is_map_key {
-            assert_eq!(tag, 109, "map key must be BINARY_EXT (109), got tag {tag}");
-        }
-        match tag {
-            70 => *pos += 8,  // NEW_FLOAT_EXT
-            97 => *pos += 1,  // SMALL_INTEGER_EXT
-            98 => *pos += 4,  // INTEGER_EXT
-            106 => {}         // NIL_EXT
-            109 => {
-                let len = read_u32(b, pos);
-                *pos += len;
-            }
-            110 => {
-                let n = read_u8(b, pos) as usize;
-                *pos += 1 + n;
-            }
-            111 => {
-                let n = read_u32(b, pos);
-                *pos += 1 + n;
-            }
-            100 | 118 => {
-                let len = read_u16(b, pos);
-                let atom = std::str::from_utf8(&b[*pos..*pos + len]).unwrap();
-                assert!(
-                    matches!(atom, "nil" | "true" | "false"),
-                    "forbidden dynamic ETF atom `{atom}`"
-                );
-                *pos += len;
-            }
-            115 | 119 => {
-                let len = read_u8(b, pos) as usize;
-                let atom = std::str::from_utf8(&b[*pos..*pos + len]).unwrap();
-                assert!(
-                    matches!(atom, "nil" | "true" | "false"),
-                    "forbidden dynamic ETF atom `{atom}`"
-                );
-                *pos += len;
-            }
-            108 => {
-                let len = read_u32(b, pos);
-                for _ in 0..len {
-                    walk(b, pos, false);
-                }
-                walk(b, pos, false); // NIL_EXT tail
-            }
-            116 => {
-                let arity = read_u32(b, pos);
-                for _ in 0..arity {
-                    walk(b, pos, true);
-                    walk(b, pos, false);
-                }
-            }
-            other => panic!("unexpected ETF tag {other}"),
-        }
-    }
-
-    walk(bytes, &mut pos, false);
-    assert_eq!(pos, bytes.len(), "trailing bytes after ETF term");
+/// Validates raw canonical RFC 8949 §4.2 CBOR map bytes emitted by the server:
+/// - starts with CBOR major type 5 (`0xa0..=0xbf`)
+/// - passes `check_cbor_depth` within `DEFAULT_MAX_JSON_DEPTH`
+/// - decodes cleanly with `decode_cbor` into a JSON object without trailing bytes
+/// - matches canonical `encode_cbor(&decoded)` byte-for-byte (enforcing canonical ints + §4.2.1 key order).
+fn assert_canonical_cbor_map_header(bytes: &[u8]) {
+    let first = bytes.first().copied().expect("non-empty CBOR header");
+    assert_eq!(
+        first & 0xe0,
+        0xa0,
+        "CBOR frame header must start with major type 5 map, got 0x{first:02x}"
+    );
+    check_cbor_depth(bytes, DEFAULT_MAX_JSON_DEPTH).expect("CBOR depth within default limit");
+    let decoded = decode_cbor(bytes, DEFAULT_MAX_JSON_DEPTH).expect("canonical CBOR header must decode");
+    assert!(decoded.is_object(), "CBOR frame header must decode to JSON object");
+    let reencoded = encode_cbor(&decoded).expect("re-encode canonical CBOR");
+    assert_eq!(
+        bytes,
+        reencoded.as_slice(),
+        "wire CBOR header must strictly follow RFC 8949 §4.2 canonical encoding"
+    );
 }
 
 #[test]
@@ -357,7 +287,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn etf_wire_encoding_roundtrip_and_atom_safety() {
+fn cbor_wire_encoding_roundtrip_and_canonical_keys() {
     let tmp = TempDir::new().unwrap();
     let cfg = make_cfg(&tmp);
 
@@ -372,10 +302,10 @@ pub async fn run(cx: Cx) -> Result<()> {
         change_id: "".to_string(),
         expected_change_rev: "".to_string(),
         edits: vec![VcEdit { path: "src/b.txt".to_string(), content: Some(bytes) }],
-        description: "etf roundtrip".to_string(),
+        description: "cbor roundtrip".to_string(),
     }).await?;
     let chk = tree.check(&rev.change_id, true).await?;
-    println!("etf={}|{}", rev.rev_id, chk.passed);
+    println!("cbor={}|{}", rev.rev_id, chk.passed);
     Ok(())
 }
 "#;
@@ -388,46 +318,47 @@ pub async fn run(cx: Cx) -> Result<()> {
 
     let mut codec = FrameCodec::default();
     let welcome = codec
-        .client_handshake_with_encoding(&mut c_r, &mut c_w, WireEncoding::Etf)
+        .client_handshake_with_encoding(&mut c_r, &mut c_w, WireEncoding::Cbor)
         .unwrap();
-    assert_eq!(welcome["encoding"], "etf");
-    assert_eq!(codec.encoding, WireEncoding::Etf);
+    assert_eq!(welcome["vsn"], 2);
+    assert_eq!(welcome["encoding"], "cbor");
+    assert_eq!(codec.encoding, WireEncoding::Cbor);
 
-    // Helper reading one raw frame from `c_r`, asserting ETF atom safety on header bytes,
+    // Helper reading one raw frame from `c_r`, asserting canonical RFC 8949 CBOR on header bytes,
     // and decoding with `codec`.
-    let read_verified_etf = |r: &mut ChannelReader, c: &FrameCodec| -> RawFrame {
+    let read_verified_cbor = |r: &mut ChannelReader, c: &FrameCodec| -> RawFrame {
         let mut len_buf = [0u8; 4];
         r.read_exact(&mut len_buf).unwrap();
         let frame_len = u32::from_be_bytes(len_buf) as usize;
         let mut body = vec![0u8; frame_len];
         r.read_exact(&mut body).unwrap();
         let header_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
-        assert_etf_safe_atoms_and_keys(&body[4..4 + header_len]);
+        assert_canonical_cbor_map_header(&body[4..4 + header_len]);
         c.decode_frame_body(&body, FrameLimits::default().max_frame_bytes)
             .unwrap()
     };
 
-    // 1. Check over ETF
+    // 1. Check over CBOR
     codec
         .write_frame(
             &mut c_w,
-            &json!({ "op": "check", "id": "etf-chk", "source": src }),
+            &json!({ "op": "check", "id": "cbor-chk", "source": src }),
             &[],
         )
         .unwrap();
-    let checked = read_verified_etf(&mut c_r, &codec);
+    let checked = read_verified_cbor(&mut c_r, &codec);
     assert_eq!(checked.op(), Some("checked"));
-    assert_eq!(checked.header["id"], "etf-chk");
+    assert_eq!(checked.header["id"], "cbor-chk");
     assert_eq!(checked.header["ok"], true);
     let bc_hash = checked.header["bytecode_hash"].as_str().unwrap().to_string();
 
-    // 2. Start by bytecode_hash over ETF
+    // 2. Start by bytecode_hash over CBOR using canonical `start_session`
     codec
         .write_frame(
             &mut c_w,
             &json!({
-                "op": "start",
-                "session_id": "etf-s1",
+                "op": "start_session",
+                "session_id": "cbor-s1",
                 "bytecode_hash": bc_hash,
                 "grant": { "vc": { "repos": ["app"], "ro": ["."], "rw": ["src"] } },
                 "limits": {}
@@ -437,31 +368,29 @@ pub async fn run(cx: Cx) -> Result<()> {
         .unwrap();
 
     // Drive past binary `vc.read` and binary `vc.commit`, pause at `vc.check`,
-    // then snapshot -> stop -> restore -> resume -> done!
+    // then snapshot -> stop_session -> restore -> resume -> done!
     let mut commit_payload = Vec::new();
+    let mut seq = 0u64;
     loop {
-        let hc = read_verified_etf(&mut c_r, &codec);
+        let hc = read_verified_cbor(&mut c_r, &codec);
         assert_eq!(hc.op(), Some("host_call"));
+        seq += 1;
+        let expected_call_id = format!("call-{seq}");
+        assert_eq!(hc.header["call_id"], expected_call_id);
         let method = hc.header["method"].as_str().unwrap();
         if method == "check" {
             break;
         }
-        let (reply, payload): (JsonValue, &[u8]) = match method {
-            "repo" => (json!({ "ok": true, "value": { "writable": true } }), &[]),
-            "at" => (
-                json!({ "ok": true, "value": { "rev": "main@1", "writable": true } }),
-                &[],
-            ),
-            "read" => (
-                json!({ "ok": true, "value": { "bytes_in_payload": true } }),
-                b"etf-bytes",
-            ),
+        let (result, payload): (JsonValue, &[u8]) = match method {
+            "repo" => (json!({ "writable": true }), &[]),
+            "at" => (json!({ "rev": "main@1", "writable": true }), &[]),
+            "read" => (json!({ "bytes_in_payload": true }), b"cbor-bytes"),
             "commit" => {
                 assert_eq!(hc.header["args"]["edits"][0]["content_offset"], 0);
-                assert_eq!(hc.header["args"]["edits"][0]["content_len"], 9);
+                assert_eq!(hc.header["args"]["edits"][0]["content_len"], 10);
                 commit_payload = hc.payload;
                 (
-                    json!({ "ok": true, "value": { "change_id": "c1", "rev_id": "rev:etf" } }),
+                    json!({ "change_id": "c1", "rev_id": "rev:cbor" }),
                     &[],
                 )
             }
@@ -470,21 +399,35 @@ pub async fn run(cx: Cx) -> Result<()> {
         codec
             .write_frame(
                 &mut c_w,
-                &json!({ "op": "resume", "session_id": "etf-s1", "reply": reply }),
+                &json!({
+                    "op": "resume",
+                    "session_id": "cbor-s1",
+                    "call_id": expected_call_id,
+                    "ok": true,
+                    "result": result,
+                }),
                 payload,
             )
             .unwrap();
     }
-    assert_eq!(commit_payload, b"etf-bytes");
+    assert_eq!(commit_payload, b"cbor-bytes");
 
     codec
-        .write_frame(&mut c_w, &json!({ "op": "snapshot", "session_id": "etf-s1" }), &[])
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "snapshot", "session_id": "cbor-s1" }),
+            &[],
+        )
         .unwrap();
-    let snap = read_verified_etf(&mut c_r, &codec);
+    let snap = read_verified_cbor(&mut c_r, &codec);
     assert_eq!(snap.op(), Some("snapshot"));
 
     codec
-        .write_frame(&mut c_w, &json!({ "op": "stop", "session_id": "etf-s1" }), &[])
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "stop_session", "session_id": "cbor-s1" }),
+            &[],
+        )
         .unwrap();
 
     codec
@@ -492,7 +435,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             &mut c_w,
             &json!({
                 "op": "restore",
-                "session_id": "etf-s2",
+                "session_id": "cbor-s2",
                 "bytecode_hash": bc_hash,
                 "grant": { "vc": { "repos": ["app"], "ro": ["."], "rw": ["src"] } },
                 "limits": {},
@@ -502,24 +445,27 @@ pub async fn run(cx: Cx) -> Result<()> {
             &snap.payload,
         )
         .unwrap();
-    let restored_hc = read_verified_etf(&mut c_r, &codec);
+    let restored_hc = read_verified_cbor(&mut c_r, &codec);
     assert_eq!(restored_hc.op(), Some("host_call"));
     assert_eq!(restored_hc.header["method"], "check");
+    assert_eq!(restored_hc.header["call_id"], "call-1");
 
     codec
         .write_frame(
             &mut c_w,
             &json!({
                 "op": "resume",
-                "session_id": "etf-s2",
-                "reply": { "ok": true, "value": { "passed": true, "action_result_ids": [] } }
+                "session_id": "cbor-s2",
+                "call_id": "call-1",
+                "ok": true,
+                "result": { "passed": true, "action_result_ids": [] }
             }),
             &[],
         )
         .unwrap();
-    let done = read_verified_etf(&mut c_r, &codec);
+    let done = read_verified_cbor(&mut c_r, &codec);
     assert_eq!(done.op(), Some("done"));
-    assert_eq!(done.header["stdout"], "etf=rev:etf|true\n");
+    assert_eq!(done.header["stdout"], "cbor=rev:cbor|true\n");
 
     drop(c_w);
     drop(c_r);
@@ -874,14 +820,13 @@ fn bytecode_cache_hits_lru_eviction_invalidation_payload_and_200_lean_sessions()
     cfg.bytecode_cache_capacity = 2;
     let reg = ModuleRegistry::new();
     reg.register("util", "1", "pub fn scale(x: i64) -> i64 { x * 2 }\n");
-    let fp_mgr = FastPathManager::new(cfg.fastpath.clone()).unwrap();
-    let mut srv = HostServer::with_modules_and_fastpath(cfg, reg.clone(), fp_mgr);
+    let mut srv = HostServer::with_modules(cfg, reg.clone());
 
     let lib_prog = r#"
 use tine_std::prelude::*;
 use lib::util::scale;
 pub async fn run(cx: Cx) -> Result<()> {
-    let ans = cx.judge.ask("s", vec!["ok?".to_string()]).await?;
+    let ans = cx.judge.ask(JsonValue::String("s".to_string()), vec![JudgeQuestion::noul("q1", "ok?")], None).await?;
     println!("v={};ok={}", scale(21), ans.all_yes());
     Ok(())
 }
@@ -969,7 +914,18 @@ pub async fn run(cx: Cx) -> Result<()> {
     let done_h2 = srv.handle_frame(&RawFrame::json(json!({
         "op": "resume",
         "session_id": "restored-h2",
-        "reply": { "ok": true, "value": { "verdicts": [{ "question": "ok?", "answer": true, "reason": "y" }] } }
+        "reply": {
+            "ok": true,
+            "value": {
+                "answers": {
+                    "q1": { "id": "q1", "type": "noul", "answer": "yes", "prob": 0.99, "calibrated": true }
+                },
+                "calibrated": true,
+                "backend": "test",
+                "cached": false,
+                "latency_ms": 1
+            }
+        }
     })));
     assert_eq!(done_h2[0].op(), Some("done"));
     assert_eq!(done_h2[0].header["stdout"], "v=63;ok=true\n");
@@ -1043,7 +999,6 @@ pub async fn run(cx: Cx) -> Result<()> {
         "expected >= 200 strong refs to shared Arc<BcModule>, got {:?}",
         lean_srv.session_bytecode_ref_count("lean-000")
     );
-    assert_eq!(lean_srv.session_has_source_bundle("lean-000"), Some(false));
 
     let snap0 = lean_srv.handle_frame(&RawFrame::json(json!({
         "op": "snapshot",
@@ -1105,7 +1060,7 @@ pub async fn run(_cx: Cx) -> Result<()> {
     let fast_src = r#"
 use tine_std::prelude::*;
 pub async fn run(cx: Cx) -> Result<()> {
-    let rep = cx.judge.ask("q", vec!["ok?".to_string()]).await?;
+    let rep = cx.judge.ask(JsonValue::String("q".to_string()), vec![JudgeQuestion::noul("q1", "ok?")], None).await?;
     println!("fast={}", rep.all_yes());
     Ok(())
 }
@@ -1195,7 +1150,15 @@ pub async fn run(cx: Cx) -> Result<()> {
                 "session_id": "fast-1",
                 "reply": {
                     "ok": true,
-                    "value": { "verdicts": [{ "question": "ok?", "answer": true, "reason": "ok" }] }
+                    "value": {
+                        "answers": {
+                            "q1": { "id": "q1", "type": "noul", "answer": "yes", "prob": 0.99, "calibrated": true }
+                        },
+                        "calibrated": true,
+                        "backend": "test",
+                        "cached": false,
+                        "latency_ms": 1
+                    }
                 }
             }),
             &[],
@@ -1233,7 +1196,8 @@ pub async fn run(cx: Cx) -> Result<()> {
     let elapsed = t0.elapsed();
     assert_eq!(lim.op(), Some("limit"));
     assert_eq!(lim.header["session_id"], "timed-spin");
-    assert_eq!(lim.header["kind"], "time");
+    assert_eq!(lim.header["kind"], "timeout");
+    assert_eq!(lim.header["recoverable"], false);
     assert!(
         elapsed < Duration::from_secs(2),
         "timed loop took too long: {elapsed:?}"
@@ -1249,11 +1213,11 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn etf_handshake_client_roundtrip_via_cursor() {
-    // Also verify `FrameCodec::encode_typed_frame` / `Cursor` roundtrip with ETF encoding.
+fn cbor_handshake_client_roundtrip_via_cursor() {
+    // Verify `FrameCodec::encode_typed_frame` / `Cursor` roundtrip with CBOR encoding.
     let mut codec = FrameCodec {
         limits: FrameLimits::default(),
-        encoding: WireEncoding::Etf,
+        encoding: WireEncoding::Cbor,
     };
     let header = json!({ "op": "checked", "ok": true, "errors": [], "bytecode_hash": "blake3:00" });
     let wire = codec.encode_typed_frame(&header, b"payload").unwrap();
@@ -1504,7 +1468,7 @@ fn writer_thread_frame_too_large_does_not_kill_sibling_sessions() {
     let sibling_src = r#"
 use tine_std::prelude::*;
 pub async fn run(cx: Cx) -> Result<()> {
-    let v = cx.judge.ask("q", vec!["ok?".to_string()]).await?;
+    let v = cx.judge.ask(JsonValue::String("q".to_string()), vec![JudgeQuestion::noul("q1", "ok?")], None).await?;
     println!("sibling={}", v.all_yes());
     Ok(())
 }
@@ -1563,7 +1527,15 @@ pub async fn run(_cx: Cx) -> Result<()> {
                 "session_id": "healthy-sib",
                 "reply": {
                     "ok": true,
-                    "value": { "verdicts": [{ "question": "ok?", "answer": true, "reason": "yes" }] }
+                    "value": {
+                        "answers": {
+                            "q1": { "id": "q1", "type": "noul", "answer": "yes", "prob": 0.99, "calibrated": true }
+                        },
+                        "calibrated": true,
+                        "backend": "test",
+                        "cached": false,
+                        "latency_ms": 1
+                    }
                 }
             }),
             &[],
@@ -1775,7 +1747,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 
 #[test]
-fn recoverable_vs_fatal_frame_handling_json_and_etf() {
+fn recoverable_vs_fatal_frame_handling_json_and_cbor() {
     let tmp = TempDir::new().unwrap();
 
     let write_raw_body = |w: &mut ChannelWriter, body: &[u8]| {
@@ -1864,43 +1836,44 @@ fn recoverable_vs_fatal_frame_handling_json_and_etf() {
     drop(c_r);
     assert!(matches!(h1.join().unwrap(), Err(FrameError::InvalidFrame(_))));
 
-    // 2. ETF stream: InvalidEtf is recoverable and keeps serving!
+    // 2. CBOR stream: InvalidCbor (indefinite-length / overlong / bad bytes) is recoverable and keeps serving!
     let ((mut c_r2, mut c_w2), (mut s_r2, mut s_w2)) = duplex_pipes();
     let cfg2 = make_cfg(&tmp);
     let h2 = thread::spawn(move || {
         let mut srv = HostServer::new(cfg2);
         srv.serve(&mut s_r2, &mut s_w2)
     });
-    let mut etf_codec = FrameCodec::default();
-    etf_codec
-        .client_handshake_with_encoding(&mut c_r2, &mut c_w2, WireEncoding::Etf)
+    let mut cbor_codec = FrameCodec::default();
+    cbor_codec
+        .client_handshake_with_encoding(&mut c_r2, &mut c_w2, WireEncoding::Cbor)
         .unwrap();
 
-    let bad_etf = [0x00u8, 0xff, 0x01];
-    let mut etf_body = Vec::new();
-    etf_body.extend_from_slice(&(bad_etf.len() as u32).to_be_bytes());
-    etf_body.extend_from_slice(&bad_etf);
-    write_raw_body(&mut c_w2, &etf_body);
+    // Non-canonical / truncated CBOR map (`0xbf` indefinite-length map)
+    let bad_cbor = [0xbfu8, 0x62, b'i', b'd', 0x62, b'c', b'1', 0xff];
+    let mut cbor_body = Vec::new();
+    cbor_body.extend_from_slice(&(bad_cbor.len() as u32).to_be_bytes());
+    cbor_body.extend_from_slice(&bad_cbor);
+    write_raw_body(&mut c_w2, &cbor_body);
 
-    let e_etf = etf_codec.read_frame(&mut c_r2).unwrap();
-    assert_eq!(e_etf.op(), Some("error"));
-    assert_eq!(e_etf.header["kind"], "invalid_etf");
+    let e_cbor = cbor_codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(e_cbor.op(), Some("error"));
+    assert_eq!(e_cbor.header["kind"], "invalid_cbor");
 
-    etf_codec
+    cbor_codec
         .write_frame(
             &mut c_w2,
             &json!({
                 "op": "check",
-                "id": "etf-alive",
+                "id": "cbor-alive",
                 "source": "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }"
             }),
             &[],
         )
         .unwrap();
-    let etf_ok = etf_codec.read_frame(&mut c_r2).unwrap();
-    assert_eq!(etf_ok.op(), Some("checked"));
-    assert_eq!(etf_ok.header["id"], "etf-alive");
-    assert_eq!(etf_ok.header["ok"], true);
+    let cbor_ok = cbor_codec.read_frame(&mut c_r2).unwrap();
+    assert_eq!(cbor_ok.op(), Some("checked"));
+    assert_eq!(cbor_ok.header["id"], "cbor-alive");
+    assert_eq!(cbor_ok.header["ok"], true);
 
     drop(c_w2);
     drop(c_r2);
@@ -1908,137 +1881,7 @@ fn recoverable_vs_fatal_frame_handling_json_and_etf() {
 }
 
 #[test]
-fn p20_fastpath_fail_fast_without_wasm_and_stats_tracking() {
-    let tmp = TempDir::new().unwrap();
-
-    #[cfg(not(feature = "wasm-fastpath"))]
-    {
-        let err = FastPathManager::new(FastPathConfig {
-            enabled: true,
-            allow_native_runner: false,
-            cache_dir: tmp.path().join("fp_fail"),
-            ..FastPathConfig::default()
-        })
-        .unwrap_err();
-        assert_eq!(
-            err,
-            "--fast-path requires a build with the wasm-fastpath feature (or explicit --fast-path-native)"
-        );
-
-        let mut bad_srv_cfg = make_cfg(&tmp);
-        bad_srv_cfg.fastpath.enabled = true;
-        bad_srv_cfg.fastpath.allow_native_runner = false;
-        assert_eq!(HostServer::try_new(bad_srv_cfg).err(), Some(err));
-
-        let disabled_mgr = FastPathManager::new(FastPathConfig {
-            enabled: false,
-            allow_native_runner: false,
-            cache_dir: tmp.path().join("fp_disabled"),
-            ..FastPathConfig::default()
-        })
-        .unwrap();
-        assert_eq!(disabled_mgr.runner_id(), "disabled");
-    }
-
-    #[cfg(feature = "wasm-fastpath")]
-    {
-        let wasm_mgr = FastPathManager::new(FastPathConfig {
-            enabled: true,
-            allow_native_runner: false,
-            cache_dir: tmp.path().join("fp_wasm_ok"),
-            ..FastPathConfig::default()
-        })
-        .unwrap();
-        assert_eq!(wasm_mgr.runner_id(), "wasm32-wasmtime-v1");
-    }
-
-    // Exercise FastPathStats across Run 1 (cache miss + promotion + skipped cold fn) and
-    // Run 2 (cache hit + compiled_calls + shadow_verified_calls).
-    let fp_cfg = FastPathConfig {
-        enabled: true,
-        allow_native_runner: true,
-        min_call_fuel: 50,
-        min_run_share: 0.20,
-        shadow_calls: 20,
-        cache_dir: tmp.path().join("fp_stats"),
-        ..FastPathConfig::default()
-    };
-    let srv_cfg = HostServerConfig {
-        fastpath: fp_cfg,
-        auto_promote_fastpath: true,
-        wait_fastpath_on_done: true,
-        ..make_cfg(&tmp)
-    };
-    let mut srv = HostServer::try_new(srv_cfg).unwrap();
-
-    let src = r#"
-use tine_std::prelude::*;
-
-fn cold_one(x: i64) -> i64 {
-    x + 1
-}
-
-fn hot_sum(n: i64) -> i64 {
-    let mut acc = 0i64;
-    for i in 0..n {
-        acc += i;
-    }
-    acc
-}
-
-pub async fn run(_cx: Cx) -> Result<()> {
-    let mut total = cold_one(0);
-    for _ in 0..5 {
-        total += hot_sum(40);
-    }
-    println!("{total}");
-    Ok(())
-}
-"#;
-
-    let r1 = srv.handle_frame(&RawFrame::json(json!({
-        "op": "start",
-        "session_id": "fp-r1",
-        "source": src,
-        "grant": {},
-        "limits": {}
-    })));
-    assert_eq!(r1[0].op(), Some("done"));
-    assert_eq!(r1[0].header["result"], json!({ "ok": true }));
-    let s1 = srv.fastpath().stats();
-    assert!(s1.cache_misses >= 1, "expected cache miss on run 1: {s1:?}");
-    assert!(
-        s1.promoted_fns.iter().any(|n| n == "hot_sum"),
-        "expected hot_sum promoted: {s1:?}"
-    );
-    assert!(
-        s1.skipped_fns.iter().any(|(n, _)| n == "cold_one"),
-        "expected cold_one skipped with reason: {s1:?}"
-    );
-
-    srv.fastpath().reset_stats();
-    let r2 = srv.handle_frame(&RawFrame::json(json!({
-        "op": "start",
-        "session_id": "fp-r2",
-        "source": src,
-        "grant": {},
-        "limits": {}
-    })));
-    assert_eq!(r2[0].op(), Some("done"));
-    assert_eq!(r2[0].header["stdout"], r1[0].header["stdout"]);
-    let s2 = srv.fastpath().stats();
-    assert!(s2.cache_hits >= 1, "expected cache hit on run 2: {s2:?}");
-    assert!(
-        s2.active_compiled_fns.iter().any(|n| n == "hot_sum"),
-        "expected hot_sum active: {s2:?}"
-    );
-    assert_eq!(s2.compiled_calls, 5);
-    assert_eq!(s2.shadow_verified_calls, 5);
-    assert!(!s2.format_summary().is_empty());
-}
-
-#[test]
-fn reference_serve_client_protocol_flow_end_to_end() {
+fn serve_protocol_pause_snapshot_restore_flow_end_to_end() {
     let tmp = TempDir::new().unwrap();
     let cfg = make_cfg(&tmp);
     let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
@@ -2143,6 +1986,391 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(done.op(), Some("done"));
     assert_eq!(done.header["result"], json!({ "ok": true }));
     assert_eq!(done.header["stdout"], "clock=1700000000000\n");
+
+    drop(c_w);
+    drop(c_r);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn phase4_serve_cbor_v2_and_json_v1_ping_call_id_resume_and_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let h = cx.agents.spawn(Task::new("worker")).await?;
+    let rep = cx.agents.wait(&h).await?;
+    let err_res = cx.agents.send(&h, "msg".to_string()).await;
+    match err_res {
+        Ok(()) => println!("unexpected-ok"),
+        Err(e) => println!("rep={}|err={}", rep.summary(), e),
+    }
+    Ok(())
+}
+"#;
+
+    for (encoding, expected_vsn, expected_enc_str) in [
+        (WireEncoding::Cbor, 2u64, "cbor"),
+        (WireEncoding::Json, 1u64, "json"),
+    ] {
+        let cfg = make_cfg(&tmp);
+        let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+        let handle = thread::spawn(move || {
+            let mut srv = HostServer::new(cfg);
+            srv.serve(&mut s_r, &mut s_w)
+        });
+
+        // 1. Handshake with `op: "ping"` directly in target encoding -> `op: "pong"`
+        let codec = FrameCodec {
+            limits: FrameLimits::default(),
+            encoding,
+        };
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({ "op": "ping", "vsn": expected_vsn, "encoding": expected_enc_str, "id": "hs-ping" }),
+                &[],
+            )
+            .unwrap();
+        let hs_pong = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(hs_pong.op(), Some("pong"));
+        assert_eq!(hs_pong.header["vsn"], expected_vsn);
+        assert_eq!(hs_pong.header["protocol"], "eh-tine");
+        assert_eq!(hs_pong.header["encoding"], expected_enc_str);
+        assert_eq!(hs_pong.header["id"], "hs-ping");
+
+        // 2. Post-handshake `ping` -> `pong`
+        codec
+            .write_frame(&mut c_w, &json!({ "op": "ping", "id": 7 }), &[])
+            .unwrap();
+        let live_pong = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(live_pong.op(), Some("pong"));
+        assert_eq!(live_pong.header["id"], 7);
+        assert_eq!(live_pong.header["encoding"], expected_enc_str);
+
+        // 3. `start_session` -> monotonic `call_id`, mismatch preservation, canonical `resume`
+        let sid = format!("sess-{expected_enc_str}");
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "start_session",
+                    "session_id": sid,
+                    "source": src,
+                    "grant": { "allow_agents": true },
+                    "limits": {}
+                }),
+                &[],
+            )
+            .unwrap();
+
+        // Call 1: agents.spawn -> `call-1`
+        let hc1 = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(hc1.op(), Some("host_call"), "unexpected hc1: {:?}", hc1.header);
+        assert_eq!(hc1.header["call_id"], "call-1");
+        assert_eq!(hc1.header["method"], "spawn");
+
+        // Wrong call_id -> recoverable `call_id_mismatch`, session & pending call preserved!
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "resume",
+                    "session_id": sid,
+                    "call_id": "call-999",
+                    "id": "bad-cid",
+                    "ok": true,
+                    "result": { "id": "a1" }
+                }),
+                &[],
+            )
+            .unwrap();
+        let mismatch = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(mismatch.op(), Some("error"));
+        assert_eq!(mismatch.header["kind"], "call_id_mismatch");
+        assert_eq!(mismatch.header["id"], "bad-cid");
+
+        // Retry with matching `call-1`
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "resume",
+                    "session_id": sid,
+                    "call_id": "call-1",
+                    "ok": true,
+                    "result": { "id": "a1" }
+                }),
+                &[],
+            )
+            .unwrap();
+
+        // Call 2: agents.wait -> `call-2`
+        let hc2 = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(hc2.op(), Some("host_call"));
+        assert_eq!(hc2.header["call_id"], "call-2");
+        assert_eq!(hc2.header["method"], "wait");
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "resume",
+                    "session_id": sid,
+                    "call_id": "call-2",
+                    "ok": true,
+                    "result": { "found": true, "summary": "done", "text": "x", "status": "completed", "ok": true, "data": null }
+                }),
+                &[],
+            )
+            .unwrap();
+
+        // Call 3: agents.send -> `call-3`, send canonical string `error`
+        let hc3 = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(hc3.op(), Some("host_call"));
+        assert_eq!(hc3.header["call_id"], "call-3");
+        assert_eq!(hc3.header["method"], "send");
+        codec
+            .write_frame(
+                &mut c_w,
+                &json!({
+                    "op": "resume",
+                    "session_id": sid,
+                    "call_id": "call-3",
+                    "ok": false,
+                    "error": "worker inbox full"
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let done = codec.read_frame(&mut c_r).unwrap();
+        assert_eq!(done.op(), Some("done"));
+        let stdout = done.header["stdout"].as_str().unwrap();
+        assert!(stdout.contains("rep=done|err="), "stdout={stdout}");
+        assert!(stdout.contains("worker inbox full"), "stdout={stdout}");
+
+        drop(c_w);
+        drop(c_r);
+        handle.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn phase4_live_server_fuel_and_memory_exhausted_snapshot_restore_recovery() {
+    let tmp = TempDir::new().unwrap();
+
+    // Part A: `fuel_exhausted` -> direct `resume` rejected cleanly -> `snapshot` -> `stop_session` -> `restore` -> `done`!
+    let fuel_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut acc = 0;
+    let mut i = 0;
+    while i < 40 {
+        acc = acc + i * 3 + 1;
+        if i % 10 == 0 {
+            println!("step={i}:{acc}");
+        }
+        i = i + 1;
+    }
+    println!("final={acc}");
+    Ok(())
+}
+"#;
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let cfg = make_cfg(&tmp);
+    let handle = thread::spawn(move || {
+        let mut srv = HostServer::new(cfg);
+        srv.serve(&mut s_r, &mut s_w)
+    });
+
+    let mut codec = FrameCodec::default();
+    codec
+        .client_handshake_with_encoding(&mut c_r, &mut c_w, WireEncoding::Cbor)
+        .unwrap();
+
+    // Baseline uninterrupted stdout
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "session_id": "fuel-base",
+                "source": fuel_src,
+                "grant": {},
+                "limits": { "fuel_limit": 100000 }
+            }),
+            &[],
+        )
+        .unwrap();
+    let base_done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(base_done.op(), Some("done"));
+    let expected_fuel_stdout = base_done.header["stdout"].as_str().unwrap().to_string();
+
+    // Tight fuel limit -> `fuel_exhausted` (`recoverable: true`)
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "session_id": "fuel-tight",
+                "source": fuel_src,
+                "grant": {},
+                "limits": { "fuel_limit": 80 }
+            }),
+            &[],
+        )
+        .unwrap();
+    let lim_fuel = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(lim_fuel.op(), Some("limit"));
+    assert_eq!(lim_fuel.header["session_id"], "fuel-tight");
+    assert_eq!(lim_fuel.header["kind"], "fuel_exhausted");
+    assert_eq!(lim_fuel.header["recoverable"], true);
+
+    // Direct `resume` while limit-exhausted must return recoverable error without dropping session
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "resume",
+                "session_id": "fuel-tight",
+                "ok": true,
+                "result": null
+            }),
+            &[],
+        )
+        .unwrap();
+    let resume_err = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(resume_err.op(), Some("error"));
+    assert_eq!(resume_err.header["kind"], "limit_exhausted");
+
+    // `snapshot` on retained session succeeds!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "snapshot", "session_id": "fuel-tight" }),
+            &[],
+        )
+        .unwrap();
+    let fuel_snap = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(fuel_snap.op(), Some("snapshot"));
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "stop_session", "session_id": "fuel-tight" }),
+            &[],
+        )
+        .unwrap();
+
+    // `restore` with raised `fuel_limit` resumes transparently to completion with bit-exact stdout!
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "restore",
+                "session_id": "fuel-recovered",
+                "source": fuel_src,
+                "grant": {},
+                "limits": { "fuel_limit": 100000 },
+                "clock_ms": fuel_snap.header["clock_ms"],
+                "rng_state": fuel_snap.header["rng_state"]
+            }),
+            &fuel_snap.payload,
+        )
+        .unwrap();
+    let fuel_done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(fuel_done.op(), Some("done"));
+    assert_eq!(fuel_done.header["stdout"], expected_fuel_stdout);
+
+    // Part B: `mem_exhausted` -> `snapshot` -> `stop_session` -> `restore` with raised `mem_bytes` -> `done`!
+    let mem_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < 60 {
+        items.push(format!("item-{i:02}"));
+        i = i + 1;
+    }
+    println!("len={};first={};last={}", items.len(), items[0], items[items.len() - 1]);
+    Ok(())
+}
+"#;
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "session_id": "mem-base",
+                "source": mem_src,
+                "grant": {},
+                "limits": { "mem_bytes": 1048576 }
+            }),
+            &[],
+        )
+        .unwrap();
+    let mem_base_done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(mem_base_done.op(), Some("done"));
+    let expected_mem_stdout = mem_base_done.header["stdout"].as_str().unwrap().to_string();
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "session_id": "mem-tight",
+                "source": mem_src,
+                "grant": {},
+                "limits": { "mem_bytes": 1200 }
+            }),
+            &[],
+        )
+        .unwrap();
+    let lim_mem = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(lim_mem.op(), Some("limit"));
+    assert_eq!(lim_mem.header["session_id"], "mem-tight");
+    assert_eq!(lim_mem.header["kind"], "mem_exhausted");
+    assert_eq!(lim_mem.header["recoverable"], true);
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "snapshot", "session_id": "mem-tight" }),
+            &[],
+        )
+        .unwrap();
+    let mem_snap = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(mem_snap.op(), Some("snapshot"));
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "stop_session", "session_id": "mem-tight" }),
+            &[],
+        )
+        .unwrap();
+
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "restore",
+                "session_id": "mem-recovered",
+                "source": mem_src,
+                "grant": {},
+                "limits": { "mem_bytes": 1048576 },
+                "clock_ms": mem_snap.header["clock_ms"],
+                "rng_state": mem_snap.header["rng_state"]
+            }),
+            &mem_snap.payload,
+        )
+        .unwrap();
+    let mem_done = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(mem_done.op(), Some("done"));
+    assert_eq!(mem_done.header["stdout"], expected_mem_stdout);
 
     drop(c_w);
     drop(c_r);

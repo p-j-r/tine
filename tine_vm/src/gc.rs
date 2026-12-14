@@ -779,9 +779,11 @@ pub fn visit_pending_host_call_ids(pending: &PendingHostCall, emit: &mut impl Fn
             | PendingHostCallKind::AgentsJoinAll { .. }
             | PendingHostCallKind::AgentsJoinAny { .. }
             | PendingHostCallKind::JudgeAsk
+            | PendingHostCallKind::JudgeCheckCommand
             | PendingHostCallKind::ExecRun
             | PendingHostCallKind::TranscriptRead
             | PendingHostCallKind::TranscriptPropose
+            | PendingHostCallKind::TranscriptStats
             | PendingHostCallKind::ClockNow
             | PendingHostCallKind::RandU64
             | PendingHostCallKind::RandRange
@@ -841,9 +843,11 @@ pub fn visit_pending_host_call_ids_mut(
             | PendingHostCallKind::AgentsJoinAll { .. }
             | PendingHostCallKind::AgentsJoinAny { .. }
             | PendingHostCallKind::JudgeAsk
+            | PendingHostCallKind::JudgeCheckCommand
             | PendingHostCallKind::ExecRun
             | PendingHostCallKind::TranscriptRead
             | PendingHostCallKind::TranscriptPropose
+            | PendingHostCallKind::TranscriptStats
             | PendingHostCallKind::ClockNow
             | PendingHostCallKind::RandU64
             | PendingHostCallKind::RandRange

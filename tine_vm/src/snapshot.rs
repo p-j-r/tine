@@ -6,10 +6,32 @@ use tine_std::collections::HASHER_ID;
 
 use crate::caps::{CapTable, PendingHostCall};
 use crate::error::{FnFuelStats, VmError, VmLimits};
-use crate::fastpath::PathTable;
 use crate::heap::{HeapGcState, MeteredHeap, compute_next_gc_bytes};
 use crate::value::Value;
 use crate::vm::{CallFrame, PREEMPT_CHECK_INTERVAL, Vm};
+
+/// Execution mode configured per function in [`PathTable`].
+///
+/// Kept for binary compatibility with Snapshot V2/V3 `PathTable` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FnExecMode {
+    Vm,
+    Compiled,
+}
+
+/// Per-function execution routing table stored inside V2/V3 snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTable {
+    pub modes: Vec<FnExecMode>,
+}
+
+impl PathTable {
+    pub fn all_vm(fn_count: usize) -> Self {
+        Self {
+            modes: vec![FnExecMode::Vm; fn_count],
+        }
+    }
+}
 
 /// Complete deterministic VM execution state for serialization and cross-step resumption (V2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,7 +57,7 @@ pub struct VmSnapshotData {
 
 impl VmSnapshotData {
     /// Captures the complete deterministic state of a [`Vm`] (at any suspension point or finish).
-    pub fn from_vm(vm: &Vm<'_>) -> Self {
+    pub fn from_vm(vm: &Vm) -> Self {
         let mut heap = vm.heap.clone();
         let mut frames = vm.frames.clone();
         let mut const_vals = vm.const_vals.clone();
@@ -71,7 +93,7 @@ impl VmSnapshotData {
     }
 
     /// Validates snapshot invariants (`bytecode_hash`, `HASHER_ID`, `PathTable`, limits) and restores a runnable [`Vm`].
-    pub fn into_vm<'h>(self, module: impl Into<Arc<BcModule>>) -> Result<Vm<'h>, VmError> {
+    pub fn into_vm(self, module: impl Into<Arc<BcModule>>) -> Result<Vm, VmError> {
         let module = module.into();
         let actual_hash = module.blake3_hash();
         if self.bytecode_hash != actual_hash {
@@ -134,7 +156,6 @@ impl VmSnapshotData {
             stderr: self.stderr,
             fn_fuel_stats: self.fn_fuel_stats,
             finished: self.finished,
-            fastpath_handler: None,
             binary_vc_payload: false,
             cancel_flag: None,
             deadline: None,

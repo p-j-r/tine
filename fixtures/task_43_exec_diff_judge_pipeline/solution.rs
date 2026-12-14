@@ -8,17 +8,36 @@ pub async fn run(cx: Cx) -> Result<()> {
     cx.work.create_dir_all("patched").await?;
     cx.work.write("patched/lib.rs", &patched).await?;
 
-    let lint = cx.exec.run("tine-lint check", 15).await?;
-    let tests = cx.exec.run("cargo test --smoke", 30).await?;
+    let lint = cx
+        .exec
+        .run("tine-lint check", Some(ExecOpts::new().timeout_ms(15_000)))
+        .await?;
+    let tests = cx
+        .exec
+        .run(
+            "cargo test --smoke",
+            Some(ExecOpts::new().timeout_ms(30_000)),
+        )
+        .await?;
     let lint_ok = lint.success();
     let tests_ok = tests.success();
 
-    let state = format!("lint_ok={lint_ok} tests_ok={tests_ok} patched_len={}", patched.len());
-    let verdicts = cx
+    let state = format!(
+        "lint_ok={lint_ok} tests_ok={tests_ok} patched_len={}",
+        patched.len()
+    );
+    let resp = cx
         .judge
-        .ask(&state, vec!["Is the patch verified for landing?".to_string()])
+        .ask(
+            JsonValue::String(state),
+            vec![JudgeQuestion::noul(
+                "patch",
+                "Is the patch verified for landing?",
+            )],
+            None,
+        )
         .await?;
-    let verdict = verdicts.all_yes();
+    let verdict = resp.all_yes();
 
     let mut root = BTreeMap::new();
     root.insert("lint_ok".to_string(), JsonValue::Bool(lint_ok));

@@ -9,7 +9,7 @@ use tine_std::collections::HashMap as DetHashMap;
 use tine_std::json::Value as JsonValue;
 
 use crate::error::{LimitKind, VmError};
-use crate::fastpath::{json_repr_to_std, json_to_typed_value_gc, std_json_to_heap_gc};
+use crate::json_conv::{json_repr_to_std, json_to_typed_value_gc, std_json_to_heap_gc};
 use crate::heap::{
     ClosureCapture, DebugBuilderKind, FmtState, GcHeapMut, GrantVal, HeapObj, JsonRepr,
     MeteredHeap,
@@ -3416,7 +3416,7 @@ fn tine_json_encode_std(
             },
             _ => Err(VmError::InvalidBytecode("expected HashMap".into())),
         },
-        _ => crate::fastpath::value_to_json(module, heap, Some(ty), &peeled, depth),
+        _ => crate::json_conv::value_to_json(module, heap, Some(ty), &peeled, depth),
     }
 }
 
@@ -3709,7 +3709,7 @@ pub(super) fn tine_json_decode_std(
         CheckedTy::Struct(_) | CheckedTy::Enum(_) | CheckedTy::Array { .. } | CheckedTy::Box(_) | CheckedTy::Char => {
             match json_to_typed_value(module, heap, ty, v, depth) {
                 Ok(val) => Ok(Ok(val)),
-                Err(VmError::FastPath(msg)) => Ok(Err(TineError::Json(msg))),
+                Err(VmError::JsonConversion(msg)) => Ok(Err(TineError::Json(msg))),
                 Err(other) => Err(other),
             }
         }

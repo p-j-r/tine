@@ -1,9 +1,13 @@
 use tine_std::prelude::*;
 
 pub async fn run(cx: Cx) -> Result<()> {
-    let initial = cx.transcript.read().await?;
-    let cur_doc = tine_std::json::parse(&initial)?;
-    let round = cur_doc["round"].as_i64().unwrap_or(0) + 1;
+    let mut turns = cx.transcript.read().await?;
+    let round = turns
+        .last()
+        .and_then(|t| t.parts.first())
+        .and_then(|p| p["round"].as_i64())
+        .unwrap_or(0)
+        + 1;
 
     let vote_files: Vec<String> = cx.repo.glob("votes/*.json").await?;
     let mut tally: BTreeMap<String, i64> = BTreeMap::new();
@@ -28,21 +32,39 @@ pub async fn run(cx: Cx) -> Result<()> {
     next_obj.insert("leader".to_string(), JsonValue::String(winner.clone()));
     next_obj.insert("round".to_string(), JsonValue::Int(round));
     next_obj.insert("updated_at".to_string(), JsonValue::Int(ts as i64));
-    let next_json = tine_std::json::to_string(&JsonValue::Object(next_obj));
+    let next_part = JsonValue::Object(next_obj);
+    turns.push(TranscriptTurn::new("t1", "assistant", vec![next_part.clone()]));
 
-    let accepted = cx.transcript.propose(next_json).await?;
+    let prop = cx.transcript.propose_edits(turns).await?;
+    let accepted = prop.is_adopted();
     let persisted = cx.transcript.read().await?;
-    let verdicts = cx
+    let stats = cx.transcript.stats().await?;
+    let latest_state = persisted
+        .last()
+        .and_then(|t| t.parts.first())
+        .cloned()
+        .unwrap_or(next_part);
+    let judge_input = tine_std::json::to_string(&latest_state);
+    let resp = cx
         .judge
-        .ask(&persisted, vec!["Was consensus quorum reached?".to_string()])
+        .ask(
+            JsonValue::String(judge_input),
+            vec![JudgeQuestion::noul("quorum", "Was consensus quorum reached?")],
+            None,
+        )
         .await?;
 
     let mut out_obj = BTreeMap::new();
     out_obj.insert("accepted".to_string(), JsonValue::Bool(accepted));
     out_obj.insert("leader".to_string(), JsonValue::String(winner.clone()));
-    out_obj.insert("quorum".to_string(), JsonValue::Bool(verdicts.all_yes()));
+    out_obj.insert(
+        "preserved_tokens".to_string(),
+        JsonValue::Int(stats.preserved_prefix_tokens as i64),
+    );
+    out_obj.insert("quorum".to_string(), JsonValue::Bool(resp.all_yes()));
     out_obj.insert("round".to_string(), JsonValue::Int(round));
-    out_obj.insert("transcript".to_string(), tine_std::json::parse(&persisted)?);
+    out_obj.insert("sha256".to_string(), JsonValue::String(prop.sha256));
+    out_obj.insert("turn_count".to_string(), JsonValue::Int(persisted.len() as i64));
     let mut js = tine_std::json::to_string(&JsonValue::Object(out_obj));
     js.push('\n');
     cx.work.write("consensus_state.json", &js).await?;

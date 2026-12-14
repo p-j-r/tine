@@ -9,7 +9,7 @@ use tine_std::json::Value as JsonValue;
 
 use crate::caps::{CapEntry, CapTable};
 use crate::error::{LimitKind, VmError, VmPanic};
-use crate::fastpath::{json_repr_to_std, std_json_to_heap_gc as std_json_to_heap, value_to_key};
+use crate::json_conv::{json_repr_to_std, std_json_to_heap_gc as std_json_to_heap, value_to_key};
 use crate::format_and_traits::{
     FormatFinishTarget, LocalReader, LocalWriter, MutSliceTarget, ResolvedSlice, ResolvedStr,
     alloc_result_err_gc as alloc_result_err, alloc_result_ok_gc as alloc_result_ok,
@@ -188,6 +188,403 @@ fn make_str_slice_from_resolved(rs: &ResolvedStr) -> StrSliceRef {
         root: rs.root.clone(),
         base_start: rs.start,
         base_end: rs.end,
+    }
+}
+
+fn est_str_len(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: Option<&Value>,
+) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    resolve_str(module, heap, locals, v)
+        .map(|rs| rs.end.saturating_sub(rs.start) as u64)
+        .unwrap_or(0)
+}
+
+fn est_slice_len(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: Option<&Value>,
+) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    resolve_slice(module, heap, locals, v)
+        .map(|rs| rs.len() as u64)
+        .unwrap_or(0)
+}
+
+fn est_set_len(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: Option<&Value>,
+) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    let Ok(peeled) = peel_ref_or_box(module, heap, locals, v) else {
+        return 0;
+    };
+    let Value::Heap(hid) = peeled else {
+        return 0;
+    };
+    match heap.get(hid) {
+        Ok(HeapObj::BTreeSet(s)) => s.len() as u64,
+        Ok(HeapObj::HashSet(s)) => s.len() as u64,
+        _ => 0,
+    }
+}
+
+fn est_val_work(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: Option<&Value>,
+    max_steps: usize,
+) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    let root = peel_ref_or_box(module, heap, locals, v).unwrap_or_else(|_| v.clone());
+    let mut work = 0u64;
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        match cur {
+            Value::Heap(hid) => match heap.get(hid) {
+                Ok(HeapObj::String(s)) => {
+                    work = work.saturating_add((s.len() as u64).saturating_add(1));
+                }
+                Ok(HeapObj::Vec(v))
+                | Ok(HeapObj::Array(v))
+                | Ok(HeapObj::Tuple(v))
+                | Ok(HeapObj::Struct { fields: v, .. })
+                | Ok(HeapObj::Enum { fields: v, .. }) => {
+                    work = work.saturating_add((v.len() as u64).saturating_mul(2).saturating_add(1));
+                    for e in v {
+                        if stack.len() >= max_steps {
+                            break;
+                        }
+                        if matches!(e, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(e.clone());
+                        }
+                    }
+                }
+                Ok(HeapObj::BTreeMap(m)) => {
+                    work = work.saturating_add((m.len() as u64).saturating_mul(4).saturating_add(1));
+                    for (k, v) in m.values() {
+                        if stack.len() >= max_steps {
+                            break;
+                        }
+                        if matches!(k, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(k.clone());
+                        }
+                        if matches!(v, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(v.clone());
+                        }
+                    }
+                }
+                Ok(HeapObj::HashMap(m)) => {
+                    work = work.saturating_add((m.len() as u64).saturating_mul(4).saturating_add(1));
+                    for (k, v) in m.values() {
+                        if stack.len() >= max_steps {
+                            break;
+                        }
+                        if matches!(k, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(k.clone());
+                        }
+                        if matches!(v, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(v.clone());
+                        }
+                    }
+                }
+                Ok(HeapObj::BTreeSet(s)) => {
+                    work = work.saturating_add((s.len() as u64).saturating_mul(2).saturating_add(1));
+                    for elem in s.values() {
+                        if stack.len() >= max_steps {
+                            break;
+                        }
+                        if matches!(elem, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(elem.clone());
+                        }
+                    }
+                }
+                Ok(HeapObj::HashSet(s)) => {
+                    work = work.saturating_add((s.len() as u64).saturating_mul(2).saturating_add(1));
+                    for elem in s.values() {
+                        if stack.len() >= max_steps {
+                            break;
+                        }
+                        if matches!(elem, Value::Heap(_) | Value::Rc(_)) {
+                            stack.push(elem.clone());
+                        }
+                    }
+                }
+                Ok(HeapObj::Json(jr)) => {
+                    work = work.saturating_add(1);
+                    match jr {
+                        JsonRepr::String(h) | JsonRepr::Array(h) | JsonRepr::Object(h) => {
+                            stack.push(Value::Heap(*h));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(HeapObj::Box(inner))
+                | Ok(HeapObj::Option(Some(inner)))
+                | Ok(HeapObj::Result(Ok(inner) | Err(inner)))
+                | Ok(HeapObj::Cell(inner))
+                | Ok(HeapObj::RefCell { val: inner, .. }) => {
+                    work = work.saturating_add(1);
+                    if matches!(inner, Value::Heap(_) | Value::Rc(_)) {
+                        stack.push(inner.clone());
+                    }
+                }
+                _ => work = work.saturating_add(1),
+            },
+            Value::Rc(hid) => {
+                if let Ok(HeapObj::RcBox { val: Some(inner), .. }) = heap.get(hid) {
+                    work = work.saturating_add(1);
+                    if matches!(inner, Value::Heap(_) | Value::Rc(_)) {
+                        stack.push(inner.clone());
+                    }
+                }
+            }
+            _ => work = work.saturating_add(1),
+        }
+    }
+    work
+}
+
+fn est_csv_work(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: Option<&Value>,
+) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    let Ok(rs) = resolve_slice(module, heap, locals, v) else {
+        return 0;
+    };
+    let row_count = rs.len() as u64;
+    let Ok(row_vals) = read_slice_elems(module, heap, &rs) else {
+        return row_count;
+    };
+    let mut total_bytes = 0u64;
+    let mut visited_cells = 0usize;
+    for rv in row_vals.iter().take(4096) {
+        if let Ok(row_rs) = resolve_slice(module, heap, locals, rv)
+            && let Ok(cell_vals) = read_slice_elems(module, heap, &row_rs)
+        {
+            for cv in &cell_vals {
+                visited_cells += 1;
+                total_bytes = total_bytes.saturating_add(est_str_len(module, heap, locals, Some(cv)));
+                if visited_cells >= 16384 {
+                    return total_bytes.max(row_count);
+                }
+            }
+        }
+    }
+    total_bytes.max(row_count)
+}
+
+/// Estimates deterministic pre-execution fuel for an `Op::CallBuiltin` based on input sizes.
+pub fn estimate_builtin_fuel(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    path: &str,
+    args: &[Value],
+) -> u64 {
+    match path {
+        "String::from" => 3 + est_str_len(module, heap, locals, args.first()) / 16,
+        "Regex::new" => 10 + est_str_len(module, heap, locals, args.first()).saturating_mul(2),
+        "Task::new" => 4 + est_str_len(module, heap, locals, args.first()) / 16,
+        "Clone::clone" => 5 + est_val_work(module, heap, locals, args.first(), 4096) / 16,
+        "From::from" => {
+            let sl = est_str_len(module, heap, locals, args.first());
+            if sl > 0 { 1 + sl / 16 } else { 1 }
+        }
+        "tine_std::json::parse" => 5 + est_str_len(module, heap, locals, args.first()) / 4,
+        "tine_std::json::from_json_str" => 8 + est_str_len(module, heap, locals, args.first()) / 4,
+        "tine_std::json::to_string" | "tine_std::json::to_string_pretty" => {
+            4 + est_val_work(module, heap, locals, args.first(), 4096) / 16
+        }
+        "tine_std::json::to_json" => {
+            8 + est_val_work(module, heap, locals, args.first(), 4096) / 16
+        }
+        "tine_std::json::from_json" => {
+            6 + est_val_work(module, heap, locals, args.first(), 4096) / 16
+        }
+        "tine_std::json::to_json_string" => {
+            8 + est_val_work(module, heap, locals, args.first(), 4096) / 16
+        }
+        "Report::from_json_value" => {
+            4 + est_val_work(module, heap, locals, args.first(), 4096) / 16
+        }
+        "JudgeQuestion::noul" | "JudgeQuestion::score" | "TranscriptTurn::new" => {
+            5 + est_str_len(module, heap, locals, args.first())
+                .saturating_add(est_str_len(module, heap, locals, args.get(1)))
+                / 16
+        }
+        "JudgeQuestion::choice" => {
+            7 + est_str_len(module, heap, locals, args.first())
+                .saturating_add(est_str_len(module, heap, locals, args.get(1)))
+                / 16
+        }
+        "ExecOpts::new" | "ExecOpts::default" => 4,
+        "tine_std::diff::diff_lines"
+        | "tine_std::diff::unified_diff"
+        | "tine_std::diff::apply_patch" => {
+            let a = est_str_len(module, heap, locals, args.first());
+            let b = est_str_len(module, heap, locals, args.get(1));
+            10 + a.saturating_add(b) / 4
+        }
+        "tine_std::path::normalize" => 3 + est_str_len(module, heap, locals, args.first()) / 16,
+        "tine_std::path::join" => {
+            let a = est_str_len(module, heap, locals, args.first());
+            let b = est_str_len(module, heap, locals, args.get(1));
+            3 + a.saturating_add(b) / 16
+        }
+        "tine_std::path::parent_dir" => 2 + est_str_len(module, heap, locals, args.first()) / 32,
+        "tine_std::path::glob_match" => {
+            let a = est_str_len(module, heap, locals, args.first());
+            let b = est_str_len(module, heap, locals, args.get(1));
+            5 + a.saturating_add(b) / 4
+        }
+        "tine_std::csv::parse" | "tine_std::csv::parse_with_headers" => {
+            5 + est_str_len(module, heap, locals, args.first()) / 4
+        }
+        "tine_std::csv::to_csv" => 5 + est_csv_work(module, heap, locals, args.first()) / 4,
+        "tine_std::hash::sha256" => 10 + est_slice_len(module, heap, locals, args.first()) / 8,
+        "tine_std::hash::sha256_str" => 10 + est_str_len(module, heap, locals, args.first()) / 8,
+        "tine_std::hash::blake3" => 8 + est_slice_len(module, heap, locals, args.first()) / 8,
+        "tine_std::hash::blake3_str" => 8 + est_str_len(module, heap, locals, args.first()) / 8,
+        _ => 0,
+    }
+}
+
+/// Estimates deterministic pre-execution fuel for an `Op::CallMethod` based on receiver and arg sizes.
+pub fn estimate_method_fuel(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    owner: &str,
+    method: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> u64 {
+    match (owner, method) {
+        ("ToString", "to_string") => {
+            let sl = est_str_len(module, heap, locals, Some(receiver));
+            if sl > 0 {
+                3 + sl / 16
+            } else {
+                3 + est_val_work(module, heap, locals, Some(receiver), 4096) / 16
+            }
+        }
+        ("String" | "str", "push_str") => 2 + est_str_len(module, heap, locals, args.first()) / 16,
+        ("String", "into_bytes") => 3 + est_str_len(module, heap, locals, Some(receiver)) / 16,
+        (
+            "String" | "str",
+            "to_owned" | "to_lowercase" | "to_uppercase" | "to_ascii_lowercase"
+            | "to_ascii_uppercase" | "split_once" | "rsplit_once" | "trim_matches"
+            | "trim_start_matches" | "trim_end_matches" | "find" | "rfind",
+        ) => 2 + est_str_len(module, heap, locals, Some(receiver)) / 16,
+        ("String" | "str", "trim" | "trim_start" | "trim_end" | "strip_prefix" | "strip_suffix") => {
+            2 + est_str_len(module, heap, locals, Some(receiver)) / 32
+        }
+        ("String" | "str", "starts_with" | "ends_with" | "contains") => {
+            1 + est_str_len(module, heap, locals, Some(receiver)) / 32
+        }
+        ("String" | "str", "replace" | "replacen") => {
+            3 + est_str_len(module, heap, locals, Some(receiver)) / 8
+        }
+        ("String" | "str", "repeat") => {
+            let s_len = est_str_len(module, heap, locals, Some(receiver));
+            let n = args
+                .first()
+                .and_then(|v| as_usize_arg(v, "repeat").ok())
+                .unwrap_or(0) as u64;
+            2 + s_len.saturating_mul(n) / 16
+        }
+        ("String" | "str", "parse") => 3 + est_str_len(module, heap, locals, Some(receiver)) / 16,
+        ("Vec" | "Slice", "insert" | "remove") => {
+            let len = est_slice_len(module, heap, locals, Some(receiver));
+            let idx = args
+                .first()
+                .and_then(|v| as_usize_arg(v, method).ok())
+                .unwrap_or(0) as u64;
+            2 + len.saturating_sub(idx) / 8
+        }
+        ("Vec" | "Slice", "dedup") => 2 + est_slice_len(module, heap, locals, Some(receiver)) / 4,
+        ("Vec" | "Slice", "append") => 2 + est_slice_len(module, heap, locals, args.first()) / 8,
+        ("Vec" | "Slice", "resize") => {
+            let old_len = est_slice_len(module, heap, locals, Some(receiver));
+            let new_len = args
+                .first()
+                .and_then(|v| as_usize_arg(v, "resize").ok())
+                .unwrap_or(0) as u64;
+            if new_len > old_len {
+                2 + (new_len - old_len) / 4
+            } else {
+                2
+            }
+        }
+        ("Vec" | "Slice", "contains" | "to_vec" | "to_owned") => {
+            2 + est_slice_len(module, heap, locals, Some(receiver)) / 8
+        }
+        ("Vec" | "Slice", "starts_with" | "ends_with") => {
+            2 + est_slice_len(module, heap, locals, args.first()) / 8
+        }
+        ("Vec" | "Slice", "join") => 2 + est_slice_len(module, heap, locals, Some(receiver)) / 16,
+        ("Vec" | "Slice", "sort" | "sort_unstable") => {
+            let n = est_slice_len(module, heap, locals, Some(receiver));
+            if n <= 1 {
+                2
+            } else {
+                2 + n.saturating_mul(n.ilog2() as u64 + 1) / 2
+            }
+        }
+        (
+            "Vec" | "Slice",
+            "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key",
+        ) => {
+            let n = est_slice_len(module, heap, locals, Some(receiver));
+            4 + n / 8
+        }
+        ("Vec" | "Slice", "reverse") => 2 + est_slice_len(module, heap, locals, Some(receiver)) / 16,
+        (
+            "Regex",
+            "is_match" | "find" | "find_all" | "captures" | "captures_all" | "replace"
+            | "replace_all" | "split",
+        ) => 5 + est_str_len(module, heap, locals, args.first()) / 8,
+        ("BTreeSet" | "HashSet", "union" | "symmetric_difference") => {
+            let a = est_set_len(module, heap, locals, Some(receiver));
+            let b = est_set_len(module, heap, locals, args.first());
+            3 + a.saturating_add(b) / 4
+        }
+        ("BTreeSet" | "HashSet", "intersection") => {
+            let a = est_set_len(module, heap, locals, Some(receiver));
+            let b = est_set_len(module, heap, locals, args.first());
+            3 + a.min(b) / 4
+        }
+        ("BTreeSet" | "HashSet", "difference") => {
+            let a = est_set_len(module, heap, locals, Some(receiver));
+            3 + a / 4
+        }
+        _ => 0,
     }
 }
 
@@ -647,11 +1044,131 @@ pub fn eval_builtin_gc<L: LocalWriter>(
             let jv = read_json_arg(module, heap, locals, arg)?;
             match tine_std::cx::Report::from_json_value(&jv) {
                 Ok(rep) => {
-                    let rval = alloc_report_value(heap, &rep)?;
+                    let rval = alloc_report_value_gc(heap, &rep)?;
                     Ok((alloc_result_ok(heap, rval)?, 8))
                 }
                 Err(e) => Ok((alloc_result_err(heap, &e)?, 4)),
             }
+        }
+        "JudgeQuestion::noul" | "JudgeQuestion::score" => {
+            let id = read_str(
+                module,
+                heap,
+                locals,
+                args.first().ok_or_else(|| {
+                    VmError::InvalidBytecode("JudgeQuestion ctor expects 2 args".into())
+                })?,
+            )?
+            .to_string();
+            let prompt = read_str(
+                module,
+                heap,
+                locals,
+                args.get(1).ok_or_else(|| {
+                    VmError::InvalidBytecode("JudgeQuestion ctor expects 2 args".into())
+                })?,
+            )?
+            .to_string();
+            let kind = if path.ends_with("score") {
+                "score".to_string()
+            } else {
+                "noul".to_string()
+            };
+            let fuel = 5 + ((id.len() + prompt.len()) as u64) / 16;
+            let id_hid = heap.alloc_string(id)?;
+            let kind_hid = heap.alloc_string(kind)?;
+            let prompt_hid = heap.alloc_string(prompt)?;
+            let opt_hid = heap.alloc(HeapObj::Option(None))?;
+            let mut fields = BTreeMap::new();
+            fields.insert("id".to_string(), Value::Heap(id_hid));
+            fields.insert("kind".to_string(), Value::Heap(kind_hid));
+            fields.insert("prompt".to_string(), Value::Heap(prompt_hid));
+            fields.insert("options".to_string(), Value::Heap(opt_hid));
+            let hid = heap.alloc(HeapObj::CapStruct {
+                kind: CapTyKind::JudgeQuestion,
+                fields,
+            })?;
+            Ok((Value::Heap(hid), fuel))
+        }
+        "JudgeQuestion::choice" => {
+            let id = read_str(
+                module,
+                heap,
+                locals,
+                args.first().ok_or_else(|| {
+                    VmError::InvalidBytecode("JudgeQuestion::choice expects 3 args".into())
+                })?,
+            )?
+            .to_string();
+            let prompt = read_str(
+                module,
+                heap,
+                locals,
+                args.get(1).ok_or_else(|| {
+                    VmError::InvalidBytecode("JudgeQuestion::choice expects 3 args".into())
+                })?,
+            )?
+            .to_string();
+            let opts_arg = args.get(2).ok_or_else(|| {
+                VmError::InvalidBytecode("JudgeQuestion::choice expects 3 args".into())
+            })?;
+            let fuel = 7 + ((id.len() + prompt.len()) as u64) / 16;
+            let id_hid = heap.alloc_string(id)?;
+            let kind_hid = heap.alloc_string("choice".to_string())?;
+            let prompt_hid = heap.alloc_string(prompt)?;
+            let opt_hid = heap.alloc(HeapObj::Option(Some(opts_arg.clone())))?;
+            let mut fields = BTreeMap::new();
+            fields.insert("id".to_string(), Value::Heap(id_hid));
+            fields.insert("kind".to_string(), Value::Heap(kind_hid));
+            fields.insert("prompt".to_string(), Value::Heap(prompt_hid));
+            fields.insert("options".to_string(), Value::Heap(opt_hid));
+            let hid = heap.alloc(HeapObj::CapStruct {
+                kind: CapTyKind::JudgeQuestion,
+                fields,
+            })?;
+            Ok((Value::Heap(hid), fuel))
+        }
+        "ExecOpts::new" | "ExecOpts::default" => {
+            let v = alloc_empty_exec_opts_gc(heap)?;
+            Ok((v, 4))
+        }
+        "TranscriptTurn::new" => {
+            let id = read_str(
+                module,
+                heap,
+                locals,
+                args.first().ok_or_else(|| {
+                    VmError::InvalidBytecode("TranscriptTurn::new expects 3 args".into())
+                })?,
+            )?
+            .to_string();
+            let role = read_str(
+                module,
+                heap,
+                locals,
+                args.get(1).ok_or_else(|| {
+                    VmError::InvalidBytecode("TranscriptTurn::new expects 3 args".into())
+                })?,
+            )?
+            .to_string();
+            let parts = args
+                .get(2)
+                .ok_or_else(|| {
+                    VmError::InvalidBytecode("TranscriptTurn::new expects 3 args".into())
+                })?
+                .clone();
+            let fuel = 5 + ((id.len() + role.len()) as u64) / 16;
+            let id_hid = heap.alloc_string(id)?;
+            let role_hid = heap.alloc_string(role)?;
+            let mut fields = BTreeMap::new();
+            fields.insert("id".to_string(), Value::Heap(id_hid));
+            fields.insert("role".to_string(), Value::Heap(role_hid));
+            fields.insert("parts".to_string(), parts);
+            let hid = heap.alloc(HeapObj::CapStruct {
+                kind: CapTyKind::TranscriptTurn,
+                fields,
+            })?;
+            Ok((Value::Heap(hid), fuel))
         }
         "std::mem::drop" => Ok((Value::Unit, 1)),
         "Clone::clone" => {
@@ -1037,7 +1554,7 @@ pub fn eval_builtin_gc<L: LocalWriter>(
                 rows.push(row);
             }
             heap.precheck_bytes(total_bytes.saturating_mul(2).saturating_add(64))?;
-            let fuel = 5 + total_bytes / 4;
+            let fuel = 5 + total_bytes.max(row_vals.len() as u64) / 4;
             match tine_std::csv::to_csv(&rows) {
                 Ok(out) => {
                     let shid = heap.alloc_string(out)?;
@@ -1506,6 +2023,20 @@ pub fn read_json_arg(
     }
 }
 
+pub fn alloc_empty_exec_opts_gc(heap: &mut GcHeapMut<'_>) -> Result<Value, VmError> {
+    let cwd_hid = heap.alloc(HeapObj::Option(None))?;
+    let timeout_hid = heap.alloc(HeapObj::Option(None))?;
+    let env_hid = heap.alloc(HeapObj::Option(None))?;
+    let mut fields = BTreeMap::new();
+    fields.insert("cwd".to_string(), Value::Heap(cwd_hid));
+    fields.insert("timeout_ms".to_string(), Value::Heap(timeout_hid));
+    fields.insert("env".to_string(), Value::Heap(env_hid));
+    Ok(Value::Heap(heap.alloc(HeapObj::CapStruct {
+        kind: CapTyKind::ExecOpts,
+        fields,
+    })?))
+}
+
 pub fn alloc_report_value(
     heap: &mut MeteredHeap,
     rep: &tine_std::cx::Report,
@@ -1635,6 +2166,7 @@ pub fn construct_default_value_gc(
                 fields: vals,
             })?))
         }
+        CheckedTy::Cap(CapTyKind::ExecOpts) => alloc_empty_exec_opts_gc(heap),
         other => Err(VmError::InvalidBytecode(format!(
             "cannot construct Default::default for {other:?}"
         ))),
@@ -3660,14 +4192,14 @@ fn eval_slice_method<L: LocalWriter>(
             }
             heap.precheck_bytes(total_bytes.saturating_add(BASE_OBJ_BYTES))?;
             let joined = parts.join(&sep);
-            let fuel = 2 + (joined.len() as u64) / 16;
+            let fuel = 2 + (elems.len() as u64) / 16 + (joined.len() as u64) / 16;
             let hid = heap.alloc_string(joined)?;
             Ok(MethodAction::Done {
                 val: Value::Heap(hid),
                 fuel,
             })
         }
-        "sort" => {
+        "sort" | "sort_unstable" => {
             let target = resolve_mut_slice(module, heap, locals, receiver)?;
             let window = match heap.get(target.hid)? {
                 HeapObj::Vec(v) | HeapObj::Array(v) => v[target.start..target.end].to_vec(),
@@ -3694,20 +4226,22 @@ fn eval_slice_method<L: LocalWriter>(
                 fuel,
             })
         }
-        "sort_by" => {
+        "sort_by" | "sort_unstable_by" => {
             let target = resolve_mut_slice(module, heap, locals, receiver)?;
+            let len = target.end.saturating_sub(target.start) as u64;
             Ok(MethodAction::StartSortBy {
                 target,
                 closure: args[0].clone(),
-                fuel: 4,
+                fuel: 4 + len / 8,
             })
         }
-        "sort_by_key" => {
+        "sort_by_key" | "sort_unstable_by_key" => {
             let target = resolve_mut_slice(module, heap, locals, receiver)?;
+            let len = target.end.saturating_sub(target.start) as u64;
             Ok(MethodAction::StartSortByKey {
                 target,
                 closure: args[0].clone(),
-                fuel: 4,
+                fuel: 4 + len / 8,
             })
         }
         "reverse" => {
@@ -4499,7 +5033,6 @@ fn eval_set_method<L: LocalWriter>(
     receiver: &Value,
     args: &[Value],
 ) -> Result<MethodAction, VmError> {
-    let _ = is_btree;
     let peeled = peel_ref_or_box(module, heap, locals, receiver)?;
     let Value::Heap(set_hid) = peeled else {
         return Err(VmError::InvalidBytecode(format!(
@@ -4603,10 +5136,221 @@ fn eval_set_method<L: LocalWriter>(
                 fuel: 3,
             })
         }
+        "union" | "intersection" | "difference" | "symmetric_difference" => {
+            let other_peeled = peel_ref_or_box(module, heap, locals, &args[0])?;
+            let Value::Heap(other_hid) = other_peeled else {
+                return Err(VmError::InvalidBytecode(format!(
+                    "Set::{method} arg non-heap {other_peeled:?}"
+                )));
+            };
+            let (sa_len, sb_len, both_btree) = match (heap.get(set_hid)?, heap.get(other_hid)?) {
+                (HeapObj::BTreeSet(a), HeapObj::BTreeSet(b)) if is_btree => {
+                    (a.len(), b.len(), true)
+                }
+                (HeapObj::HashSet(a), HeapObj::HashSet(b)) if !is_btree => {
+                    (a.len(), b.len(), false)
+                }
+                (a, b) => {
+                    return Err(VmError::InvalidBytecode(format!(
+                        "Set::{method} type mismatch (is_btree={is_btree}): ({a:?}, {b:?})"
+                    )));
+                }
+            };
+            let (est_count, unit_bytes, fuel) = match method {
+                "difference" => (sa_len, 32, 3 + (sa_len as u64) / 4),
+                "intersection" => {
+                    let small = sa_len.min(sb_len);
+                    (small, 32, 3 + (small as u64) / 4)
+                }
+                "union" | "symmetric_difference" => {
+                    let sum = sa_len
+                        .checked_add(sb_len)
+                        .ok_or(VmError::Limit(LimitKind::Memory))?;
+                    (sum, SLOT_BYTES, 3 + (sum as u64) / 4)
+                }
+                _ => unreachable!(),
+            };
+            let _ = heap.precheck_array_bytes(est_count, unit_bytes)?;
+            let node = if both_btree {
+                let (HeapObj::BTreeSet(sa), HeapObj::BTreeSet(sb)) =
+                    (heap.get(set_hid)?, heap.get(other_hid)?)
+                else {
+                    unreachable!();
+                };
+                match method {
+                    "difference" => {
+                        let keys: Vec<ValueKey> =
+                            sa.keys().filter(|k| !sb.contains_key(*k)).cloned().collect();
+                        let len = keys.len();
+                        IterNode::SetIter {
+                            set_hid,
+                            keys,
+                            front: 0,
+                            back: len,
+                            is_btree: true,
+                        }
+                    }
+                    "intersection" => {
+                        let (src_hid, keys): (HeapId, Vec<ValueKey>) = if sa.len() <= sb.len() {
+                            (
+                                set_hid,
+                                sa.keys().filter(|k| sb.contains_key(*k)).cloned().collect(),
+                            )
+                        } else {
+                            (
+                                other_hid,
+                                sb.keys().filter(|k| sa.contains_key(*k)).cloned().collect(),
+                            )
+                        };
+                        let len = keys.len();
+                        IterNode::SetIter {
+                            set_hid: src_hid,
+                            keys,
+                            front: 0,
+                            back: len,
+                            is_btree: true,
+                        }
+                    }
+                    "union" | "symmetric_difference" => {
+                        let items = merge_btree_set_refs(
+                            sa,
+                            set_hid,
+                            sb,
+                            other_hid,
+                            method == "union",
+                        );
+                        let len = items.len();
+                        IterNode::VecIntoIter {
+                            items,
+                            front: 0,
+                            back: len,
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                let (HeapObj::HashSet(sa), HeapObj::HashSet(sb)) =
+                    (heap.get(set_hid)?, heap.get(other_hid)?)
+                else {
+                    unreachable!();
+                };
+                match method {
+                    "difference" => {
+                        let keys: Vec<ValueKey> =
+                            sa.keys().filter(|k| !sb.contains_key(*k)).cloned().collect();
+                        let len = keys.len();
+                        IterNode::SetIter {
+                            set_hid,
+                            keys,
+                            front: 0,
+                            back: len,
+                            is_btree: false,
+                        }
+                    }
+                    "intersection" => {
+                        let (src_hid, keys): (HeapId, Vec<ValueKey>) = if sa.len() <= sb.len() {
+                            (
+                                set_hid,
+                                sa.keys().filter(|k| sb.contains_key(*k)).cloned().collect(),
+                            )
+                        } else {
+                            (
+                                other_hid,
+                                sb.keys().filter(|k| sa.contains_key(*k)).cloned().collect(),
+                            )
+                        };
+                        let len = keys.len();
+                        IterNode::SetIter {
+                            set_hid: src_hid,
+                            keys,
+                            front: 0,
+                            back: len,
+                            is_btree: false,
+                        }
+                    }
+                    "union" | "symmetric_difference" => {
+                        let include_shared = method == "union";
+                        let mut items = Vec::with_capacity(sa_len + sb_len);
+                        for k in sa.keys() {
+                            if include_shared || !sb.contains_key(k) {
+                                items.push(set_ref_place(set_hid, k.clone()));
+                            }
+                        }
+                        for k in sb.keys() {
+                            if !sa.contains_key(k) {
+                                items.push(set_ref_place(other_hid, k.clone()));
+                            }
+                        }
+                        let len = items.len();
+                        IterNode::VecIntoIter {
+                            items,
+                            front: 0,
+                            back: len,
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            let ihid = heap.alloc(HeapObj::Iter(node))?;
+            Ok(MethodAction::Done {
+                val: Value::Heap(ihid),
+                fuel,
+            })
+        }
         _ => Err(VmError::InvalidBytecode(format!(
             "unknown Set method `{method}`"
         ))),
     }
+}
+
+fn set_ref_place(hid: HeapId, vk: ValueKey) -> Value {
+    Value::Ref(Place {
+        root: PlaceRoot::Heap(hid),
+        proj: vec![Projection::MapKey(vk)],
+        is_mut: false,
+    })
+}
+
+fn merge_btree_set_refs(
+    sa: &BTreeMap<ValueKey, Value>,
+    set_hid: HeapId,
+    sb: &BTreeMap<ValueKey, Value>,
+    other_hid: HeapId,
+    include_shared: bool,
+) -> Vec<Value> {
+    let mut items = Vec::with_capacity(if include_shared {
+        sa.len() + sb.len()
+    } else {
+        sa.len().max(sb.len())
+    });
+    let mut ia = sa.keys().peekable();
+    let mut ib = sb.keys().peekable();
+    while let (Some(&ka), Some(&kb)) = (ia.peek(), ib.peek()) {
+        match ka.cmp(kb) {
+            Ordering::Less => {
+                items.push(set_ref_place(set_hid, ka.clone()));
+                ia.next();
+            }
+            Ordering::Greater => {
+                items.push(set_ref_place(other_hid, kb.clone()));
+                ib.next();
+            }
+            Ordering::Equal => {
+                if include_shared {
+                    items.push(set_ref_place(set_hid, ka.clone()));
+                }
+                ia.next();
+                ib.next();
+            }
+        }
+    }
+    for ka in ia {
+        items.push(set_ref_place(set_hid, ka.clone()));
+    }
+    for kb in ib {
+        items.push(set_ref_place(other_hid, kb.clone()));
+    }
+    items
 }
 
 fn eval_json_method<L: LocalWriter>(

@@ -669,7 +669,9 @@ pub(crate) fn verify_parity(
 
     if vm.stdout.as_bytes() != rustc.stdout.as_bytes() {
         return Err(OracleError::DifferentialMismatch(format!(
-            "stdout mismatch:\n--- tine_vm ({} bytes) ---\n{}\n--- rustc ({} bytes) ---\n{}",
+            "stdout mismatch (vm_outcome={:?}, rustc_outcome={:?}):\n--- tine_vm ({} bytes) ---\n{}\n--- rustc ({} bytes) ---\n{}",
+            vm.outcome,
+            rustc.outcome,
             vm.stdout.len(),
             vm.stdout,
             rustc.stdout.len(),

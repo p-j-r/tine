@@ -6,26 +6,27 @@ pub async fn run(cx: Cx) -> Result<()> {
     let changelog = rel.read_to_string("changelog.md").await?;
     let state = format!("manifest={manifest}\nchangelog={changelog}");
     let questions = vec![
-        "Are all tests passing?".to_string(),
-        "Is the changelog complete?".to_string(),
+        JudgeQuestion::noul("tests", "Are all tests passing?"),
+        JudgeQuestion::noul("changelog", "Is the changelog complete?"),
     ];
-    let verdicts = cx.judge.ask(&state, questions).await?;
+    let resp = cx.judge.ask(JsonValue::String(state), questions, None).await?;
     let ts = cx.clock.now().await?;
-    let approved = verdicts.all_yes();
+    let approved = resp.all_yes();
 
-    let mut v_arr = Vec::new();
-    for v in verdicts.items() {
+    let mut a_arr = Vec::new();
+    for (id, a) in &resp.answers {
         let mut o = BTreeMap::new();
-        o.insert("answer".to_string(), JsonValue::Bool(v.answer));
-        o.insert("question".to_string(), JsonValue::String(v.question.clone()));
-        o.insert("reason".to_string(), JsonValue::String(v.reason.clone()));
-        v_arr.push(JsonValue::Object(o));
+        o.insert("id".to_string(), JsonValue::String(id.clone()));
+        o.insert("type".to_string(), JsonValue::String(a.kind.clone()));
+        o.insert("answer".to_string(), a.answer.clone());
+        o.insert("prob".to_string(), JsonValue::Float(a.prob));
+        a_arr.push(JsonValue::Object(o));
     }
 
     let mut root = BTreeMap::new();
+    root.insert("answers".to_string(), JsonValue::Array(a_arr));
     root.insert("approved".to_string(), JsonValue::Bool(approved));
     root.insert("timestamp_ms".to_string(), JsonValue::Int(ts as i64));
-    root.insert("verdicts".to_string(), JsonValue::Array(v_arr));
     let mut js = tine_std::json::to_string(&JsonValue::Object(root));
     js.push('\n');
     cx.work.write("release_gate.json", &js).await?;

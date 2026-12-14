@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -350,6 +351,559 @@ impl VcGrantConfig {
     }
 }
 
+/// Local filesystem attenuation grant configuration (`grant.fs`: `ro`, `rw`, `deny`).
+///
+/// Rules are normalized POSIX-style relative paths or globs (`""`/`"."` denote the root):
+/// - `deny` always takes precedence over both `ro` and `rw`.
+/// - `ro` and `rw` both grant read access; when both `ro` and `rw` are empty, reads and
+///   writes are permitted everywhere not matched by `deny` (subject to handle writability).
+/// - When either `ro` or `rw` is non-empty, writes are permitted only for paths matched by `rw`
+///   and not matched by `deny`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FsGrantConfig {
+    #[serde(default)]
+    pub ro: Vec<String>,
+    #[serde(default)]
+    pub rw: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+fn is_glob_pattern(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[') || s.contains(']') || s.contains('{') || s.contains('}')
+}
+
+fn split_glob_segments(norm: &str) -> Vec<&str> {
+    let mut segs = Vec::new();
+    let mut depth: usize = 0;
+    let mut start = 0;
+    for (idx, ch) in norm.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '/' if depth == 0 => {
+                segs.push(&norm[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= norm.len() {
+        segs.push(&norm[start..]);
+    }
+    segs
+}
+
+fn literal_segment_prefix(norm_rule: &str) -> Option<String> {
+    if norm_rule.is_empty() {
+        return Some(String::new());
+    }
+    let mut lit_segs = Vec::new();
+    for seg in split_glob_segments(norm_rule) {
+        if is_glob_pattern(seg) {
+            break;
+        }
+        lit_segs.push(seg);
+    }
+    if lit_segs.is_empty() {
+        None
+    } else {
+        Some(lit_segs.join("/"))
+    }
+}
+
+fn strip_trailing_glob_all(norm_rule: &str) -> Option<&str> {
+    if let Some(p) = norm_rule.strip_suffix("/**")
+        && !p.is_empty()
+        && !is_glob_pattern(p)
+    {
+        return Some(p);
+    }
+    if let Some(p) = norm_rule.strip_suffix("/*")
+        && !p.is_empty()
+        && !is_glob_pattern(p)
+    {
+        return Some(p);
+    }
+    None
+}
+
+fn strip_global_ext_suffix(norm_rule: &str) -> Option<&str> {
+    let rest = norm_rule
+        .strip_prefix("**/*")
+        .or_else(|| norm_rule.strip_prefix('*'))?;
+    if rest.is_empty() || rest.contains('/') || is_glob_pattern(rest) {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+fn strip_prefix_ext_glob(norm_rule: &str) -> Option<(&str, &str)> {
+    if let Some((prefix, suffix)) = norm_rule.split_once("/**/*")
+        && !prefix.is_empty()
+        && !is_glob_pattern(prefix)
+        && !suffix.is_empty()
+        && !suffix.contains('/')
+        && !is_glob_pattern(suffix)
+    {
+        return Some((prefix, suffix));
+    }
+    if let Some((prefix, suffix)) = norm_rule.split_once("/*")
+        && !prefix.is_empty()
+        && !is_glob_pattern(prefix)
+        && !suffix.is_empty()
+        && !suffix.contains('/')
+        && !is_glob_pattern(suffix)
+    {
+        return Some((prefix, suffix));
+    }
+    None
+}
+
+fn prefix_covers_norm(prefix: &str, candidate: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    candidate == prefix
+        || (!candidate.is_empty() && candidate.starts_with(&format!("{prefix}/")))
+}
+
+fn compile_fs_rules(rules: &[String]) -> Result<Vec<CompiledFsRule>, String> {
+    let mut out = Vec::with_capacity(rules.len());
+    for raw in rules {
+        let norm = FsGrantConfig::normalize_rule(raw)?;
+        out.push(CompiledFsRule::compile(norm)?);
+    }
+    Ok(out)
+}
+
+fn rule_covers(parent: &str, child: &str) -> bool {
+    if parent.is_empty() || parent == child {
+        return true;
+    }
+    if child.is_empty() {
+        return matches!(parent, "**" | "**/*" | "*");
+    }
+    if !is_glob_pattern(parent) {
+        if !is_glob_pattern(child) {
+            return prefix_covers_norm(parent, child);
+        }
+        return literal_segment_prefix(child)
+            .is_some_and(|cl| prefix_covers_norm(parent, &cl));
+    }
+
+    if matches!(parent, "**" | "**/*" | "*") {
+        return true;
+    }
+
+    if let Some(parent_prefix) = strip_trailing_glob_all(parent) {
+        return child.starts_with(&format!("{parent_prefix}/"));
+    }
+
+    if let Some((parent_prefix, ext)) = strip_prefix_ext_glob(parent)
+        && is_glob_pattern(child)
+        && child.starts_with(&format!("{parent_prefix}/"))
+        && child.ends_with(ext)
+    {
+        return true;
+    }
+
+    if let Some(ext) = strip_global_ext_suffix(parent)
+        && is_glob_pattern(child)
+        && child.ends_with(ext)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn rule_hits_deny(compiled_deny: &[CompiledFsRule], child_rule: &str) -> bool {
+    compiled_deny.iter().any(|d| {
+        rule_covers(d.norm(), child_rule)
+            || (!is_glob_pattern(child_rule) && d.matches(child_rule))
+            || d.covers_subtree(child_rule)
+    })
+}
+
+#[derive(Debug, Clone)]
+enum SegmentMatcher {
+    Wildcard,
+    Literal(String),
+    SingleGlob(GlobMatcher),
+}
+
+#[derive(Debug, Clone)]
+enum CompiledFsRule {
+    Literal(String),
+    Glob {
+        norm: String,
+        matcher: GlobMatcher,
+        segments: Vec<SegmentMatcher>,
+    },
+}
+
+impl CompiledFsRule {
+    fn compile(norm: String) -> Result<Self, String> {
+        if !is_glob_pattern(&norm) {
+            return Ok(Self::Literal(norm));
+        }
+        let matcher = Glob::new(&norm)
+            .map_err(|e| format!("invalid fs glob pattern `{norm}`: {e}"))?
+            .compile_matcher();
+        let mut segments = Vec::new();
+        for seg in split_glob_segments(&norm) {
+            if seg.contains('*') || (seg.contains('{') && seg.contains('/')) {
+                segments.push(SegmentMatcher::Wildcard);
+            } else if is_glob_pattern(seg) {
+                let seg_matcher = Glob::new(seg)
+                    .map_err(|e| format!("invalid fs glob segment `{seg}` in `{norm}`: {e}"))?
+                    .compile_matcher();
+                segments.push(SegmentMatcher::SingleGlob(seg_matcher));
+            } else {
+                segments.push(SegmentMatcher::Literal(seg.to_string()));
+            }
+        }
+        Ok(Self::Glob {
+            norm,
+            matcher,
+            segments,
+        })
+    }
+
+    fn norm(&self) -> &str {
+        match self {
+            Self::Literal(s) | Self::Glob { norm: s, .. } => s,
+        }
+    }
+
+    fn matches(&self, norm_path: &str) -> bool {
+        match self {
+            Self::Literal(p) => prefix_covers_norm(p, norm_path),
+            Self::Glob { matcher, .. } => matcher.is_match(norm_path),
+        }
+    }
+
+    fn covers_subtree(&self, norm_dir: &str) -> bool {
+        match self {
+            Self::Literal(p) => prefix_covers_norm(p, norm_dir),
+            Self::Glob { norm, matcher, .. } => {
+                if matcher.is_match(norm_dir) || matches!(norm.as_str(), "*" | "**" | "**/*") {
+                    return true;
+                }
+                if let Some(prefix) = strip_trailing_glob_all(norm) {
+                    return prefix_covers_norm(prefix, norm_dir);
+                }
+                false
+            }
+        }
+    }
+
+    fn can_dir_match(&self, norm_dir: &str) -> bool {
+        if norm_dir.is_empty() {
+            return true;
+        }
+        match self {
+            Self::Literal(p) => {
+                prefix_covers_norm(p, norm_dir)
+                    || p.starts_with(&format!("{norm_dir}/"))
+            }
+            Self::Glob {
+                matcher, segments, ..
+            } => {
+                if matcher.is_match(norm_dir) {
+                    return true;
+                }
+                for (idx, dseg) in norm_dir.split('/').enumerate() {
+                    match segments.get(idx) {
+                        Some(SegmentMatcher::Wildcard) => return true,
+                        Some(SegmentMatcher::Literal(lit)) => {
+                            if dseg != lit {
+                                return false;
+                            }
+                        }
+                        Some(SegmentMatcher::SingleGlob(seg_matcher)) => {
+                            if !seg_matcher.is_match(dseg) {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Precompiled matcher for [`FsGrantConfig`], enforcing `deny` > `rw` / `ro` path semantics.
+#[derive(Debug, Clone)]
+pub struct CompiledFsGrant {
+    config: FsGrantConfig,
+    ro: Vec<CompiledFsRule>,
+    rw: Vec<CompiledFsRule>,
+    deny: Vec<CompiledFsRule>,
+}
+
+impl CompiledFsGrant {
+    /// Returns the underlying normalized [`FsGrantConfig`].
+    pub fn config(&self) -> &FsGrantConfig {
+        &self.config
+    }
+
+    /// Returns `true` when both `ro` and `rw` are empty (deny-only filter).
+    pub fn is_unrestricted(&self) -> bool {
+        self.ro.is_empty() && self.rw.is_empty()
+    }
+
+    /// Returns `true` when `norm_path` or any of its ancestor directories matches a `deny` rule.
+    pub fn is_denied(&self, norm_path: &str) -> bool {
+        if self.deny.is_empty() {
+            return false;
+        }
+        if norm_path.is_empty() {
+            return self.deny.iter().any(|d| d.matches(""));
+        }
+        let mut cur = String::new();
+        for seg in norm_path.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            if self.deny.iter().any(|d| d.matches(&cur)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `norm_dir` itself is denied or a `deny` rule covers the entire
+    /// `norm_dir` subtree (such as `deny: ["secret/**"]` on `subdir("secret")`).
+    pub fn is_subtree_denied(&self, norm_dir: &str) -> bool {
+        self.is_denied(norm_dir) || self.deny.iter().any(|d| d.covers_subtree(norm_dir))
+    }
+
+    /// Returns `true` if `norm_path` is readable under this grant (`deny` always wins).
+    pub fn allows_read(&self, norm_path: &str) -> bool {
+        if self.is_denied(norm_path) {
+            return false;
+        }
+        if self.is_unrestricted() {
+            return true;
+        }
+        self.ro
+            .iter()
+            .chain(self.rw.iter())
+            .any(|r| r.matches(norm_path))
+    }
+
+    /// Returns `true` if `norm_path` is writable under this grant (`deny` always wins).
+    pub fn allows_write(&self, norm_path: &str) -> bool {
+        if self.is_denied(norm_path) {
+            return false;
+        }
+        if self.is_unrestricted() {
+            return true;
+        }
+        self.rw.iter().any(|r| r.matches(norm_path))
+    }
+
+    /// Returns `true` if `norm_dir` can be traversed or queried as a directory (`subdir`,
+    /// `read_dir`, `glob` root).
+    pub fn allows_subdir(&self, norm_dir: &str) -> bool {
+        if self.is_subtree_denied(norm_dir) {
+            return false;
+        }
+        if self.is_unrestricted() {
+            return true;
+        }
+        self.ro
+            .iter()
+            .chain(self.rw.iter())
+            .any(|r| r.can_dir_match(norm_dir))
+    }
+
+    /// Returns `true` if `norm_dir` or any path beneath it may be writable.
+    pub fn allows_write_in_subtree(&self, norm_dir: &str) -> bool {
+        if self.is_subtree_denied(norm_dir) {
+            return false;
+        }
+        if self.is_unrestricted() {
+            return true;
+        }
+        self.rw.iter().any(|r| r.can_dir_match(norm_dir))
+    }
+
+    /// Returns `true` if any `deny` rule explicitly targets a static path inside `norm_dir`.
+    pub fn has_deny_inside_dir(&self, norm_dir: &str) -> bool {
+        if self.is_subtree_denied(norm_dir) {
+            return true;
+        }
+        self.deny.iter().any(|d| {
+            let lit = match d {
+                CompiledFsRule::Literal(p) => Some(p.as_str()),
+                CompiledFsRule::Glob { norm, .. } => {
+                    // Check leading literal segment prefix of glob deny rules (e.g. `out/secret/*.key`).
+                    if norm_dir.is_empty() {
+                        Some(norm.as_str())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(p) = lit {
+                return norm_dir.is_empty() || p.starts_with(&format!("{norm_dir}/"));
+            }
+            if let Some(prefix) = literal_segment_prefix(d.norm()) {
+                return prefix == norm_dir || prefix.starts_with(&format!("{norm_dir}/"));
+            }
+            false
+        })
+    }
+}
+
+impl FsGrantConfig {
+    /// Normalizes a relative `fs` path or glob rule (`""` / `"."` / `"./"` -> `""`),
+    /// trimming leading `./` and trailing `/`, collapsing redundant `/` and `.` segments,
+    /// and rejecting `..`, leading `/`, `\`, drive prefixes (`C:...`), and NUL bytes.
+    pub fn normalize_rule(raw: &str) -> Result<String, String> {
+        if raw.contains('\0') {
+            return Err("fs path/rule contains NUL byte".to_string());
+        }
+        if raw.contains('\\') {
+            return Err(format!(
+                "backslashes are forbidden in fs path/rule: `{raw}`"
+            ));
+        }
+        if raw.starts_with('/') {
+            return Err(format!(
+                "absolute paths are forbidden in fs path/rule: `{raw}`"
+            ));
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(format!(
+                "drive-prefixed paths are forbidden in fs path/rule: `{raw}`"
+            ));
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    return Err(format!(
+                        "path traversal `..` is forbidden in fs path/rule: `{raw}`"
+                    ));
+                }
+                other => parts.push(other),
+            }
+        }
+        Ok(parts.join("/"))
+    }
+
+    /// Validates and compiles this [`FsGrantConfig`] into a [`CompiledFsGrant`].
+    pub fn compile(&self) -> Result<CompiledFsGrant, String> {
+        let ro_rules = compile_fs_rules(&self.ro)?;
+        let rw_rules = compile_fs_rules(&self.rw)?;
+        let deny_rules = compile_fs_rules(&self.deny)?;
+        let config = FsGrantConfig {
+            ro: ro_rules.iter().map(|r| r.norm().to_string()).collect(),
+            rw: rw_rules.iter().map(|r| r.norm().to_string()).collect(),
+            deny: deny_rules.iter().map(|r| r.norm().to_string()).collect(),
+        };
+        Ok(CompiledFsGrant {
+            config,
+            ro: ro_rules,
+            rw: rw_rules,
+            deny: deny_rules,
+        })
+    }
+
+    /// Validates all `ro`, `rw`, and `deny` rules in this grant.
+    pub fn validate(&self) -> Result<(), String> {
+        let _ = self.compile()?;
+        Ok(())
+    }
+
+    /// Attenuates `self` down to a narrower `child` grant, rejecting any widening.
+    ///
+    /// - Any `child.rw` rule must be covered by parent `rw` (unless parent has both `ro` and
+    ///   `rw` empty, in which case parent permitted all non-denied paths) and must not hit
+    ///   `self.deny`.
+    /// - Any `child.ro` rule must be covered by parent `ro` or `rw` (unless both parent `ro`
+    ///   and `rw` are empty) and must not hit `self.deny`.
+    /// - When `child` leaves both `ro` and `rw` empty, parent `ro` and `rw` are inherited so
+    ///   adding `deny` rules cannot widen a restricted parent.
+    /// - `self.deny` and `child.deny` are always unioned so a child can never drop a deny rule.
+    pub fn attenuate(&self, child: &FsGrantConfig) -> Result<FsGrantConfig, String> {
+        let parent_compiled = self.compile()?;
+        let child_compiled = child.compile()?;
+
+        let parent_unrestricted = parent_compiled.is_unrestricted();
+
+        let (ro, rw) = if child_compiled.ro.is_empty() && child_compiled.rw.is_empty() {
+            (
+                parent_compiled.config.ro.clone(),
+                parent_compiled.config.rw.clone(),
+            )
+        } else {
+            for r in &child_compiled.config.rw {
+                if rule_hits_deny(&parent_compiled.deny, r) {
+                    return Err(format!("cannot grant denied path in fs.rw: `{r}`"));
+                }
+                if !parent_unrestricted
+                    && !parent_compiled
+                        .config
+                        .rw
+                        .iter()
+                        .any(|parent_r| rule_covers(parent_r, r))
+                {
+                    return Err(format!(
+                        "cannot widen fs write grant beyond parent rw: `{r}`"
+                    ));
+                }
+            }
+
+            for r in &child_compiled.config.ro {
+                if rule_hits_deny(&parent_compiled.deny, r) {
+                    return Err(format!("cannot grant denied path in fs.ro: `{r}`"));
+                }
+                if !parent_unrestricted
+                    && !parent_compiled
+                        .config
+                        .ro
+                        .iter()
+                        .chain(parent_compiled.config.rw.iter())
+                        .any(|parent_r| rule_covers(parent_r, r))
+                {
+                    return Err(format!(
+                        "cannot widen fs read grant beyond parent ro/rw: `{r}`"
+                    ));
+                }
+            }
+
+            (child_compiled.config.ro, child_compiled.config.rw)
+        };
+
+        let mut deny = Vec::with_capacity(
+            parent_compiled.config.deny.len() + child_compiled.config.deny.len(),
+        );
+        for d in parent_compiled
+            .config
+            .deny
+            .into_iter()
+            .chain(child_compiled.config.deny)
+        {
+            if !deny.contains(&d) {
+                deny.push(d);
+            }
+        }
+
+        Ok(FsGrantConfig { ro, rw, deny })
+    }
+}
+
 /// Grant configuration parsed from `start` / `restore` frames (Appendix A.3 / A.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantConfig {
@@ -377,6 +931,8 @@ pub struct GrantConfig {
     pub allow_vc: bool,
     #[serde(default)]
     pub vc: Option<VcGrantConfig>,
+    #[serde(default)]
+    pub fs: Option<FsGrantConfig>,
 }
 
 impl Default for GrantConfig {
@@ -394,6 +950,7 @@ impl Default for GrantConfig {
             allow_rand: true,
             allow_vc: true,
             vc: None,
+            fs: None,
         }
     }
 }
@@ -426,18 +983,87 @@ impl GrantConfig {
         }
         p
     }
+
+    /// Attenuates `self` down to a narrower `child` grant, rejecting capability widening.
+    pub fn attenuate(&self, child: &GrantConfig) -> Result<GrantConfig, String> {
+        let parent_eff = self.effective_profile();
+        let child_eff = child.effective_profile();
+        if (child_eff.bits() & !parent_eff.bits()) != 0 {
+            return Err(format!(
+                "cannot widen capability profile `{parent_eff}` to `{child_eff}`"
+            ));
+        }
+
+        if child.allow_exec && !self.allow_exec {
+            return Err("cannot widen allow_exec from false to true".to_string());
+        }
+        if child.repo_dir.is_some() && self.repo_dir.as_ref() != child.repo_dir.as_ref() {
+            return Err("cannot widen or redirect repo_dir grant".to_string());
+        }
+        if child.work_dir.is_some() && self.work_dir.as_ref() != child.work_dir.as_ref() {
+            return Err("cannot widen or redirect work_dir grant".to_string());
+        }
+
+        if let (Some(p_ov), Some(c_ov)) = (&self.work_overlay, &child.work_overlay) {
+            if c_ov.max_bytes > p_ov.max_bytes {
+                return Err("cannot widen work_overlay max_bytes".to_string());
+            }
+            if c_ov.max_entries > p_ov.max_entries {
+                return Err("cannot widen work_overlay max_entries".to_string());
+            }
+            if p_ov.verify_base_hash && !c_ov.verify_base_hash {
+                return Err("cannot disable work_overlay verify_base_hash".to_string());
+            }
+            if c_ov.base_dir.is_some() && p_ov.base_dir != c_ov.base_dir {
+                return Err("cannot redirect work_overlay base_dir".to_string());
+            }
+        }
+
+        let fs = match (&self.fs, &child.fs) {
+            (Some(p), Some(c)) => Some(p.attenuate(c)?),
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(c)) => Some(FsGrantConfig::default().attenuate(c)?),
+            (None, None) => None,
+        };
+
+        let vc = match (&self.vc, &child.vc) {
+            (Some(p), Some(c)) => Some(p.attenuate(c)?),
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(c)) => Some(c.clone()),
+            (None, None) => None,
+        };
+
+        Ok(GrantConfig {
+            profile: Some(child_eff),
+            repo_dir: child.repo_dir.clone(),
+            work_dir: child.work_dir.clone(),
+            work_overlay: child.work_overlay.clone().or_else(|| self.work_overlay.clone()),
+            allow_exec: child.allow_exec && self.allow_exec,
+            allow_agents: child.allow_agents && self.allow_agents,
+            allow_judge: child.allow_judge && self.allow_judge,
+            allow_transcript: child.allow_transcript && self.allow_transcript,
+            allow_clock: child.allow_clock && self.allow_clock,
+            allow_rand: child.allow_rand && self.allow_rand,
+            allow_vc: child.allow_vc && self.allow_vc,
+            vc,
+            fs,
+        })
+    }
 }
 
 /// Resource limits parsed from `start` / `restore` frames with defaults matching `VmLimits`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostLimits {
+    #[serde(alias = "fuel_limit")]
     pub max_fuel: u64,
+    #[serde(alias = "mem_bytes")]
     pub max_memory_bytes: u64,
     pub max_recursion_depth: usize,
     pub max_output_bytes: usize,
     pub default_max_host_calls: u64,
     pub max_host_calls_per_cap: BTreeMap<String, u64>,
+    #[serde(alias = "timeout_ms")]
     pub max_time_ms: Option<u64>,
 }
 
@@ -455,15 +1081,39 @@ impl Default for HostLimits {
     }
 }
 
+fn default_error_severity() -> String {
+    "error".to_string()
+}
+
+/// Byte-offset and 1-based line/column span for a structured diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticSpan {
+    pub start: usize,
+    pub end: usize,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
 /// Structured check diagnostic emitted in `checked.errors`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckDiagnostic {
+    #[serde(default = "default_error_severity")]
+    pub severity: String,
     pub code: String,
     pub message: String,
+    #[serde(default)]
+    pub span: Option<DiagnosticSpan>,
+    #[serde(default)]
     pub line: u32,
+    #[serde(default)]
     pub col: u32,
     pub snippet: String,
+    #[serde(default)]
     pub help: Option<String>,
+    #[serde(default)]
+    pub suggestion: Option<String>,
 }
 
 /// Request payload for `op: "check"`.

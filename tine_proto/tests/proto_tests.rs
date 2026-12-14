@@ -9,14 +9,15 @@ use std::thread;
 use serde_json::{Value as JsonValue, json};
 use tine_proto::{
     CapProfile, CheckDiagnostic, CheckReq, DEFAULT_CLOCK_SEED, DEFAULT_MAX_CHUNK_BYTES,
-    DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES,
-    DEFAULT_PROTECTED_VC_PATHS, DEFAULT_RAND_SEED, FrameCodec, FrameError, FrameLimits,
-    GrantConfig, HostLimits, ModuleReplyMsg, OVERLAY_MANIFEST_VERSION, OverlayCommitReq,
-    OverlayEntry, OverlayGrantConfig, OverlayManifest, PROTOCOL_NAME, PROTOCOL_VERSION,
-    RawFrame, ReadFrameOutcome, RestoreReq, ResumeReplyMsg, ResumeReq, SessionIdReq, StartReq,
-    VcGrantConfig, WireEncoding, WotErrorKind, check_json_depth, decode_etf,
-    default_protected_vc_paths, encode_etf, is_protected_vc_path, is_protected_vc_path_with,
-    map_wot_error_code, normalize_relative_path,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_OVERLAY_BYTES,
+    DEFAULT_MAX_OVERLAY_ENTRIES, DEFAULT_PROTECTED_VC_PATHS, DEFAULT_RAND_SEED, FrameCodec,
+    FrameError, FrameLimits, FsGrantConfig, GrantConfig, HostLimits, ModuleReplyMsg,
+    OVERLAY_MANIFEST_VERSION, OverlayCommitReq, OverlayEntry, OverlayGrantConfig,
+    OverlayManifest, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_CBOR,
+    PROTOCOL_VERSION_JSON, RawFrame, ReadFrameOutcome, RestoreReq, ResumeReplyMsg, ResumeReq,
+    SessionIdReq, StartReq, VcGrantConfig, WireEncoding, WotErrorKind, check_cbor_depth,
+    check_json_depth, decode_cbor, default_protected_vc_paths, encode_cbor,
+    is_protected_vc_path, is_protected_vc_path_with, map_wot_error_code, normalize_relative_path,
 };
 
 struct ChannelReader {
@@ -275,8 +276,106 @@ fn wot_path_normalization_protected_paths_and_error_mapping() {
 }
 
 #[test]
-fn etf_roundtrip_all_json_types_and_zero_non_builtin_atoms() {
-    let val = json!({
+fn cbor_rfc8949_canonical_vectors_and_key_ordering() {
+    // 1. RFC 8949 Appendix A canonical test vectors
+    let vectors: Vec<(JsonValue, Vec<u8>)> = vec![
+        (json!(0), vec![0x00]),
+        (json!(1), vec![0x01]),
+        (json!(10), vec![0x0a]),
+        (json!(23), vec![0x17]),
+        (json!(24), vec![0x18, 0x18]),
+        (json!(25), vec![0x18, 0x19]),
+        (json!(100), vec![0x18, 0x64]),
+        (json!(1000), vec![0x19, 0x03, 0xe8]),
+        (json!(1_000_000), vec![0x1a, 0x00, 0x0f, 0x42, 0x40]),
+        (
+            json!(1_000_000_000_000u64),
+            vec![0x1b, 0x00, 0x00, 0x00, 0xe8, 0xd4, 0xa5, 0x10, 0x00],
+        ),
+        (json!(u64::MAX), vec![0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        (json!(-1), vec![0x20]),
+        (json!(-10), vec![0x29]),
+        (json!(-100), vec![0x38, 0x63]),
+        (json!(-1000), vec![0x39, 0x03, 0xe7]),
+        (
+            json!(i64::MIN),
+            vec![0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+        (json!(0.0), vec![0xf9, 0x00, 0x00]),
+        (json!(1.0), vec![0xf9, 0x3c, 0x00]),
+        (json!(1.5), vec![0xf9, 0x3e, 0x00]),
+        (json!(65504.0), vec![0xf9, 0x7b, 0xff]),
+        (json!(5.960464477539063e-8_f64), vec![0xf9, 0x00, 0x01]),
+        (json!(6.103515625e-5_f64), vec![0xf9, 0x04, 0x00]),
+        (json!(-4.0), vec![0xf9, 0xc4, 0x00]),
+        (json!(100000.0), vec![0xfa, 0x47, 0xc3, 0x50, 0x00]),
+        (json!(3.4028234663852886e+38_f64), vec![0xfa, 0x7f, 0x7f, 0xff, 0xff]),
+        (json!(1.1), vec![0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a]),
+        (json!(-4.1), vec![0xfb, 0xc0, 0x10, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66]),
+        (json!(1.0e+300_f64), vec![0xfb, 0x7e, 0x37, 0xe4, 0x3c, 0x88, 0x00, 0x75, 0x9c]),
+        (json!(false), vec![0xf4]),
+        (json!(true), vec![0xf5]),
+        (json!(null), vec![0xf6]),
+        (json!(""), vec![0x60]),
+        (json!("a"), vec![0x61, 0x61]),
+        (json!("IETF"), vec![0x64, 0x49, 0x45, 0x54, 0x46]),
+        (json!("\u{10151}"), vec![0x64, 0xf0, 0x90, 0x85, 0x91]),
+        (json!([]), vec![0x80]),
+        (json!([1, 2, 3]), vec![0x83, 0x01, 0x02, 0x03]),
+        (
+            json!([1, [2, 3], [4, 5]]),
+            vec![0x83, 0x01, 0x82, 0x02, 0x03, 0x82, 0x04, 0x05],
+        ),
+        (json!({}), vec![0xa0]),
+        (
+            json!({"a": 1, "b": [2, 3]}),
+            vec![0xa2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x82, 0x02, 0x03],
+        ),
+    ];
+
+    for (val, expected) in vectors {
+        let encoded = encode_cbor(&val).unwrap();
+        assert_eq!(encoded, expected, "encode mismatch for {val}");
+        let decoded = decode_cbor(&encoded, DEFAULT_MAX_JSON_DEPTH).unwrap();
+        assert_eq!(decoded, val, "decode mismatch for {val}");
+    }
+
+    // Negative zero (-0.0) encodes as 0xf9 0x80 0x00 and preserves sign bit through f16 roundtrip.
+    let neg_zero = JsonValue::Number(serde_json::Number::from_f64(-0.0).unwrap());
+    let nz_enc = encode_cbor(&neg_zero).unwrap();
+    assert_eq!(nz_enc, vec![0xf9, 0x80, 0x00]);
+    let nz_dec = decode_cbor(&nz_enc, DEFAULT_MAX_JSON_DEPTH).unwrap();
+    assert_eq!(nz_dec.as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+
+    // 2. Canonical RFC 8949 §4.2.1 map-key ordering: length-first then bytewise lexicographic!
+    // serde_json::Map stores keys alphabetically ("", "10", "2", "a", "aa", "b"),
+    // whereas RFC 8949 orders them: "", "2", "a", "b", "10", "aa".
+    let unsorted_like = json!({
+        "aa": 5,
+        "10": 4,
+        "b": 3,
+        "a": 2,
+        "2": 1,
+        "": 0,
+    });
+    let enc_map = encode_cbor(&unsorted_like).unwrap();
+    let expected_map = vec![
+        0xa6, // map of 6
+        0x60, 0x00, // "" -> 0
+        0x61, b'2', 0x01, // "2" -> 1
+        0x61, b'a', 0x02, // "a" -> 2
+        0x61, b'b', 0x03, // "b" -> 3
+        0x62, b'1', b'0', 0x04, // "10" -> 4
+        0x62, b'a', b'a', 0x05, // "aa" -> 5
+    ];
+    assert_eq!(enc_map, expected_map);
+    assert_eq!(
+        decode_cbor(&enc_map, DEFAULT_MAX_JSON_DEPTH).unwrap(),
+        unsorted_like
+    );
+
+    // Full roundtrip across diverse JSON types
+    let complex = json!({
         "op": "start",
         "null_field": null,
         "flag_t": true,
@@ -296,148 +395,162 @@ fn etf_roundtrip_all_json_types_and_zero_non_builtin_atoms() {
         "empty_arr": [],
         "nested": [1, "true", "false", "nil", "custom_string", {"héllo": "🦀"}],
     });
-
-    let encoded = encode_etf(&val).unwrap();
-    assert_eq!(encoded[0], 131);
-    let decoded = decode_etf(&encoded, DEFAULT_MAX_JSON_DEPTH).unwrap();
-    assert_eq!(decoded, val);
-
-    // Ensure strings like "true", "false", "nil", and map keys NEVER become atoms!
-    // Every SMALL_ATOM_UTF8_EXT (119) in encoded bytes must ONLY be "nil", "true", or "false",
-    // and no ATOM_UTF8_EXT (118), ATOM_EXT (100), or SMALL_ATOM_EXT (115) may appear.
-    let s_val = json!({
-        "custom_key_atom_check": ["true", "false", "nil", "arbitrary_string"]
-    });
-    let s_enc = encode_etf(&s_val).unwrap();
-    assert!(!s_enc.windows(b"custom_key_atom_check".len()).any(|w| w == b"custom_key_atom_check")
-        || {
-            // Find the binary tag immediately preceding "custom_key_atom_check": must be 109 (BINARY_EXT)
-            let pos = s_enc
-                .windows(b"custom_key_atom_check".len())
-                .position(|w| w == b"custom_key_atom_check")
-                .unwrap();
-            assert_eq!(s_enc[pos - 5], 109); // BINARY_EXT + 4-byte len
-            true
-        });
-    for forbidden in [b"true".as_slice(), b"false", b"nil", b"arbitrary_string"] {
-        let pos = s_enc
-            .windows(forbidden.len())
-            .position(|w| w == forbidden)
-            .unwrap();
-        assert_eq!(s_enc[pos - 5], 109, "string {:?} must be BINARY_EXT", forbidden);
-    }
+    let cbor = encode_cbor(&complex).unwrap();
+    assert_eq!(decode_cbor(&cbor, DEFAULT_MAX_JSON_DEPTH).unwrap(), complex);
 }
 
 #[test]
-fn etf_decodes_erlang_specific_tags_and_rejects_malformed_inputs() {
-    // 1. ATOM_UTF8_EXT (118), SMALL_ATOM_UTF8_EXT (119), ATOM_EXT (100), SMALL_ATOM_EXT (115)
-    //    MAP_EXT (116) with atom keys + NIL_EXT, undefined/null/nil, Latin-1 atom 0xe9 ('é')
-    let mut map_bytes = vec![
-        131, 116, 0, 0, 0, 6, // MAP_EXT arity 6
-    ];
-    // key: SMALL_ATOM_EXT "op" -> val: ATOM_UTF8_EXT "check"
-    map_bytes.extend_from_slice(&[115, 2, b'o', b'p', 118, 0, 5, b'c', b'h', b'e', b'c', b'k']);
-    // key: ATOM_EXT "caf\xe9" -> val: SMALL_ATOM_EXT "undefined" (Null)
-    map_bytes.extend_from_slice(&[100, 0, 4, b'c', b'a', b'f', 0xe9, 115, 9]);
-    map_bytes.extend_from_slice(b"undefined");
-    // key: SMALL_ATOM_UTF8_EXT "flag" -> val: SMALL_ATOM_UTF8_EXT "true"
-    map_bytes.extend_from_slice(&[119, 4, b'f', b'l', b'a', b'g', 119, 4, b't', b'r', b'u', b'e']);
-    // key: SMALL_ATOM_UTF8_EXT "null" -> val: SMALL_ATOM_UTF8_EXT "null"
-    map_bytes.extend_from_slice(&[119, 4, b'n', b'u', b'l', b'l', 119, 4, b'n', b'u', b'l', b'l']);
-    // key: BINARY_EXT "bytes" -> val: STRING_EXT [1, 2, 255]
-    map_bytes.extend_from_slice(&[109, 0, 0, 0, 5]);
-    map_bytes.extend_from_slice(b"bytes");
-    map_bytes.extend_from_slice(&[107, 0, 3, 1, 2, 255]);
-    // key: BINARY_EXT "tup" -> val: SMALL_TUPLE_EXT(2) {10, LARGE_TUPLE_EXT(1) {LARGE_BIG_EXT(u64::MAX)}}
-    map_bytes.extend_from_slice(&[109, 0, 0, 0, 3, b't', b'u', b'p']);
-    map_bytes.extend_from_slice(&[104, 2, 97, 10, 105, 0, 0, 0, 1, 111, 0, 0, 0, 8, 0]);
-    map_bytes.extend_from_slice(&[0xff; 8]);
+fn cbor_decodes_byte_strings_and_rejects_noncanonical_and_malformed_inputs() {
+    // 1. Major 2 byte string decodes cleanly as array of u8
+    let bstr_map = [0xa1, 0x61, b'b', 0x43, 0x00, 0x7f, 0xff];
+    assert_eq!(
+        decode_cbor(&bstr_map, 16).unwrap(),
+        json!({"b": [0, 127, 255]})
+    );
 
-    let decoded = decode_etf(&map_bytes, 16).unwrap();
-    assert_eq!(decoded["op"], "check");
-    assert_eq!(decoded["café"], JsonValue::Null);
-    assert_eq!(decoded["flag"], JsonValue::Bool(true));
-    assert_eq!(decoded["null"], JsonValue::Null);
-    assert_eq!(decoded["bytes"], json!([1, 2, 255]));
-    assert_eq!(decoded["tup"], json!([10, [u64::MAX]]));
-
-    // 2. Depth bound enforcement (64 ok, 65 fails, 10,000-deep bomb fails iteratively)
-    let mut depth_64 = vec![131];
-    for _ in 0..64 {
-        depth_64.extend_from_slice(&[108, 0, 0, 0, 1]);
-    }
-    depth_64.extend_from_slice(&[97, 42]);
-    depth_64.extend(std::iter::repeat_n(106, 64));
-    assert!(decode_etf(&depth_64, 64).is_ok());
+    // 2. Depth bound enforcement (64 ok, 65 fails, 10,000-deep bomb fails iteratively in check_cbor_depth)
+    let mut depth_64 = vec![0x81; 64];
+    depth_64.extend_from_slice(&[0x18, 42]);
+    assert!(check_cbor_depth(&depth_64, 64).is_ok());
+    assert!(decode_cbor(&depth_64, 64).is_ok());
     assert!(matches!(
-        decode_etf(&depth_64, 63),
+        check_cbor_depth(&depth_64, 63),
+        Err(FrameError::JsonNestingExceeded { depth: 64, max: 63 })
+    ));
+    assert!(matches!(
+        decode_cbor(&depth_64, 63),
         Err(FrameError::JsonNestingExceeded { depth: 64, max: 63 })
     ));
 
-    let mut bomb = vec![131];
-    for _ in 0..10_000 {
-        bomb.extend_from_slice(&[108, 0, 0, 0, 1]);
-    }
-    bomb.push(106);
+    let mut bomb = vec![0x81; 10_000];
+    bomb.push(0x01);
     assert!(matches!(
-        decode_etf(&bomb, DEFAULT_MAX_JSON_DEPTH),
+        check_cbor_depth(&bomb, DEFAULT_MAX_JSON_DEPTH),
+        Err(FrameError::JsonNestingExceeded {
+            depth: 65,
+            max: DEFAULT_MAX_JSON_DEPTH
+        })
+    ));
+    assert!(matches!(
+        decode_cbor(&bomb, DEFAULT_MAX_JSON_DEPTH),
         Err(FrameError::JsonNestingExceeded {
             depth: 65,
             max: DEFAULT_MAX_JSON_DEPTH
         })
     ));
 
-    // 3. Malformed / truncated / OOM-guard cases
-    assert!(matches!(decode_etf(&[], 64), Err(FrameError::InvalidEtf(_))));
-    assert!(matches!(decode_etf(&[130, 97, 1], 64), Err(FrameError::InvalidEtf(_))));
-    assert!(matches!(decode_etf(&[131], 64), Err(FrameError::InvalidEtf(_))));
-    assert!(matches!(decode_etf(&[131, 97, 1, 97, 2], 64), Err(FrameError::InvalidEtf(_))));
-    assert!(matches!(decode_etf(&[131, 250], 64), Err(FrameError::InvalidEtf(_))));
-    // Huge list length u32::MAX must fail before OOM
+    // 3. Reject overlong non-canonical integers (RFC 8949 §4.2.1)
+    for overlong in [
+        vec![0x18, 0x00],                                     // 0 in 1-byte
+        vec![0x18, 0x17],                                     // 23 in 1-byte
+        vec![0x19, 0x00, 0xff],                               // 255 in 2-byte
+        vec![0x1a, 0x00, 0x00, 0xff, 0xff],                   // 65535 in 4-byte
+        vec![0x1b, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff], // u32::MAX in 8-byte
+        vec![0x38, 0x05],                                     // -6 in 1-byte
+        vec![0x78, 0x01, b'a'],                               // text len 1 in 1-byte
+        vec![0x98, 0x01, 0x01],                               // array len 1 in 1-byte
+        vec![0xb8, 0x00],                                     // map len 0 in 1-byte
+    ] {
+        assert!(
+            matches!(check_cbor_depth(&overlong, 64), Err(FrameError::InvalidCbor(_))),
+            "expected InvalidCbor for overlong {overlong:02x?}"
+        );
+        assert!(
+            matches!(decode_cbor(&overlong, 64), Err(FrameError::InvalidCbor(_))),
+            "expected InvalidCbor for overlong {overlong:02x?}"
+        );
+    }
+
+    // 4. Reject indefinite-length items (additional info 31) and break stop code (0xff)
+    for indef in [
+        vec![0x5f, 0xff],                   // indefinite byte string
+        vec![0x7f, 0xff],                   // indefinite text string
+        vec![0x9f, 0x01, 0xff],             // indefinite array
+        vec![0xbf, 0x61, b'a', 0x01, 0xff], // indefinite map
+        vec![0xff],                         // standalone break
+    ] {
+        assert!(matches!(
+            decode_cbor(&indef, 64),
+            Err(FrameError::InvalidCbor(_))
+        ));
+    }
+
+    // 5. Reject duplicate map keys & non-string map keys
+    // {"a": 1, "a": 2}
     assert!(matches!(
-        decode_etf(&[131, 108, 0xff, 0xff, 0xff, 0xff, 106], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // Huge map arity u32::MAX must fail before OOM
+    // {1: 2} (integer map key)
     assert!(matches!(
-        decode_etf(&[131, 116, 0xff, 0xff, 0xff, 0xff], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0xa1, 0x01, 0x02], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // 0-length LIST_EXT with NIL_EXT tail decodes as []
-    assert_eq!(decode_etf(&[131, 108, 0, 0, 0, 0, 106], 64).unwrap(), json!([]));
+    // {h'61': 2} (byte-string map key)
     assert!(matches!(
-        decode_etf(&[131, 108, 0, 0, 0, 0, 97, 1], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0xa1, 0x41, b'a', 0x02], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // Improper list (tail != NIL_EXT)
+
+    // 6. Reject empty, truncated, trailing bytes, OOM lengths, invalid UTF-8, tags, undefined, NaN/Inf, <i64::MIN
+    assert!(matches!(decode_cbor(&[], 64), Err(FrameError::InvalidCbor(_))));
     assert!(matches!(
-        decode_etf(&[131, 108, 0, 0, 0, 1, 97, 1, 97, 2], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0x01, 0x02], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // Non-finite float (NaN)
-    let mut nan_etf = vec![131, 70];
-    nan_etf.extend_from_slice(&f64::NAN.to_be_bytes());
-    assert!(matches!(decode_etf(&nan_etf, 64), Err(FrameError::InvalidEtf(_))));
-    // Invalid UTF-8 in BINARY_EXT
     assert!(matches!(
-        decode_etf(&[131, 109, 0, 0, 0, 2, 0xff, 0xfe], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0x62, b'a'], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // Non-binary/atom key in MAP_EXT
+    // Huge array/map lengths must fail before allocation
     assert!(matches!(
-        decode_etf(&[131, 116, 0, 0, 0, 1, 97, 1, 97, 2], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0x9a, 0xff, 0xff, 0xff, 0xff, 0x01], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
-    // >64-bit bignum
     assert!(matches!(
-        decode_etf(&[131, 110, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 64),
-        Err(FrameError::InvalidEtf(_))
+        decode_cbor(&[0xba, 0xff, 0xff, 0xff, 0xff, 0x01], 64),
+        Err(FrameError::InvalidCbor(_))
+    ));
+    // Invalid UTF-8 text string
+    assert!(matches!(
+        decode_cbor(&[0x62, 0xff, 0xfe], 64),
+        Err(FrameError::InvalidCbor(_))
+    ));
+    // Semantic tag (major 6)
+    assert!(matches!(
+        decode_cbor(&[0xc0, 0x61, b'a'], 64),
+        Err(FrameError::InvalidCbor(_))
+    ));
+    // undefined (0xf7)
+    assert!(matches!(
+        decode_cbor(&[0xf7], 64),
+        Err(FrameError::InvalidCbor(_))
+    ));
+    // NaN / +Inf / -Inf in f16, f32, f64
+    for non_finite in [
+        vec![0xf9, 0x7e, 0x00],
+        vec![0xf9, 0x7c, 0x00],
+        vec![0xf9, 0xfc, 0x00],
+        vec![0xfa, 0x7f, 0xc0, 0x00, 0x00],
+        vec![0xfa, 0x7f, 0x80, 0x00, 0x00],
+        vec![0xfb, 0x7f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        vec![0xfb, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ] {
+        assert!(matches!(
+            decode_cbor(&non_finite, 64),
+            Err(FrameError::InvalidCbor(_))
+        ));
+    }
+    // Negative integer below i64::MIN (-1 - u64::MAX)
+    assert!(matches!(
+        decode_cbor(&[0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 64),
+        Err(FrameError::InvalidCbor(_))
     ));
 }
 
 #[test]
-fn frame_codec_json_and_etf_roundtrips_typed_frames_and_limits() {
-    for encoding in [WireEncoding::Json, WireEncoding::Etf] {
+fn frame_codec_json_and_cbor_roundtrips_typed_frames_and_limits() {
+    for encoding in [WireEncoding::Json, WireEncoding::Cbor] {
         let codec = FrameCodec::with_encoding(FrameLimits::default(), encoding);
         let header = json!({"op": "snapshot", "session_id": "s1", "version": 2});
         let payload = vec![0x00, 0xff, 0x80, 0x54, 0x49, 0x4e, 0x45, 0x01];
@@ -497,7 +610,19 @@ fn frame_codec_json_and_etf_roundtrips_typed_frames_and_limits() {
     assert_eq!(raw_bin.op(), Some("snapshot"));
     assert_eq!(raw_bin.payload, vec![1, 2, 3]);
 
-    // Limits
+    // Limits (including > 4 MiB frame rejection before allocation)
+    let mut evil_4mib = Vec::new();
+    evil_4mib.extend_from_slice(&((DEFAULT_MAX_FRAME_BYTES as u32) + 1).to_be_bytes());
+    evil_4mib.extend_from_slice(&2u32.to_be_bytes());
+    assert!(matches!(
+        json_codec.read_frame(&mut Cursor::new(&evil_4mib)),
+        Err(FrameError::FrameTooLarge { len, max }) if len == DEFAULT_MAX_FRAME_BYTES + 1 && max == DEFAULT_MAX_FRAME_BYTES
+    ));
+    assert!(matches!(
+        json_codec.decode_frame_slice(&evil_4mib),
+        Err(FrameError::FrameTooLarge { len, max }) if len == DEFAULT_MAX_FRAME_BYTES + 1 && max == DEFAULT_MAX_FRAME_BYTES
+    ));
+
     let chunk_err = json_codec
         .encode_frame(&json!({"op": "chunk", "stream": true}), &vec![b'x'; DEFAULT_MAX_CHUNK_BYTES + 1])
         .unwrap();
@@ -512,8 +637,8 @@ fn frame_codec_json_and_etf_roundtrips_typed_frames_and_limits() {
 }
 
 #[test]
-fn frame_codec_handshakes_json_etf_and_rejections() {
-    // 1. Backward-compatible JSON handshake
+fn frame_codec_handshakes_json_cbor_ping_and_rejections() {
+    // 1. JSON fallback handshake (vsn: 1)
     let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
     let srv_handle = thread::spawn(move || {
         let mut srv_codec = FrameCodec::default();
@@ -526,7 +651,7 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
     let cli_codec = FrameCodec::default();
     let welcome = cli_codec.client_handshake(&mut c_r, &mut c_w).unwrap();
     assert_eq!(welcome["op"], "welcome");
-    assert_eq!(welcome["vsn"], PROTOCOL_VERSION);
+    assert_eq!(welcome["vsn"], PROTOCOL_VERSION_JSON);
     assert_eq!(welcome["protocol"], PROTOCOL_NAME);
     assert_eq!(welcome["encoding"], "json");
     cli_codec
@@ -539,23 +664,25 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
     drop(c_r);
     srv_handle.join().unwrap().unwrap();
 
-    // 2. Negotiated ETF handshake
+    // 2. Primary CBOR handshake (vsn: 2)
     let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
     let srv_handle = thread::spawn(move || {
         let mut srv_codec = FrameCodec::default();
         let enc = srv_codec.server_handshake_negotiate(&mut s_r, &mut s_w)?;
-        assert_eq!(enc, WireEncoding::Etf);
-        assert_eq!(srv_codec.encoding, WireEncoding::Etf);
+        assert_eq!(enc, WireEncoding::Cbor);
+        assert_eq!(srv_codec.encoding, WireEncoding::Cbor);
         let f = srv_codec.read_frame(&mut s_r)?;
         srv_codec.write_frame(&mut s_w, &json!({"op": "ok", "n": f.header["n"]}), &f.payload)
     });
 
     let mut cli_codec = FrameCodec::default();
     let welcome = cli_codec
-        .client_handshake_with_encoding(&mut c_r, &mut c_w, WireEncoding::Etf)
+        .client_handshake_with_encoding(&mut c_r, &mut c_w, WireEncoding::Cbor)
         .unwrap();
-    assert_eq!(welcome["encoding"], "etf");
-    assert_eq!(cli_codec.encoding, WireEncoding::Etf);
+    assert_eq!(welcome["vsn"], PROTOCOL_VERSION);
+    assert_eq!(welcome["vsn"], PROTOCOL_VERSION_CBOR);
+    assert_eq!(welcome["encoding"], "cbor");
+    assert_eq!(cli_codec.encoding, WireEncoding::Cbor);
     cli_codec
         .write_frame(&mut c_w, &json!({"op": "req", "n": u64::MAX}), &[1, 2, 3])
         .unwrap();
@@ -567,7 +694,72 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
     drop(c_r);
     srv_handle.join().unwrap().unwrap();
 
-    // 3. Handshake rejections
+    // 3. `ping` -> `pong` handshake initiation in CBOR (vsn: 2, with id) and JSON (vsn: 1)
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let srv_handle = thread::spawn(move || {
+        let mut srv_codec = FrameCodec::default();
+        let enc = srv_codec.server_handshake_negotiate(&mut s_r, &mut s_w)?;
+        assert_eq!(enc, WireEncoding::Cbor);
+        let f = srv_codec.read_frame(&mut s_r)?;
+        srv_codec.write_frame(&mut s_w, &json!({"op": "echo", "v": f.header["v"]}), &[])
+    });
+    let cbor_codec = FrameCodec::with_encoding(FrameLimits::default(), WireEncoding::Cbor);
+    cbor_codec
+        .write_frame(&mut c_w, &json!({"op": "ping", "vsn": 2, "id": "p-1"}), &[])
+        .unwrap();
+    let pong_hs = cbor_codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(pong_hs.op(), Some("pong"));
+    assert_eq!(pong_hs.header["vsn"], 2);
+    assert_eq!(pong_hs.header["protocol"], PROTOCOL_NAME);
+    assert_eq!(pong_hs.header["encoding"], "cbor");
+    assert_eq!(pong_hs.header["id"], "p-1");
+    cbor_codec.write_frame(&mut c_w, &json!({"v": 99}), &[]).unwrap();
+    assert_eq!(cbor_codec.read_frame(&mut c_r).unwrap().header["v"], 99);
+    drop(c_w);
+    drop(c_r);
+    srv_handle.join().unwrap().unwrap();
+
+    // 3b. Cross-encoding handshake: JSON hello upgrading to CBOR (vsn: 2), and CBOR ping without vsn
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let srv_handle = thread::spawn(move || {
+        let mut srv_codec = FrameCodec::default();
+        let enc = srv_codec.server_handshake_negotiate(&mut s_r, &mut s_w)?;
+        assert_eq!(enc, WireEncoding::Cbor);
+        let f = srv_codec.read_frame(&mut s_r)?;
+        srv_codec.write_frame(&mut s_w, &json!({"op": "ok", "x": f.header["x"]}), &[])
+    });
+    let json_cli = FrameCodec::default();
+    json_cli
+        .write_frame(&mut c_w, &json!({"op": "hello", "vsn": 2}), &[])
+        .unwrap();
+    let json_welcome = json_cli.read_frame(&mut c_r).unwrap();
+    assert_eq!(json_welcome.op(), Some("welcome"));
+    assert_eq!(json_welcome.header["vsn"], 2);
+    assert_eq!(json_welcome.header["encoding"], "cbor");
+    let cbor_after = FrameCodec::with_encoding(FrameLimits::default(), WireEncoding::Cbor);
+    cbor_after.write_frame(&mut c_w, &json!({"x": 123}), &[]).unwrap();
+    assert_eq!(cbor_after.read_frame(&mut c_r).unwrap().header["x"], 123);
+    drop(c_w);
+    drop(c_r);
+    srv_handle.join().unwrap().unwrap();
+
+    let mut bare_ping_r = Cursor::new(
+        cbor_codec
+            .encode_frame(&json!({"op": "ping"}), &[])
+            .unwrap(),
+    );
+    let mut bare_ping_w = Vec::new();
+    let mut srv_codec = FrameCodec::default();
+    let enc = srv_codec
+        .server_handshake_negotiate(&mut bare_ping_r, &mut bare_ping_w)
+        .unwrap();
+    assert_eq!(enc, WireEncoding::Cbor);
+    let pong_bare = cbor_codec.decode_frame_slice(&bare_ping_w).unwrap();
+    assert_eq!(pong_bare.op(), Some("pong"));
+    assert_eq!(pong_bare.header["vsn"], 2);
+    assert_eq!(pong_bare.header["encoding"], "cbor");
+
+    // 4. Handshake rejections
     let json_codec = FrameCodec::default();
     let bad_hellos = [
         json_codec
@@ -577,10 +769,13 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
             .encode_frame(&json!({"op": "not_hello", "vsn": 1}), &[])
             .unwrap(),
         json_codec
-            .encode_frame(&json!({"op": "hello", "vsn": 2}), &[])
+            .encode_frame(&json!({"op": "hello", "vsn": 99}), &[])
             .unwrap(),
         json_codec
-            .encode_frame(&json!({"op": "hello", "vsn": 1, "encoding": "cbor"}), &[])
+            .encode_frame(&json!({"op": "hello", "vsn": 1, "encoding": "etf"}), &[])
+            .unwrap(),
+        json_codec
+            .encode_frame(&json!({"op": "hello", "vsn": 2, "encoding": "xml"}), &[])
             .unwrap(),
         json_codec
             .encode_frame(&json!({"op": "hello", "vsn": 1, "encoding": 123}), &[])
@@ -597,10 +792,10 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
         assert!(matches!(err, FrameError::HandshakeFailed(_)), "got {err:?}");
     }
 
-    // Client expecting ETF rejects welcome with "json"
-    let bad_welcome = json_codec
+    // Client expecting CBOR rejects welcome with "json"
+    let bad_welcome = cbor_codec
         .encode_frame(
-            &json!({"op": "welcome", "vsn": 1, "protocol": "eh-tine", "encoding": "json"}),
+            &json!({"op": "welcome", "vsn": 2, "protocol": "eh-tine", "encoding": "json"}),
             &[],
         )
         .unwrap();
@@ -608,7 +803,7 @@ fn frame_codec_handshakes_json_etf_and_rejections() {
     let mut r = Cursor::new(bad_welcome);
     let mut w = Vec::new();
     let err = cli_codec
-        .client_handshake_with_encoding(&mut r, &mut w, WireEncoding::Etf)
+        .client_handshake_with_encoding(&mut r, &mut w, WireEncoding::Cbor)
         .unwrap_err();
     assert!(matches!(err, FrameError::HandshakeFailed(_)));
     assert_eq!(cli_codec.encoding, WireEncoding::Json);
@@ -821,12 +1016,22 @@ fn grant_config_effective_profile_and_protocol_request_defaults() {
 
     // Other protocol structs smoke test
     let _diag = CheckDiagnostic {
+        severity: "error".into(),
         code: "T0001".into(),
         message: "msg".into(),
+        span: Some(tine_proto::protocol::DiagnosticSpan {
+            start: 0,
+            end: 1,
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: 2,
+        }),
         line: 1,
         col: 1,
         snippet: "x".into(),
         help: None,
+        suggestion: None,
     };
     let resume: ResumeReq = serde_json::from_value(json!({
         "session_id": "s-1",
@@ -885,7 +1090,7 @@ fn frame_error_partitioning_is_fatal_wire_kind_and_stream_recovery() {
 
     let recoverable_cases = [
         (FrameError::InvalidJson("eof".into()), "invalid_json"),
-        (FrameError::InvalidEtf("bad tag".into()), "invalid_etf"),
+        (FrameError::InvalidCbor("bad cbor".into()), "invalid_cbor"),
         (
             FrameError::JsonNestingExceeded { depth: 65, max: 64 },
             "invalid_request",
@@ -1021,49 +1226,68 @@ fn frame_error_partitioning_is_fatal_wire_kind_and_stream_recovery() {
         ReadFrameOutcome::Eof
     );
 
-    // 3. Partitioned ETF stream: valid -> InvalidEtf -> non-map ETF -> valid -> EOF
-    let etf_codec = FrameCodec::with_encoding(limits, WireEncoding::Etf);
-    let mut etf_stream = Vec::new();
-    etf_stream.extend_from_slice(
-        &etf_codec
-            .encode_frame(&json!({"op": "check", "id": "etf-1"}), &[])
+    // 3. Partitioned CBOR stream: valid -> InvalidCbor (indefinite) -> depth bomb (with ids) -> non-map CBOR -> valid -> EOF
+    let cbor_codec = FrameCodec::with_encoding(limits, WireEncoding::Cbor);
+    let mut cbor_stream = Vec::new();
+    cbor_stream.extend_from_slice(
+        &cbor_codec
+            .encode_frame(&json!({"op": "check", "id": "cbor-1"}), &[])
             .unwrap(),
     );
-    etf_stream.extend_from_slice(&raw_packet_frame(&[131, 250], &[]));
-    etf_stream.extend_from_slice(&raw_packet_frame(&[131, 97, 42], &[])); // ETF integer 42 (not a map)
-    etf_stream.extend_from_slice(
-        &etf_codec
-            .encode_frame(&json!({"op": "stop", "session_id": "etf-s"}), &[])
+    cbor_stream.extend_from_slice(&raw_packet_frame(&[0x9f, 0x01, 0xff], &[])); // indefinite CBOR array
+    cbor_stream.extend_from_slice(&raw_packet_frame(
+        &cbor_codec
+            .encode_frame(
+                &json!({"session_id": "cs-3", "id": 3, "bomb": [[[[[]]]]]}),
+                &[],
+            )
+            .unwrap()[8..],
+        &[],
+    ));
+    cbor_stream.extend_from_slice(&raw_packet_frame(&[0x18, 42], &[])); // CBOR integer 42 (not a map)
+    cbor_stream.extend_from_slice(
+        &cbor_codec
+            .encode_frame(&json!({"op": "stop", "session_id": "cbor-s"}), &[])
             .unwrap(),
     );
 
-    let mut etf_cur = Cursor::new(etf_stream);
+    let mut cbor_cur = Cursor::new(cbor_stream);
     assert!(matches!(
-        etf_codec.read_frame_partitioned(&mut etf_cur).unwrap(),
+        cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap(),
         ReadFrameOutcome::Frame(_)
     ));
-    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
+    match cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap() {
         ReadFrameOutcome::RecoverableError(rec) => {
-            assert!(matches!(rec.error, FrameError::InvalidEtf(_)));
+            assert!(matches!(rec.error, FrameError::InvalidCbor(_)));
             assert!(!rec.error.is_fatal());
-            assert_eq!(rec.error.wire_kind(), "invalid_etf");
+            assert_eq!(rec.error.wire_kind(), "invalid_cbor");
         }
-        other => panic!("expected recoverable invalid_etf, got {other:?}"),
+        other => panic!("expected recoverable invalid_cbor, got {other:?}"),
     }
-    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
+    match cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::JsonNestingExceeded { .. }));
+            assert!(!rec.error.is_fatal());
+            assert_eq!(rec.error.wire_kind(), "invalid_request");
+            assert_eq!(rec.id, Some(json!(3)));
+            assert_eq!(rec.session_id.as_deref(), Some("cs-3"));
+        }
+        other => panic!("expected recoverable depth error, got {other:?}"),
+    }
+    match cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap() {
         ReadFrameOutcome::RecoverableError(rec) => {
             assert!(matches!(rec.error, FrameError::InvalidHeader(_)));
             assert!(!rec.error.is_fatal());
             assert_eq!(rec.error.wire_kind(), "invalid_request");
         }
-        other => panic!("expected recoverable non-map ETF header, got {other:?}"),
+        other => panic!("expected recoverable non-map CBOR header, got {other:?}"),
     }
-    match etf_codec.read_frame_partitioned(&mut etf_cur).unwrap() {
-        ReadFrameOutcome::Frame(f) => assert_eq!(f.header["session_id"], "etf-s"),
-        other => panic!("expected trailing ETF frame, got {other:?}"),
+    match cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap() {
+        ReadFrameOutcome::Frame(f) => assert_eq!(f.header["session_id"], "cbor-s"),
+        other => panic!("expected trailing CBOR frame, got {other:?}"),
     }
     assert_eq!(
-        etf_codec.read_frame_partitioned(&mut etf_cur).unwrap(),
+        cbor_codec.read_frame_partitioned(&mut cbor_cur).unwrap(),
         ReadFrameOutcome::Eof
     );
 
@@ -1088,4 +1312,344 @@ fn frame_error_partitioning_is_fatal_wire_kind_and_stream_recovery() {
         .unwrap_err();
     assert!(err_eof.is_fatal());
     assert!(matches!(err_eof, FrameError::UnexpectedEof));
+}
+
+#[test]
+fn fs_grant_config_normalization_matching_and_attenuation() {
+    // 1. Normalization
+    assert_eq!(FsGrantConfig::normalize_rule("").unwrap(), "");
+    assert_eq!(FsGrantConfig::normalize_rule(".").unwrap(), "");
+    assert_eq!(FsGrantConfig::normalize_rule("./").unwrap(), "");
+    assert_eq!(FsGrantConfig::normalize_rule("././").unwrap(), "");
+    assert_eq!(FsGrantConfig::normalize_rule("./docs/").unwrap(), "docs");
+    assert_eq!(
+        FsGrantConfig::normalize_rule("src//secret/./*.key/").unwrap(),
+        "src/secret/*.key"
+    );
+    assert_eq!(
+        FsGrantConfig::normalize_rule("fixtures/*/[ab]?.json").unwrap(),
+        "fixtures/*/[ab]?.json"
+    );
+
+    for bad in [
+        "..",
+        "../outside",
+        "src/../secret",
+        "/etc/passwd",
+        r"src\secret",
+        "src\0secret",
+        "C:foo",
+    ] {
+        assert!(
+            FsGrantConfig::normalize_rule(bad).is_err(),
+            "must reject invalid rule `{bad}`"
+        );
+    }
+
+    // Invalid glob syntax fails compile() / validate()
+    let bad_glob = FsGrantConfig {
+        ro: vec!["src/[unclosed".into()],
+        ..Default::default()
+    };
+    assert!(bad_glob.validate().is_err());
+
+    // 2. CompiledFsGrant ro / rw / deny semantics
+    let grant = FsGrantConfig {
+        ro: vec!["./docs/".into(), "src/*.rs".into()],
+        rw: vec!["work/out".into()],
+        deny: vec!["docs/private".into(), "*.secret".into(), "work/out/locked/**".into()],
+    };
+    let compiled = grant.compile().unwrap();
+    assert!(!compiled.is_unrestricted());
+    assert!(compiled.allows_read("docs/guide.md"));
+    assert!(!compiled.allows_write("docs/guide.md"));
+    assert!(compiled.allows_read("src/main.rs"));
+    assert!(!compiled.allows_read("src/readme.txt"));
+    assert!(compiled.allows_read("work/out/res.txt"));
+    assert!(compiled.allows_write("work/out/res.txt"));
+    // Boundary safety (`docs2` != `docs`)
+    assert!(!compiled.allows_read("docs2/guide.md"));
+    assert!(!compiled.allows_write("work/out2/res.txt"));
+    // `deny` wins over both `ro` and `rw`
+    assert!(!compiled.allows_read("docs/private/key.txt"));
+    assert!(!compiled.allows_read("docs/a.secret"));
+    assert!(!compiled.allows_write("work/out/a.secret"));
+    assert!(!compiled.allows_read("work/out/locked/x.txt"));
+    assert!(!compiled.allows_write("work/out/locked/x.txt"));
+    // `subdir` rules: ancestors of allowed rules permitted; denied subtrees blocked
+    assert!(compiled.allows_subdir(""));
+    assert!(compiled.allows_subdir("docs"));
+    assert!(compiled.allows_subdir("src"));
+    assert!(!compiled.allows_subdir("other"));
+    assert!(!compiled.allows_subdir("docs/private"));
+    assert!(!compiled.allows_subdir("work/out/locked"));
+    assert!(!compiled.allows_write_in_subtree("docs"));
+    assert!(compiled.allows_write_in_subtree("work"));
+    assert!(compiled.allows_write_in_subtree("work/out"));
+    assert!(!compiled.allows_write_in_subtree("work/out/locked"));
+
+    // Deny-only filter (empty ro and rw) permits everything not in deny
+    let deny_only = FsGrantConfig {
+        ro: vec![],
+        rw: vec![],
+        deny: vec!["secrets".into(), "*.key".into()],
+    }
+    .compile()
+    .unwrap();
+    assert!(deny_only.is_unrestricted());
+    assert!(deny_only.allows_read("any/file.txt"));
+    assert!(deny_only.allows_write("any/file.txt"));
+    assert!(!deny_only.allows_read("secrets/a.txt"));
+    assert!(!deny_only.allows_write("sub/tls.key"));
+
+    // 3. Monotonic attenuation
+    let parent = FsGrantConfig {
+        ro: vec!["docs".into(), "src/**".into()],
+        rw: vec!["work/out".into(), "src/fixes".into()],
+        deny: vec!["docs/private".into(), "*.secret".into()],
+    };
+
+    // Valid narrowing: child ro covered by parent ro/rw, child rw covered by parent rw, deny unioned
+    let narrowed = parent
+        .attenuate(&FsGrantConfig {
+            ro: vec!["./docs/public/".into(), "src/fixes".into(), "src/sub/*.rs".into()],
+            rw: vec!["work/out/sub".into()],
+            deny: vec!["src/fixes/keepout".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        narrowed.ro,
+        vec!["docs/public", "src/fixes", "src/sub/*.rs"]
+    );
+    assert_eq!(narrowed.rw, vec!["work/out/sub"]);
+    assert_eq!(
+        narrowed.deny,
+        vec!["docs/private", "*.secret", "src/fixes/keepout"]
+    );
+
+    // Adding only deny preserves parent's ro/rw (never widens to empty=unrestricted!)
+    let deny_added = parent
+        .attenuate(&FsGrantConfig {
+            deny: vec!["docs/internal".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(deny_added.ro, vec!["docs", "src/**"]);
+    assert_eq!(deny_added.rw, vec!["work/out", "src/fixes"]);
+    assert_eq!(
+        deny_added.deny,
+        vec!["docs/private", "*.secret", "docs/internal"]
+    );
+
+    // Deny-only parent allows child to narrow into specific ro/rw (excluding denied paths)
+    let from_deny_only = FsGrantConfig {
+        ro: vec![],
+        rw: vec![],
+        deny: vec!["secrets".into()],
+    }
+    .attenuate(&FsGrantConfig {
+        ro: vec!["docs".into()],
+        rw: vec!["work".into()],
+        deny: vec![],
+    })
+    .unwrap();
+    assert_eq!(from_deny_only.ro, vec!["docs"]);
+    assert_eq!(from_deny_only.rw, vec!["work"]);
+    assert_eq!(from_deny_only.deny, vec!["secrets"]);
+
+    // Reject widening ro outside parent ro/rw
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec!["other".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec![".".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec!["docs2".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Reject widening rw into parent ro-only or outside rw
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                rw: vec!["docs".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                rw: vec!["work".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Non-empty ro + empty rw forbids child rw!
+    let ro_only_parent = FsGrantConfig {
+        ro: vec!["docs".into()],
+        rw: vec![],
+        deny: vec![],
+    };
+    assert!(
+        ro_only_parent
+            .attenuate(&FsGrantConfig {
+                rw: vec!["docs".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Reject child ro/rw hitting parent deny (prefix or glob)
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec!["docs/private".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec!["docs/private/key.txt".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                ro: vec!["docs/a.secret".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent
+            .attenuate(&FsGrantConfig {
+                rw: vec!["work/out/a.secret".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn grant_structs_ignore_unknown_forward_compatible_metadata_keys() {
+    let start_req: StartReq = serde_json::from_value(json!({
+        "session_id": "s-meta",
+        "source": "use tine_std::prelude::*; pub async fn run(_cx: Cx) -> Result<()> { Ok(()) }",
+        "extra_top_level": { "v": 1 },
+        "grant": {
+            "profile": "wot",
+            "host_extra_tag": "v1",
+            "metadata": { "tenant": "acme" },
+            "fs": {
+                "ro": ["src"],
+                "rw": ["work/out"],
+                "deny": ["src/secret.txt"],
+                "unknown_meta": 123
+            },
+            "vc": {
+                "repos": ["billing"],
+                "ro": ["src"],
+                "vc_meta": true
+            },
+            "work_overlay": {
+                "max_bytes": 1024,
+                "overlay_meta": "extra"
+            }
+        },
+        "limits": {
+            "max_fuel": 50000,
+            "future_limit_key": 99
+        }
+    }))
+    .unwrap();
+
+    let fs = start_req.grant.fs.as_ref().expect("grant.fs parsed");
+    assert_eq!(fs.ro, vec!["src"]);
+    assert_eq!(fs.rw, vec!["work/out"]);
+    assert_eq!(fs.deny, vec!["src/secret.txt"]);
+    assert_eq!(start_req.grant.effective_profile(), CapProfile::WOT);
+
+    let restore_req: RestoreReq = serde_json::from_value(json!({
+        "session_id": "s-meta-restore",
+        "grant": {
+            "profile": "local",
+            "unknown_grant_tag": "xyz",
+            "fs": {
+                "ro": ["fixtures"],
+                "deny": ["fixtures/hidden"],
+                "nested_unknown": [1, 2, 3]
+            }
+        }
+    }))
+    .unwrap();
+    let r_fs = restore_req.grant.fs.as_ref().expect("restore grant.fs parsed");
+    assert_eq!(r_fs.ro, vec!["fixtures"]);
+    assert_eq!(r_fs.deny, vec!["fixtures/hidden"]);
+}
+
+#[test]
+fn check_diagnostic_span_and_defaults_round_trip() {
+    let legacy: CheckDiagnostic = serde_json::from_value(json!({
+        "code": "T0005",
+        "message": "forbidden path",
+        "line": 3,
+        "col": 5,
+        "snippet": "std::fs::read",
+        "help": "use cx.repo"
+    }))
+    .unwrap();
+    assert_eq!(legacy.severity, "error");
+    assert_eq!(legacy.span, None);
+    assert_eq!(legacy.suggestion, None);
+    assert_eq!(legacy.help.as_deref(), Some("use cx.repo"));
+
+    let full: CheckDiagnostic = serde_json::from_value(json!({
+        "severity": "error",
+        "code": "T0010",
+        "message": "external crate `serde`",
+        "span": {
+            "start": 10,
+            "end": 28,
+            "start_line": 2,
+            "start_col": 1,
+            "end_line": 2,
+            "end_col": 19
+        },
+        "line": 2,
+        "col": 1,
+        "snippet": "use serde::Serialize;",
+        "help": "use tine_std::json",
+        "suggestion": "use tine_std::json"
+    }))
+    .unwrap();
+    let encoded = serde_json::to_value(&full).unwrap();
+    assert_eq!(encoded["severity"], "error");
+    assert_eq!(encoded["span"]["start"], 10);
+    assert_eq!(encoded["span"]["end"], 28);
+    assert_eq!(encoded["span"]["start_line"], 2);
+    assert_eq!(encoded["span"]["start_col"], 1);
+    assert_eq!(encoded["span"]["end_line"], 2);
+    assert_eq!(encoded["span"]["end_col"], 19);
+    assert_eq!(encoded["suggestion"], "use tine_std::json");
 }

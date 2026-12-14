@@ -2739,60 +2739,110 @@ impl ResolvedProgram {
                 }
             }
             Ty::DynTrait { bounds, span } => {
-                let Some(first) = bounds.first() else {
+                let trait_paths: Vec<&Path> = bounds
+                    .iter()
+                    .filter_map(|b| match b {
+                        TypeBound::Trait { path, .. } => Some(path),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(path) = trait_paths.first().copied() else {
                     return InferTy::Error;
                 };
-                if let TypeBound::Trait { path, .. } = first {
-                    match self.resolve_trait_path(mod_id, path, diags) {
-                        Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error)) => InferTy::DynError,
-                        Some(ResolvedTraitTarget::FnTrait(_)) => {
-                            diags.push(Diagnostic::new(
-                                "T0109",
-                                "trait objects for Fn/FnMut/FnOnce are not supported; use generic F: Fn(...) or fn(...) -> ...",
-                                *span,
-                            ));
-                            InferTy::Error
-                        }
-                        Some(ResolvedTraitTarget::User(tid)) => {
-                            if !self.traits[tid.0].is_object_safe {
-                                diags.push(
-                                    Diagnostic::new(
-                                        "T0109",
-                                        format!(
-                                            "trait `{}` cannot be made into a trait object (`dyn {}`)",
-                                            self.traits[tid.0].name, self.traits[tid.0].name
-                                        ),
-                                        *span,
-                                    )
-                                    .with_help("ensure all trait methods take `&self` or `&mut self`, have no generic parameters, and do not mention `Self` in arguments/return"),
-                                );
-                                return InferTy::Error;
-                            }
-                            let last_seg = path.segments.last().unwrap();
-                            let args = self.resolve_segment_type_args_with_assoc(
-                                mod_id,
-                                last_seg,
-                                generic_params,
-                                self_ty,
-                                assoc_types,
-                                diags,
-                            );
-                            InferTy::DynTrait { id: tid, args }
-                        }
-                        _ => {
+                if trait_paths.len() > 1 {
+                    diags.push(Diagnostic::new(
+                        "T0109",
+                        "trait objects with multiple trait bounds are not supported",
+                        *span,
+                    ));
+                    return InferTy::Error;
+                }
+                match self.resolve_trait_path(mod_id, path, diags) {
+                    Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error)) => InferTy::DynError,
+                    Some(ResolvedTraitTarget::FnTrait(kind)) => {
+                        let Some(PathArgs::Parenthesized { inputs, output, .. }) =
+                            path.segments.last().and_then(|s| s.args.as_ref())
+                        else {
                             diags.push(Diagnostic::new(
                                 "T0109",
                                 format!(
-                                    "only user-defined object-safe traits or `std::error::Error` can be used in `dyn {}`",
-                                    path.joined_names()
+                                    "expected parenthesized signature on `{}` trait object (e.g. `dyn {}(i64) -> i64`)",
+                                    kind.trait_name(),
+                                    kind.trait_name()
                                 ),
                                 *span,
                             ));
-                            InferTy::Error
+                            return InferTy::Error;
+                        };
+                        let params = inputs
+                            .iter()
+                            .map(|inp| {
+                                self.resolve_ty_with_assoc(
+                                    mod_id,
+                                    inp,
+                                    generic_params,
+                                    self_ty,
+                                    assoc_types,
+                                    diags,
+                                )
+                            })
+                            .collect();
+                        let ret = output
+                            .as_ref()
+                            .map(|r| {
+                                self.resolve_ty_with_assoc(
+                                    mod_id,
+                                    r,
+                                    generic_params,
+                                    self_ty,
+                                    assoc_types,
+                                    diags,
+                                )
+                            })
+                            .unwrap_or(InferTy::Unit);
+                        InferTy::DynFn {
+                            kind,
+                            params,
+                            ret: Box::new(ret),
                         }
                     }
-                } else {
-                    InferTy::Error
+                    Some(ResolvedTraitTarget::User(tid)) => {
+                        if !self.traits[tid.0].is_object_safe {
+                            diags.push(
+                                Diagnostic::new(
+                                    "T0109",
+                                    format!(
+                                        "trait `{}` cannot be made into a trait object (`dyn {}`)",
+                                        self.traits[tid.0].name, self.traits[tid.0].name
+                                    ),
+                                    *span,
+                                )
+                                .with_help("ensure all trait methods take `&self` or `&mut self`, have no generic parameters, and do not mention `Self` in arguments/return"),
+                            );
+                            return InferTy::Error;
+                        }
+                        let last_seg = path.segments.last().unwrap();
+                        let args = self.resolve_segment_type_args_with_assoc(
+                            mod_id,
+                            last_seg,
+                            generic_params,
+                            self_ty,
+                            assoc_types,
+                            diags,
+                        );
+                        InferTy::DynTrait { id: tid, args }
+                    }
+                    _ => {
+                        diags.push(Diagnostic::new(
+                            "T0109",
+                            format!(
+                                "only object-safe traits, `Fn`/`FnMut`/`FnOnce`, or `std::error::Error` can be used in `dyn {}`",
+                                path.joined_names()
+                            ),
+                            *span,
+                        ));
+                        InferTy::Error
+                    }
                 }
             }
             Ty::FnPtr { params, ret, .. } => InferTy::FnPtr {
@@ -3633,6 +3683,14 @@ impl ResolvedProgram {
                                 req.name
                             );
                             cloned.owner_self_ty = Some(self_ty.clone());
+                            if !gp.is_empty() {
+                                let mut full_gp = gp.clone();
+                                for mut mg in std::mem::take(&mut cloned.generic_params) {
+                                    mg.index += gp.len();
+                                    full_gp.push(mg);
+                                }
+                                cloned.generic_params = full_gp;
+                            }
                             for p in &mut cloned.params {
                                 p.ty = substitute_infer_ty(&p.ty, &[], Some(&self_ty));
                             }
@@ -4217,7 +4275,9 @@ fn infer_ty_mentions_self(ty: &InferTy) -> bool {
         InferTy::Struct { args, .. }
         | InferTy::Enum { args, .. }
         | InferTy::DynTrait { args, .. } => args.iter().any(infer_ty_mentions_self),
-        InferTy::FnPtr { params, ret } => {
+        InferTy::FnPtr { params, ret }
+        | InferTy::DynFn { params, ret, .. }
+        | InferTy::ImplFn { params, ret, .. } => {
             params.iter().any(infer_ty_mentions_self) || infer_ty_mentions_self(ret)
         }
         _ => false,
@@ -4231,7 +4291,7 @@ fn pat_simple_name(pat: &Pat) -> String {
     }
 }
 
-fn eval_const_usize(expr: &Expr) -> Option<usize> {
+pub(crate) fn eval_const_usize(expr: &Expr) -> Option<usize> {
     match expr.peel_parens() {
         Expr::Lit(Lit::Int(i)) => i.value.and_then(|v| usize::try_from(v).ok()),
         _ => None,

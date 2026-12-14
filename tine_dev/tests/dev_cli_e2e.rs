@@ -87,8 +87,7 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 }
 
 fn record_fixture_log(fixture_dir: &Path, solution_path: &Path) -> (String, String) {
-    let raw_fx = fs::read_to_string(fixture_dir.join("fixture.json")).unwrap();
-    let sim_fixture = FixtureJsonEnvelope::from_json_str(&raw_fx).unwrap().sim;
+    let sim_fixture = FixtureJsonEnvelope::from_dir(fixture_dir).unwrap().sim;
     let allow_exec = sim_fixture.allow_exec;
     let sim_host = SimHost::new(fixture_dir.join("repo"), sim_fixture).unwrap();
 
@@ -373,12 +372,12 @@ pub async fn run(cx: Cx) -> Result<()> {
 fn dev_cli_fixture_envelope_and_vc_demo_oracle_and_version() {
     let ws = workspace_root();
 
-    // 1. Version bump matches 0.2.0
+    // 1. Version bump matches 0.3.0
     let ver_out = run_tine_dev(&["--version"]);
     assert!(ver_out.status.success());
     assert!(
-        stdout_str(&ver_out).contains("0.2.0"),
-        "expected 0.2.0 in version output, got: {}",
+        stdout_str(&ver_out).contains("0.3.0"),
+        "expected 0.3.0 in version output, got: {}",
         stdout_str(&ver_out)
     );
 
@@ -412,4 +411,216 @@ fn dev_cli_fixture_envelope_and_vc_demo_oracle_and_version() {
         stderr_str(&vc_oracle)
     );
     assert!(stdout_str(&vc_oracle).contains("parity: OK"));
+}
+
+#[test]
+fn dev_cli_fixture_validate_root_single_and_file() {
+    let ws = workspace_root();
+    let fixtures_dir = ws.join("fixtures");
+
+    // 1. Validate entire `fixtures/` root (all 55 benchmark fixtures + `task_vc_demo`)
+    let root_out = run_tine_dev(&[
+        "fixture",
+        "validate",
+        fixtures_dir.to_str().unwrap(),
+        "--check-source",
+    ]);
+    assert!(
+        root_out.status.success(),
+        "fixture validate fixtures failed:\n{}",
+        stderr_str(&root_out)
+    );
+    assert!(
+        stdout_str(&root_out).contains("validated 56 fixtures cleanly"),
+        "unexpected summary: {}",
+        stdout_str(&root_out)
+    );
+
+    // 2. `--json` output across `fixtures/` includes all 55 task_* + task_vc_demo
+    let json_out = run_tine_dev(&[
+        "fixture",
+        "validate",
+        fixtures_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "fixture validate --json failed:\n{}",
+        stderr_str(&json_out)
+    );
+    let parsed: JsonValue = serde_json::from_str(&stdout_str(&json_out)).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["total"], 56);
+    assert_eq!(parsed["valid"], 56);
+    assert_eq!(parsed["invalid"], 0);
+    let entries = parsed["fixtures"].as_array().unwrap();
+    let task_count = entries
+        .iter()
+        .filter(|e| {
+            e["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("task_") && n != "task_vc_demo")
+        })
+        .count();
+    assert_eq!(task_count, 55);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["name"] == "task_vc_demo" && e["has_repo"] == false && e["ok"] == true)
+    );
+
+    // 3. Validate a single fixture directory (`task_01_sql_audit` and `task_vc_demo`)
+    let single_dir = ws.join("fixtures/task_01_sql_audit");
+    let single_out = run_tine_dev(&["fixture", "validate", single_dir.to_str().unwrap()]);
+    assert!(
+        single_out.status.success(),
+        "single dir validate failed:\n{}",
+        stderr_str(&single_out)
+    );
+    assert!(stdout_str(&single_out).contains("validated 1 fixture cleanly"));
+
+    let vc_dir = ws.join("fixtures/task_vc_demo");
+    let vc_out = run_tine_dev(&["fixture", "validate", vc_dir.to_str().unwrap()]);
+    assert!(
+        vc_out.status.success(),
+        "task_vc_demo validate failed:\n{}",
+        stderr_str(&vc_out)
+    );
+
+    // 4. Validate a single `fixture.json` file directly
+    let single_file = single_dir.join("fixture.json");
+    let file_out = run_tine_dev(&["fixture", "validate", single_file.to_str().unwrap()]);
+    assert!(
+        file_out.status.success(),
+        "single file validate failed:\n{}",
+        stderr_str(&file_out)
+    );
+    assert!(stdout_str(&file_out).contains("validated 1 fixture cleanly"));
+}
+
+#[test]
+fn dev_cli_fixture_validate_rejects_malformed_missing_solution_and_unsafe_paths() {
+    let ws = workspace_root();
+    let tmp = TestDir::new("fixture_validate_errors");
+
+    // 1. Reject unknown field typo in `fixture.json` (`deny_unknown_fields`)
+    let bad_typo_dir = tmp.path().join("bad_typo");
+    copy_dir_all(&ws.join("fixtures/task_01_sql_audit"), &bad_typo_dir);
+    fs::write(
+        bad_typo_dir.join("fixture.json"),
+        r#"{"id":"bad_typo","unknown_typo_field":123}"#,
+    )
+    .unwrap();
+    let typo_out = run_tine_dev(&["fixture", "validate", bad_typo_dir.to_str().unwrap()]);
+    assert_eq!(typo_out.status.code(), Some(1));
+    assert!(
+        stderr_str(&typo_out).contains("unknown field"),
+        "expected deny_unknown_fields error, got:\n{}",
+        stderr_str(&typo_out)
+    );
+
+    // Also reject typo inside `checker` block
+    let bad_checker_file = tmp.path().join("bad_checker.json");
+    fs::write(
+        &bad_checker_file,
+        r#"{"id":"x","checker":{"stdout_contains":[],"bogus_checker_key":true}}"#,
+    )
+    .unwrap();
+    let checker_out = run_tine_dev(&["fixture", "validate", bad_checker_file.to_str().unwrap()]);
+    assert_eq!(checker_out.status.code(), Some(1));
+    assert!(stderr_str(&checker_out).contains("unknown field"));
+
+    // 2. Reject missing `solution.rs` in single fixture dir AND inside root directory scan
+    let missing_sol_dir = tmp.path().join("missing_sol_root").join("task_99_missing");
+    copy_dir_all(&ws.join("fixtures/task_01_sql_audit"), &missing_sol_dir);
+    fs::remove_file(missing_sol_dir.join("solution.rs")).unwrap();
+
+    let missing_single = run_tine_dev(&["fixture", "validate", missing_sol_dir.to_str().unwrap()]);
+    assert_eq!(missing_single.status.code(), Some(1));
+    assert!(
+        stderr_str(&missing_single).contains("missing solution.rs"),
+        "expected missing solution.rs error, got:\n{}",
+        stderr_str(&missing_single)
+    );
+
+    let missing_root = run_tine_dev(&[
+        "fixture",
+        "validate",
+        tmp.path().join("missing_sol_root").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(missing_root.status.code(), Some(1));
+    let missing_json: JsonValue = serde_json::from_str(&stdout_str(&missing_root)).unwrap();
+    assert_eq!(missing_json["ok"], false);
+    assert_eq!(missing_json["invalid"], 1);
+    assert!(
+        missing_json["fixtures"][0]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("missing solution.rs")
+    );
+
+    // 3. Reject unsafe `vc.repos.*.revisions` traversal paths (`../escape`, `/etc/passwd`, `a\b`)
+    for bad_path in ["../escape", "/etc/passwd", r"src\win.rs", "bad\u{0000}nul"] {
+        let vc_json = serde_json::json!({
+            "id": "bad_vc",
+            "category": "vc_demo",
+            "vc": {
+                "repos": {
+                    "app": {
+                        "revisions": {
+                            "main@tip": {
+                                bad_path: "fn bad() {}\n"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let vc_file = tmp.path().join("bad_vc.json");
+        fs::write(&vc_file, serde_json::to_string_pretty(&vc_json).unwrap()).unwrap();
+        let vc_out = run_tine_dev(&["fixture", "validate", vc_file.to_str().unwrap()]);
+        assert_eq!(
+            vc_out.status.code(),
+            Some(1),
+            "expected failure for unsafe vc revision path {bad_path:?}, stdout:\n{}",
+            stdout_str(&vc_out)
+        );
+        assert!(
+            stderr_str(&vc_out).contains("vc.repos.app.revisions.main@tip"),
+            "expected contextual vc path error for {bad_path:?}, got:\n{}",
+            stderr_str(&vc_out)
+        );
+    }
+
+    // 4. Reject missing `repo/` when `checker` is present
+    let missing_repo_dir = tmp.path().join("missing_repo");
+    copy_dir_all(&ws.join("fixtures/task_01_sql_audit"), &missing_repo_dir);
+    fs::remove_dir_all(missing_repo_dir.join("repo")).unwrap();
+    let repo_out = run_tine_dev(&["fixture", "validate", missing_repo_dir.to_str().unwrap()]);
+    assert_eq!(repo_out.status.code(), Some(1));
+    assert!(
+        stderr_str(&repo_out).contains("missing required repo directory"),
+        "expected missing repo error, got:\n{}",
+        stderr_str(&repo_out)
+    );
+
+    // 5. Reject broken symlink inside `repo/` on Unix
+    #[cfg(unix)]
+    {
+        let symlink_dir = tmp.path().join("broken_symlink_fixture");
+        copy_dir_all(&ws.join("fixtures/task_01_sql_audit"), &symlink_dir);
+        std::os::unix::fs::symlink(
+            tmp.path().join("nonexistent_target"),
+            symlink_dir.join("repo/dangling.rs"),
+        )
+        .unwrap();
+        let sym_out = run_tine_dev(&["fixture", "validate", symlink_dir.to_str().unwrap()]);
+        assert_eq!(sym_out.status.code(), Some(1));
+        assert!(
+            stderr_str(&sym_out).contains("broken symlink"),
+            "expected broken symlink error, got:\n{}",
+            stderr_str(&sym_out)
+        );
+    }
 }

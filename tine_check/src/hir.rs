@@ -73,9 +73,16 @@ pub enum CapTyKind {
     Task,
     AgentHandle,
     Report,
-    Verdicts,
-    Verdict,
+    JudgeQuestion,
+    JudgeAnswer,
+    JudgeResponse,
+    CommandCheckMetadata,
+    CommandCheckResult,
+    ExecOpts,
     ExecResult,
+    TranscriptTurn,
+    TranscriptProposeResult,
+    TranscriptStats,
     Metadata,
     DirEntry,
     VcDirEntry,
@@ -111,9 +118,16 @@ impl CapTyKind {
             "Task" => Some(Self::Task),
             "AgentHandle" => Some(Self::AgentHandle),
             "Report" => Some(Self::Report),
-            "Verdicts" => Some(Self::Verdicts),
-            "Verdict" => Some(Self::Verdict),
+            "JudgeQuestion" => Some(Self::JudgeQuestion),
+            "JudgeAnswer" => Some(Self::JudgeAnswer),
+            "JudgeResponse" => Some(Self::JudgeResponse),
+            "CommandCheckMetadata" => Some(Self::CommandCheckMetadata),
+            "CommandCheckResult" => Some(Self::CommandCheckResult),
+            "ExecOpts" => Some(Self::ExecOpts),
             "ExecResult" => Some(Self::ExecResult),
+            "TranscriptTurn" => Some(Self::TranscriptTurn),
+            "TranscriptProposeResult" => Some(Self::TranscriptProposeResult),
+            "TranscriptStats" => Some(Self::TranscriptStats),
             "Metadata" => Some(Self::Metadata),
             "DirEntry" => Some(Self::DirEntry),
             "VcDirEntry" => Some(Self::VcDirEntry),
@@ -150,9 +164,16 @@ impl CapTyKind {
             Self::Task => "Task",
             Self::AgentHandle => "AgentHandle",
             Self::Report => "Report",
-            Self::Verdicts => "Verdicts",
-            Self::Verdict => "Verdict",
+            Self::JudgeQuestion => "JudgeQuestion",
+            Self::JudgeAnswer => "JudgeAnswer",
+            Self::JudgeResponse => "JudgeResponse",
+            Self::CommandCheckMetadata => "CommandCheckMetadata",
+            Self::CommandCheckResult => "CommandCheckResult",
+            Self::ExecOpts => "ExecOpts",
             Self::ExecResult => "ExecResult",
+            Self::TranscriptTurn => "TranscriptTurn",
+            Self::TranscriptProposeResult => "TranscriptProposeResult",
+            Self::TranscriptStats => "TranscriptStats",
             Self::Metadata => "Metadata",
             Self::DirEntry => "DirEntry",
             Self::VcDirEntry => "VcDirEntry",
@@ -171,7 +192,7 @@ impl CapTyKind {
         }
     }
 
-    /// Returns `true` for live capability handles that cannot cross pure/fastpath boundaries.
+    /// Returns `true` for live capability handles that cannot cross JSON serialization boundaries.
     pub fn is_capability_handle(self) -> bool {
         matches!(
             self,
@@ -373,40 +394,6 @@ impl CheckedTy {
         }
     }
 
-    pub fn contains_cap_handle(&self) -> bool {
-        match self {
-            CheckedTy::Cap(c) => c.is_capability_handle(),
-            CheckedTy::Slice(inner)
-            | CheckedTy::Array { elem: inner, .. }
-            | CheckedTy::Ref { inner, .. }
-            | CheckedTy::Vec(inner)
-            | CheckedTy::Option(inner)
-            | CheckedTy::Box(inner)
-            | CheckedTy::BTreeSet(inner)
-            | CheckedTy::HashSet(inner)
-            | CheckedTy::Range(inner)
-            | CheckedTy::RangeInclusive(inner)
-            | CheckedTy::Future(inner) => inner.contains_cap_handle(),
-            CheckedTy::Result { ok, err } => ok.contains_cap_handle() || err.contains_cap_handle(),
-            CheckedTy::BTreeMap { key, val }
-            | CheckedTy::HashMap { key, val }
-            | CheckedTy::MapEntry { key, val, .. } => {
-                key.contains_cap_handle() || val.contains_cap_handle()
-            }
-            CheckedTy::Tuple(elems) => elems.iter().any(CheckedTy::contains_cap_handle),
-            CheckedTy::Rc(inner)
-            | CheckedTy::Weak(inner)
-            | CheckedTy::RefCell(inner)
-            | CheckedTy::Cell(inner)
-            | CheckedTy::RefGuard { inner, .. } => inner.contains_cap_handle(),
-            CheckedTy::Iterator { item, .. } => item.contains_cap_handle(),
-            CheckedTy::FnPtr { params, ret } | CheckedTy::Closure { params, ret, .. } => {
-                params.iter().any(CheckedTy::contains_cap_handle) || ret.contains_cap_handle()
-            }
-            _ => false,
-        }
-    }
-
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
@@ -511,6 +498,7 @@ pub struct CheckedTrait {
     pub name: String,
     pub methods: Vec<CheckedTraitMethodSig>,
     pub is_object_safe: bool,
+    pub fn_trait_kind: Option<ClosureKind>,
     pub span: Span,
 }
 
@@ -545,7 +533,6 @@ pub struct CheckedFn {
     pub name: String,
     pub is_pub: bool,
     pub is_async: bool,
-    pub is_pure_fastpath_eligible: bool,
     pub params: Vec<CheckedParam>,
     pub ret_ty: CheckedTy,
     pub locals: Vec<CheckedLocal>,
@@ -572,11 +559,25 @@ pub struct CheckedLocal {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ClosureKind {
     Fn,
     FnMut,
     FnOnce,
+}
+
+impl ClosureKind {
+    pub fn can_upcast_to(self, target: Self) -> bool {
+        self <= target
+    }
+
+    pub fn trait_name(self) -> &'static str {
+        match self {
+            Self::Fn => "Fn",
+            Self::FnMut => "FnMut",
+            Self::FnOnce => "FnOnce",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

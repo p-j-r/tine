@@ -17,8 +17,8 @@ use tine_vm::builtins::make_source_iter;
 use tine_vm::format_and_traits::{ResolvedSlice, resolve_slice};
 use tine_vm::iter::IterNode;
 use tine_vm::{
-    CapEntry, CapId, CapTable, FastPathError, FastPathHandler, FnExecMode, HeapObj, LimitKind,
-    MeteredHeap, PathTable, Place, Value, Vm, VmError, VmLimits, VmOutcome, VmSnapshotData,
+    CapEntry, CapId, CapTable, HeapObj, LimitKind, MeteredHeap, Place, Value, Vm, VmError,
+    VmLimits, VmOutcome, VmSnapshotData,
 };
 
 fn compile(src: &str) -> BcModule {
@@ -37,7 +37,7 @@ fn compile(src: &str) -> BcModule {
     compile_program(&out.program).expect("compile_program should succeed")
 }
 
-fn run_entry(src: &str, limits: VmLimits, allow_exec: bool) -> (VmOutcome, Vm<'static>) {
+fn run_entry(src: &str, limits: VmLimits, allow_exec: bool) -> (VmOutcome, Vm) {
     let module = compile(src);
     let mut vm = Vm::new(module, allow_exec, limits).expect("Vm::new");
     let outcome = vm.run();
@@ -51,7 +51,7 @@ impl tine_vm::format_and_traits::LocalReader for NoLocals {
     }
 }
 
-fn assert_ok_unit(vm: &Vm<'_>, outcome: VmOutcome) {
+fn assert_ok_unit(vm: &Vm, outcome: VmOutcome) {
     match outcome {
         VmOutcome::Finished(Value::Heap(hid)) => match vm.heap.get(hid).expect("heap") {
             HeapObj::Result(Ok(Value::Unit)) => {}
@@ -625,7 +625,7 @@ fn suspension_resume_attenuation_shuffle_and_snapshot_roundtrip() {
         let ro_err = cx.repo.write("x.txt", "hi").await;
         assert!(ro_err.is_err());
 
-        let exec_err = cx.exec.run("ls", 5).await;
+        let exec_err = cx.exec.run("ls", None).await;
         assert!(exec_err.is_err());
 
         let empty_all = join_all(Vec::new()).await;
@@ -738,65 +738,6 @@ fn suspension_resume_attenuation_shuffle_and_snapshot_roundtrip() {
 }
 
 #[test]
-fn t7_path_table_and_fastpath_handler_dispatch() {
-    struct MockFastPath {
-        called: Vec<(FnIdx, Vec<JsonValue>)>,
-    }
-    impl FastPathHandler for MockFastPath {
-        fn call_compiled(
-            &mut self,
-            fn_idx: FnIdx,
-            args: &[JsonValue],
-        ) -> Result<JsonValue, FastPathError> {
-            self.called.push((fn_idx, args.to_vec()));
-            let a = args[0].as_i64().unwrap();
-            let b = args[1].as_i64().unwrap();
-            Ok(JsonValue::Int(a * 100 + b))
-        }
-    }
-
-    let src = r#"
-    use tine_std::prelude::*;
-    fn helper(a: i64, b: i64) -> i64 {
-        a + b
-    }
-    pub async fn run(cx: Cx) -> Result<()> {
-        let _ = cx;
-        print!("{}", helper(3, 7));
-        Ok(())
-    }
-    "#;
-    let module = compile(src);
-    let helper_idx = module
-        .functions
-        .iter()
-        .find(|f| f.name == "helper")
-        .expect("helper fn")
-        .id;
-
-    // 1. Default Vm mode: 3 + 7 == 10
-    let mut vm_interp = Vm::new(module.clone(), false, VmLimits::default()).unwrap();
-    let out_vm = vm_interp.run();
-    assert_ok_unit(&vm_interp, out_vm);
-    assert_eq!(vm_interp.stdout, "10");
-
-    // 2. Switch helper to Compiled mode in PathTable: MockFastPath returns 3*100 + 7 == 307
-    let mut pt = PathTable::all_vm(module.functions.len());
-    pt.set_mode(helper_idx, FnExecMode::Compiled).unwrap();
-    let mut handler = MockFastPath { called: Vec::new() };
-    {
-        let mut vm_fast = Vm::new(module, false, VmLimits::default()).unwrap();
-        vm_fast.set_path_table(pt);
-        vm_fast.set_fastpath_handler(&mut handler);
-        let out_fast = vm_fast.run();
-        assert_ok_unit(&vm_fast, out_fast);
-        assert_eq!(vm_fast.stdout, "307");
-    }
-    assert_eq!(handler.called.len(), 1);
-    assert_eq!(handler.called[0].0, helper_idx);
-}
-
-#[test]
 fn b4_rc_refcell_cycle_hits_memory_limit() {
     let src = r#"
     use tine_std::prelude::*;
@@ -850,7 +791,6 @@ fn make_test_bc_fn(
         name: name.to_string(),
         is_closure: false,
         is_async: false,
-        is_pure_fastpath_eligible: false,
         param_count: param_tys.len() as u16,
         capture_count: 0,
         reg_count,
@@ -878,7 +818,7 @@ fn make_test_module(functions: Vec<BcFunction>, bytes_pool: Vec<Vec<u8>>) -> BcM
     }
 }
 
-fn run_raw_module(module: BcModule) -> (Value, Vm<'static>) {
+fn run_raw_module(module: BcModule) -> (Value, Vm) {
     let mut vm = Vm::new_at_fn(module, 0, Vec::new(), false, VmLimits::default(), false)
         .expect("Vm::new_at_fn");
     match vm.run() {
@@ -887,7 +827,7 @@ fn run_raw_module(module: BcModule) -> (Value, Vm<'static>) {
     }
 }
 
-fn extract_i32_vec(vm: &Vm<'_>, val: &Value) -> Vec<i32> {
+fn extract_i32_vec(vm: &Vm, val: &Value) -> Vec<i32> {
     let Value::Heap(hid) = val else {
         panic!("expected Heap(Vec), got {val:?}");
     };
@@ -1457,9 +1397,9 @@ fn box_array_source_and_flatten_iteration() {
 
 #[test]
 fn cap_profile_disabled_slots_and_arc_module_sharing() {
-    // Compile-time guarantee that `Vm<'static>` is `Send` (thanks to `FastPathHandler: Send` + `Arc<BcModule>`).
+    // Compile-time guarantee that `Vm` is `Send` (thanks to `Arc<BcModule>`).
     fn assert_send<T: Send>() {}
-    assert_send::<Vm<'static>>();
+    assert_send::<Vm>();
 
     let limits = VmLimits::default();
     let wot_caps = CapTable::new_with_profile(CapProfile::WOT, false, &limits);
@@ -2498,4 +2438,778 @@ fn v5_limit_kind_informative_error_messages() {
         LimitKind::HostCalls.format_with_details(&vm.limits, Some("repo"), None),
         "host call limit exceeded for `repo` (max 7)"
     );
+}
+
+#[test]
+fn phase2a_bug1_dyn_trait_drop_decrements_rc_and_gc_does_not_leak() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::rc::Rc;
+use std::cell::RefCell;
+
+trait Step {
+    fn step(&self);
+}
+
+struct Holder {
+    counter: Rc<RefCell<i32>>,
+}
+
+impl Step for Holder {
+    fn step(&self) {
+        *self.counter.borrow_mut() += 1;
+    }
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let c = Rc::new(RefCell::new(0i32));
+    println!("start:{}", Rc::strong_count(&c));
+    {
+        let boxed: Box<dyn Step> = Box::new(Holder { counter: Rc::clone(&c) });
+        boxed.step();
+        println!("mid:{}", Rc::strong_count(&c));
+    }
+    println!("after:{}", Rc::strong_count(&c));
+    println!("val:{}", *c.borrow());
+
+    // Loop allocating Box<dyn Step> capturing Rc<RefCell<String>> under tight memory budget;
+    // if DynTrait leaks Rc or skips drop, GC would keep every RcBox alive and hit Memory limit.
+    let mut i = 0i32;
+    while i < 1500 {
+        let payload = Rc::new(RefCell::new("payload-string-for-gc-reclaim".to_string()));
+        let b: Box<dyn Step> = Box::new(Holder { counter: Rc::clone(&c) });
+        b.step();
+        let _keep_in_scope = payload;
+        i += 1;
+    }
+    println!("final_rc:{}|final_val:{}", Rc::strong_count(&c), *c.borrow());
+    Ok(())
+}
+"#;
+    let (out, vm) = run_entry(
+        src,
+        VmLimits {
+            max_memory_bytes: 256 * 1024,
+            max_fuel: 2_000_000,
+            ..VmLimits::default()
+        },
+        false,
+    );
+    assert_ok_unit(&vm, out);
+    assert_eq!(
+        vm.stdout,
+        "start:1\nmid:2\nafter:1\nval:1\nfinal_rc:1|final_val:1501\n"
+    );
+}
+
+#[test]
+fn phase2a_bug2_dyn_trait_deep_clone_clear_moved_slot_and_call_dyn_by_value() {
+    // 1. MeteredHeap::deep_clone_value_gc deep-clones DynTrait's inner box_hid, and clear_moved_slot clears it.
+    let mut heap = MeteredHeap::new(1_048_576);
+    let rc_hid = heap
+        .alloc(HeapObj::RcBox {
+            val: Some(Value::I32(99)),
+            strong: 1,
+            weak: 0,
+        })
+        .unwrap();
+    let struct_hid = heap
+        .alloc(HeapObj::Struct {
+            struct_id: 0,
+            fields: vec![Value::Rc(rc_hid)],
+        })
+        .unwrap();
+    let box_hid = heap.alloc(HeapObj::Box(Value::Heap(struct_hid))).unwrap();
+    let dyn_hid = heap
+        .alloc(HeapObj::DynTrait {
+            vtable_id: 0,
+            box_hid,
+        })
+        .unwrap();
+
+    let cloned_dyn = heap.deep_clone_value(&Value::Heap(dyn_hid)).unwrap();
+    let Value::Heap(cloned_dyn_hid) = cloned_dyn else {
+        panic!("expected Heap");
+    };
+    assert_ne!(cloned_dyn_hid, dyn_hid);
+    let cloned_box_hid = match heap.get(cloned_dyn_hid).unwrap() {
+        HeapObj::DynTrait { box_hid: bh, .. } => *bh,
+        other => panic!("expected DynTrait, got {other:?}"),
+    };
+    assert_ne!(cloned_box_hid, box_hid);
+    match heap.get(rc_hid).unwrap() {
+        HeapObj::RcBox { strong, .. } => assert_eq!(*strong, 2),
+        other => panic!("expected RcBox, got {other:?}"),
+    }
+
+    // Clear moved slot on original DynTrait -> inner box becomes Unit, so dropping original does NOT decrement rc_hid!
+    heap.clear_moved_slot(dyn_hid, 0).unwrap();
+    heap.drop_value(Value::Heap(dyn_hid)).unwrap();
+    match heap.get(rc_hid).unwrap() {
+        HeapObj::RcBox { strong, .. } => assert_eq!(*strong, 2),
+        other => panic!("expected RcBox, got {other:?}"),
+    }
+    // Dropping cloned DynTrait drops its independent box -> decrements strong from 2 to 1.
+    heap.drop_value(Value::Heap(cloned_dyn_hid)).unwrap();
+    match heap.get(rc_hid).unwrap() {
+        HeapObj::RcBox { strong, .. } => assert_eq!(*strong, 1),
+        other => panic!("expected RcBox, got {other:?}"),
+    }
+
+    // 2. Op::CallDyn with MethodReceiverKind::Value moves out of HeapObj::Box (clearing to Unit)
+    // so subsequent Op::DropVal on the DynTrait cannot double-drop Rc.
+    use tine_bc::{BcTraitDesc, BcTraitMethodSig, BcVtable};
+    let span = Span::dummy();
+    let mut module = BcModule {
+        format_version: FORMAT_VERSION,
+        entry_fn: Some(0),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: vec![BcTraitDesc {
+            name: "Consume".into(),
+            methods: vec![BcTraitMethodSig {
+                name: "consume".into(),
+                receiver: MethodReceiverKind::Value,
+                params: Vec::new(),
+                ret_ty: CheckedTy::I32,
+            }],
+            is_object_safe: true,
+        }],
+        vtables: vec![BcVtable {
+            trait_id: 0,
+            concrete_ty: CheckedTy::Rc(Box::new(CheckedTy::I32)),
+            methods: vec![1],
+        }],
+        functions: vec![
+            BcFunction {
+                id: 0,
+                name: "main".into(),
+                is_closure: false,
+                is_async: false,
+                param_count: 0,
+                capture_count: 0,
+                reg_count: 8,
+                param_tys: Vec::new(),
+                ret_ty: CheckedTy::Usize,
+                callees: vec![1],
+                source_span: span,
+                code: vec![
+                    // r0 = Rc::new(7i32)
+                    Op::LoadInt {
+                        dst: 1,
+                        ty: ScalarTy::I32,
+                        val: 7,
+                    },
+                    Op::CallBuiltin {
+                        dst: 0,
+                        path: "Rc::new".into(),
+                        type_args: Vec::new(),
+                        args: vec![1],
+                    },
+                    // r2 = Rc::clone(&r0) -> strong == 2
+                    Op::CallBuiltin {
+                        dst: 2,
+                        path: "Rc::clone".into(),
+                        type_args: Vec::new(),
+                        args: vec![0],
+                    },
+                    // r3 = Box::new(r2)
+                    Op::CallBuiltin {
+                        dst: 3,
+                        path: "Box::new".into(),
+                        type_args: Vec::new(),
+                        args: vec![2],
+                    },
+                    // r4 = BoxToDyn(r3, vtable 0)
+                    Op::BoxToDyn {
+                        dst: 4,
+                        boxed_val: 3,
+                        vtable_id: 0,
+                    },
+                    // r5 = CallDyn(r4, method 0 = consume(self))
+                    Op::CallDyn {
+                        dst: 5,
+                        dyn_obj: 4,
+                        method_idx: 0,
+                        args: Vec::new(),
+                    },
+                    // DropVal(r4) MUST NOT double-drop the moved Rc inside DynTrait's box!
+                    Op::DropVal { src: 4 },
+                    // r6 = Rc::strong_count(&r0) -> must be 1 (not 0!)
+                    Op::CallBuiltin {
+                        dst: 6,
+                        path: "Rc::strong_count".into(),
+                        type_args: Vec::new(),
+                        args: vec![0],
+                    },
+                    Op::Return(6),
+                ],
+                spans: vec![span; 9],
+            },
+            BcFunction {
+                id: 1,
+                name: "Consume::consume".into(),
+                is_closure: false,
+                is_async: false,
+                param_count: 1,
+                capture_count: 0,
+                reg_count: 2,
+                param_tys: vec![CheckedTy::Rc(Box::new(CheckedTy::I32))],
+                ret_ty: CheckedTy::I32,
+                callees: Vec::new(),
+                source_span: span,
+                code: vec![
+                    Op::DropVal { src: 0 },
+                    Op::LoadInt {
+                        dst: 1,
+                        ty: ScalarTy::I32,
+                        val: 42,
+                    },
+                    Op::Return(1),
+                ],
+                spans: vec![span; 3],
+            },
+        ],
+        consts: Vec::new(),
+        strings: Vec::new(),
+        bytes_pool: Vec::new(),
+    };
+    let _ = &mut module;
+    let mut vm = Vm::new(module, false, VmLimits::default()).unwrap();
+    let out = vm.run();
+    assert_eq!(out, VmOutcome::Finished(Value::Usize(1)));
+}
+
+#[test]
+fn phase2a_bug3_copied_cloned_strips_single_ref_layer_accurately() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let x: u32 = 10;
+    let y: u32 = 20;
+    let v1: Vec<&u32> = vec![&x, &y];
+    let c1: Vec<&u32> = v1.iter().copied().collect();
+    let sum1: u32 = c1.iter().map(|r| **r).sum();
+
+    let rx = &x;
+    let ry = &y;
+    let v2: Vec<&&u32> = vec![&rx, &ry];
+    let c2: Vec<&&u32> = v2.iter().copied().collect();
+    let sum2: u32 = c2.iter().map(|rr| ***rr).sum();
+    let c2_twice: Vec<&u32> = v2.iter().copied().copied().collect();
+    let sum2_twice: u32 = c2_twice.iter().map(|r| **r).sum();
+
+    let owned = String::from("dyn_str");
+    let sub: &str = &owned[0..3];
+    let v_str: Vec<&str> = vec!["lit", &owned, sub];
+    let copied_strs: Vec<&str> = v_str.iter().copied().collect();
+
+    let mut hs_owned: HashSet<String> = HashSet::new();
+    hs_owned.insert(String::from("alpha"));
+    hs_owned.insert(String::from("beta"));
+    let cloned_owned: Vec<String> = hs_owned.iter().cloned().collect();
+
+    let s_ref: &str = &owned;
+    let once_ref: Vec<&str> = std::iter::once(&s_ref).copied().collect();
+
+    println!(
+        "{sum1}|{sum2}|{sum2_twice}|{:?}|{:?}|{:?}",
+        copied_strs, cloned_owned, once_ref
+    );
+    Ok(())
+}
+"#;
+    let (out, vm) = run_entry(src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(
+        vm.stdout,
+        "30|30|30|[\"lit\", \"dyn_str\", \"dyn\"]|[\"alpha\", \"beta\"]|[\"dyn_str\"]\n"
+    );
+
+    // Part 2: Direct VM bytecode test inspecting raw collected Value elements to prove CopiedWait
+    // strips exactly one reference layer (StaticStr and DerefStr stay Value::Ref, never HeapObj::Str).
+    let span = Span::dummy();
+    let code = vec![
+        Op::CallBuiltin {
+            dst: 0,
+            path: "Vec::new".into(),
+            type_args: Vec::new(),
+            args: Vec::new(),
+        },
+        Op::LoadStr {
+            dst: 1,
+            pool_idx: 0,
+        },
+        Op::LoadStr {
+            dst: 2,
+            pool_idx: 1,
+        },
+        Op::CallBuiltin {
+            dst: 3,
+            path: "String::from".into(),
+            type_args: Vec::new(),
+            args: vec![2],
+        },
+        Op::RefLocal {
+            dst: 4,
+            src: 3,
+            is_mut: false,
+        },
+        Op::UnsizeRef {
+            dst: 5,
+            src: 4,
+            kind: tine_bc::UnsizeRefKind::DerefStr,
+        },
+        Op::RefLocal {
+            dst: 6,
+            src: 0,
+            is_mut: true,
+        },
+        Op::CallMethod {
+            dst: 7,
+            receiver: 6,
+            receiver_kind: MethodReceiverKind::RefMut,
+            owner: "Vec".into(),
+            method: "push".into(),
+            type_args: Vec::new(),
+            args: vec![1],
+        },
+        Op::CallMethod {
+            dst: 8,
+            receiver: 6,
+            receiver_kind: MethodReceiverKind::RefMut,
+            owner: "Vec".into(),
+            method: "push".into(),
+            type_args: Vec::new(),
+            args: vec![5],
+        },
+        Op::RefLocal {
+            dst: 9,
+            src: 0,
+            is_mut: false,
+        },
+        Op::IterMake {
+            dst: 10,
+            src: 9,
+            kind: IterKind::SliceIter,
+            extra: None,
+        },
+        Op::IterAdapt {
+            dst: 11,
+            iter: 10,
+            kind: IterKind::Copied,
+            arg: None,
+        },
+        Op::IterNextJump {
+            dst_item: 12,
+            iter: 11,
+            empty_target: 18,
+        },
+        Op::IterNextJump {
+            dst_item: 13,
+            iter: 11,
+            empty_target: 18,
+        },
+        Op::CallBuiltin {
+            dst: 14,
+            path: "Vec::new".into(),
+            type_args: Vec::new(),
+            args: Vec::new(),
+        },
+        Op::RefLocal {
+            dst: 15,
+            src: 14,
+            is_mut: true,
+        },
+        Op::CallMethod {
+            dst: 16,
+            receiver: 15,
+            receiver_kind: MethodReceiverKind::RefMut,
+            owner: "Vec".into(),
+            method: "push".into(),
+            type_args: Vec::new(),
+            args: vec![12],
+        },
+        Op::CallMethod {
+            dst: 17,
+            receiver: 15,
+            receiver_kind: MethodReceiverKind::RefMut,
+            owner: "Vec".into(),
+            method: "push".into(),
+            type_args: Vec::new(),
+            args: vec![13],
+        },
+        Op::Return(14),
+        Op::Return(0),
+    ];
+    let n_ops = code.len();
+    let module = BcModule {
+        format_version: FORMAT_VERSION,
+        entry_fn: Some(0),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
+        vtables: Vec::new(),
+        functions: vec![BcFunction {
+            id: 0,
+            name: "main".into(),
+            is_closure: false,
+            is_async: false,
+            param_count: 0,
+            capture_count: 0,
+            reg_count: 18,
+            param_tys: Vec::new(),
+            ret_ty: CheckedTy::Unit,
+            callees: Vec::new(),
+            source_span: span,
+            code,
+            spans: vec![span; n_ops],
+        }],
+        consts: Vec::new(),
+        strings: vec!["lit".into(), "dyn_str".into()],
+        bytes_pool: Vec::new(),
+    };
+    let mut vm2 = Vm::new(module, false, VmLimits::default()).unwrap();
+    let out2 = vm2.run();
+    let VmOutcome::Finished(Value::Heap(vec_hid)) = out2 else {
+        panic!("expected Finished(Heap(vec)), got {out2:?}");
+    };
+    let elems = match vm2.heap.get(vec_hid).unwrap() {
+        HeapObj::Vec(elems) => elems.clone(),
+        other => panic!("expected Vec, got {other:?}"),
+    };
+    assert_eq!(elems.len(), 2);
+    // Element 0 must still be a single StaticStr(&str) Value::Ref (pool_idx 0 = "lit")
+    match &elems[0] {
+        Value::Ref(p) => {
+            assert_eq!(p.root, tine_vm::PlaceRoot::StaticStr(0));
+            assert!(p.proj.is_empty());
+        }
+        other => panic!("expected StaticStr Value::Ref, got {other:?}"),
+    }
+    // Element 1 must still be Value::Ref pointing to the String heap slot (single deref layer, not Value::Heap)
+    match &elems[1] {
+        Value::Ref(p) => {
+            assert!(matches!(p.root, tine_vm::PlaceRoot::Heap(_)));
+            assert!(p.proj.is_empty());
+        }
+        other => panic!("expected DerefStr Value::Ref, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase2a_precharges_builtin_fuel_before_native_execution() {
+    // Prove that with a tight fuel_limit, expensive built-ins fail with LimitKind::Fuel
+    // BEFORE allocating native results or running the expensive native work.
+    let cases = [
+        (
+            "sha256_str",
+            r#"
+use tine_std::prelude::*;
+use tine_std::hash::sha256_str;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let big = "a".repeat(20_000);
+    let _h = sha256_str(&big);
+    Ok(())
+}
+"#,
+            2_500u64,
+        ),
+        (
+            "blake3_str",
+            r#"
+use tine_std::prelude::*;
+use tine_std::hash::blake3_str;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let big = "b".repeat(20_000);
+    let _h = blake3_str(&big);
+    Ok(())
+}
+"#,
+            2_500u64,
+        ),
+        (
+            "regex_new",
+            r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let pat = "a".repeat(4_000);
+    let _r = Regex::new(&pat);
+    Ok(())
+}
+"#,
+            2_000u64,
+        ),
+        (
+            "regex_find_all",
+            r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let re = Regex::new("[a-z]+").unwrap();
+    let hay = "abc ".repeat(5_000);
+    let _m = re.find_all(&hay);
+    Ok(())
+}
+"#,
+            2_000u64,
+        ),
+        (
+            "json_parse",
+            r#"
+use tine_std::prelude::*;
+use tine_std::json::parse;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let s = format!("\"{}\"", "x".repeat(20_000));
+    let _j = parse(&s);
+    Ok(())
+}
+"#,
+            2_000u64,
+        ),
+        (
+            "slice_sort",
+            r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let mut v = vec![9i64; 10_000];
+    v.sort();
+    Ok(())
+}
+"#,
+            5_000u64,
+        ),
+        (
+            "diff_lines",
+            r#"
+use tine_std::prelude::*;
+use tine_std::diff::diff_lines;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let a = "line\n".repeat(4_000);
+    let b = "line\n".repeat(4_000);
+    let _d = diff_lines(&a, &b);
+    Ok(())
+}
+"#,
+            5_000u64,
+        ),
+        (
+            "csv_parse",
+            r#"
+use tine_std::prelude::*;
+use tine_std::csv::parse;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let data = "a,b,c\n".repeat(4_000);
+    let _rows = parse(&data);
+    Ok(())
+}
+"#,
+            5_000u64,
+        ),
+    ];
+
+    for (label, src, tight_limit) in cases {
+        let module = compile(src);
+        let mut vm_tight = Vm::new(
+            module.clone(),
+            false,
+            VmLimits {
+                max_fuel: tight_limit,
+                ..VmLimits::default()
+            },
+        )
+        .unwrap();
+        let out_tight = vm_tight.run();
+        assert_eq!(
+            out_tight,
+            VmOutcome::LimitExceeded(LimitKind::Fuel),
+            "{label}: expected Fuel limit with max_fuel={tight_limit}"
+        );
+        // Verify fuel_used stopped BEFORE applying the expensive builtin's pre_fuel
+        assert!(
+            vm_tight.fuel_used < tight_limit,
+            "{label}: fuel_used ({}) should remain strictly below tight_limit ({tight_limit}) when pre-charge rejects",
+            vm_tight.fuel_used
+        );
+
+        // With generous budget, completes and records calibrated fuel >= tight_limit
+        let mut vm_ok = Vm::new(module, false, VmLimits::default()).unwrap();
+        let out_ok = vm_ok.run();
+        assert_ok_unit(&vm_ok, out_ok);
+        assert!(
+            vm_ok.fuel_used > tight_limit,
+            "{label}: completed fuel_used ({}) should exceed tight_limit ({tight_limit})",
+            vm_ok.fuel_used
+        );
+    }
+}
+
+#[test]
+fn phase2a_sort_unstable_by_and_by_key_are_deterministic_merge_sort() {
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let mut pairs = vec![(2i32, "a"), (1, "b"), (2, "c"), (1, "d")];
+    pairs.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    let mut keys = vec![(2i32, "a"), (1, "b"), (2, "c"), (1, "d")];
+    keys.sort_unstable_by_key(|x| x.0);
+    println!("{pairs:?}|{keys:?}");
+    Ok(())
+}
+"#;
+    let (out, vm) = run_entry(src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+    assert_eq!(
+        vm.stdout,
+        "[(1, \"b\"), (1, \"d\"), (2, \"a\"), (2, \"c\")]|[(1, \"b\"), (1, \"d\"), (2, \"a\"), (2, \"c\")]\n"
+    );
+}
+
+#[test]
+fn phase4_snapshot_restore_recovery_after_fuel_and_memory_limits_is_bit_exact() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::rc::Rc;
+
+fn step_helper(idx: usize, acc: &mut Vec<String>) -> usize {
+    let tag = format!("item-{idx}");
+    acc.push(tag);
+    idx * 3 + 1
+}
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx;
+    let mut items: Vec<String> = Vec::new();
+    let mut sum: usize = 0;
+    let shared = Rc::new(String::from("prefix"));
+    let mut map: BTreeMap<usize, String> = BTreeMap::new();
+    for i in 0..15usize {
+        sum += step_helper(i, &mut items);
+        let c = Rc::clone(&shared);
+        map.insert(i, format!("{c}:{sum}"));
+        if i % 4 == 0 {
+            println!("step={i};sum={sum};len={}", items.len());
+        }
+    }
+    let pairs: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let mut nums = vec![5i64, 2, 9, 1, 7];
+    nums.sort_by_key(|x| -*x);
+    println!("pairs={}|nums={nums:?}|m14={}", pairs.len(), map.get(&14).unwrap());
+    Ok(())
+}
+"#;
+    let module = Arc::new(compile(src));
+
+    // Uninterrupted baseline
+    let mut baseline_vm = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let base_out = baseline_vm.run();
+    assert_ok_unit(&baseline_vm, base_out);
+    let expected_stdout = baseline_vm.stdout.clone();
+    let total_fuel = baseline_vm.fuel_used;
+    let peak_mem = baseline_vm.heap.peak_bytes;
+    assert!(total_fuel > 100);
+    assert!(peak_mem > 1024);
+
+    // 1. Fuel exhaustion recovery across dense fuel checkpoints (multi-hop recovery)
+    for step_budget in [7u64, 19, 53, 127, 331] {
+        let mut cur_vm = Vm::new(
+            Arc::clone(&module),
+            false,
+            VmLimits {
+                max_fuel: step_budget,
+                ..VmLimits::default()
+            },
+        )
+        .unwrap();
+
+        let mut hops = 0usize;
+        loop {
+            match cur_vm.run() {
+                VmOutcome::Finished(val) => {
+                    assert_ok_unit(&cur_vm, VmOutcome::Finished(val));
+                    break;
+                }
+                VmOutcome::LimitExceeded(LimitKind::Fuel) => {
+                    hops += 1;
+                    assert!(hops < 500, "too many recovery hops for step_budget={step_budget}");
+                    let snap = VmSnapshotData::from_vm(&cur_vm);
+                    let mut restored = snap.into_vm(Arc::clone(&module)).unwrap();
+                    let next_limits = VmLimits {
+                        max_fuel: cur_vm.fuel_used.saturating_add(step_budget),
+                        ..VmLimits::default()
+                    };
+                    restored.resume_after_limit(next_limits).unwrap();
+                    cur_vm = restored;
+                }
+                other => panic!("unexpected outcome during fuel recovery: {other:?}"),
+            }
+        }
+        assert!(hops >= 1);
+        assert_eq!(
+            cur_vm.stdout, expected_stdout,
+            "stdout mismatch after {hops} fuel recovery hops (step_budget={step_budget})"
+        );
+    }
+
+    // 2. Memory exhaustion recovery (start tight -> mem_exhausted -> snapshot -> raise limit -> bit-exact)
+    let tight_mem = (peak_mem / 2).max(512);
+    let mut mem_vm = Vm::new(
+        Arc::clone(&module),
+        false,
+        VmLimits {
+            max_memory_bytes: tight_mem,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    let mem_out = mem_vm.run();
+    assert_eq!(mem_out, VmOutcome::LimitExceeded(LimitKind::Memory));
+    assert!(mem_vm.finished);
+    assert!(!mem_vm.frames.is_empty());
+
+    let snap_mem = VmSnapshotData::from_vm(&mem_vm);
+    let mut restored_mem = snap_mem.into_vm(Arc::clone(&module)).unwrap();
+
+    // Reject restoring with max_memory_bytes below current heap.used_bytes
+    if mem_vm.heap.used_bytes > 8 {
+        assert!(matches!(
+            restored_mem.resume_after_limit(VmLimits {
+                max_memory_bytes: mem_vm.heap.used_bytes - 1,
+                ..VmLimits::default()
+            }),
+            Err(VmError::SnapshotMismatch(_))
+        ));
+    }
+
+    restored_mem
+        .resume_after_limit(VmLimits {
+            max_memory_bytes: peak_mem.saturating_mul(4),
+            ..VmLimits::default()
+        })
+        .unwrap();
+    let recovered_out = restored_mem.run();
+    assert_ok_unit(&restored_mem, recovered_out);
+    assert_eq!(restored_mem.stdout, expected_stdout);
+
+    // 3. Finished VM (`frames.is_empty()`) cannot be resumed via `resume_after_limit`.
+    assert!(matches!(
+        restored_mem.resume_after_limit(VmLimits::default()),
+        Err(VmError::AlreadyFinished)
+    ));
 }

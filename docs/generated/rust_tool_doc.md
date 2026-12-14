@@ -36,7 +36,7 @@ Note: **Wot (`cx.vc`) is the default repository interface** (`cx.repo` is availa
 | `cx.agents` | `Agents` | `brain` | Capability handle for spawning and coordinating child agents. |
 | `cx.judge` | `Judge` | `brain` | System-1 judge capability (`cx.judge`). |
 | `cx.exec` | `Exec` | `brain` | Tier-1 command execution capability (`cx.exec`). |
-| `cx.transcript` | `Transcript` | `brain` | Transcript inspection and proposal capability (`cx.transcript`). |
+| `cx.transcript` | `Transcript` | `brain` | Transcript inspection, editing, and metrics capability (`cx.transcript`). |
 | `cx.clock` | `Clock` | `local` | Deterministic, recorded clock capability (`cx.clock`). |
 | `cx.rand` | `Rand` | `local` | Deterministic, recorded PRNG capability (`cx.rand`). |
 | `cx.vc` | `Vc` | `brain` | Server-side Wot version-control root capability (`cx.vc`). |
@@ -124,8 +124,18 @@ System-1 judge capability (`cx.judge`).
 
 Methods:
 
-- `pub async fn ask(&self, state: &str, questions: Vec<String>) -> Result<Verdicts>`
-  Ask binary verification questions about `state`.
+- `pub async fn ask(&self, input: Value, questions: Vec<JudgeQuestion>, opts: Option<BTreeMap<String, Value>>) -> Result<JudgeResponse>`
+  Evaluate structured questions against `input`.
+- `pub async fn judge(&self, input: Value, questions: Vec<JudgeQuestion>, opts: Option<BTreeMap<String, Value>>) -> Result<JudgeResponse>`
+  Alias for [`Judge::ask`].
+- `pub async fn noul(&self, input: Value, prompt: &str, opts: Option<BTreeMap<String, Value>>) -> Result<JudgeResponse>`
+  Ask a single binary/noul question (`q1`) about `input`.
+- `pub async fn choice(&self, input: Value, prompt: &str, options: Vec<String>, opts: Option<BTreeMap<String, Value>>) -> Result<JudgeResponse>`
+  Ask a single multiple-choice question (`q1`) about `input`.
+- `pub async fn score(&self, input: Value, prompt: &str, opts: Option<BTreeMap<String, Value>>) -> Result<JudgeResponse>`
+  Ask a single scalar score question (`q1`) about `input`.
+- `pub async fn check_command(&self, command: &str) -> Result<CommandCheckResult>`
+  Check whether a shell `command` is allowed by host safety policy.
 
 ### `Exec` (`brain`)
 
@@ -133,19 +143,25 @@ Tier-1 command execution capability (`cx.exec`).
 
 Methods:
 
-- `pub async fn run(&self, cmd: &str, timeout_s: u64) -> Result<ExecResult>`
-  Run a shell command in the host execution pool with a timeout in seconds.
+- `pub async fn run(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult>`
+  Run a shell command in the host execution pool.
+- `pub async fn bash(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult>`
+  Alias for [`Exec::run`].
+- `pub async fn exec(&self, command: &str, opts: Option<ExecOpts>) -> Result<ExecResult>`
+  Alias for [`Exec::run`].
 
 ### `Transcript` (`brain`)
 
-Transcript inspection and proposal capability (`cx.transcript`).
+Transcript inspection, editing, and metrics capability (`cx.transcript`).
 
 Methods:
 
-- `pub async fn read(&self) -> Result<String>`
-  Read the current `transcript.json` contents.
-- `pub async fn propose(&self, new_json: String) -> Result<bool>`
-  Propose an updated `transcript.json`; returns whether the host accepted it.
+- `pub async fn read(&self) -> Result<Vec<TranscriptTurn>>`
+  Read the current transcript turns from the host.
+- `pub async fn propose_edits(&self, arg: Vec<TranscriptTurn>) -> Result<TranscriptProposeResult>`
+  Propose updated transcript turns to the host.
+- `pub async fn stats(&self) -> Result<TranscriptStats>`
+  Read prefix-cache and token invalidation statistics for the transcript.
 
 ### `Clock` (`local`)
 
@@ -313,46 +329,166 @@ Methods:
 - `pub fn from_json_value(v: &Value) -> Result<Self>`
 - `pub fn to_json_value(&self) -> Value`
 
-### `Verdict`
+### `JudgeQuestion`
 
-Individual verdict entry from [`Judge::ask`].
-
-Fields:
-
-- `pub question: String`
-- `pub answer: bool`
-- `pub reason: String`
-
-### `Verdicts`
-
-Collection of verdicts returned by [`Judge::ask`].
+Question descriptor passed to [`Judge::ask`] or [`Judge::judge`].
 
 Fields:
 
-- `pub verdicts: Vec<Verdict>`
+- `pub id: String`
+- `pub kind: String`
+- `pub prompt: String`
+- `pub options: Option<Vec<String>>`
 
 Methods:
 
-- `pub fn all_yes(&self) -> bool`
-- `pub fn any_yes(&self) -> bool`
-- `pub fn get(&self, index: usize) -> Option<&Verdict>`
-- `pub fn items(&self) -> &[Verdict]`
-- `pub fn len(&self) -> usize`
-- `pub fn is_empty(&self) -> bool`
+- `pub fn noul(id: &str, prompt: &str) -> Self`
+- `pub fn choice(id: &str, prompt: &str, options: Vec<String>) -> Self`
+- `pub fn score(id: &str, prompt: &str) -> Self`
 
-### `ExecResult`
+### `JudgeAnswer`
 
-Output from [`Exec::run`].
+Individual answer entry inside [`JudgeResponse`].
 
 Fields:
 
-- `pub exit_code: i32`
-- `pub stdout: String`
-- `pub stderr: String`
+- `pub id: String`
+- `pub kind: String`
+- `pub answer: Value`
+- `pub prob: f64`
+- `pub calibrated: bool`
+
+Methods:
+
+- `pub fn as_str(&self) -> Option<&str>`
+- `pub fn as_bool(&self) -> Option<bool>`
+- `pub fn as_f64(&self) -> Option<f64>`
+- `pub fn as_i64(&self) -> Option<i64>`
+- `pub fn is_yes(&self) -> bool`
+
+### `JudgeResponse`
+
+Response returned by `cx.judge` evaluation methods.
+
+Fields:
+
+- `pub answers: BTreeMap<String, JudgeAnswer>`
+- `pub calibrated: bool`
+- `pub backend: String`
+- `pub cached: bool`
+- `pub latency_ms: u64`
+- `pub metadata: Option<BTreeMap<String, Value>>`
+
+Methods:
+
+- `pub fn get(&self, id: &str) -> Option<&JudgeAnswer>`
+- `pub fn all_yes(&self) -> bool`
+- `pub fn any_yes(&self) -> bool`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+
+### `CommandCheckMetadata`
+
+Optional safety flags attached to [`CommandCheckResult`].
+
+Fields:
+
+- `pub prompt_injection: Option<bool>`
+- `pub parse_error: Option<bool>`
+
+### `CommandCheckResult`
+
+Command safety classification returned by [`Judge::check_command`].
+
+Fields:
+
+- `pub decision: String`
+- `pub allowed: bool`
+- `pub fast_path: bool`
+- `pub cached: bool`
+- `pub fail_closed: Option<bool>`
+- `pub latency_us: u64`
+- `pub reason: Option<Value>`
+- `pub metadata: Option<CommandCheckMetadata>`
+
+Methods:
+
+- `pub fn is_allowed(&self) -> bool`
+
+### `ExecOpts`
+
+Optional execution configuration passed to [`Exec::run`].
+
+Fields:
+
+- `pub cwd: Option<String>`
+- `pub timeout_ms: Option<u64>`
+- `pub env: Option<BTreeMap<String, String>>`
+
+Methods:
+
+- `pub fn new() -> Self`
+- `pub fn cwd(self, cwd: &str) -> Self`
+- `pub fn timeout_ms(self, ms: u64) -> Self`
+- `pub fn env(self, k: &str, v: &str) -> Self`
+
+### `ExecResult`
+
+Output from [`Exec::run`], [`Exec::bash`], or [`Exec::exec`].
+
+Fields:
+
+- `pub job_id: String`
+- `pub status: i32`
+- `pub duration_ms: u64`
+- `pub output: String`
+- `pub lines: u64`
+- `pub truncated: bool`
+- `pub out_file: Option<String>`
+- `pub files_changed: Vec<String>`
 
 Methods:
 
 - `pub fn success(&self) -> bool`
+
+### `TranscriptTurn`
+
+Single conversation turn in a host transcript.
+
+Fields:
+
+- `pub id: String`
+- `pub role: String`
+- `pub parts: Vec<Value>`
+
+Methods:
+
+- `pub fn new(id: &str, role: &str, parts: Vec<Value>) -> Self`
+
+### `TranscriptProposeResult`
+
+Outcome of [`Transcript::propose_edits`].
+
+Fields:
+
+- `pub status: String`
+- `pub sha256: String`
+
+Methods:
+
+- `pub fn is_adopted(&self) -> bool`
+
+### `TranscriptStats`
+
+Token and prefix-cache impact metrics returned by [`Transcript::stats`].
+
+Fields:
+
+- `pub invalidated_tokens: u64`
+- `pub preserved_prefix_tokens: u64`
+- `pub estimated_recache_microusd: u64`
+- `pub stats: BTreeMap<String, Value>`
+- `pub formatted: String`
 
 ### `VcDirEntry`
 

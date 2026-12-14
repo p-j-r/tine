@@ -12,7 +12,6 @@ path = "src/main.rs"
 [features]
 default = ["sim"]
 sim = ["tine_std/sim"]
-wasm-fastpath = ["tine_host/wasm-fastpath"]
 
 [dependencies]
 tine_std = { workspace = true, default-features = false }
@@ -24,4 +23,5 @@ tine_vm.workspace = true
 tine_snap.workspace = true
 tine_host.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true

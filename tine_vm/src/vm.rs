@@ -17,16 +17,15 @@ use tine_std::reply_schema::{self, DecodedVcRead, ReplyDecodeError};
 use tine_syntax::ast::{BinOp, UnaryOp};
 
 use crate::builtins::{
-    MethodAction, alloc_report_value_gc, eval_builtin_gc, eval_method_gc, lookup_value_to_key,
-    make_adapt_iter_gc, make_source_iter_gc, value_to_grant,
+    MethodAction, alloc_report_value_gc, estimate_builtin_fuel, estimate_method_fuel,
+    eval_builtin_gc, eval_method_gc, lookup_value_to_key, make_adapt_iter_gc, make_source_iter_gc,
+    value_to_grant,
 };
 use crate::caps::{CapEntry, CapTable, PendingHostCall, PendingHostCallKind};
 use crate::error::{
     FnFuelStats, HostCallReply, HostCallRequest, LimitKind, VmError, VmLimits, VmOutcome, VmPanic,
 };
-use crate::fastpath::{
-    FastPathError, FastPathHandler, FnExecMode, PathTable, json_to_typed_value_gc, value_to_json,
-};
+use crate::snapshot::PathTable;
 use crate::format_and_traits::{
     FmtContainerKind, FmtFrame, FmtValuePhase, FormatEvalState, FormatFinishTarget, LocalReader,
     LocalWriter, MutSliceTarget, ResolvedSlice, alloc_result_err_gc, alloc_result_ok_gc,
@@ -39,6 +38,7 @@ use crate::format_and_traits::{
 use crate::heap::{
     BASE_OBJ_BYTES, ClosureCapture, DebugBuilderKind, FutureState, GcHeapMut, GrantVal,
     HeapGcState, HeapObj, JsonRepr, MAP_ENTRY_BYTES, MeteredHeap, SLOT_BYTES,
+    compute_next_gc_bytes,
 };
 use crate::iter::{
     IterEvalState, IterFinishTarget, IterFrame, IterFramePhase, IterNode, StrPat, StrSliceRef,
@@ -267,8 +267,8 @@ fn vm_panic(msg: impl Into<String>) -> VmError {
 
 pub(crate) const PREEMPT_CHECK_INTERVAL: u32 = 1024;
 
-/// Deterministic, non-recursive Tine bytecode VM with metered heap, capabilities, fuel profiling, and T7 fastpath hook.
-pub struct Vm<'h> {
+/// Deterministic, non-recursive Tine bytecode VM with metered heap, capabilities, fuel profiling, and opaque capabilities.
+pub struct Vm {
     pub module: Arc<BcModule>,
     pub path_table: PathTable,
     pub limits: VmLimits,
@@ -286,7 +286,6 @@ pub struct Vm<'h> {
     pub stderr: String,
     pub fn_fuel_stats: Vec<FnFuelStats>,
     pub finished: bool,
-    pub(crate) fastpath_handler: Option<&'h mut dyn FastPathHandler>,
     pub binary_vc_payload: bool,
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) deadline: Option<Instant>,
@@ -295,7 +294,7 @@ pub struct Vm<'h> {
     pub(crate) preempt_check_countdown: u32,
 }
 
-impl<'h> Vm<'h> {
+impl Vm {
     /// Creates a VM initialized at `module.entry_fn`.
     pub fn new(
         module: impl Into<Arc<BcModule>>,
@@ -364,7 +363,6 @@ impl<'h> Vm<'h> {
                 calls: 0,
                 total_fuel: 0,
                 max_single_call_fuel: 0,
-                is_pure_fastpath_eligible: f.is_pure_fastpath_eligible,
             })
             .collect();
         let const_vals = vec![None; module.consts.len()];
@@ -417,7 +415,6 @@ impl<'h> Vm<'h> {
             stderr: String::new(),
             fn_fuel_stats,
             finished: false,
-            fastpath_handler: None,
             binary_vc_payload: false,
             cancel_flag: None,
             deadline: None,
@@ -425,14 +422,6 @@ impl<'h> Vm<'h> {
             last_limit_cap: None,
             preempt_check_countdown: PREEMPT_CHECK_INTERVAL,
         })
-    }
-
-    pub fn set_path_table(&mut self, path_table: PathTable) {
-        self.path_table = path_table;
-    }
-
-    pub fn set_fastpath_handler(&mut self, handler: &'h mut dyn FastPathHandler) {
-        self.fastpath_handler = Some(handler);
     }
 
     pub fn set_binary_vc_payload(&mut self, enabled: bool) {
@@ -532,21 +521,6 @@ impl<'h> Vm<'h> {
         Ok(())
     }
 
-    fn compact_for_fastpath_if_needed(&mut self) {
-        if self.fastpath_handler.is_some() && !self.gc.free_list.is_empty() {
-            crate::gc::compact_heap(
-                &mut self.heap,
-                &self.gc.freed_mask,
-                &mut self.frames,
-                &mut self.const_vals,
-                self.pending_host_call.as_mut(),
-            );
-            self.gc.free_list.clear();
-            self.gc.freed_mask.clear();
-            self.gc.freed_mask.resize(self.heap.slots.len(), false);
-        }
-    }
-
     fn check_preemption(&self) -> Result<(), VmError> {
         if self
             .cancel_flag
@@ -563,7 +537,6 @@ impl<'h> Vm<'h> {
 
     fn finish_with_error(&mut self, err: VmError) -> VmOutcome {
         self.finished = true;
-        self.compact_for_fastpath_if_needed();
         match err {
             VmError::Panic(p) => VmOutcome::Panic(p),
             VmError::Limit(k) => VmOutcome::LimitExceeded(k),
@@ -572,14 +545,44 @@ impl<'h> Vm<'h> {
         }
     }
 
+    /// Updates limits on a restored VM without clearing `finished`.
+    pub fn apply_restored_limits(&mut self, new_limits: VmLimits) -> Result<(), VmError> {
+        if self.heap.used_bytes > new_limits.max_memory_bytes {
+            return Err(VmError::SnapshotMismatch(format!(
+                "snapshot heap used_bytes {} exceeds restored limit {}",
+                self.heap.used_bytes, new_limits.max_memory_bytes
+            )));
+        }
+        if self.frames.len() > new_limits.max_recursion_depth {
+            return Err(VmError::SnapshotMismatch(format!(
+                "snapshot frame depth {} exceeds restored limit {}",
+                self.frames.len(), new_limits.max_recursion_depth
+            )));
+        }
+        self.limits = new_limits.clone();
+        self.heap.max_memory_bytes = new_limits.max_memory_bytes;
+        self.gc.next_gc_bytes =
+            compute_next_gc_bytes(self.heap.used_bytes, new_limits.max_memory_bytes);
+        Ok(())
+    }
+
+    /// Raises resource limits on a VM that stopped due to a recoverable
+    /// `LimitKind::Fuel` or `LimitKind::Memory` limit, clearing `finished` so execution resumes.
+    pub fn resume_after_limit(&mut self, new_limits: VmLimits) -> Result<(), VmError> {
+        if self.frames.is_empty() {
+            return Err(VmError::AlreadyFinished);
+        }
+        self.apply_restored_limits(new_limits)?;
+        self.finished = false;
+        Ok(())
+    }
+
     /// Runs the VM until completion, panic, resource limit, or next host call suspension.
     pub fn run(&mut self) -> VmOutcome {
-        let out = match self.run_inner() {
+        match self.run_inner() {
             Ok(outcome) => outcome,
-            Err(err) => return self.finish_with_error(err),
-        };
-        self.compact_for_fastpath_if_needed();
-        out
+            Err(err) => self.finish_with_error(err),
+        }
     }
 
     /// Runs to completion using a synchronous [`HostBackend`], driving any suspended host calls.
@@ -613,10 +616,29 @@ impl<'h> Vm<'h> {
             return self.finish_with_error(err);
         }
         if let Some(req) = self.pending_host_call.as_ref().map(|p| p.request.clone()) {
-            self.compact_for_fastpath_if_needed();
             return VmOutcome::HostCall(req);
         }
         self.run()
+    }
+
+    /// Applies a single host reply without immediately continuing VM bytecode execution,
+    /// allowing callers (e.g. `HostServer`) to record the consumed reply before `run()`.
+    ///
+    /// Returns `Ok(Some(VmOutcome::HostCall(req)))` if the pending call immediately chained
+    /// into another host call (such as multi-step `rand.shuffle`), `Ok(None)` when the reply
+    /// was delivered and the caller should call `run()`, or `Err(outcome)` if reply decoding failed.
+    pub fn resume_reply_step(
+        &mut self,
+        reply: HostCallReply,
+        payload: Option<Vec<u8>>,
+    ) -> Result<Option<VmOutcome>, VmOutcome> {
+        if let Err(err) = self.resume_inner(reply, payload) {
+            return Err(self.finish_with_error(err));
+        }
+        if let Some(req) = self.pending_host_call.as_ref().map(|p| p.request.clone()) {
+            return Ok(Some(VmOutcome::HostCall(req)));
+        }
+        Ok(None)
     }
 
     fn resume_inner(
@@ -628,6 +650,7 @@ impl<'h> Vm<'h> {
             return Err(VmError::NotSuspended);
         };
         if self.finished {
+            self.pending_host_call = Some(pending);
             return Err(VmError::AlreadyFinished);
         }
 
@@ -637,7 +660,24 @@ impl<'h> Vm<'h> {
             inner,
         } = pending.kind
         {
-            let val = self.decode_pending_reply(&inner, &pending.request, reply, payload)?;
+            let val = match self.decode_pending_reply(&inner, &pending.request, reply, payload) {
+                Ok(v) => v,
+                Err(err) => {
+                    if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory)) {
+                        self.pending_host_call = Some(PendingHostCall {
+                            dst: pending.dst,
+                            request: pending.request,
+                            cap_id: pending.cap_id,
+                            kind: PendingHostCallKind::JoinCapReply {
+                                future_id,
+                                join_frame_idx,
+                                inner,
+                            },
+                        });
+                    }
+                    return Err(err);
+                }
+            };
             if let HeapObj::Future(st) = self.heap.get_mut(future_id)? {
                 *st = FutureState::Ready(val);
             }
@@ -658,7 +698,25 @@ impl<'h> Vm<'h> {
         {
             match reply {
                 Err(e) => {
-                    let res = self.alloc_err(&e)?;
+                    let res = match self.alloc_err(&e) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory)) {
+                                self.pending_host_call = Some(PendingHostCall {
+                                    dst: pending.dst,
+                                    request: pending.request,
+                                    cap_id: pending.cap_id,
+                                    kind: PendingHostCallKind::RandShuffle {
+                                        rand_cap_id,
+                                        slice_place,
+                                        i,
+                                        len,
+                                    },
+                                });
+                            }
+                            return Err(err);
+                        }
+                    };
                     self.write_current_reg(pending.dst, res)?;
                     self.yield_join_slot_after_host_call()?;
                     return Ok(());
@@ -693,6 +751,9 @@ impl<'h> Vm<'h> {
                         return Err(VmError::InvalidBytecode(
                             "RandShuffle index out of bounds".into(),
                         ));
+                    }
+                    if i <= 1 {
+                        self.ensure_memory_for(64)?;
                     }
                     match self.heap.get_mut(target.hid)? {
                         HeapObj::Vec(v) | HeapObj::Array(v) => {
@@ -740,7 +801,15 @@ impl<'h> Vm<'h> {
         }
 
         let result_val =
-            self.decode_pending_reply(&pending.kind, &pending.request, reply, payload)?;
+            match self.decode_pending_reply(&pending.kind, &pending.request, reply, payload) {
+                Ok(v) => v,
+                Err(err) => {
+                    if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory)) {
+                        self.pending_host_call = Some(pending);
+                    }
+                    return Err(err);
+                }
+            };
         self.write_current_reg(pending.dst, result_val)?;
         self.yield_join_slot_after_host_call()?;
         Ok(())
@@ -845,9 +914,29 @@ impl<'h> Vm<'h> {
             }
             PendingHostCallKind::TranscriptRead => {
                 match map_schema_decode(reply_schema::decode_transcript_read(&jval))? {
-                    Ok(s) => {
-                        self.ensure_memory_for(24u64.saturating_add(s.len() as u64))?;
-                        Ok(Value::Heap(self.alloc_str(s)?))
+                    Ok(turns) => {
+                        let needed = (turns.len() as u64).saturating_mul(96).saturating_add(32);
+                        self.ensure_memory_for(needed)?;
+                        let _ = self.heap.precheck_array_bytes(turns.len(), SLOT_BYTES)?;
+                        let mut turn_vals = Vec::with_capacity(turns.len());
+                        for t in turns {
+                            let id_hid = self.alloc_str(t.id)?;
+                            let role_hid = self.alloc_str(t.role)?;
+                            let mut part_vals = Vec::with_capacity(t.parts.len());
+                            for p in &t.parts {
+                                part_vals.push(self.alloc_std_json(p)?);
+                            }
+                            let parts_hid = self.alloc_obj(HeapObj::Vec(part_vals))?;
+                            let mut fields = BTreeMap::new();
+                            fields.insert("id".to_string(), Value::Heap(id_hid));
+                            fields.insert("role".to_string(), Value::Heap(role_hid));
+                            fields.insert("parts".to_string(), Value::Heap(parts_hid));
+                            turn_vals.push(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
+                                kind: CapTyKind::TranscriptTurn,
+                                fields,
+                            })?));
+                        }
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::Vec(turn_vals))?))
                     }
                     Err(e) => Err(e),
                 }
@@ -886,8 +975,48 @@ impl<'h> Vm<'h> {
                     .map(Value::Bool)
             }
             PendingHostCallKind::TranscriptPropose => {
-                map_schema_decode(reply_schema::decode_transcript_propose(&jval))?
-                    .map(Value::Bool)
+                match map_schema_decode(reply_schema::decode_transcript_propose_edits(&jval))? {
+                    Ok(res) => {
+                        let st_hid = self.alloc_str(res.status)?;
+                        let sha_hid = self.alloc_str(res.sha256)?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("status".to_string(), Value::Heap(st_hid));
+                        fields.insert("sha256".to_string(), Value::Heap(sha_hid));
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
+                            kind: CapTyKind::TranscriptProposeResult,
+                            fields,
+                        })?))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            PendingHostCallKind::TranscriptStats => {
+                match map_schema_decode(reply_schema::decode_transcript_stats(&jval))? {
+                    Ok(st) => {
+                        let stats_hid = self.alloc_std_json_map(&st.stats)?;
+                        let fmt_hid = self.alloc_str(st.formatted)?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert(
+                            "invalidated_tokens".to_string(),
+                            Value::U64(st.invalidated_tokens),
+                        );
+                        fields.insert(
+                            "preserved_prefix_tokens".to_string(),
+                            Value::U64(st.preserved_prefix_tokens),
+                        );
+                        fields.insert(
+                            "estimated_recache_microusd".to_string(),
+                            Value::U64(st.estimated_recache_microusd),
+                        );
+                        fields.insert("stats".to_string(), Value::Heap(stats_hid));
+                        fields.insert("formatted".to_string(), Value::Heap(fmt_hid));
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
+                            kind: CapTyKind::TranscriptStats,
+                            fields,
+                        })?))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             PendingHostCallKind::DirReadDir => {
                 match map_schema_decode(reply_schema::decode_dir_read_dir(req_cap, &jval))? {
@@ -1004,32 +1133,96 @@ impl<'h> Vm<'h> {
                 }
             }
             PendingHostCallKind::JudgeAsk => {
-                match map_schema_decode(reply_schema::decode_judge_ask(&jval))? {
-                    Ok(decoded) => {
-                        let needed = (decoded.verdicts.len() as u64)
-                            .saturating_mul(64)
-                            .saturating_add(24);
+                match map_schema_decode(reply_schema::decode_judge_reply(req_method, &jval))? {
+                    Ok(resp) => {
+                        let needed = (resp.answers.len() as u64)
+                            .saturating_mul(160)
+                            .saturating_add(64);
                         self.ensure_memory_for(needed)?;
-                        let _ = self.heap.precheck_array_bytes(decoded.verdicts.len(), 64)?;
-                        let mut vs = Vec::with_capacity(decoded.verdicts.len());
-                        for v in decoded.verdicts {
-                            let qhid = self.alloc_str(v.question)?;
-                            let rhid = self.alloc_str(v.reason)?;
-                            let mut fields = BTreeMap::new();
-                            fields.insert("question".to_string(), Value::Heap(qhid));
-                            fields.insert("answer".to_string(), Value::Bool(v.answer));
-                            fields.insert("reason".to_string(), Value::Heap(rhid));
-                            let vhid = self.alloc_obj(HeapObj::CapStruct {
-                                kind: CapTyKind::Verdict,
-                                fields,
+                        let mut answers_map = BTreeMap::new();
+                        for (key, ans) in resp.answers {
+                            let key_hid = self.alloc_str(key.clone())?;
+                            let id_hid = self.alloc_str(ans.id)?;
+                            let kind_hid = self.alloc_str(ans.kind)?;
+                            let ans_val = self.alloc_std_json(&ans.answer)?;
+                            let mut afields = BTreeMap::new();
+                            afields.insert("id".to_string(), Value::Heap(id_hid));
+                            afields.insert("kind".to_string(), Value::Heap(kind_hid));
+                            afields.insert("answer".to_string(), ans_val);
+                            afields.insert("prob".to_string(), Value::F64(ans.prob));
+                            afields.insert("calibrated".to_string(), Value::Bool(ans.calibrated));
+                            let ahid = self.alloc_obj(HeapObj::CapStruct {
+                                kind: CapTyKind::JudgeAnswer,
+                                fields: afields,
                             })?;
-                            vs.push(Value::Heap(vhid));
+                            answers_map.insert(
+                                ValueKey::String(key),
+                                (Value::Heap(key_hid), Value::Heap(ahid)),
+                            );
                         }
-                        let vec_hid = self.alloc_obj(HeapObj::Vec(vs))?;
+                        let answers_hid = self.alloc_obj(HeapObj::BTreeMap(answers_map))?;
+                        let backend_hid = self.alloc_str(resp.backend)?;
+                        let meta_opt = match resp.metadata {
+                            Some(m) => Some(Value::Heap(self.alloc_std_json_map(&m)?)),
+                            None => None,
+                        };
+                        let meta_hid = self.alloc_obj(HeapObj::Option(meta_opt))?;
                         let mut fields = BTreeMap::new();
-                        fields.insert("verdicts".to_string(), Value::Heap(vec_hid));
+                        fields.insert("answers".to_string(), Value::Heap(answers_hid));
+                        fields.insert("calibrated".to_string(), Value::Bool(resp.calibrated));
+                        fields.insert("backend".to_string(), Value::Heap(backend_hid));
+                        fields.insert("cached".to_string(), Value::Bool(resp.cached));
+                        fields.insert("latency_ms".to_string(), Value::U64(resp.latency_ms));
+                        fields.insert("metadata".to_string(), Value::Heap(meta_hid));
                         Ok(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
-                            kind: CapTyKind::Verdicts,
+                            kind: CapTyKind::JudgeResponse,
+                            fields,
+                        })?))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            PendingHostCallKind::JudgeCheckCommand => {
+                match map_schema_decode(reply_schema::decode_judge_check_command(&jval))? {
+                    Ok(cc) => {
+                        let decision_hid = self.alloc_str(cc.decision)?;
+                        let fc_hid =
+                            self.alloc_obj(HeapObj::Option(cc.fail_closed.map(Value::Bool)))?;
+                        let reason_opt = match &cc.reason {
+                            Some(r) => Some(self.alloc_std_json(r)?),
+                            None => None,
+                        };
+                        let reason_hid = self.alloc_obj(HeapObj::Option(reason_opt))?;
+                        let meta_opt = match cc.metadata {
+                            Some(md) => {
+                                let pi_hid = self.alloc_obj(HeapObj::Option(
+                                    md.prompt_injection.map(Value::Bool),
+                                ))?;
+                                let pe_hid = self.alloc_obj(HeapObj::Option(
+                                    md.parse_error.map(Value::Bool),
+                                ))?;
+                                let mut mfields = BTreeMap::new();
+                                mfields.insert("prompt_injection".to_string(), Value::Heap(pi_hid));
+                                mfields.insert("parse_error".to_string(), Value::Heap(pe_hid));
+                                Some(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
+                                    kind: CapTyKind::CommandCheckMetadata,
+                                    fields: mfields,
+                                })?))
+                            }
+                            None => None,
+                        };
+                        let meta_hid = self.alloc_obj(HeapObj::Option(meta_opt))?;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("decision".to_string(), Value::Heap(decision_hid));
+                        fields.insert("allowed".to_string(), Value::Bool(cc.allowed));
+                        fields.insert("fast_path".to_string(), Value::Bool(cc.fast_path));
+                        fields.insert("cached".to_string(), Value::Bool(cc.cached));
+                        fields.insert("fail_closed".to_string(), Value::Heap(fc_hid));
+                        fields.insert("latency_us".to_string(), Value::U64(cc.latency_us));
+                        fields.insert("reason".to_string(), Value::Heap(reason_hid));
+                        fields.insert("metadata".to_string(), Value::Heap(meta_hid));
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
+                            kind: CapTyKind::CommandCheckResult,
                             fields,
                         })?))
                     }
@@ -1037,14 +1230,33 @@ impl<'h> Vm<'h> {
                 }
             }
             PendingHostCallKind::ExecRun => {
-                match map_schema_decode(reply_schema::decode_exec_run(&jval))? {
+                match map_schema_decode(reply_schema::decode_exec_reply(req_method, &jval))? {
                     Ok(res) => {
-                        let out_hid = self.alloc_str(res.stdout)?;
-                        let err_hid = self.alloc_str(res.stderr)?;
+                        let needed = (res.output.len() as u64)
+                            .saturating_add((res.files_changed.len() as u64).saturating_mul(48))
+                            .saturating_add(96);
+                        self.ensure_memory_for(needed)?;
+                        let job_hid = self.alloc_str(res.job_id)?;
+                        let out_hid = self.alloc_str(res.output)?;
+                        let out_file_opt = match res.out_file {
+                            Some(s) => Some(Value::Heap(self.alloc_str(s)?)),
+                            None => None,
+                        };
+                        let out_file_hid = self.alloc_obj(HeapObj::Option(out_file_opt))?;
+                        let mut fc_vals = Vec::with_capacity(res.files_changed.len());
+                        for p in res.files_changed {
+                            fc_vals.push(Value::Heap(self.alloc_str(p)?));
+                        }
+                        let fc_hid = self.alloc_obj(HeapObj::Vec(fc_vals))?;
                         let mut fields = BTreeMap::new();
-                        fields.insert("exit_code".to_string(), Value::I32(res.exit_code));
-                        fields.insert("stdout".to_string(), Value::Heap(out_hid));
-                        fields.insert("stderr".to_string(), Value::Heap(err_hid));
+                        fields.insert("job_id".to_string(), Value::Heap(job_hid));
+                        fields.insert("status".to_string(), Value::I32(res.status));
+                        fields.insert("duration_ms".to_string(), Value::U64(res.duration_ms));
+                        fields.insert("output".to_string(), Value::Heap(out_hid));
+                        fields.insert("lines".to_string(), Value::U64(res.lines));
+                        fields.insert("truncated".to_string(), Value::Bool(res.truncated));
+                        fields.insert("out_file".to_string(), Value::Heap(out_file_hid));
+                        fields.insert("files_changed".to_string(), Value::Heap(fc_hid));
                         Ok(Value::Heap(self.alloc_obj(HeapObj::CapStruct {
                             kind: CapTyKind::ExecResult,
                             fields,
@@ -1474,10 +1686,17 @@ impl<'h> Vm<'h> {
                     VmError::InvalidBytecode(format!("pc {pc} out of bounds in function {fn_idx}"))
                 })?;
 
+            let saved_pc = pc;
             self.frames[top_idx].pc += 1;
-            self.charge_fuel(1)?;
+            if let Err(err) = self.charge_fuel(1) {
+                if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory)) {
+                    self.frames[top_idx].pc = saved_pc;
+                }
+                return Err(err);
+            }
 
-            match self.exec_op(fn_idx, pc as u32, op) {
+            let mut post_commit = false;
+            match self.exec_op(fn_idx, pc as u32, op, &mut post_commit) {
                 Ok(Some(ret_val)) => {
                     self.finished = true;
                     return Ok(VmOutcome::Finished(ret_val));
@@ -1493,6 +1712,12 @@ impl<'h> Vm<'h> {
                     return Err(VmError::Panic(p));
                 }
                 Err(e) => {
+                    if !post_commit
+                        && matches!(e, VmError::Limit(LimitKind::Fuel | LimitKind::Memory))
+                        && self.frames.len().saturating_sub(1) == top_idx
+                    {
+                        self.frames[top_idx].pc = saved_pc;
+                    }
                     if let VmError::InvalidBytecode(msg) = e {
                         let func = &self.module.functions[fn_idx as usize];
                         let op_ref = &func.code[pc];
@@ -1684,69 +1909,11 @@ impl<'h> Vm<'h> {
 
     fn invoke_fn(
         &mut self,
-        dst: Reg,
+        _dst: Reg,
         fn_idx: FnIdx,
         args: Vec<Value>,
         return_target: ReturnTarget,
     ) -> Result<(), VmError> {
-        if self.path_table.mode(fn_idx) == FnExecMode::Compiled {
-            let fdesc = self.module.functions.get(fn_idx as usize).ok_or_else(|| {
-                VmError::InvalidBytecode(format!("invalid fn_idx {fn_idx}"))
-            })?;
-            let param_tys = fdesc.param_tys.clone();
-            let ret_ty = fdesc.ret_ty.clone();
-            let mut jargs = Vec::with_capacity(args.len());
-            for (i, a) in args.iter().enumerate() {
-                jargs.push(value_to_json(
-                    &self.module,
-                    &self.heap,
-                    param_tys.get(i),
-                    a,
-                    0,
-                )?);
-            }
-            let remaining_fuel = self.limits.max_fuel.saturating_sub(self.fuel_used);
-            let remaining_mem = self
-                .heap
-                .max_memory_bytes
-                .saturating_sub(self.heap.used_bytes);
-            let Some(handler) = self.fastpath_handler.as_deref_mut() else {
-                return Err(VmError::FastPath(format!(
-                    "function {fn_idx} configured as Compiled without FastPathHandler"
-                )));
-            };
-            let (ret_json, consumed_fuel) = match handler.call_compiled_with_budget(
-                fn_idx,
-                &jargs,
-                remaining_fuel,
-                remaining_mem,
-            ) {
-                Ok(pair) => pair,
-                Err(FastPathError::Panic(msg)) => return Err(vm_panic(msg)),
-                Err(FastPathError::Limit(k)) => return Err(VmError::Limit(k)),
-                Err(FastPathError::Runtime(msg)) => return Err(VmError::FastPath(msg)),
-            };
-            let fuel_delta = consumed_fuel.max(1);
-            self.fuel_used = self.fuel_used.saturating_add(fuel_delta);
-            if self.fuel_used > self.limits.max_fuel {
-                return Err(VmError::Limit(LimitKind::Fuel));
-            }
-            let ret_val = json_to_typed_value_gc(
-                &self.module,
-                &mut GcHeapMut::new(&mut self.heap, &mut self.gc),
-                &ret_ty,
-                &ret_json,
-                0,
-            )?;
-            if let Some(stats) = self.fn_fuel_stats.get_mut(fn_idx as usize) {
-                stats.calls += 1;
-                stats.total_fuel = stats.total_fuel.saturating_add(fuel_delta);
-                if fuel_delta > stats.max_single_call_fuel {
-                    stats.max_single_call_fuel = fuel_delta;
-                }
-            }
-            return self.deliver_inline_return(dst, return_target, ret_val);
-        }
         self.push_call_frame(fn_idx, args, Vec::new(), return_target)
     }
 
@@ -1902,7 +2069,13 @@ impl<'h> Vm<'h> {
         }
     }
 
-    fn exec_op(&mut self, _fn_idx: FnIdx, _pc: u32, op: Op) -> Result<Option<Value>, VmError> {
+    fn exec_op(
+        &mut self,
+        _fn_idx: FnIdx,
+        _pc: u32,
+        op: Op,
+        post_commit: &mut bool,
+    ) -> Result<Option<Value>, VmError> {
         let top_idx = self.frames.len() - 1;
         match op {
             Op::LoadUnit { dst } => self.write_current_reg(dst, Value::Unit)?,
@@ -1987,9 +2160,9 @@ impl<'h> Vm<'h> {
             }
             Op::CloneVal { dst, src } => {
                 self.ensure_memory_for(BASE_OBJ_BYTES)?;
+                self.charge_fuel(3)?;
                 let v = self.read_current_reg(src)?;
                 let cloned = self.clone_val_deep(&v)?;
-                self.charge_fuel(3)?;
                 self.write_current_reg(dst, cloned)?;
             }
             Op::MakeTuple { dst, elems } => {
@@ -2014,12 +2187,12 @@ impl<'h> Vm<'h> {
                     .saturating_add(BASE_OBJ_BYTES);
                 self.ensure_memory_for(needed)?;
                 let _ = self.heap.precheck_array_bytes(count, SLOT_BYTES)?;
+                self.charge_fuel((count as u64) / 4)?;
                 let elem = self.read_current_reg(val)?;
                 let mut vs = Vec::with_capacity(count);
                 for _ in 0..count {
                     vs.push(self.clone_val_deep(&elem)?);
                 }
-                self.charge_fuel((count as u64) / 4)?;
                 let hid = self.alloc_obj(HeapObj::Array(vs))?;
                 self.write_current_reg(dst, Value::Heap(hid))?;
             }
@@ -2039,12 +2212,12 @@ impl<'h> Vm<'h> {
                     .saturating_add(BASE_OBJ_BYTES);
                 self.ensure_memory_for(needed)?;
                 let _ = self.heap.precheck_array_bytes(cnt, SLOT_BYTES)?;
+                self.charge_fuel((cnt as u64) / 4)?;
                 let elem = self.read_current_reg(val)?;
                 let mut vs = Vec::with_capacity(cnt);
                 for _ in 0..cnt {
                     vs.push(self.clone_val_deep(&elem)?);
                 }
-                self.charge_fuel((cnt as u64) / 4)?;
                 let hid = self.alloc_obj(HeapObj::Vec(vs))?;
                 self.write_current_reg(dst, Value::Heap(hid))?;
             }
@@ -2518,6 +2691,11 @@ impl<'h> Vm<'h> {
                 }
             }
             Op::Return(reg) => {
+                if let ReturnTarget::MapEntryOrInsert { map_hid, .. } =
+                    self.frames[top_idx].return_target
+                {
+                    self.heap.ensure_growth(map_hid, MAP_ENTRY_BYTES)?;
+                }
                 let ret_val = self.read_current_reg(reg)?;
                 if let Some(frame) = self.frames.last_mut() {
                     for (idx, slot) in frame.regs.iter_mut().enumerate() {
@@ -2793,8 +2971,8 @@ impl<'h> Vm<'h> {
                         }));
                     }
                     MethodReceiverKind::Value => {
-                        let inner = match self.heap.get(box_hid)? {
-                            HeapObj::Box(inner) => inner.clone(),
+                        let inner = match self.heap.get_mut(box_hid)? {
+                            HeapObj::Box(inner) => std::mem::replace(inner, Value::Unit),
                             other => {
                                 return Err(VmError::InvalidBytecode(format!(
                                     "DynTrait box_hid not Box: {other:?}"
@@ -2823,6 +3001,15 @@ impl<'h> Vm<'h> {
                 if let Some(needed) = estimate_builtin_alloc_bytes(&path, &avals) {
                     self.ensure_memory_for(needed)?;
                 }
+                let pre_fuel = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    estimate_builtin_fuel(&self.module, &self.heap, &locals, &path, &avals)
+                };
+                if pre_fuel > 0 {
+                    self.charge_fuel(pre_fuel)?;
+                }
                 let (val, extra_fuel) = {
                     let mut locals = MutLocals {
                         frames: &mut self.frames,
@@ -2838,8 +3025,12 @@ impl<'h> Vm<'h> {
                         &avals,
                     )?
                 };
-                self.charge_fuel(extra_fuel)?;
                 self.write_current_reg(dst, val)?;
+                *post_commit = true;
+                let rem_fuel = extra_fuel.saturating_sub(pre_fuel);
+                if rem_fuel > 0 {
+                    self.charge_fuel(rem_fuel)?;
+                }
             }
             Op::CallMethod {
                 dst,
@@ -2879,6 +3070,23 @@ impl<'h> Vm<'h> {
                 if let Some(needed) = estimate_method_alloc_bytes(&owner, &method, &avals) {
                     self.ensure_memory_for(needed)?;
                 }
+                let pre_fuel = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    estimate_method_fuel(
+                        &self.module,
+                        &self.heap,
+                        &locals,
+                        &owner,
+                        &method,
+                        &recv,
+                        &avals,
+                    )
+                };
+                if pre_fuel > 0 {
+                    self.charge_fuel(pre_fuel)?;
+                }
                 let action = {
                     let mut locals = MutLocals {
                         frames: &mut self.frames,
@@ -2896,10 +3104,18 @@ impl<'h> Vm<'h> {
                         &avals,
                     )?
                 };
+                let charge_remaining = |vm: &mut Self, total: u64| -> Result<(), VmError> {
+                    let rem = total.saturating_sub(pre_fuel);
+                    if rem > 0 {
+                        vm.charge_fuel(rem)?;
+                    }
+                    Ok(())
+                };
                 match action {
                     MethodAction::Done { val, fuel } => {
-                        self.charge_fuel(fuel)?;
                         self.write_current_reg(dst, val)?;
+                        *post_commit = true;
+                        charge_remaining(self, fuel)?;
                     }
                     MethodAction::CallClosureThenReturnSelf {
                         closure_val,
@@ -2907,7 +3123,7 @@ impl<'h> Vm<'h> {
                         self_val,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.invoke_closure_val(
                             closure_val,
                             args,
@@ -2923,7 +3139,7 @@ impl<'h> Vm<'h> {
                         is_btree,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.invoke_closure_val(
                             closure_val,
                             args,
@@ -2941,7 +3157,7 @@ impl<'h> Vm<'h> {
                         closure,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.init_sort_by(dst, target, closure)?;
                     }
                     MethodAction::StartSortByKey {
@@ -2949,7 +3165,7 @@ impl<'h> Vm<'h> {
                         closure,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.init_sort_by_key(dst, target, closure)?;
                     }
                     MethodAction::StartFormatSingle {
@@ -2958,7 +3174,7 @@ impl<'h> Vm<'h> {
                         spec,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         match &mut finish {
                             FormatFinishTarget::WriteStringReg { dst: d }
                             | FormatFinishTarget::WriteBuilderRef { dst: d, .. }
@@ -2980,7 +3196,7 @@ impl<'h> Vm<'h> {
                         ret_ref,
                         fuel,
                     } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.frames[top_idx].active_fmt = Some(
                             FormatEvalState::for_debug_entries(
                                 builder_hid,
@@ -2993,7 +3209,7 @@ impl<'h> Vm<'h> {
                         );
                     }
                     MethodAction::CallUserFn { fn_idx, args, fuel } => {
-                        self.charge_fuel(fuel)?;
+                        charge_remaining(self, fuel)?;
                         self.invoke_fn(dst, fn_idx, args, ReturnTarget::WriteReg { dst })?;
                     }
                 }
@@ -3091,13 +3307,13 @@ impl<'h> Vm<'h> {
                 if next_out > self.limits.max_output_bytes {
                     return Err(VmError::Limit(LimitKind::Output));
                 }
+                self.charge_fuel(1 + (s.len() as u64) / 32)?;
                 self.output_bytes_used = next_out;
                 if is_err {
                     self.stderr.push_str(&s);
                 } else {
                     self.stdout.push_str(&s);
                 }
-                self.charge_fuel(1 + (s.len() as u64) / 32)?;
             }
             Op::AssertEqFail {
                 negate,
@@ -3173,8 +3389,9 @@ impl<'h> Vm<'h> {
                         ev.as_ref(),
                     )?
                 };
-                self.charge_fuel(fuel)?;
                 self.write_current_reg(dst, iter_val)?;
+                *post_commit = true;
+                self.charge_fuel(fuel)?;
             }
             Op::IterAdapt {
                 dst,
@@ -3198,8 +3415,9 @@ impl<'h> Vm<'h> {
                         av.as_ref(),
                     )?
                 };
-                self.charge_fuel(fuel)?;
                 self.write_current_reg(dst, iter_val)?;
+                *post_commit = true;
+                self.charge_fuel(fuel)?;
             }
             Op::IterNext { dst_opt, iter } => {
                 let iv = self.read_current_reg(iter)?;
@@ -4469,8 +4687,8 @@ impl<'h> Vm<'h> {
     ) -> Result<(), VmError> {
         // Non-async capability / companion-struct methods execute immediately without host calls
         if !is_async {
-            let res = self.exec_sync_cap_method(receiver, cap_type, method, args)?;
             self.charge_fuel(2)?;
+            let res = self.exec_sync_cap_method(receiver, cap_type, method, args)?;
             return self.write_current_reg(dst, res);
         }
 
@@ -4611,31 +4829,82 @@ impl<'h> Vm<'h> {
                 });
                 Ok(())
             }
-            ("Judge", "ask") => {
+            ("Judge", method @ ("ask" | "judge" | "noul" | "choice" | "score")) => {
                 let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
-                let (state, questions) = {
-                    let locals = ReadonlyLocals {
-                        frames: &self.frames,
+                let input = crate::json_conv::value_to_json(
+                    &self.module,
+                    &self.heap,
+                    Some(&CheckedTy::JsonValue),
+                    &args[0],
+                    0,
+                )?;
+                let opts_ty = CheckedTy::Option(Box::new(CheckedTy::BTreeMap {
+                    key: Box::new(CheckedTy::String),
+                    val: Box::new(CheckedTy::JsonValue),
+                }));
+                let (questions, opts_arg_idx) = if matches!(method, "ask" | "judge") {
+                    let qs = crate::json_conv::value_to_json(
+                        &self.module,
+                        &self.heap,
+                        Some(&CheckedTy::Vec(Box::new(CheckedTy::Cap(
+                            CapTyKind::JudgeQuestion,
+                        )))),
+                        &args[1],
+                        0,
+                    )?;
+                    (qs, 2usize)
+                } else if method == "choice" {
+                    let prompt = {
+                        let locals = ReadonlyLocals {
+                            frames: &self.frames,
+                        };
+                        read_str(&self.module, &self.heap, &locals, &args[1])?.to_string()
                     };
-                    let state = read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
-                    let qrs = resolve_slice(&self.module, &self.heap, &locals, &args[1])?;
-                    let mut qs = Vec::with_capacity(qrs.len());
-                    for i in 0..qrs.len() {
-                        let ev = read_slice_elem_at(&self.module, &self.heap, &qrs, i)?;
-                        let qs_item = read_str(&self.module, &self.heap, &locals, &ev)?.to_string();
-                        qs.push(JsonValue::String(qs_item));
-                    }
-                    (state, qs)
+                    let options = crate::json_conv::value_to_json(
+                        &self.module,
+                        &self.heap,
+                        Some(&CheckedTy::Vec(Box::new(CheckedTy::String))),
+                        &args[2],
+                        0,
+                    )?;
+                    let mut q = BTreeMap::new();
+                    q.insert("id".to_string(), JsonValue::String("q1".to_string()));
+                    q.insert("type".to_string(), JsonValue::String("choice".to_string()));
+                    q.insert("prompt".to_string(), JsonValue::String(prompt));
+                    q.insert("options".to_string(), options);
+                    (JsonValue::Array(vec![JsonValue::Object(q)]), 3usize)
+                } else {
+                    let prompt = {
+                        let locals = ReadonlyLocals {
+                            frames: &self.frames,
+                        };
+                        read_str(&self.module, &self.heap, &locals, &args[1])?.to_string()
+                    };
+                    let mut q = BTreeMap::new();
+                    q.insert("id".to_string(), JsonValue::String("q1".to_string()));
+                    q.insert("type".to_string(), JsonValue::String(method.to_string()));
+                    q.insert("prompt".to_string(), JsonValue::String(prompt));
+                    (JsonValue::Array(vec![JsonValue::Object(q)]), 2usize)
                 };
+                let opts = crate::json_conv::value_to_json(
+                    &self.module,
+                    &self.heap,
+                    Some(&opts_ty),
+                    &args[opts_arg_idx],
+                    0,
+                )?;
                 self.charge_global_host_call(Some(cap_id), "judge")?;
                 let mut req_args = BTreeMap::new();
-                req_args.insert("state".to_string(), JsonValue::String(state));
-                req_args.insert("questions".to_string(), JsonValue::Array(questions));
+                req_args.insert("input".to_string(), input);
+                req_args.insert("questions".to_string(), questions);
+                if opts != JsonValue::Null {
+                    req_args.insert("opts".to_string(), opts);
+                }
                 self.pending_host_call = Some(PendingHostCall {
                     dst,
                     request: HostCallRequest {
                         capability: "judge".to_string(),
-                        method: "ask".to_string(),
+                        method: method.to_string(),
                         args: JsonValue::Object(req_args),
                         payload: Vec::new(),
                     },
@@ -4644,7 +4913,31 @@ impl<'h> Vm<'h> {
                 });
                 Ok(())
             }
-            ("Exec", "run") => {
+            ("Judge", "check_command") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                let command = {
+                    let locals = ReadonlyLocals {
+                        frames: &self.frames,
+                    };
+                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                };
+                self.charge_global_host_call(Some(cap_id), "judge")?;
+                let mut req_args = BTreeMap::new();
+                req_args.insert("command".to_string(), JsonValue::String(command));
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "judge".to_string(),
+                        method: "check_command".to_string(),
+                        args: JsonValue::Object(req_args),
+                        payload: Vec::new(),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::JudgeCheckCommand,
+                });
+                Ok(())
+            }
+            ("Exec", method @ ("run" | "bash" | "exec")) => {
                 let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
                 let CapEntry::Exec { allowed, .. } = self.caps.get(cap_id)? else {
                     return Err(VmError::InvalidBytecode("expected Exec capability".into()));
@@ -4655,22 +4948,30 @@ impl<'h> Vm<'h> {
                     ))?;
                     return self.write_current_reg(dst, res);
                 }
-                let cmd = {
+                let command = {
                     let locals = ReadonlyLocals {
                         frames: &self.frames,
                     };
                     read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
                 };
-                let timeout_s = as_usize_vm(&args[1], "Exec::run timeout_s")? as u64;
+                let opts = crate::json_conv::value_to_json(
+                    &self.module,
+                    &self.heap,
+                    Some(&CheckedTy::Option(Box::new(CheckedTy::Cap(CapTyKind::ExecOpts)))),
+                    &args[1],
+                    0,
+                )?;
                 self.charge_global_host_call(Some(cap_id), "exec")?;
                 let mut req_args = BTreeMap::new();
-                req_args.insert("cmd".to_string(), JsonValue::String(cmd));
-                req_args.insert("timeout_s".to_string(), JsonValue::Int(timeout_s as i64));
+                req_args.insert("command".to_string(), JsonValue::String(command));
+                if opts != JsonValue::Null {
+                    req_args.insert("opts".to_string(), opts);
+                }
                 self.pending_host_call = Some(PendingHostCall {
                     dst,
                     request: HostCallRequest {
                         capability: "exec".to_string(),
-                        method: "run".to_string(),
+                        method: method.to_string(),
                         args: JsonValue::Object(req_args),
                         payload: Vec::new(),
                     },
@@ -4695,27 +4996,46 @@ impl<'h> Vm<'h> {
                 });
                 Ok(())
             }
-            ("Transcript", "propose") => {
+            ("Transcript", "propose_edits") => {
                 let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
-                let new_json = {
-                    let locals = ReadonlyLocals {
-                        frames: &self.frames,
-                    };
-                    read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
-                };
+                let arg = crate::json_conv::value_to_json(
+                    &self.module,
+                    &self.heap,
+                    Some(&CheckedTy::Vec(Box::new(CheckedTy::Cap(
+                        CapTyKind::TranscriptTurn,
+                    )))),
+                    &args[0],
+                    0,
+                )?;
                 self.charge_global_host_call(Some(cap_id), "transcript")?;
                 let mut req_args = BTreeMap::new();
-                req_args.insert("new_json".to_string(), JsonValue::String(new_json));
+                req_args.insert("arg".to_string(), arg);
                 self.pending_host_call = Some(PendingHostCall {
                     dst,
                     request: HostCallRequest {
                         capability: "transcript".to_string(),
-                        method: "propose".to_string(),
+                        method: "propose_edits".to_string(),
                         args: JsonValue::Object(req_args),
                         payload: Vec::new(),
                     },
                     cap_id: Some(cap_id),
                     kind: PendingHostCallKind::TranscriptPropose,
+                });
+                Ok(())
+            }
+            ("Transcript", "stats") => {
+                let cap_id = extract_cap_id(&self.module, &self.heap, &self.frames, receiver)?;
+                self.charge_global_host_call(Some(cap_id), "transcript")?;
+                self.pending_host_call = Some(PendingHostCall {
+                    dst,
+                    request: HostCallRequest {
+                        capability: "transcript".to_string(),
+                        method: "stats".to_string(),
+                        args: JsonValue::Object(BTreeMap::new()),
+                        payload: Vec::new(),
+                    },
+                    cap_id: Some(cap_id),
+                    kind: PendingHostCallKind::TranscriptStats,
                 });
                 Ok(())
             }
@@ -5902,32 +6222,108 @@ impl<'h> Vm<'h> {
                     ))),
                 }
             }
-            "Verdicts" => {
+            "JudgeAnswer" => {
                 let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
-                let Value::Heap(vhid) = peeled else {
-                    return Err(VmError::InvalidBytecode("Verdicts method on non-heap".into()));
+                let Value::Heap(ahid) = peeled else {
+                    return Err(VmError::InvalidBytecode("JudgeAnswer method on non-heap".into()));
                 };
-                let vec_hid = match self.heap.get(vhid)? {
-                    HeapObj::CapStruct { fields, .. } => match fields.get("verdicts") {
-                        Some(Value::Heap(h)) => *h,
-                        _ => return Err(VmError::InvalidBytecode("Verdicts missing field".into())),
-                    },
-                    _ => return Err(VmError::InvalidBytecode("expected Verdicts".into())),
-                };
-                let items = match self.heap.get(vec_hid)? {
-                    HeapObj::Vec(v) => v.clone(),
-                    _ => return Err(VmError::InvalidBytecode("Verdicts.verdicts not Vec".into())),
+                let ans = self.read_cap_struct_field(ahid, "answer")?;
+                let Value::Heap(jhid) = ans else {
+                    return Err(VmError::InvalidBytecode("JudgeAnswer.answer not Json".into()));
                 };
                 match method {
-                    "len" => Ok(Value::Usize(items.len() as u64)),
-                    "is_empty" => Ok(Value::Bool(items.is_empty())),
-                    "items" => Ok(Value::Ref(Place::heap(vec_hid, false))),
+                    "as_str" => {
+                        let opt = match self.heap.get(jhid)? {
+                            HeapObj::Json(JsonRepr::String(sh)) => {
+                                Some(Value::Ref(Place::heap(*sh, false)))
+                            }
+                            _ => None,
+                        };
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::Option(opt))?))
+                    }
+                    "as_bool" => {
+                        let opt = match self.heap.get(jhid)? {
+                            HeapObj::Json(JsonRepr::Bool(b)) => Some(Value::Bool(*b)),
+                            _ => None,
+                        };
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::Option(opt))?))
+                    }
+                    "as_f64" => {
+                        let opt = match self.heap.get(jhid)? {
+                            HeapObj::Json(JsonRepr::Int(i)) => Some(Value::F64(*i as f64)),
+                            HeapObj::Json(JsonRepr::Float(f)) => Some(Value::F64(*f)),
+                            _ => None,
+                        };
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::Option(opt))?))
+                    }
+                    "as_i64" => {
+                        let opt = match self.heap.get(jhid)? {
+                            HeapObj::Json(JsonRepr::Int(i)) => Some(Value::I64(*i)),
+                            HeapObj::Json(JsonRepr::Float(f)) => {
+                                let f = *f;
+                                if f.is_finite()
+                                    && f.fract() == 0.0
+                                    && f >= (i64::MIN as f64)
+                                    && f < 9_223_372_036_854_775_808.0
+                                {
+                                    Some(Value::I64(f as i64))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        Ok(Value::Heap(self.alloc_obj(HeapObj::Option(opt))?))
+                    }
+                    "is_yes" => Ok(Value::Bool(self.is_judge_answer_yes(ahid)?)),
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown JudgeAnswer method `{method}`"
+                    ))),
+                }
+            }
+            "JudgeResponse" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(rhid) = peeled else {
+                    return Err(VmError::InvalidBytecode("JudgeResponse method on non-heap".into()));
+                };
+                let map_hid = match self.heap.get(rhid)? {
+                    HeapObj::CapStruct { fields, .. } => match fields.get("answers") {
+                        Some(Value::Heap(h)) => *h,
+                        _ => return Err(VmError::InvalidBytecode("JudgeResponse missing answers".into())),
+                    },
+                    _ => return Err(VmError::InvalidBytecode("expected JudgeResponse".into())),
+                };
+                match method {
+                    "len" => {
+                        let len = match self.heap.get(map_hid)? {
+                            HeapObj::BTreeMap(m) => m.len() as u64,
+                            _ => return Err(VmError::InvalidBytecode("JudgeResponse.answers not BTreeMap".into())),
+                        };
+                        Ok(Value::Usize(len))
+                    }
+                    "is_empty" => {
+                        let empty = match self.heap.get(map_hid)? {
+                            HeapObj::BTreeMap(m) => m.is_empty(),
+                            _ => return Err(VmError::InvalidBytecode("JudgeResponse.answers not BTreeMap".into())),
+                        };
+                        Ok(Value::Bool(empty))
+                    }
                     "get" => {
-                        let idx = as_usize_vm(&args[0], "Verdicts::get")?;
-                        let opt = if idx < items.len() {
+                        let key = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                        };
+                        let vk = ValueKey::String(key);
+                        let found = match self.heap.get(map_hid)? {
+                            HeapObj::BTreeMap(m) => m.contains_key(&vk),
+                            _ => return Err(VmError::InvalidBytecode("JudgeResponse.answers not BTreeMap".into())),
+                        };
+                        let opt = if found {
                             Some(Value::Ref(Place {
-                                root: PlaceRoot::Heap(vec_hid),
-                                proj: vec![Projection::Index(idx)],
+                                root: PlaceRoot::Heap(map_hid),
+                                proj: vec![Projection::MapKey(vk)],
                                 is_mut: false,
                             }))
                         } else {
@@ -5936,26 +6332,123 @@ impl<'h> Vm<'h> {
                         Ok(Value::Heap(self.alloc_obj(HeapObj::Option(opt))?))
                     }
                     "all_yes" | "any_yes" => {
-                        let mut answers = Vec::with_capacity(items.len());
-                        for item in items {
-                            let Value::Heap(ih) = item else {
-                                return Err(VmError::InvalidBytecode("Verdict not heap".into()));
+                        let entries: Vec<Value> = match self.heap.get(map_hid)? {
+                            HeapObj::BTreeMap(m) => m.values().map(|(_, v)| v.clone()).collect(),
+                            _ => return Err(VmError::InvalidBytecode("JudgeResponse.answers not BTreeMap".into())),
+                        };
+                        let mut yes_flags = Vec::with_capacity(entries.len());
+                        for val in entries {
+                            let Value::Heap(ahid) = val else {
+                                return Err(VmError::InvalidBytecode("JudgeAnswer not heap".into()));
                             };
-                            let ans = self
-                                .read_cap_struct_field(ih, "answer")?
-                                .as_bool()
-                                .unwrap_or(false);
-                            answers.push(ans);
+                            yes_flags.push(self.is_judge_answer_yes(ahid)?);
                         }
                         let res = if method == "all_yes" {
-                            !answers.is_empty() && answers.into_iter().all(|b| b)
+                            !yes_flags.is_empty() && yes_flags.into_iter().all(|b| b)
                         } else {
-                            answers.into_iter().any(|b| b)
+                            yes_flags.into_iter().any(|b| b)
                         };
                         Ok(Value::Bool(res))
                     }
                     _ => Err(VmError::InvalidBytecode(format!(
-                        "unknown Verdicts method `{method}`"
+                        "unknown JudgeResponse method `{method}`"
+                    ))),
+                }
+            }
+            "CommandCheckResult" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(chid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "CommandCheckResult method on non-heap".into(),
+                    ));
+                };
+                match method {
+                    "is_allowed" => self.read_cap_struct_field(chid, "allowed"),
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown CommandCheckResult method `{method}`"
+                    ))),
+                }
+            }
+            "ExecOpts" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(ehid) = peeled else {
+                    return Err(VmError::InvalidBytecode("ExecOpts method on non-heap".into()));
+                };
+                match method {
+                    "cwd" => {
+                        let cwd = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            read_str(&self.module, &self.heap, &locals, &args[0])?.to_string()
+                        };
+                        let shid = self.alloc_str(cwd)?;
+                        let ohid = self.alloc_obj(HeapObj::Option(Some(Value::Heap(shid))))?;
+                        match self.heap.get_mut(ehid)? {
+                            HeapObj::CapStruct { fields, .. } => {
+                                fields.insert("cwd".to_string(), Value::Heap(ohid));
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected ExecOpts".into())),
+                        }
+                        Ok(Value::Heap(ehid))
+                    }
+                    "timeout_ms" => {
+                        let ms = as_u64_vm(&args[0], "ExecOpts::timeout_ms")?;
+                        let ohid = self.alloc_obj(HeapObj::Option(Some(Value::U64(ms))))?;
+                        match self.heap.get_mut(ehid)? {
+                            HeapObj::CapStruct { fields, .. } => {
+                                fields.insert("timeout_ms".to_string(), Value::Heap(ohid));
+                            }
+                            _ => return Err(VmError::InvalidBytecode("expected ExecOpts".into())),
+                        }
+                        Ok(Value::Heap(ehid))
+                    }
+                    "env" => {
+                        let (k, v) = {
+                            let locals = ReadonlyLocals {
+                                frames: &self.frames,
+                            };
+                            let k = read_str(&self.module, &self.heap, &locals, &args[0])?.to_string();
+                            let v = read_str(&self.module, &self.heap, &locals, &args[1])?.to_string();
+                            (k, v)
+                        };
+                        let existing_opt = self.read_cap_struct_field(ehid, "env")?;
+                        let existing_map_hid = match existing_opt {
+                            Value::Heap(ohid) => match self.heap.get(ohid)? {
+                                HeapObj::Option(Some(Value::Heap(mhid))) => Some(*mhid),
+                                HeapObj::Option(None) => None,
+                                _ => return Err(VmError::InvalidBytecode("ExecOpts.env invalid Option".into())),
+                            },
+                            _ => return Err(VmError::InvalidBytecode("ExecOpts.env not heap".into())),
+                        };
+                        let khid = self.alloc_str(k.clone())?;
+                        let vhid = self.alloc_str(v)?;
+                        let vk = ValueKey::String(k);
+                        if let Some(mhid) = existing_map_hid {
+                            self.heap.ensure_growth(mhid, MAP_ENTRY_BYTES)?;
+                            match self.heap.get_mut(mhid)? {
+                                HeapObj::BTreeMap(m) => {
+                                    m.insert(vk, (Value::Heap(khid), Value::Heap(vhid)));
+                                }
+                                _ => return Err(VmError::InvalidBytecode("ExecOpts.env not BTreeMap".into())),
+                            }
+                            self.heap.sync_slot_cost(mhid)?;
+                        } else {
+                            let mut map = BTreeMap::new();
+                            map.insert(vk, (Value::Heap(khid), Value::Heap(vhid)));
+                            let mhid = self.alloc_obj(HeapObj::BTreeMap(map))?;
+                            let ohid = self.alloc_obj(HeapObj::Option(Some(Value::Heap(mhid))))?;
+                            match self.heap.get_mut(ehid)? {
+                                HeapObj::CapStruct { fields, .. } => {
+                                    fields.insert("env".to_string(), Value::Heap(ohid));
+                                }
+                                _ => return Err(VmError::InvalidBytecode("expected ExecOpts".into())),
+                            }
+                        }
+                        Ok(Value::Heap(ehid))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown ExecOpts method `{method}`"
                     ))),
                 }
             }
@@ -5968,11 +6461,34 @@ impl<'h> Vm<'h> {
                 };
                 match method {
                     "success" => {
-                        let code = self.read_cap_struct_field(ehid, "exit_code")?;
+                        let code = self.read_cap_struct_field(ehid, "status")?;
                         Ok(Value::Bool(matches!(code, Value::I32(0))))
                     }
                     _ => Err(VmError::InvalidBytecode(format!(
                         "unknown ExecResult method `{method}`"
+                    ))),
+                }
+            }
+            "TranscriptProposeResult" => {
+                let peeled = peel_val_ref(&self.module, &self.heap, &self.frames, recv)?;
+                let Value::Heap(phid) = peeled else {
+                    return Err(VmError::InvalidBytecode(
+                        "TranscriptProposeResult method on non-heap".into(),
+                    ));
+                };
+                match method {
+                    "is_adopted" => {
+                        let st = self.read_cap_struct_field(phid, "status")?;
+                        let Value::Heap(shid) = st else {
+                            return Err(VmError::InvalidBytecode(
+                                "TranscriptProposeResult.status not string".into(),
+                            ));
+                        };
+                        let adopted = matches!(self.heap.get(shid)?, HeapObj::String(s) if s == "adopted");
+                        Ok(Value::Bool(adopted))
+                    }
+                    _ => Err(VmError::InvalidBytecode(format!(
+                        "unknown TranscriptProposeResult method `{method}`"
                     ))),
                 }
             }
@@ -5984,23 +6500,88 @@ impl<'h> Vm<'h> {
 
     // ── Non-Recursive Active Formatter Pipeline ───────────────────────────────
 
+    fn alloc_std_json(&mut self, val: &JsonValue) -> Result<Value, VmError> {
+        let mut wrapped = GcHeapMut::uncollected(&mut self.heap);
+        crate::json_conv::std_json_to_heap(&mut wrapped, val, 0)
+    }
+
+    fn alloc_std_json_map(&mut self, map: &BTreeMap<String, JsonValue>) -> Result<HeapId, VmError> {
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            let khid = self.alloc_str(k.clone())?;
+            let jval = self.alloc_std_json(v)?;
+            out.insert(ValueKey::String(k.clone()), (Value::Heap(khid), jval));
+        }
+        self.alloc_obj(HeapObj::BTreeMap(out))
+    }
+
+    fn is_judge_answer_yes(&self, ahid: HeapId) -> Result<bool, VmError> {
+        let ans = self.read_cap_struct_field(ahid, "answer")?;
+        let Value::Heap(jhid) = ans else {
+            return Ok(false);
+        };
+        match self.heap.get(jhid)? {
+            HeapObj::Json(JsonRepr::Bool(true)) => Ok(true),
+            HeapObj::Json(JsonRepr::String(sh)) => match self.heap.get(*sh)? {
+                HeapObj::String(s) => Ok(s == "yes"),
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
     fn drive_active_fmt(&mut self) -> Result<(), VmError> {
         let top_idx = self.frames.len() - 1;
         let mut state = self.frames[top_idx].active_fmt.take().ok_or_else(|| {
             VmError::InvalidBytecode("drive_active_fmt called without active_fmt".into())
         })?;
+        let res = self.drive_active_fmt_inner(top_idx, &mut state);
+        match res {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if self.frames[top_idx].active_fmt.is_none() {
+                    self.frames[top_idx].active_fmt = Some(state);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory))
+                    && self.frames.len().saturating_sub(1) == top_idx
+                    && self.frames[top_idx].active_fmt.is_none()
+                {
+                    self.frames[top_idx].active_fmt = Some(state);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn drive_active_fmt_inner(
+        &mut self,
+        top_idx: usize,
+        state: &mut FormatEvalState,
+    ) -> Result<bool, VmError> {
         loop {
             self.charge_fuel(1)?;
             if state.stack.is_empty() {
-                let final_str = state.last_str.take().unwrap_or_default();
-                match state.finish {
+                let final_len = state.last_str.as_deref().map_or(0, str::len);
+                match &state.finish {
                     FormatFinishTarget::WriteStringReg { dst } => {
-                        self.charge_fuel(4 + (final_str.len() as u64) / 16)?;
+                        let dst = *dst;
+                        self.charge_fuel(4 + (final_len as u64) / 16)?;
+                        let needed = BASE_OBJ_BYTES.saturating_add(final_len as u64);
+                        self.ensure_memory_for(needed)?;
+                        self.heap.precheck_bytes(needed)?;
+                        let final_str = state.last_str.take().unwrap_or_default();
                         let shid = self.alloc_str(final_str)?;
-                        return self.write_current_reg(dst, Value::Heap(shid));
+                        self.write_current_reg(dst, Value::Heap(shid))?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::WriteBuilderRef { ret_ref, dst } => {
-                        return self.write_current_reg(dst, ret_ref);
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::DebugStructField {
                         builder_hid,
@@ -6008,9 +6589,14 @@ impl<'h> Vm<'h> {
                         ret_ref,
                         dst,
                     } => {
-                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
-                        let add = (field_name.len() + final_str.len() + 32) as u64;
+                        let builder_hid = *builder_hid;
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        self.charge_fuel(3 + (final_len as u64) / 16)?;
+                        let add = (field_name.len() + final_len + 32) as u64;
                         self.heap.ensure_growth(builder_hid, add)?;
+                        let field_name = field_name.clone();
+                        let final_str = state.last_str.take().unwrap_or_default();
                         match self.heap.get_mut(builder_hid)? {
                             HeapObj::DebugBuilder(st) => {
                                 st.entries.push((Some(field_name), final_str));
@@ -6022,7 +6608,8 @@ impl<'h> Vm<'h> {
                             }
                         }
                         self.heap.sync_slot_cost(builder_hid)?;
-                        return self.write_current_reg(dst, ret_ref);
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::DebugTupleField {
                         builder_hid,
@@ -6034,9 +6621,13 @@ impl<'h> Vm<'h> {
                         ret_ref,
                         dst,
                     } => {
-                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        let builder_hid = *builder_hid;
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        self.charge_fuel(3 + (final_len as u64) / 16)?;
                         self.heap
-                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                            .ensure_growth(builder_hid, (final_len + 32) as u64)?;
+                        let final_str = state.last_str.take().unwrap_or_default();
                         match self.heap.get_mut(builder_hid)? {
                             HeapObj::DebugBuilder(st) => st.entries.push((None, final_str)),
                             other => {
@@ -6046,16 +6637,21 @@ impl<'h> Vm<'h> {
                             }
                         }
                         self.heap.sync_slot_cost(builder_hid)?;
-                        return self.write_current_reg(dst, ret_ref);
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::DebugMapKey {
                         builder_hid,
                         ret_ref,
                         dst,
                     } => {
-                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        let builder_hid = *builder_hid;
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        self.charge_fuel(3 + (final_len as u64) / 16)?;
                         self.heap
-                            .ensure_growth(builder_hid, (final_str.len() + 16) as u64)?;
+                            .ensure_growth(builder_hid, (final_len + 16) as u64)?;
+                        let final_str = state.last_str.take().unwrap_or_default();
                         match self.heap.get_mut(builder_hid)? {
                             HeapObj::DebugBuilder(st) => st.pending_key = Some(final_str),
                             other => {
@@ -6065,16 +6661,21 @@ impl<'h> Vm<'h> {
                             }
                         }
                         self.heap.sync_slot_cost(builder_hid)?;
-                        return self.write_current_reg(dst, ret_ref);
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::DebugMapValue {
                         builder_hid,
                         ret_ref,
                         dst,
                     } => {
-                        self.charge_fuel(3 + (final_str.len() as u64) / 16)?;
+                        let builder_hid = *builder_hid;
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        self.charge_fuel(3 + (final_len as u64) / 16)?;
                         self.heap
-                            .ensure_growth(builder_hid, (final_str.len() + 32) as u64)?;
+                            .ensure_growth(builder_hid, (final_len + 32) as u64)?;
+                        let final_str = state.last_str.take().unwrap_or_default();
                         match self.heap.get_mut(builder_hid)? {
                             HeapObj::DebugBuilder(st) => {
                                 let k = st.pending_key.take();
@@ -6087,7 +6688,8 @@ impl<'h> Vm<'h> {
                             }
                         }
                         self.heap.sync_slot_cost(builder_hid)?;
-                        return self.write_current_reg(dst, ret_ref);
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                     FormatFinishTarget::DebugMapEntry {
                         builder_hid,
@@ -6097,17 +6699,19 @@ impl<'h> Vm<'h> {
                         ret_ref,
                         dst,
                     } => {
-                        let spec = fmt_debug_spec(alternate);
+                        let spec = fmt_debug_spec(*alternate);
+                        let val_v_clone = val_v.clone();
+                        let final_str = state.last_str.take().unwrap_or_default();
                         state.finish = FormatFinishTarget::DebugMapEntry {
-                            builder_hid,
+                            builder_hid: *builder_hid,
                             key_str: Some(final_str),
-                            val_v: val_v.clone(),
-                            alternate,
-                            ret_ref,
-                            dst,
+                            val_v: val_v_clone.clone(),
+                            alternate: *alternate,
+                            ret_ref: ret_ref.clone(),
+                            dst: *dst,
                         };
                         state.stack.push(FmtFrame::Value {
-                            val: val_v,
+                            val: val_v_clone,
                             spec,
                             apply_outer_pad: true,
                             phase: FmtValuePhase::Start,
@@ -6121,9 +6725,20 @@ impl<'h> Vm<'h> {
                         dst,
                         ..
                     } => {
-                        self.charge_fuel(3 + ((k.len() + final_str.len()) as u64) / 16)?;
+                        let builder_hid = *builder_hid;
+                        let dst = *dst;
+                        let ret_ref = ret_ref.clone();
+                        let k_len = k.len();
+                        self.charge_fuel(3 + ((k_len + final_len) as u64) / 16)?;
                         self.heap
-                            .ensure_growth(builder_hid, (k.len() + final_str.len() + 32) as u64)?;
+                            .ensure_growth(builder_hid, (k_len + final_len + 32) as u64)?;
+                        let k = match &mut state.finish {
+                            FormatFinishTarget::DebugMapEntry { key_str, .. } => {
+                                key_str.take().unwrap_or_default()
+                            }
+                            _ => unreachable!(),
+                        };
+                        let final_str = state.last_str.take().unwrap_or_default();
                         match self.heap.get_mut(builder_hid)? {
                             HeapObj::DebugBuilder(st) => st.entries.push((Some(k), final_str)),
                             other => {
@@ -6133,7 +6748,8 @@ impl<'h> Vm<'h> {
                             }
                         }
                         self.heap.sync_slot_cost(builder_hid)?;
-                        return self.write_current_reg(dst, ret_ref);
+                        self.write_current_reg(dst, ret_ref)?;
+                        return Ok(true);
                     }
                 }
             }
@@ -6614,10 +7230,10 @@ impl<'h> Vm<'h> {
                         }
                     }
                     1 => {
-                        let s = state.last_str.take().unwrap_or_default();
                         if !*is_map {
-                            self.heap
-                                .ensure_growth(*builder_hid, (s.len() + 32) as u64)?;
+                            let s_len = state.last_str.as_deref().map_or(0, str::len);
+                            self.heap.ensure_growth(*builder_hid, (s_len + 32) as u64)?;
+                            let s = state.last_str.take().unwrap_or_default();
                             match self.heap.get_mut(*builder_hid)? {
                                 HeapObj::DebugBuilder(st) => st.entries.push((None, s)),
                                 other => {
@@ -6630,6 +7246,7 @@ impl<'h> Vm<'h> {
                             *step = 0;
                             StepAction::Continue
                         } else {
+                            let s = state.last_str.take().unwrap_or_default();
                             *pending_key = Some(s);
                             let v = pending_val.take().ok_or_else(|| {
                                 VmError::InvalidBytecode("DebugEntries missing map value".into())
@@ -6646,10 +7263,12 @@ impl<'h> Vm<'h> {
                         }
                     }
                     2 => {
+                        let vs_len = state.last_str.as_deref().map_or(0, str::len);
+                        let ks_len = pending_key.as_ref().map_or(0, |k| k.len());
+                        let add = ks_len + vs_len + 32;
+                        self.heap.ensure_growth(*builder_hid, add as u64)?;
                         let vs = state.last_str.take().unwrap_or_default();
                         let ks = pending_key.take();
-                        let add = ks.as_ref().map_or(0, |k| k.len()) + vs.len() + 32;
-                        self.heap.ensure_growth(*builder_hid, add as u64)?;
                         match self.heap.get_mut(*builder_hid)? {
                             HeapObj::DebugBuilder(st) => st.entries.push((ks, vs)),
                             other => {
@@ -6677,18 +7296,17 @@ impl<'h> Vm<'h> {
                     self_ref,
                     fmt_ref,
                 } => {
-                    self.frames[top_idx].active_fmt = Some(state);
-                    return self.invoke_fn(
+                    self.invoke_fn(
                         0,
                         fn_idx,
                         vec![self_ref, fmt_ref],
                         ReturnTarget::FmtAdvance,
-                    );
+                    )?;
+                    return Ok(false);
                 }
                 StepAction::PullIter { iter_hid } => {
-                    self.frames[top_idx].active_fmt = Some(state);
                     self.frames[top_idx].active_iter = Some(IterEvalState::for_fmt(iter_hid));
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -6759,6 +7377,7 @@ impl<'h> Vm<'h> {
                                 }
                             }
                         } else {
+                            self.ensure_memory_for(BASE_OBJ_BYTES + SLOT_BYTES)?;
                             let ohid = self.alloc_obj(HeapObj::Option(res_opt))?;
                             self.write_current_reg(dst_opt, Value::Heap(ohid))?;
                         }
@@ -6767,17 +7386,8 @@ impl<'h> Vm<'h> {
                         peekable_id,
                         dst_opt,
                     } => {
+                        self.ensure_memory_for(BASE_OBJ_BYTES + SLOT_BYTES)?;
                         let has_some = res_opt.is_some();
-                        match self.heap.get_mut(peekable_id)? {
-                            HeapObj::Iter(IterNode::Peekable { peeked, .. }) => {
-                                *peeked = Some(res_opt);
-                            }
-                            _ => {
-                                return Err(VmError::InvalidBytecode(
-                                    "WritePeek target not Peekable".into(),
-                                ));
-                            }
-                        }
                         let opt = if has_some {
                             Some(Value::Ref(Place {
                                 root: PlaceRoot::Heap(peekable_id),
@@ -6788,6 +7398,16 @@ impl<'h> Vm<'h> {
                             None
                         };
                         let ohid = self.alloc_obj(HeapObj::Option(opt))?;
+                        match self.heap.get_mut(peekable_id)? {
+                            HeapObj::Iter(IterNode::Peekable { peeked, .. }) => {
+                                *peeked = Some(res_opt);
+                            }
+                            _ => {
+                                return Err(VmError::InvalidBytecode(
+                                    "WritePeek target not Peekable".into(),
+                                ));
+                            }
+                        }
                         self.write_current_reg(dst_opt, Value::Heap(ohid))?;
                     }
                     IterFinishTarget::FeedFormat => {
@@ -6839,7 +7459,18 @@ impl<'h> Vm<'h> {
                         | IterNode::Once { .. }
                         | IterNode::Repeat { .. }
                         | IterNode::Empty => {
-                            let v = self.step_source_iter(iter_id, reverse)?;
+                            let v = match self.step_source_iter(iter_id, reverse) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    if matches!(
+                                        err,
+                                        VmError::Limit(LimitKind::Fuel | LimitKind::Memory)
+                                    ) {
+                                        self.frames[top_idx].active_iter = Some(state);
+                                    }
+                                    return Err(err);
+                                }
+                            };
                             state.stack.pop();
                             state.pending_value = Some(v);
                             self.frames[top_idx].active_iter = Some(state);
@@ -7155,13 +7786,23 @@ impl<'h> Vm<'h> {
                     self.frames[top_idx].active_iter = Some(state);
                 }
                 IterFramePhase::CopiedWait | IterFramePhase::ClonedWait => {
-                    let child_res = state.pending_value.take().unwrap_or(None);
+                    let child_res = state.pending_value.as_ref().and_then(|o| o.as_ref());
                     let out = match child_res {
                         None => None,
                         Some(v) => {
-                            let peeled =
-                                peel_val_ref(&self.module, &self.heap, &self.frames, &v)?;
-                            Some(self.clone_val_deep(&peeled)?)
+                            let derefed = self.deref_read_val(v)?;
+                            match self.clone_val_deep(&derefed) {
+                                Ok(c) => Some(c),
+                                Err(err) => {
+                                    if matches!(
+                                        err,
+                                        VmError::Limit(LimitKind::Fuel | LimitKind::Memory)
+                                    ) {
+                                        self.frames[top_idx].active_iter = Some(state);
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
                     };
                     state.stack.pop();
@@ -7169,6 +7810,12 @@ impl<'h> Vm<'h> {
                     self.frames[top_idx].active_iter = Some(state);
                 }
                 IterFramePhase::EnumerateWait => {
+                    if state.pending_value.as_ref().and_then(|o| o.as_ref()).is_some()
+                        && let Err(err) = self.ensure_memory_for(BASE_OBJ_BYTES + 2 * SLOT_BYTES)
+                    {
+                        self.frames[top_idx].active_iter = Some(state);
+                        return Err(err);
+                    }
                     let child_res = state.pending_value.take().unwrap_or(None);
                     let out = match child_res {
                         None => None,
@@ -7330,6 +7977,12 @@ impl<'h> Vm<'h> {
                     }
                 }
                 IterFramePhase::ZipWaitRight { left_item } => {
+                    if state.pending_value.as_ref().and_then(|o| o.as_ref()).is_some()
+                        && let Err(err) = self.ensure_memory_for(BASE_OBJ_BYTES + 2 * SLOT_BYTES)
+                    {
+                        self.frames[top_idx].active_iter = Some(state);
+                        return Err(err);
+                    }
                     let right_res = state.pending_value.take().unwrap_or(None);
                     let out = match right_res {
                         None => None,
@@ -8370,6 +9023,12 @@ impl<'h> Vm<'h> {
                 if front >= back {
                     return Ok(None);
                 }
+                if matches!(
+                    kind,
+                    crate::iter::MapIterKind::Iter | crate::iter::MapIterKind::IterMut
+                ) {
+                    self.ensure_memory_for(BASE_OBJ_BYTES + 2 * SLOT_BYTES)?;
+                }
                 let idx = if !reverse {
                     let c = front;
                     front += 1;
@@ -8419,6 +9078,9 @@ impl<'h> Vm<'h> {
             } => {
                 if front >= back {
                     return Ok(None);
+                }
+                if matches!(kind, crate::iter::MapIntoKind::Entries) {
+                    self.ensure_memory_for(BASE_OBJ_BYTES + 2 * SLOT_BYTES)?;
                 }
                 let (k, v) = match self.heap.get_mut(iter_id)? {
                     HeapObj::Iter(IterNode::MapIntoIter {
@@ -8848,6 +9510,14 @@ impl<'h> Vm<'h> {
             }
         }
         let sorted_indices = if from_a { a } else { b };
+        if let Err(err) =
+            self.charge_fuel(((n as u64) * ((n as u64).ilog2() as u64 + 1)) / 2)
+        {
+            if matches!(err, VmError::Limit(LimitKind::Fuel | LimitKind::Memory)) {
+                self.frames[top_idx].active_sort_key = Some(sk);
+            }
+            return Err(err);
+        }
         let orig_items = match self.heap.get(sk.items_hid)? {
             HeapObj::Vec(v) => v.clone(),
             _ => unreachable!(),
@@ -8861,7 +9531,6 @@ impl<'h> Vm<'h> {
             _ => unreachable!(),
         }
         self.heap.sync_slot_cost(sk.target.hid)?;
-        self.charge_fuel(((n as u64) * ((n as u64).ilog2() as u64 + 1)) / 2)?;
         self.write_current_reg(sk.dst, Value::Unit)
     }
 
@@ -8981,6 +9650,13 @@ impl<'h> Vm<'h> {
             }
             if join.cursor >= join.slots.len() {
                 if !join.is_any && join.results.iter().all(Option::is_some) {
+                    let needed = (join.results.len() as u64)
+                        .saturating_mul(SLOT_BYTES)
+                        .saturating_add(BASE_OBJ_BYTES);
+                    if let Err(err) = self.ensure_memory_for(needed) {
+                        self.frames[top_idx].active_join = Some(join);
+                        return Err(err);
+                    }
                     let vals: Vec<Value> = join
                         .results
                         .into_iter()

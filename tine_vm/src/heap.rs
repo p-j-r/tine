@@ -618,6 +618,7 @@ impl MeteredHeap {
             BuildEnum { enum_id: u32, variant_idx: usize, count: usize },
             BuildCapStruct { kind: CapTyKind, keys: Vec<String> },
             BuildBox,
+            BuildDynTrait { vtable_id: u32 },
             BuildOptionSome,
             BuildResultOk,
             BuildResultErr,
@@ -766,11 +767,8 @@ impl MeteredHeap {
                                 tasks.push(Task::Visit(inner));
                             }
                             HeapObj::DynTrait { vtable_id, box_hid } => {
-                                let new_id = self.alloc_with_gc(
-                                    HeapObj::DynTrait { vtable_id, box_hid },
-                                    gc.as_deref_mut(),
-                                )?;
-                                results.push(Value::Heap(new_id));
+                                tasks.push(Task::BuildDynTrait { vtable_id });
+                                tasks.push(Task::Visit(Value::Heap(box_hid)));
                             }
                             HeapObj::Option(None) => {
                                 let new_id = self.alloc_with_gc(HeapObj::Option(None), gc.as_deref_mut())?;
@@ -989,6 +987,19 @@ impl MeteredHeap {
                 Task::BuildBox => {
                     let inner = results.pop().unwrap();
                     let id = self.alloc_with_gc(HeapObj::Box(inner), gc.as_deref_mut())?;
+                    results.push(Value::Heap(id));
+                }
+                Task::BuildDynTrait { vtable_id } => {
+                    let Value::Heap(new_box_hid) = results.pop().unwrap() else {
+                        unreachable!("cloning DynTrait box_hid always yields Value::Heap");
+                    };
+                    let id = self.alloc_with_gc(
+                        HeapObj::DynTrait {
+                            vtable_id,
+                            box_hid: new_box_hid,
+                        },
+                        gc.as_deref_mut(),
+                    )?;
                     results.push(Value::Heap(id));
                 }
                 Task::BuildOptionSome => {
@@ -1271,8 +1282,13 @@ impl MeteredHeap {
                         continue;
                     }
                     match self.get_mut(hid)? {
-                        HeapObj::Box(inner)
-                        | HeapObj::Cell(inner)
+                        HeapObj::Box(inner) => {
+                            if needs_drop_traverse(inner) {
+                                let taken = std::mem::replace(inner, Value::Unit);
+                                work.push(taken);
+                            }
+                        }
+                        HeapObj::Cell(inner)
                         | HeapObj::DynError(inner)
                         | HeapObj::RefCell { val: inner, .. } => {
                             if needs_drop_traverse(inner) {
@@ -1342,10 +1358,16 @@ impl MeteredHeap {
                             work.push(Value::Heap(bh));
                         }
                         HeapObj::Closure { captures, .. } => {
-                            for cap in captures.iter().rev() {
-                                if let ClosureCapture::Owned(v) = cap {
-                                    work.push(v.clone());
+                            let mut owned_vals = Vec::new();
+                            for cap in captures.iter_mut() {
+                                if let ClosureCapture::Owned(v) = cap
+                                    && needs_drop_traverse(v)
+                                {
+                                    owned_vals.push(std::mem::replace(v, Value::Unit));
                                 }
+                            }
+                            for v in owned_vals.into_iter().rev() {
+                                work.push(v);
                             }
                         }
                     HeapObj::Future(state) => {
@@ -1583,6 +1605,12 @@ impl MeteredHeap {
             }
             HeapObj::Box(inner) if idx == 0 => {
                 *inner = Value::Unit;
+            }
+            HeapObj::DynTrait { box_hid, .. } if idx == 0 => {
+                let bh = *box_hid;
+                if let HeapObj::Box(inner) = self.get_mut(bh)? {
+                    *inner = Value::Unit;
+                }
             }
             _ => {}
         }

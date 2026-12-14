@@ -20,6 +20,7 @@ use crate::module::{
 };
 
 type PendingCleanups = Vec<(Vec<u32>, Vec<(Reg, Span)>)>;
+type PreparedCaptures = (Vec<(Reg, CaptureMode)>, Vec<Reg>);
 
 /// Error produced when compiling a [`CheckedProgram`] into a [`BcModule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +227,6 @@ impl<'a> ProgramCompiler<'a> {
             name: format!("__async_closure_wrap_{}", cid.0),
             is_closure: true,
             is_async: false,
-            is_pure_fastpath_eligible: false,
             param_count,
             capture_count: cap_count,
             reg_count: 0,
@@ -244,9 +244,13 @@ impl<'a> ProgramCompiler<'a> {
         let mut clear_regs = Vec::new();
         for cap in &cl.captures {
             let r = fc.alloc_reg()?;
-            cap_specs.push((r, cap.mode));
             if cap.mode == CaptureMode::ByValue && fc.ty_needs_drop(&cap.ty) {
-                clear_regs.push(r);
+                let moved = fc.alloc_reg()?;
+                fc.emit(Op::Move { dst: moved, src: r }, span);
+                cap_specs.push((moved, cap.mode));
+                clear_regs.push(moved);
+            } else {
+                cap_specs.push((r, cap.mode));
             }
         }
         let mut arg_regs = Vec::with_capacity(cl.params.len());
@@ -271,7 +275,6 @@ impl<'a> ProgramCompiler<'a> {
             wrapper_idx,
             format!("__async_closure_wrap_{}", cid.0),
             true,
-            false,
             false,
             param_count,
             cap_count,
@@ -299,7 +302,6 @@ impl<'a> ProgramCompiler<'a> {
             name: name.clone(),
             is_closure: false,
             is_async: true,
-            is_pure_fastpath_eligible: false,
             param_count: 1,
             capture_count: 0,
             reg_count: 2,
@@ -346,7 +348,6 @@ impl<'a> ProgramCompiler<'a> {
             name: format!("__builtin_wrap::{path}"),
             is_closure: false,
             is_async: path.starts_with("tine_std::cx::"),
-            is_pure_fastpath_eligible: false,
             param_count: param_tys.len() as u16,
             capture_count: 0,
             reg_count: 0,
@@ -372,7 +373,6 @@ impl<'a> ProgramCompiler<'a> {
             format!("__builtin_wrap::{path}"),
             false,
             path.starts_with("tine_std::cx::"),
-            false,
             param_tys.len() as u16,
             0,
             param_tys.to_vec(),
@@ -400,7 +400,6 @@ impl<'a> ProgramCompiler<'a> {
                 name: String::new(),
                 is_closure: false,
                 is_async: false,
-                is_pure_fastpath_eligible: false,
                 param_count: 0,
                 capture_count: 0,
                 reg_count: 0,
@@ -484,7 +483,6 @@ impl<'a> ProgramCompiler<'a> {
             f.name.clone(),
             false,
             f.is_async,
-            f.is_pure_fastpath_eligible,
             param_count,
             0,
             param_tys,
@@ -541,7 +539,6 @@ impl<'a> ProgramCompiler<'a> {
             format!("__closure_{}", cl.id.0),
             true,
             cl.is_async,
-            false,
             param_count,
             capture_count,
             param_tys,
@@ -560,7 +557,6 @@ impl<'a> ProgramCompiler<'a> {
         fc.finish(
             fn_idx,
             format!("__const_init::{}", c.name),
-            false,
             false,
             false,
             0,
@@ -871,7 +867,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         name: String,
         is_closure: bool,
         is_async: bool,
-        is_pure_fastpath_eligible: bool,
         param_count: u16,
         capture_count: u16,
         param_tys: Vec<CheckedTy>,
@@ -886,7 +881,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             name,
             is_closure,
             is_async,
-            is_pure_fastpath_eligible,
             param_count,
             capture_count,
             reg_count,
@@ -909,6 +903,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         } else {
             self.emit(Op::Move { dst, src }, span);
         }
+    }
+
+    fn prepare_closure_captures(
+        &mut self,
+        caps: &[tine_check::hir::CheckedCapture],
+        span: Span,
+    ) -> Result<PreparedCaptures, CompileError> {
+        let mut out = Vec::with_capacity(caps.len());
+        let mut clear_regs = Vec::new();
+        for cap in caps {
+            let r = self.ensure_var_reg(cap.outer_var)?;
+            if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
+                let moved = self.alloc_reg()?;
+                self.emit(Op::Move { dst: moved, src: r }, span);
+                out.push((moved, cap.mode));
+                clear_regs.push(moved);
+            } else {
+                out.push((r, cap.mode));
+            }
+        }
+        Ok((out, clear_regs))
     }
 
     fn bind_param_pat(&mut self, p: &CheckedParam, param_reg: Reg) -> Result<(), CompileError> {
@@ -1428,7 +1443,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Deref => {
-                    let ptr_reg = self.compile_expr(inner)?;
+                    let ptr_reg = self.compile_deref_read_ptr(inner, &expr.ty)?;
                     let dst = self.alloc_reg()?;
                     self.emit(Op::DerefRead { dst, ptr_reg }, span);
                     if self.ty_needs_drop(&expr.ty) && matches!(&inner.ty, CheckedTy::Box(_)) {
@@ -1469,7 +1484,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.compile_place_ref(inner, *is_mut, span)
             }
             CheckedExprKind::AutoDeref(inner) => {
-                let ptr_reg = self.compile_expr(inner)?;
+                let ptr_reg = self.compile_deref_read_ptr(inner, &expr.ty)?;
                 let dst = self.alloc_reg()?;
                 self.emit(Op::DerefRead { dst, ptr_reg }, span);
                 Ok(dst)
@@ -1628,15 +1643,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedExprKind::Closure(cid) => {
                 let cl = self.prog.checked.closures[cid.0].clone();
-                let mut captures = Vec::with_capacity(cl.captures.len());
-                let mut clear_regs = Vec::new();
-                for cap in &cl.captures {
-                    let r = self.ensure_var_reg(cap.outer_var)?;
-                    captures.push((r, cap.mode));
-                    if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
-                        clear_regs.push(r);
-                    }
-                }
+                let (captures, clear_regs) = self.prepare_closure_captures(&cl.captures, span)?;
                 let fn_idx = if cl.is_async {
                     self.prog.get_or_create_async_closure_wrapper(*cid, span)?
                 } else {
@@ -1658,15 +1665,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             CheckedExprKind::AsyncBlock(cid) => {
                 let cl = self.prog.checked.closures[cid.0].clone();
-                let mut captures = Vec::with_capacity(cl.captures.len());
-                let mut clear_regs = Vec::new();
-                for cap in &cl.captures {
-                    let r = self.ensure_var_reg(cap.outer_var)?;
-                    captures.push((r, cap.mode));
-                    if cap.mode == CaptureMode::ByValue && self.ty_needs_drop(&cap.ty) {
-                        clear_regs.push(r);
-                    }
-                }
+                let (captures, clear_regs) = self.prepare_closure_captures(&cl.captures, span)?;
                 let fn_idx = self.prog.closure_fn_idx(*cid);
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -2095,6 +2094,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
     }
 
+    /// Compiles a dereference operand without moving or dropping non-box smart pointers (`&T`, `Rc`,
+    /// `RefGuard`) or `Box<T>` when reading a `Copy` pointee.
+    fn compile_deref_read_ptr(
+        &mut self,
+        inner: &CheckedExpr,
+        deref_ty: &CheckedTy,
+    ) -> Result<Reg, CompileError> {
+        if matches!(
+            &inner.ty,
+            CheckedTy::Ref { .. } | CheckedTy::Rc(_) | CheckedTy::RefGuard { .. }
+        ) || (matches!(&inner.ty, CheckedTy::Box(_)) && !self.ty_needs_drop(deref_ty))
+        {
+            self.compile_borrow_read(inner)
+        } else {
+            self.compile_expr(inner)
+        }
+    }
+
     /// Reads the base container of a `Field` or `Index` expression without moving out of
     /// an outer `Var` or needlessly dereferencing the innermost `&T` / `Box<T>`.
     fn compile_read_base(&mut self, base: &CheckedExpr) -> Result<Reg, CompileError> {
@@ -2518,7 +2535,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 expr: inner,
             }
             | CheckedExprKind::AutoDeref(inner) => {
-                let ptr_reg = self.compile_expr(inner)?;
+                let ptr_reg = self.compile_borrow_read(inner)?;
                 let rhs_reg = self.compile_expr(value)?;
                 self.unmark_temp_drop(rhs_reg);
                 let val_reg = if let Some(cop) = op {
@@ -8598,7 +8615,8 @@ fn ty_needs_drop_with_tables(
         CheckedTy::Rc(_)
         | CheckedTy::Weak(_)
         | CheckedTy::RefGuard { .. }
-        | CheckedTy::Future(_) => true,
+        | CheckedTy::Future(_)
+        | CheckedTy::DynTrait(_) => true,
         CheckedTy::Box(inner)
         | CheckedTy::RefCell(inner)
         | CheckedTy::Cell(inner)

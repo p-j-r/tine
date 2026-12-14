@@ -489,10 +489,19 @@ impl<'a> Linter<'a> {
                         let trimmed = raw_trait.trim();
                         let simple = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
                         if !ALLOWED_DERIVES.contains(&simple) {
-                            let help = if simple == "Display" {
-                                "Rust has no `Display` derive: implement `std::fmt::Display` via `impl fmt::Display for ...`, or use `#[derive(Debug)]`"
-                            } else {
-                                "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
+                            let help = match simple {
+                                "Display" => {
+                                    "Rust has no `Display` derive: implement `std::fmt::Display` via `impl fmt::Display for ...`, or use `#[derive(Debug)]`"
+                                }
+                                "Serialize" | "Deserialize" => {
+                                    "remove `Serialize`/`Deserialize` derives (`serde` is unavailable in Tine); use `use tine_std::prelude::*;` and `tine_std::json::{to_json, from_json, Value}` or `impl TineJson`"
+                                }
+                                "Error" => {
+                                    "remove `Error` derive (`thiserror` is unavailable in Tine); use `use tine_std::prelude::*;` with `tine_std::Result<T>` (`TineError`) or `impl std::fmt::Display`"
+                                }
+                                _ => {
+                                    "supported derive traits are `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`"
+                                }
                             };
                             self.emit(
                                 "T0009",
@@ -505,11 +514,22 @@ impl<'a> Linter<'a> {
                     continue;
                 }
                 _ => {
+                    let help = match simple_name {
+                        "serde" => {
+                            "remove `#[serde(...)]`; use `use tine_std::prelude::*;` with `tine_std::json::{to_json, from_json, Value}`"
+                        }
+                        "error" => {
+                            "remove `#[error(...)]`; use `use tine_std::prelude::*;` with `tine_std::Result<T>` (`TineError`) or `impl std::fmt::Display`"
+                        }
+                        _ => {
+                            "only `#[derive(...)]`, `#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[allow]`/`#[warn]`/`#[expect]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, and `#[clippy::...]` are allowed"
+                        }
+                    };
                     self.emit(
                         "T0009",
                         format!("attribute `#[{}]` is forbidden in Tine", attr.name),
                         attr.span,
-                        "only `#[derive(...)]`, `#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[allow]`/`#[warn]`/`#[expect]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, and `#[clippy::...]` are allowed",
+                        help,
                     );
                 }
             }
@@ -891,11 +911,15 @@ impl<'a> Linter<'a> {
                     "tine_std" | "core" | "std" | "crate" | "self" | "super" | "lib"
                 ) || self.is_known_root(root);
                 if !allowed_use_root {
+                    let help = external_crate_help(
+                        root,
+                        "only `tine_std`, allowed `core`/`std` items, `crate`, `self`, `super`, `lib`, and local items are permitted",
+                    );
                     self.emit(
                         "T0010",
                         format!("external crate or unknown path `{}` is forbidden in Tine", segs.join("::")),
                         flat.span,
-                        "only `tine_std`, allowed `core`/`std` items, `crate`, `self`, `super`, `lib`, and local items are permitted",
+                        help,
                     );
                 }
             }
@@ -1016,6 +1040,10 @@ impl<'a> Linter<'a> {
     }
 
     fn check_ty(&mut self, ty: &Ty, pos: TyPos) {
+        self.check_ty_inner(ty, pos, false);
+    }
+
+    fn check_ty_inner(&mut self, ty: &Ty, pos: TyPos, in_dyn_ptr: bool) {
         match ty {
             Ty::Path(p) => self.check_path(p, false, pos),
             Ty::Ref {
@@ -1041,7 +1069,7 @@ impl<'a> Linter<'a> {
                         "use owned types like `String` or `Vec<T>` in structs and enums",
                     );
                 }
-                self.check_ty(inner, pos);
+                self.check_ty_inner(inner, pos, true);
             }
             Ty::RawPtr { span, .. } => {
                 self.emit(
@@ -1122,13 +1150,17 @@ impl<'a> Linter<'a> {
                     self.check_type_bound(b);
                 }
             }
-            Ty::DynTrait { bounds, .. } => {
-                let has_error_bound = bounds.iter().any(|b| {
-                    matches!(b, TypeBound::Trait { path, .. } if path.segments.last().is_some_and(|s| s.ident == "Error"))
-                });
+            Ty::DynTrait { bounds, span } => {
+                if !in_dyn_ptr {
+                    self.emit(
+                        "T0109",
+                        "unsized `dyn` trait objects cannot be used by value without `Box<dyn ...>` or `&dyn ...`",
+                        *span,
+                        "wrap the trait object in `Box<dyn ...>` or `&dyn ...`",
+                    );
+                }
                 for b in bounds {
-                    if has_error_bound
-                        && matches!(b, TypeBound::Lifetime { name, .. } if matches!(name.as_str(), "static" | "'static"))
+                    if matches!(b, TypeBound::Lifetime { name, .. } if matches!(name.as_str(), "static" | "'static"))
                     {
                         continue;
                     }
@@ -1207,7 +1239,7 @@ impl<'a> Linter<'a> {
                 }
                 self.check_ty(inner, pos);
             }
-            Ty::Paren { inner, .. } => self.check_ty(inner, pos),
+            Ty::Paren { inner, .. } => self.check_ty_inner(inner, pos, in_dyn_ptr),
             Ty::MacroCall(mc) => self.check_macro_call(mc),
             Ty::Unsupported { kind, span, .. } => {
                 self.emit(
@@ -1250,6 +1282,10 @@ impl<'a> Linter<'a> {
             };
             if !allowed {
                 let _ = is_expr_value_path;
+                let help = external_crate_help(
+                    root,
+                    "use `tine_std`, allowed `core`/`std` types, `crate`/`self`/`super`, `lib::<module>`, or local definitions",
+                );
                 self.emit(
                     "T0010",
                     format!(
@@ -1257,18 +1293,27 @@ impl<'a> Linter<'a> {
                         path.joined_names()
                     ),
                     path.span,
-                    "use `tine_std`, allowed `core`/`std` types, `crate`/`self`/`super`, `lib::<module>`, or local definitions",
+                    help,
                 );
             }
         }
 
-        for seg in &path.segments {
+        let is_box_path = !is_expr_value_path
+            && matches!(
+                segs.as_slice(),
+                ["Box"] | ["std", "boxed", "Box"] | ["alloc", "boxed", "Box"]
+            );
+        let seg_count = path.segments.len();
+        for (seg_idx, seg) in path.segments.iter().enumerate() {
+            let allow_dyn_in_arg = is_box_path && seg_idx + 1 == seg_count;
             if let Some(args) = &seg.args {
                 match args {
                     PathArgs::AngleBracketed { args, .. } => {
                         for arg in args {
                             match arg {
-                                GenericArg::Type(t) => self.check_ty(t, nested_pos),
+                                GenericArg::Type(t) => {
+                                    self.check_ty_inner(t, nested_pos, allow_dyn_in_arg);
+                                }
                                 GenericArg::Lifetime { name, span } => {
                                     let allow_fmt_anon = matches!(name.as_str(), "_" | "'_")
                                         && path
@@ -1346,9 +1391,9 @@ impl<'a> Linter<'a> {
             if let Some(&sub) = segs.get(1) {
                 if sub == "fs" {
                     let help = if has_repo {
-                        "use `cx.repo.read_to_string(...)` or `cx.work.write(...)` capability handles"
+                        "replace `tine_std::fs` with `cx.repo.read_to_string(path).await?` (read-only) or `cx.work.write(path, contents).await?` (scratch writes)"
                     } else {
-                        "use `cx.vc` (Wot) or `cx.work` capability handles instead of `tine_std::fs`"
+                        "replace `tine_std::fs` with `cx.vc.repo(...).at(...).read(path).await?` (Wot) or `cx.work.write(path, contents).await?`"
                     };
                     self.emit(
                         "T0005",
@@ -1386,9 +1431,9 @@ impl<'a> Linter<'a> {
 
         let help = match sub {
             "fs" => Some(if has_repo {
-                "use `cx.repo.read_to_string(...)` or `cx.work.write(...)` instead of `std::fs`"
+                "replace `std::fs` with `cx.repo.read_to_string(path).await?` (read-only) or `cx.work.write(path, contents).await?` (scratch writes)"
             } else {
-                "use `cx.vc.repo(...).at(...).read(...)` (Wot) or `cx.work.write(...)` instead of `std::fs` (or pass `--profile local` / `--repo` for `cx.repo`)"
+                "replace `std::fs` with `cx.vc.repo(...).at(...).read(...).await?` (Wot) or `cx.work.write(path, contents).await?` (or pass `--profile local --repo <dir>` for `cx.repo`)"
             }),
             "env" => Some(if has_repo {
                 "ambient environment access is forbidden; pass inputs through `cx.repo` files or task prompts"
@@ -1397,7 +1442,7 @@ impl<'a> Linter<'a> {
             }),
             "time" => Some("use `cx.clock.now().await` for deterministic recorded timestamps instead of `std::time`"),
             "net" => Some("direct network access is forbidden; use `cx.agents` or `cx.exec` capabilities"),
-            "process" => Some("use `cx.exec.run(cmd, timeout_s).await` instead of `std::process`"),
+            "process" => Some("use `cx.exec.run(command, opts).await` instead of `std::process`"),
             "thread" => Some("use `cx.agents.spawn` with `join_all`/`join_any` instead of `std::thread`"),
             "sync" => Some("use owned values, `Rc`/`RefCell`, or `cx.agents` coordination instead of `std::sync`"),
             "rc" if segs.get(2).is_some_and(|s| !matches!(*s, "Rc" | "Weak")) => {
@@ -1444,13 +1489,13 @@ impl<'a> Linter<'a> {
             }
             "collections" => {
                 if is_glob && segs.len() == 2 {
-                    Some("import `BTreeMap`/`BTreeSet` explicitly or use `tine_std::prelude::*;` for deterministic `HashMap`/`HashSet`")
+                    Some("replace `use std::collections::*;` with `use tine_std::prelude::*;` for deterministic `HashMap`/`HashSet`/`BTreeMap`/`BTreeSet`")
                 } else if let Some(&col) = segs.get(2) {
                     match col {
-                        "HashMap" | "hash_map" => Some("use `tine_std::collections::HashMap` (imported via `use tine_std::prelude::*;`) for deterministic iteration"),
-                        "HashSet" | "hash_set" => Some("use `tine_std::collections::HashSet` (imported via `use tine_std::prelude::*;`) for deterministic iteration"),
+                        "HashMap" | "hash_map" => Some("replace with `use tine_std::prelude::*;` or `use tine_std::collections::HashMap;` for deterministic iteration"),
+                        "HashSet" | "hash_set" => Some("replace with `use tine_std::prelude::*;` or `use tine_std::collections::HashSet;` for deterministic iteration"),
                         "VecDeque" | "vec_deque" | "LinkedList" | "linked_list" | "BinaryHeap" | "binary_heap" => {
-                            Some("use `Vec`, `BTreeMap`, `BTreeSet`, `tine_std::collections::HashMap`, or `tine_std::collections::HashSet`")
+                            Some("replace with `Vec`, `BTreeMap`, `BTreeSet`, `tine_std::collections::HashMap`, or `tine_std::collections::HashSet` (via `use tine_std::prelude::*;`)")
                         }
                         _ => None,
                     }
@@ -1778,6 +1823,16 @@ impl<'a> Linter<'a> {
     fn check_macro_call(&mut self, mc: &MacroCall) {
         self.check_attrs(&mc.attrs, AttrTarget::Other);
         let Some(name) = allowed_macro_name(&mc.path) else {
+            let root = mc
+                .path
+                .segments
+                .first()
+                .map(|s| s.ident.as_str())
+                .unwrap_or("");
+            let help = external_crate_help(
+                root,
+                "only the 15 built-in macros (`println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, `todo!`) are allowed",
+            );
             self.emit(
                 "T0008",
                 format!(
@@ -1785,16 +1840,21 @@ impl<'a> Linter<'a> {
                     mc.path.joined_names()
                 ),
                 mc.span,
-                "only the 15 built-in macros (`println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, `todo!`) are allowed",
+                help,
             );
             return;
         };
         if !ALLOWED_MACROS.contains(&name) {
+            let help = match name {
+                "anyhow" | "bail" | "ensure" => external_crate_help("anyhow", ""),
+                "json" => external_crate_help("serde_json", ""),
+                _ => "only `println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, and `todo!` are allowed",
+            };
             self.emit(
                 "T0008",
                 format!("macro `{name}!` is forbidden in Tine"),
                 mc.span,
-                "only `println!`, `eprintln!`, `print!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `assert_matches!`, `matches!`, `panic!`, `unreachable!`, and `todo!` are allowed",
+                help,
             );
             return;
         }
@@ -1998,4 +2058,19 @@ fn is_allowed_iterator_impl_trait(bounds: &[TypeBound]) -> bool {
         }
     }
     saw_iterator
+}
+
+fn external_crate_help(root: &str, fallback: &'static str) -> &'static str {
+    match root {
+        "serde" | "serde_json" => {
+            "remove `serde`/`serde_json`; use `use tine_std::prelude::*;` with `tine_std::json::{to_json, from_json, parse, to_string, Value}`"
+        }
+        "anyhow" => {
+            "remove `anyhow`; use `use tine_std::prelude::*;` with `tine_std::Result<T>` and `TineError::InvalidInput(...)` / `TineError::Host(...)`"
+        }
+        "thiserror" => {
+            "remove `thiserror`; use `use tine_std::prelude::*;` with `tine_std::Result<T>` (`TineError`) or `impl std::fmt::Display`"
+        }
+        _ => fallback,
+    }
 }

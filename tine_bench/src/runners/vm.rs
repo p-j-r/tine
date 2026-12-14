@@ -20,10 +20,8 @@ pub struct VmRunnerOutput {
     pub run_us: u64,
     pub fuel_used: u64,
     pub peak_memory_bytes: u64,
-    pub pure_eligible_fuel: u64,
-    pub pure_fuel_share: f64,
     pub max_single_call_fuel: u64,
-    pub top_pure_fn: Option<String>,
+    pub top_fn: Option<String>,
     pub fn_fuel_stats: Vec<FnFuelStats>,
     pub stdout: String,
     pub stderr: String,
@@ -48,10 +46,8 @@ pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError
             run_us: 0,
             fuel_used: 0,
             peak_memory_bytes: 0,
-            pure_eligible_fuel: 0,
-            pure_fuel_share: 0.0,
             max_single_call_fuel: 0,
-            top_pure_fn: None,
+            top_fn: None,
             fn_fuel_stats: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
@@ -72,10 +68,8 @@ pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError
                 run_us: 0,
                 fuel_used: 0,
                 peak_memory_bytes: 0,
-                pure_eligible_fuel: 0,
-                pure_fuel_share: 0.0,
                 max_single_call_fuel: 0,
-                top_pure_fn: None,
+                top_fn: None,
                 fn_fuel_stats: Vec::new(),
                 stdout: String::new(),
                 stderr: String::new(),
@@ -121,29 +115,31 @@ pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError
     let fuel_used = vm.fuel_used;
     let peak_memory_bytes = vm.heap.peak_bytes;
 
-    let mut pure_eligible_fuel = 0u64;
     let mut max_single_call_fuel = 0u64;
-    let mut top_pure_fn: Option<String> = None;
-    let mut top_pure_fuel = 0u64;
+    let mut top_fn: Option<String> = None;
+    let mut top_fn_fuel = 0u64;
 
-    for stat in &vm.fn_fuel_stats {
-        if stat.is_pure_fastpath_eligible {
-            pure_eligible_fuel = pure_eligible_fuel.saturating_add(stat.total_fuel);
-            if stat.max_single_call_fuel > max_single_call_fuel {
-                max_single_call_fuel = stat.max_single_call_fuel;
-            }
-            if stat.total_fuel > top_pure_fuel {
-                top_pure_fuel = stat.total_fuel;
-                top_pure_fn = Some(stat.name.clone());
-            }
+    for stat in vm
+        .fn_fuel_stats
+        .iter()
+        .filter(|s| s.calls > 0 && s.name != "run")
+    {
+        if stat.max_single_call_fuel > max_single_call_fuel {
+            max_single_call_fuel = stat.max_single_call_fuel;
+        }
+        if stat.total_fuel > top_fn_fuel {
+            top_fn_fuel = stat.total_fuel;
+            top_fn = Some(stat.name.clone());
         }
     }
-
-    let pure_fuel_share = if fuel_used > 0 {
-        pure_eligible_fuel as f64 / fuel_used as f64
-    } else {
-        0.0
-    };
+    if top_fn.is_none()
+        && let Some(stat) = vm.fn_fuel_stats.iter().max_by_key(|s| s.total_fuel)
+    {
+        max_single_call_fuel = stat.max_single_call_fuel;
+        if stat.total_fuel > 0 {
+            top_fn = Some(stat.name.clone());
+        }
+    }
 
     let pass = error.is_none() && validation.passed;
 
@@ -155,10 +151,8 @@ pub fn run_tine_vm(fixture: &LoadedFixture) -> Result<VmRunnerOutput, BenchError
         run_us,
         fuel_used,
         peak_memory_bytes,
-        pure_eligible_fuel,
-        pure_fuel_share,
         max_single_call_fuel,
-        top_pure_fn,
+        top_fn,
         fn_fuel_stats: vm.fn_fuel_stats,
         stdout: vm.stdout,
         stderr: vm.stderr,

@@ -935,24 +935,122 @@ fn parse_bad(s: &str) -> Result<()> {
 }
 
 #[test]
-fn p18_f13_reject_ambiguous_into_narrowing_into_and_sort_unstable_by() {
+fn p18_f13_reject_ambiguous_into_and_narrowing_into() {
     assert_has_code(r#"fn f() { let _x = "a".into(); }"#, "T0105");
     assert_has_code(r#"fn f() { let _x: u32 = 1u64.into(); }"#, "T0105");
+}
 
-    for method in ["sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|x| *x)"] {
-        let src = format!("fn f() {{ let mut v = vec![3i64, 1, 2]; v.{method}; }}");
-        let out = check_source(&src, lib_opts());
-        assert!(
-            out.diagnostics.iter().any(|d| {
-                d.code == "T0105"
-                    && d.message.contains(
-                        "unstable custom comparator order differs from rustc; use deterministic .sort_by() or .sort_by_key()",
-                    )
-            }),
-            "expected targeted diagnostic for {method}, got:\n{}",
-            out.render("sort.rs")
-        );
+#[test]
+fn set_algebra_dual_borrow_and_non_double_ended_rejections() {
+    for set_ty in ["HashSet", "BTreeSet"] {
+        for op in ["union", "intersection", "difference", "symmetric_difference"] {
+            // Mutate `self` while holding set-algebra iterator
+            let mutate_self = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let mut a: {set_ty}<i32> = {set_ty}::new();
+    let b: {set_ty}<i32> = {set_ty}::new();
+    let it = a.{op}(&b);
+    a.insert(9);
+    let _ = it.count();
+}}
+"#
+            );
+            assert_has_code(&mutate_self, "T0202");
+
+            // Mutate `other` while holding set-algebra iterator
+            let mutate_other = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let a: {set_ty}<i32> = {set_ty}::new();
+    let mut b: {set_ty}<i32> = {set_ty}::new();
+    let it = a.{op}(&b);
+    b.insert(9);
+    let _ = it.count();
+}}
+"#
+            );
+            assert_has_code(&mutate_other, "T0202");
+
+            // Mutate `other` while holding chained `.copied()` iterator
+            let mutate_after_copied = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let a: {set_ty}<i32> = {set_ty}::new();
+    let mut b: {set_ty}<i32> = {set_ty}::new();
+    let it = a.{op}(&b).copied();
+    b.insert(9);
+    let _ = it.count();
+}}
+"#
+            );
+            assert_has_code(&mutate_after_copied, "T0202");
+
+            // Mutate `other` inside a `for` loop over set-algebra iterator
+            let mutate_in_for = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let a: {set_ty}<i32> = {set_ty}::new();
+    let mut b: {set_ty}<i32> = {set_ty}::new();
+    for x in a.{op}(&b) {{
+        let _ = x;
+        b.insert(1);
+    }}
+}}
+"#
+            );
+            assert_has_code(&mutate_in_for, "T0202");
+
+            // Mutate `self` when borrowed through `&Set` ref binding
+            let mutate_via_ref = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let mut a: {set_ty}<i32> = {set_ty}::new();
+    let b: {set_ty}<i32> = {set_ty}::new();
+    let ra = &a;
+    let it = ra.{op}(&b);
+    a.insert(1);
+    let _ = it.count();
+}}
+"#
+            );
+            assert_has_code(&mutate_via_ref, "T0202");
+
+            // Negative `.rev()` test (`double_ended: false`)
+            let rev_src = format!(
+                r#"
+use tine_std::prelude::*;
+fn f() {{
+    let a: {set_ty}<i32> = {set_ty}::new();
+    let b: {set_ty}<i32> = {set_ty}::new();
+    let _ = a.{op}(&b).rev().count();
+}}
+"#
+            );
+            assert_has_code(&rev_src, "T0105");
+        }
     }
+
+    // Borrow of inner-scoped `other` cannot outlive its block
+    assert_has_code(
+        r#"
+use tine_std::prelude::*;
+fn f() {
+    let a: HashSet<i32> = HashSet::new();
+    let it = {
+        let b: HashSet<i32> = HashSet::new();
+        a.union(&b)
+    };
+    let _ = it.count();
+}
+"#,
+        "T0203",
+    );
 }
 
 #[test]
@@ -1002,17 +1100,13 @@ pub async fn run(cx: Cx) -> Result<()> {
 
 #[test]
 fn p18_f12_dyn_fn_wrong_arg_sig_method_suggestions_and_p21_lifetimes() {
-    // P18: dyn Fn / FnMut / FnOnce specialized T0109
+    // Bare unboxed dyn Fn / FnMut / FnOnce still rejected with T0109
     for tr in ["Fn(i32) -> i32", "FnMut(i32)", "FnOnce()"] {
-        let src = format!("fn f(_g: Box<dyn {tr}>) {{}}");
+        let src = format!("fn f(_g: dyn {tr}) {{}}");
         let out = check_source(&src, lib_opts());
         assert!(
-            out.diagnostics.iter().any(|d| {
-                d.code == "T0109"
-                    && d.message
-                        .contains("trait objects for Fn/FnMut/FnOnce are not supported; use generic F: Fn(...) or fn(...) -> ...")
-            }),
-            "expected specialized T0109 for dyn {tr}, got:\n{}",
+            out.diagnostics.iter().any(|d| d.code == "T0109"),
+            "expected T0109 for bare unboxed dyn {tr}, got:\n{}",
             out.render("dyn_fn.rs")
         );
     }
@@ -1030,7 +1124,7 @@ pub async fn run(cx: Cx) -> Result<()> {
         arg_out.diagnostics.iter().any(|d| {
             d.code == "T0105"
                 && d.message
-                    .contains("expected 2 arguments, found 1: cx.exec.run(cmd: &str, timeout_s: u64) -> Result<ExecResult>")
+                    .contains("expected 2 arguments, found 1: cx.exec.run(command: &str, opts: Option<ExecOpts>) -> Result<ExecResult>")
         }),
         "expected full signature in wrong arg count error, got:\n{}",
         arg_out.render("arg_sig.rs")
@@ -1076,4 +1170,249 @@ pub async fn run(cx: Cx) -> Result<()> {
         lt_out.render("lt.rs")
     );
 }
+
+#[test]
+fn phase2b_box_dyn_fn_rejections() {
+    // 1. Implicit `'static` bound on Box<dyn Fn*>: reject capturing local &T / &mut T / non-move borrows
+    assert_has_code(
+        r#"
+        fn f() {
+            let x = 10i64;
+            let r = &x;
+            let _: Box<dyn Fn() -> i64> = Box::new(move || *r);
+        }
+        "#,
+        "T0202",
+    );
+    assert_has_code(
+        r#"
+        fn f() {
+            let mut x = 10i64;
+            let r = &mut x;
+            let _: Box<dyn FnMut()> = Box::new(move || { *r += 1; });
+        }
+        "#,
+        "T0202",
+    );
+    assert_has_code(
+        r#"
+        fn f() {
+            let s = String::from("hi");
+            let _: Box<dyn Fn() -> usize> = Box::new(|| s.len());
+        }
+        "#,
+        "T0202",
+    );
+    assert_has_code(
+        r#"
+        fn bad_param(s: &str) -> Box<dyn Fn() -> usize> {
+            Box::new(move || s.len())
+        }
+        "#,
+        "T0202",
+    );
+
+    // 2. Capturing closures (with or without `move`) cannot unify with fn(...) -> ... (FnPtr)
+    assert_has_code(
+        r#"
+        fn f() {
+            let k = 1i64;
+            let _: fn(i64) -> i64 = |x| x + k;
+        }
+        "#,
+        "T0105",
+    );
+    assert_has_code(
+        r#"
+        fn f() {
+            let k = 1i64;
+            let _: fn(i64) -> i64 = move |x| x + k;
+        }
+        "#,
+        "T0105",
+    );
+
+    // 3. Box<dyn FnMut> requires `mut` binding and forbids overlapping calls like `f(f(1))`
+    assert_has_error(
+        r#"
+        fn f() {
+            let mut acc = 0i64;
+            let fm: Box<dyn FnMut(i64) -> i64> = Box::new(move |d| { acc += d; acc });
+            let _ = fm(1);
+        }
+        "#,
+    );
+    assert_has_code(
+        r#"
+        fn f() {
+            let mut acc = 0i64;
+            let mut fm: Box<dyn FnMut(i64) -> i64> = Box::new(move |d| { acc += d; acc });
+            let _ = fm(fm(1));
+        }
+        "#,
+        "T0202",
+    );
+
+    // 4. Box<dyn FnOnce> single-call move check and rejection behind `&`, indexing, or `(*f)()`
+    assert_has_code(
+        r#"
+        fn f() {
+            let s = String::from("a");
+            let fo: Box<dyn FnOnce() -> usize> = Box::new(move || s.len());
+            let _ = fo();
+            let _ = fo();
+        }
+        "#,
+        "T0201",
+    );
+    assert_has_code(
+        r#"
+        fn bad(fo: &Box<dyn FnOnce() -> i64>) -> i64 {
+            fo()
+        }
+        "#,
+        "T0201",
+    );
+    assert_has_code(
+        r#"
+        fn bad_index() -> i64 {
+            let v: Vec<Box<dyn FnOnce() -> i64>> = vec![Box::new(|| 1)];
+            v[0]()
+        }
+        "#,
+        "T0201",
+    );
+    assert_has_error(
+        r#"
+        fn bad_deref() -> i64 {
+            let fo: Box<dyn FnOnce() -> i64> = Box::new(|| 1);
+            (*fo)()
+        }
+        "#,
+    );
+
+    // 5. Incompatible Fn* kinds and downcasting rejections
+    assert_has_code(
+        r#"
+        fn f() {
+            let mut n = 0i64;
+            let _: Box<dyn Fn() -> i64> = Box::new(move || { n += 1; n });
+        }
+        "#,
+        "T0105",
+    );
+    assert_has_code(
+        r#"
+        fn f() {
+            let s = String::from("x");
+            let _: Box<dyn Fn() -> String> = Box::new(move || s);
+        }
+        "#,
+        "T0105",
+    );
+    assert_has_code(
+        r#"
+        fn down_once(f: Box<dyn FnOnce() -> i64>) -> Box<dyn Fn() -> i64> {
+            f
+        }
+        "#,
+        "T0105",
+    );
+    assert_has_code(
+        r#"
+        fn down_mut(f: Box<dyn FnMut() -> i64>) -> Box<dyn Fn() -> i64> {
+            f
+        }
+        "#,
+        "T0105",
+    );
+
+    // 6. Bare unboxed `dyn Fn*` (value by-value or inside non-pointer wrapper) rejected with T0109
+    assert_has_code(
+        "fn bare(f: dyn Fn(i64) -> i64) -> i64 { let _ = f; 0 }\n",
+        "T0109",
+    );
+    assert_has_code(
+        "fn wrapped() { let _: Box<Option<dyn Fn()>> = Box::new(None); }\n",
+        "T0109",
+    );
+}
+
+#[test]
+fn actionable_lint_help_for_forbidden_crates_fs_and_collections() {
+    let cases = [
+        (
+            "use serde::Deserialize;",
+            "T0010",
+            "tine_std::json::{to_json, from_json",
+        ),
+        (
+            "fn f() { let _ = serde_json::json!({}); }",
+            "T0008",
+            "tine_std::json::{to_json, from_json",
+        ),
+        (
+            "fn f() { let _ = anyhow::anyhow!(\"oops\"); }",
+            "T0008",
+            "tine_std::Result<T>",
+        ),
+        (
+            "#[derive(Serialize, Deserialize)] struct Item { x: i64 }",
+            "T0009",
+            "tine_std::json::{to_json, from_json",
+        ),
+        (
+            "#[derive(Debug)] struct Item { #[serde(default)] x: i64 }",
+            "T0009",
+            "tine_std::json::{to_json, from_json",
+        ),
+        (
+            "use anyhow::Result; fn f() -> Result<()> { Ok(()) }",
+            "T0010",
+            "tine_std::Result<T>",
+        ),
+        (
+            "fn f() -> anyhow::Result<i64> { Ok(1) }",
+            "T0010",
+            "tine_std::Result<T>",
+        ),
+        (
+            "use thiserror::Error;",
+            "T0010",
+            "tine_std::Result<T>",
+        ),
+        (
+            "#[derive(Debug, Error)] enum MyErr { Bad }",
+            "T0009",
+            "tine_std::Result<T>",
+        ),
+        (
+            "#[derive(Debug)] enum MyErr { #[error(\"bad\")] Bad }",
+            "T0009",
+            "tine_std::Result<T>",
+        ),
+        (
+            "use std::collections::*;",
+            "T0005",
+            "use tine_std::prelude::*;",
+        ),
+        (
+            "use std::collections::HashSet;",
+            "T0005",
+            "tine_std::collections::HashSet",
+        ),
+    ];
+
+    for (src, code, needle) in cases {
+        let out = check_source(src, lib_opts());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == code && d.help.as_deref().unwrap_or("").contains(needle)),
+            "expected {code} help containing `{needle}` for `{src}`, got:\n{}",
+            out.render("actionable.rs")
+        );
+    }
+}
+
 

@@ -66,9 +66,16 @@ fn parse_real_cx_extracts_all_fields_types_methods_and_routing() {
         "VcTree",
         "Task",
         "Report",
-        "Verdicts",
-        "Verdict",
+        "JudgeQuestion",
+        "JudgeAnswer",
+        "JudgeResponse",
+        "CommandCheckMetadata",
+        "CommandCheckResult",
+        "ExecOpts",
         "ExecResult",
+        "TranscriptTurn",
+        "TranscriptProposeResult",
+        "TranscriptStats",
         "Metadata",
         "DirEntry",
         "VcDirEntry",
@@ -300,7 +307,7 @@ use generated_caps::{
 
 fn main() {
     assert_eq!(CX_FIELDS.len(), 9);
-    assert_eq!(CAP_TYPES.len(), 32);
+    assert_eq!(CAP_TYPES.len(), 39);
     assert_eq!(FREE_CAP_FNS.len(), 2);
 
     assert_eq!(find_cx_field("repo").unwrap().routing, Some(CapRouting::Local));
@@ -374,9 +381,17 @@ fn generated_erlang_and_doc_cover_all_capabilities() {
     assert!(erl.contains("route(agents, join_all) -> brain;"));
     assert!(erl.contains("route(agents, join_any) -> brain;"));
     assert!(erl.contains("route(judge, ask) -> brain;"));
+    assert!(erl.contains("route(judge, judge) -> brain;"));
+    assert!(erl.contains("route(judge, noul) -> brain;"));
+    assert!(erl.contains("route(judge, choice) -> brain;"));
+    assert!(erl.contains("route(judge, score) -> brain;"));
+    assert!(erl.contains("route(judge, check_command) -> brain;"));
     assert!(erl.contains("route(exec, run) -> brain;"));
+    assert!(erl.contains("route(exec, bash) -> brain;"));
+    assert!(erl.contains("route(exec, exec) -> brain;"));
     assert!(erl.contains("route(transcript, read) -> brain;"));
-    assert!(erl.contains("route(transcript, propose) -> brain;"));
+    assert!(erl.contains("route(transcript, propose_edits) -> brain;"));
+    assert!(erl.contains("route(transcript, stats) -> brain;"));
     assert!(erl.contains("route(clock, now) -> local;"));
     assert!(erl.contains("route(rand, u64) -> local;"));
     assert!(erl.contains("route(rand, range) -> local;"));
@@ -415,9 +430,16 @@ fn generated_erlang_and_doc_cover_all_capabilities() {
         "### `VcTree`",
         "### `Task`",
         "### `Report`",
-        "### `Verdicts`",
-        "### `Verdict`",
+        "### `JudgeQuestion`",
+        "### `JudgeAnswer`",
+        "### `JudgeResponse`",
+        "### `CommandCheckMetadata`",
+        "### `CommandCheckResult`",
+        "### `ExecOpts`",
         "### `ExecResult`",
+        "### `TranscriptTurn`",
+        "### `TranscriptProposeResult`",
+        "### `TranscriptStats`",
         "### `Metadata`",
         "### `DirEntry`",
         "### `VcDirEntry`",
@@ -563,11 +585,18 @@ fn render_tool_doc_for_profile_local_omits_vc_surface() {
         "### `AgentHandle`",
         "### `Report`",
         "### `Judge`",
-        "### `Verdicts`",
-        "### `Verdict`",
+        "### `JudgeQuestion`",
+        "### `JudgeAnswer`",
+        "### `JudgeResponse`",
+        "### `CommandCheckMetadata`",
+        "### `CommandCheckResult`",
         "### `Exec`",
+        "### `ExecOpts`",
         "### `ExecResult`",
         "### `Transcript`",
+        "### `TranscriptTurn`",
+        "### `TranscriptProposeResult`",
+        "### `TranscriptStats`",
         "### `Clock`",
         "### `Rand`",
     ] {
@@ -641,11 +670,18 @@ fn render_tool_doc_for_profile_pure_and_none() {
         "### `Task`",
         "### `Grant`",
         "### `Judge`",
-        "### `Verdict`",
-        "### `Verdicts`",
+        "### `JudgeQuestion`",
+        "### `JudgeAnswer`",
+        "### `JudgeResponse`",
+        "### `CommandCheckMetadata`",
+        "### `CommandCheckResult`",
         "### `Exec`",
+        "### `ExecOpts`",
         "### `ExecResult`",
         "### `Transcript`",
+        "### `TranscriptTurn`",
+        "### `TranscriptProposeResult`",
+        "### `TranscriptStats`",
         "### `Vc`",
         "### `VcRepo`",
         "### `VcTree`",
