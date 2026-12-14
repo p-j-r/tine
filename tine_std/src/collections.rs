@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::iter::FusedIterator;
 use std::ops::Index;
 
 pub use std::collections::{BTreeMap, BTreeSet};
@@ -193,7 +194,15 @@ impl<K, V> HashMap<K, V> {
     pub fn with_capacity(capacity: usize) -> Self {
         let mut map = Self::new();
         if capacity > 0 {
-            let bucket_cap = (capacity * 4 / 3 + 1).next_power_of_two().max(8);
+            let min_buckets = (capacity / 3)
+                .saturating_mul(4)
+                .saturating_add(((capacity % 3) * 4) / 3)
+                .saturating_add(1);
+            let max_pow2 = 1usize << (usize::BITS - 1);
+            let bucket_cap = min_buckets
+                .checked_next_power_of_two()
+                .unwrap_or(max_pow2)
+                .max(8);
             map.buckets = vec![Bucket::Empty; bucket_cap];
             map.entries.reserve(capacity);
         }
@@ -245,7 +254,11 @@ impl<K, V> HashMap<K, V> {
 
 impl<K: Eq + Hash, V> HashMap<K, V> {
     fn rehash(&mut self, new_bucket_len: usize) {
-        let cap = new_bucket_len.max(8).next_power_of_two();
+        let max_pow2 = 1usize << (usize::BITS - 1);
+        let cap = new_bucket_len
+            .max(8)
+            .checked_next_power_of_two()
+            .unwrap_or(max_pow2);
         self.buckets = vec![Bucket::Empty; cap];
         self.tombstones = 0;
         let mask = cap - 1;
@@ -270,10 +283,20 @@ impl<K: Eq + Hash, V> HashMap<K, V> {
             self.rehash(8);
             return;
         }
-        let used = self.entries.len() + self.tombstones + 1;
-        if used * 4 >= self.buckets.len() * 3 {
-            let target = if (self.entries.len() + 1) * 4 >= self.buckets.len() * 3 {
-                self.buckets.len() * 2
+        let used = self
+            .entries
+            .len()
+            .saturating_add(self.tombstones)
+            .saturating_add(1);
+        if used.saturating_mul(4) >= self.buckets.len().saturating_mul(3) {
+            let target = if self
+                .entries
+                .len()
+                .saturating_add(1)
+                .saturating_mul(4)
+                >= self.buckets.len().saturating_mul(3)
+            {
+                self.buckets.len().saturating_mul(2)
             } else {
                 self.buckets.len()
             };
@@ -473,6 +496,15 @@ impl<'a, K: Eq + Hash, V> MapEntry<'a, K, V> {
     }
 }
 
+impl<'a, K: Eq + Hash, V: Default> MapEntry<'a, K, V> {
+    pub fn or_default(self) -> &'a mut V {
+        match self {
+            MapEntry::Occupied(o) => o.into_mut(),
+            MapEntry::Vacant(v) => v.insert(V::default()),
+        }
+    }
+}
+
 impl<K: Eq + Hash, Q: Eq + Hash + ?Sized, V> Index<&Q> for HashMap<K, V>
 where
     K: Borrow<Q>,
@@ -521,6 +553,7 @@ impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct MapIntoIter<K, V> {
     inner: std::vec::IntoIter<Entry<K, V>>,
 }
@@ -530,10 +563,31 @@ impl<K, V> Iterator for MapIntoIter<K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|e| (e.key, e.value))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
+impl<K, V> ExactSizeIterator for MapIntoIter<K, V> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<K, V> FusedIterator for MapIntoIter<K, V> {}
+
+#[derive(Debug)]
 pub struct MapIter<'a, K, V> {
     inner: std::slice::Iter<'a, Entry<K, V>>,
+}
+
+impl<K, V> Clone for MapIter<'_, K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl<'a, K, V> Iterator for MapIter<'a, K, V> {
@@ -541,7 +595,19 @@ impl<'a, K, V> Iterator for MapIter<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|e| (&e.key, &e.value))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
+
+impl<K, V> ExactSizeIterator for MapIter<'_, K, V> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<K, V> FusedIterator for MapIter<'_, K, V> {}
 
 impl<K, V> IntoIterator for HashMap<K, V> {
     type Item = (K, V);
@@ -685,7 +751,9 @@ impl<T: Eq + Hash> Eq for HashSet<T> {}
 
 impl<T: Eq + Hash> FromIterator<T> for HashSet<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut set = Self::new();
+        let iter = iter.into_iter();
+        let (low, _) = iter.size_hint();
+        let mut set = Self::with_capacity(low);
         for v in iter {
             set.insert(v);
         }
@@ -701,6 +769,7 @@ impl<T: Eq + Hash> Extend<T> for HashSet<T> {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct SetIntoIter<T> {
     inner: std::vec::IntoIter<Entry<T, ()>>,
 }
@@ -710,10 +779,31 @@ impl<T> Iterator for SetIntoIter<T> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|e| e.key)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
+impl<T> ExactSizeIterator for SetIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for SetIntoIter<T> {}
+
+#[derive(Debug)]
 pub struct SetIter<'a, T> {
     inner: std::slice::Iter<'a, Entry<T, ()>>,
+}
+
+impl<T> Clone for SetIter<'_, T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl<'a, T> Iterator for SetIter<'a, T> {
@@ -721,7 +811,19 @@ impl<'a, T> Iterator for SetIter<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|e| &e.key)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
+
+impl<T> ExactSizeIterator for SetIter<'_, T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for SetIter<'_, T> {}
 
 impl<T: Eq + Hash> IntoIterator for HashSet<T> {
     type Item = T;

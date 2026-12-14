@@ -7,7 +7,7 @@ This directory contains **56 fixtures**: **55 benchmark task fixtures** (`task_0
 ## Categories
 
 1. **`fanout_audit` (`01`–`12`, `55`)** — Fan-out code, security, config, SQL, API contract audits, and async fan-out reads using `cx.repo.glob`, attenuated `FileCap` grants (`read_only()`), `cx.agents.spawn`, `async ||` / `async move` futures, `join_all`, and `join_any`.
-   - `task_01_sql_audit` models the exact §3.1 SQL audit example (`src/**/*.rs`).
+   - `task_01_sql_audit` models a multi-file SQL audit fan-out (`src/**/*.rs`).
 2. **`triage` (`13`–`24`, `53`)** — Log, issue, PR, crash, CVE, alert-attribute, and operational triage tasks combining deterministic scanning with selective child-agent triage.
 3. **`collect_summarize` (`25`–`36`, `51`, `52`, `54`)** — Data collection and deterministic synthesis exercising `tine_std::{json, csv, regex, diff, hash, path}`, B1 numeric types + `std::error::Error` `?`, custom `Iterator`/`ops`/`fmt` impls, and `Rc`/`RefCell`/`Weak`/`Cell` trees.
 4. **`coordination` (`37`–`44`)** — Multi-agent & capability coordination tasks exercising `join_all`, `join_any`, `agents.send`/`wait`, `cx.judge` (`ask`/`noul`), `cx.exec.run` (`ExecOpts`), `cx.transcript` (`read`/`propose_edits`/`stats`), narrowed `cx.repo.subdir`/`file`, `cx.clock.now`, and `cx.rand.range`/`shuffle`.
@@ -108,7 +108,7 @@ tine run fixtures/task_vc_demo/task.rs --fixture fixtures/task_vc_demo
 
 ## `fixture.json` Schema Reference (`#[serde(deny_unknown_fields)]`)
 
-All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `AgentReplyRule`, `JudgeReplyRule`, `CommandCheckReplyRule`, `ExecReplyRule`, `SimTranscriptStats`) reject unknown fields via `#[serde(deny_unknown_fields)]` to catch schema typos early. Benchmark suite fixtures (`task_01`–`task_55`) additionally embed a top-level `"checker"` object parsed by `tine_dev::FixtureJsonEnvelope` (`StrictCheckerSpec`).
+All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `AgentReplyRule`, `JudgeReplyRule`, `CommandCheckReplyRule`, `ExecReplyRule`, `SimTranscriptStats`) reject unknown fields via `#[serde(deny_unknown_fields)]` to catch schema typos early. Benchmark suite fixtures (`task_01`–`task_55`) additionally embed a top-level `"checker"` object parsed by `tine_bench::CheckerSpec` (`#[serde(deny_unknown_fields)]`).
 
 ### Top-Level `SimFixture` Fields
 
@@ -230,7 +230,7 @@ All structs in `tine_std::host` (`SimFixture`, `SimVcFixture`, `SimVcRepo`, `Age
 
 ### Benchmark `checker` Envelope (Optional Outside `SimFixture`)
 
-Used by `tine_bench`, `tine_dev`, `tine_vm`, and `tine_oracle` via `FixtureJsonEnvelope` (`StrictCheckerSpec`, `#[serde(deny_unknown_fields)]`):
+Used by `tine_bench`, `tine_dev`, `tine_vm`, and `tine_oracle` (`CheckerSpec`, `#[serde(deny_unknown_fields)]`):
 
 | Field | Type | Default | Description |
 |---|---|---|---|

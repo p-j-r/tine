@@ -274,7 +274,6 @@ pub async fn run(cx: Cx) -> Result<()> {
         },
     )
     .unwrap();
-    replay_vm.set_binary_vc_payload(true);
     let replay_host = ReplayHost::new(hydrated);
     let out = replay_vm.run_with_backend(&replay_host);
     assert!(matches!(out, VmOutcome::Finished(_)));
@@ -489,7 +488,7 @@ fn vc_grant_configurable_protected_paths_git_and_default() {
         git_grant
             .authorize(
                 "commit",
-                &json!({ "edits": [{ "path": ".git/config" }] })
+                &json!({ "repo": "r", "edits": [{ "path": ".git/config" }] })
             )
             .is_err()
     );
@@ -497,7 +496,7 @@ fn vc_grant_configurable_protected_paths_git_and_default() {
         git_grant
             .authorize(
                 "commit",
-                &json!({ "edits": [{ "path": ".wot/notes" }] })
+                &json!({ "repo": "r", "edits": [{ "path": ".wot/notes" }] })
             )
             .is_ok()
     );
@@ -521,7 +520,7 @@ fn vc_grant_configurable_protected_paths_git_and_default() {
         default_grant
             .authorize(
                 "commit",
-                &json!({ "edits": [{ "path": ".wot/config" }] })
+                &json!({ "repo": "r", "edits": [{ "path": ".wot/config" }] })
             )
             .is_err()
     );
@@ -529,7 +528,7 @@ fn vc_grant_configurable_protected_paths_git_and_default() {
         default_grant
             .authorize(
                 "commit",
-                &json!({ "edits": [{ "path": ".git/config" }] })
+                &json!({ "repo": "r", "edits": [{ "path": ".git/config" }] })
             )
             .is_ok()
     );
@@ -2375,5 +2374,1363 @@ pub async fn run(_cx: Cx) -> Result<()> {
     drop(c_w);
     drop(c_r);
     handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn a3_vc_commit_wire_payload_split_snapshot_restore_and_replay_host() {
+    let tmp = TempDir::new().unwrap();
+    let blob_dir = tmp.path().join("blobs");
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("billing").await?.at("main@tip").await?;
+    let rev = tree.commit(CommitReq {
+        base_rev: "main@tip".to_string(),
+        change_id: "".to_string(),
+        expected_change_rev: "".to_string(),
+        edits: vec![
+            VcEdit { path: "src/add.bin".to_string(), content: Some(vec![10, 20, 30, 40]) },
+            VcEdit { path: "src/drop.txt".to_string(), content: None },
+            VcEdit { path: "src/empty.bin".to_string(), content: Some(Vec::new()) },
+        ],
+        description: "a3 commit".to_string(),
+    }).await?;
+    println!("rev={}", rev.rev_id);
+    Ok(())
+}
+"#;
+
+    // 1. Run with `vc_replay_by_object_id = false`: start -> pause on vc.commit -> snapshot -> restore -> done -> ReplayHost!
+    let mut cfg1 = make_cfg(&tmp);
+    cfg1.vc_replay_by_object_id = false;
+    let mut srv1 = HostServer::new(cfg1);
+
+    let mut cur = srv1
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "a3-1",
+            "source": src,
+            "record_replay_log": true,
+            "grant": { "vc": { "repos": ["billing"], "ro": ["."], "rw": ["src"] } },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+
+    for reply in [
+        json!({ "ok": true, "value": { "writable": true } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": true } }),
+    ] {
+        assert_eq!(cur.op(), Some("host_call"));
+        cur = srv1
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "a3-1",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+
+    // Now paused on `vc.commit`! Verify wire split: non-null edits use content_offset/len + payload; null edit preserved.
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["capability"], "vc");
+    assert_eq!(cur.header["method"], "commit");
+    assert_eq!(cur.payload, vec![10, 20, 30, 40]);
+    let edits = cur.header["args"]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 3);
+    assert!(edits[0].get("content").is_none());
+    assert_eq!(edits[0]["content_offset"], 0);
+    assert_eq!(edits[0]["content_len"], 4);
+    assert_eq!(edits[1]["content"], JsonValue::Null);
+    assert!(edits[1].get("content_offset").is_none());
+    assert!(edits[2].get("content").is_none());
+    assert_eq!(edits[2]["content_offset"], 4);
+    assert_eq!(edits[2]["content_len"], 0);
+
+    // Snapshot WHILE paused on `vc.commit` and restore into a brand-new HostServer!
+    let snap = srv1
+        .handle_frame(&RawFrame::json(json!({
+            "op": "snapshot",
+            "session_id": "a3-1"
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(snap.op(), Some("snapshot"));
+
+    let mut cfg2 = make_cfg(&tmp);
+    cfg2.vc_replay_by_object_id = false;
+    let mut srv2 = HostServer::new(cfg2);
+    let restored_hc = srv2
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "a3-2",
+                "source": src,
+                "record_replay_log": true,
+                "grant": { "vc": { "repos": ["billing"], "ro": ["."], "rw": ["src"] } },
+                "limits": {},
+                "clock_ms": snap.header["clock_ms"],
+                "rng_state": snap.header["rng_state"],
+                "replay_log": snap.header["replay_log"],
+            }),
+            snap.payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+
+    // Restored host_call MUST STILL carry full RawPayload bytes (Zero Snapshot V3 data loss!).
+    assert_eq!(restored_hc.op(), Some("host_call"));
+    assert_eq!(restored_hc.header["method"], "commit");
+    assert_eq!(restored_hc.payload, vec![10, 20, 30, 40]);
+    assert_eq!(restored_hc.header["args"]["edits"][0]["content_len"], 4);
+
+    let done = srv2
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "a3-2",
+            "reply": { "ok": true, "value": { "change_id": "c1", "rev_id": "r:a3" } }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done.op(), Some("done"));
+    assert_eq!(done.header["stdout"], "rev=r:a3\n");
+
+    // Verify canonical ReplayHost log replays in default `Vm` (without `set_binary_vc_payload`).
+    let log: HostCallLog = serde_json::from_value(done.header["replay_log"].clone()).unwrap();
+    let checked = check_source(src, CheckOptions::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let mut replay_vm = Vm::new_with_profile(bc.clone(), CapProfile::WOT, false, VmLimits::default()).unwrap();
+    let replay_host = ReplayHost::new(log);
+    assert!(matches!(replay_vm.run_with_backend(&replay_host), VmOutcome::Finished(_)));
+    assert_eq!(replay_vm.stdout, "rev=r:a3\n");
+    assert!(replay_host.is_exhausted());
+
+    // 2. Also verify `vc_replay_by_object_id = true` compacts vc.commit & hydrates via `hydrate_vc_replay_log`.
+    let mut cfg3 = make_cfg(&tmp);
+    cfg3.blob_store_dir = Some(blob_dir.clone());
+    cfg3.vc_replay_by_object_id = true;
+    let mut srv3 = HostServer::new(cfg3);
+    let mut cur3 = srv3
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "a3-oid",
+            "source": src,
+            "grant": { "vc": { "repos": ["billing"], "ro": ["."], "rw": ["src"] } },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for reply in [
+        json!({ "ok": true, "value": { "writable": true } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": true } }),
+        json!({ "ok": true, "value": { "change_id": "c1", "rev_id": "r:oid" } }),
+    ] {
+        assert_eq!(cur3.op(), Some("host_call"));
+        cur3 = srv3
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "a3-oid",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(cur3.op(), Some("done"));
+    let compact_log: HostCallLog = serde_json::from_value(cur3.header["replay_log"].clone()).unwrap();
+    let commit_rec = compact_log
+        .records
+        .iter()
+        .find(|r| r.capability == "vc" && r.method == "commit")
+        .unwrap();
+    assert!(commit_rec.args["edits"][0]["content_object_id"].as_str().is_some());
+    assert!(commit_rec.args["edits"][0]["content"].is_null());
+
+    let store = FsBlobStore::new(blob_dir);
+    let hydrated = hydrate_vc_replay_log(&compact_log, &store).unwrap();
+    let mut replay_vm2 = Vm::new_with_profile(bc, CapProfile::WOT, false, VmLimits::default()).unwrap();
+    let replay_host2 = ReplayHost::new(hydrated);
+    assert!(matches!(replay_vm2.run_with_backend(&replay_host2), VmOutcome::Finished(_)));
+    assert_eq!(replay_vm2.stdout, "rev=r:oid\n");
+    assert!(replay_host2.is_exhausted());
+}
+
+#[test]
+fn c1_clock_now_and_resume_reject_u64_above_i64_max() {
+    use tine_host::local_caps::{LocalCaps, LocalCapsConfig};
+    use tine_std::error::TineError;
+    use tine_std::host::HostRequest;
+    use tine_std::json::Value as TineJsonValue;
+
+    // 1. LocalCaps clock.now fails cleanly when clock_ms > i64::MAX (no negative wrap).
+    let mut caps = LocalCaps::new(LocalCapsConfig {
+        clock_seed: (i64::MAX as u64) + 1,
+        ..LocalCapsConfig::default()
+    })
+    .unwrap();
+    let err = caps
+        .dispatch(&HostRequest {
+            capability: "clock".to_string(),
+            method: "now".to_string(),
+            args: TineJsonValue::Null,
+        })
+        .unwrap_err();
+    assert!(matches!(err, TineError::InvalidInput(_)), "got {err:?}");
+    assert_eq!(caps.clock_ms(), (i64::MAX as u64) + 1);
+
+    // 2. HostServer resume rejects u64 > i64::MAX inside integer reply fields before recording replay_log.
+    let tmp = TempDir::new().unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _t = cx.clock.now().await?;
+    let tree = cx.vc.repo("r").await?.at("main").await?;
+    let st = tree.stat("f.bin").await?;
+    println!("size={}", st.size);
+    Ok(())
+}
+"#;
+    let mut cur = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "c1-u64",
+            "source": src,
+            "record_replay_log": true,
+            "grant": {},
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for reply in [
+        json!({ "ok": true, "value": { "writable": false } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": false } }),
+    ] {
+        cur = srv
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "c1-u64",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["method"], "stat");
+
+    let snap_before = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "c1-u64" })))
+        .into_iter()
+        .next()
+        .unwrap();
+    let log_before: HostCallLog =
+        serde_json::from_value(snap_before.header["replay_log"].clone()).unwrap();
+    assert_eq!(log_before.records.len(), 3); // clock.now, vc.repo, vc.at
+
+    // Send u64::MAX in `vc.stat.size` -> `TineJsonValue` validation rejects as `bad_reply`!
+    let bad = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "c1-u64",
+            "reply": { "ok": true, "value": { "kind": "file", "size": u64::MAX, "executable": false } }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(bad.op(), Some("error"));
+    assert_eq!(bad.header["kind"], "bad_reply");
+    assert!(!srv.has_session("c1-u64"));
+}
+
+#[test]
+fn d1_agents_spawn_profile_escalation_and_vc_repo_check() {
+    let tmp = TempDir::new().unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+
+    // 1. Parent under `wot` cannot spawn child with `all`, `repo`, or invalid profile; `pure` / `wot-ro` ok.
+    let src_wot = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let e_all = matches!(
+        cx.agents.spawn(Task::new("widen-all").profile("all")).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let e_repo = matches!(
+        cx.agents.spawn(Task::new("widen-repo").profile("repo")).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let e_bad = matches!(
+        cx.agents.spawn(Task::new("bad-tok").profile("bogus_cap")).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let h = cx.agents.spawn(Task::new("ok-pure").profile("pure")).await?;
+    println!("wot_checks={e_all},{e_repo},{e_bad},{}", h.id());
+    Ok(())
+}
+"#;
+    let hc = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d1-wot",
+            "source": src_wot,
+            "grant": { "profile": "wot" },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc.op(), Some("host_call"));
+    assert_eq!(hc.header["capability"], "agents");
+    assert_eq!(hc.header["method"], "spawn");
+    assert_eq!(hc.header["args"]["prompt"], "ok-pure");
+    assert_eq!(hc.header["args"]["profile"], "pure");
+
+    let done = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "d1-wot",
+            "reply": { "ok": true, "value": { "id": "child-pure" } }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done.op(), Some("done"));
+    assert_eq!(done.header["stdout"], "wot_checks=true,true,true,child-pure\n");
+
+    // 2. Parent under `wot-ro` rejects `vc-write` / `wot` profile escalation in agents.spawn,
+    //    AND enforces `vc_grant.repos` on `vc` spawn grants (including root="." status and writable submit).
+    let src_ro = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let e_vc_write = matches!(
+        cx.agents.spawn(Task::new("widen-vcw").profile("vc-write")).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let e_wot = matches!(
+        cx.agents.spawn(Task::new("widen-wot").profile("wot")).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let tree = cx.vc.repo("billing").await?.at("main@tip").await?;
+    let root_ro = tree.read_only();
+    let h = cx.agents.spawn(Task::new("ok-ro-grant").profile("wot-ro").grant(root_ro)).await?;
+    println!("ro_checks={e_vc_write},{e_wot},{}", h.id());
+    Ok(())
+}
+"#;
+    let mut cur = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d1-ro",
+            "source": src_ro,
+            "grant": {
+                "profile": "wot-ro",
+                "vc": { "repos": ["billing"], "ro": ["."] }
+            },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for reply in [
+        json!({ "ok": true, "value": { "writable": false } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": false } }),
+    ] {
+        assert_eq!(cur.op(), Some("host_call"));
+        cur = srv
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "d1-ro",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["method"], "spawn");
+    assert_eq!(cur.header["args"]["prompt"], "ok-ro-grant");
+    let done_ro = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "d1-ro",
+            "reply": { "ok": true, "value": { "id": "child-ro" } }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done_ro.op(), Some("done"));
+    assert_eq!(done_ro.header["stdout"], "ro_checks=true,true,child-ro\n");
+
+    // 3. `vc` spawn grant with wrong repo in `vc_grant.repos` is rejected before reaching brain.
+    let src_bad_vc = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let e_wrong = matches!(
+        cx.agents.spawn(
+            Task::new("bad-vc-grant").grant(Grant::Vc {
+                repo: "other_repo".to_string(),
+                rev: Some("main@1".to_string()),
+                root: "src".to_string(),
+                writable: false,
+            })
+        ).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    println!("wrong_repo={e_wrong}");
+    Ok(())
+}
+"#;
+    let done_bad = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d1-bad-vc",
+            "source": src_bad_vc,
+            "grant": {
+                "profile": "wot-ro",
+                "vc": { "repos": ["billing"], "ro": ["."] }
+            },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done_bad.op(), Some("done"));
+    assert_eq!(done_bad.header["stdout"], "wrong_repo=true\n");
+}
+
+#[test]
+fn d2_restore_narrows_cap_profile_and_central_router_gates_all_9_caps() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(repo_dir.join("a.txt"), "repo-a").unwrap();
+    std::fs::write(work_dir.join("w.txt"), "work-w").unwrap();
+
+    // Start under `all` + `allow_exec: true`, extract handles BEFORE pausing on `agents.spawn`,
+    // then snapshot and restore with narrowed profiles (`wot-ro`, `pure`, `allow_exec: false`).
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let repo_h = &cx.repo;
+    let work_h = &cx.work;
+    let exec_h = &cx.exec;
+    let judge_h = &cx.judge;
+    let tr_h = &cx.transcript;
+    let clock_h = &cx.clock;
+    let rand_h = &cx.rand;
+    let vc_tree = cx.vc.repo("r").await?.at("main@tip").await?;
+    let t0 = clock_h.now().await?;
+
+    let h = cx.agents.spawn(Task::new("pause")).await?;
+    let _rep = cx.agents.wait(&h).await?;
+
+    // Post-restore checks using previously held handles:
+    let e_commit = matches!(
+        vc_tree.commit(CommitReq {
+            base_rev: "main@tip".to_string(),
+            change_id: "".to_string(),
+            expected_change_rev: "".to_string(),
+            edits: vec![VcEdit { path: "src/x.rs".to_string(), content: Some(b"x".to_vec()) }],
+            description: "commit".to_string(),
+        }).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let e_repo = matches!(repo_h.read_to_string("a.txt").await, Err(TineError::PermissionDenied(_)));
+    let e_work = matches!(work_h.read_to_string("w.txt").await, Err(TineError::PermissionDenied(_)));
+    let e_exec = matches!(exec_h.run("echo 1", None).await, Err(TineError::PermissionDenied(_)));
+    let e_judge = matches!(
+        judge_h.ask(JsonValue::String("q".into()), vec![JudgeQuestion::noul("q1", "ok?")], None).await,
+        Err(TineError::PermissionDenied(_))
+    );
+    let e_tr = matches!(tr_h.read().await, Err(TineError::PermissionDenied(_)));
+    let e_vc_read = matches!(vc_tree.read("a.txt").await, Err(TineError::PermissionDenied(_)));
+    let t1 = clock_h.now().await?;
+    let _r1 = rand_h.u64().await?;
+    println!("post={t0}:{t1}:rand_ok:{e_commit},{e_repo},{e_work},{e_exec},{e_judge},{e_tr},{e_vc_read}");
+    // Under `pure`, `cx.clock` remains active in `CapEntry::Cx` as well:
+    let _t2 = cx.clock.now().await?;
+    Ok(())
+}
+"#;
+
+    let mut srv = HostServer::new(make_cfg(&tmp));
+    let mut cur = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d2-orig",
+            "source": src,
+            "grant": {
+                "profile": "all",
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": true,
+            },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for reply in [
+        json!({ "ok": true, "value": { "writable": true } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": true } }),
+    ] {
+        cur = srv
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "d2-orig",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(cur.op(), Some("host_call"));
+    assert_eq!(cur.header["method"], "spawn");
+
+    let snap = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "d2-orig" })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(snap.op(), Some("snapshot"));
+
+    // Restore under `pure` (ONLY `clock` and `rand` allowed) AND `allow_exec: false`!
+    // Pending `agents.spawn` from `d2-orig` is immediately rejected by `pure` before dispatch.
+    let cur_pure = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d2-pure",
+                "bytecode_hash": snap.header["bytecode_hash"],
+                "grant": {
+                    "profile": "pure",
+                    "work_dir": &work_dir,
+                    "allow_exec": false
+                },
+                "limits": {},
+                "clock_ms": snap.header["clock_ms"],
+                "rng_state": snap.header["rng_state"],
+                "replay_log": snap.header["replay_log"],
+            }),
+            snap.payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(cur_pure.op(), Some("done"));
+    assert_eq!(cur_pure.header["result"]["ok"], false);
+    assert_eq!(cur_pure.header["result"]["error"]["kind"], "PermissionDenied");
+
+    // Also test a `pure` restore where `agents.wait` is matched rather than `?`-propagated, so all 7 other caps are checked post-restore!
+    let src_non_fatal = src
+        .replace(
+            "let _rep = cx.agents.wait(&h).await?;",
+            "let e_wait = matches!(cx.agents.wait(&h).await, Err(TineError::PermissionDenied(_)));",
+        )
+        .replace(
+            "println!(\"post=",
+            "println!(\"wait={e_wait};post=",
+        );
+    let mut cur2 = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d2-orig2",
+            "source": src_non_fatal,
+            "grant": {
+                "profile": "all",
+                "repo_dir": &repo_dir,
+                "work_dir": &work_dir,
+                "allow_exec": true,
+            },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(cur2.header["op"], "host_call");
+    for reply in [
+        json!({ "ok": true, "value": { "writable": true } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": true } }),
+        json!({ "ok": true, "value": { "id": "a1" } }),
+    ] {
+        cur2 = srv
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "d2-orig2",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(cur2.header["op"], "host_call");
+    }
+    assert_eq!(cur2.header["capability"], "agents");
+    assert_eq!(cur2.header["method"], "wait");
+    let snap2 = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "d2-orig2" })))
+        .into_iter()
+        .next()
+        .unwrap();
+
+    // Restore paused at `agents.wait`: under `pure`, `agents.wait` + all 6 non-clock/rand caps are blocked,
+    // even when `work_dir` is supplied in grant (because `profile` lacks `WORK`), while `clock` & `rand` succeed.
+    let done2 = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d2-pure2",
+                "bytecode_hash": snap2.header["bytecode_hash"],
+                "grant": {
+                    "profile": "pure",
+                    "work_dir": &work_dir,
+                    "allow_exec": false
+                },
+                "limits": {},
+                "clock_ms": snap2.header["clock_ms"],
+                "rng_state": snap2.header["rng_state"],
+                "replay_log": snap2.header["replay_log"],
+            }),
+            snap2.payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done2.op(), Some("done"));
+    assert_eq!(done2.header["result"]["ok"], true);
+    assert_eq!(
+        done2.header["stdout"],
+        "wait=true;post=1700000000000:1700000000001:rand_ok:true,true,true,true,true,true,true\n"
+    );
+
+    // Restoring under `profile: "none"` disables `clock` too (`PermissionDenied`)!
+    let done_none = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d2-none",
+                "bytecode_hash": snap2.header["bytecode_hash"],
+                "grant": { "profile": "none" },
+                "limits": {},
+                "clock_ms": snap2.header["clock_ms"],
+                "rng_state": snap2.header["rng_state"],
+                "replay_log": snap2.header["replay_log"],
+            }),
+            snap2.payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done_none.op(), Some("done"));
+    assert_eq!(done_none.header["result"]["ok"], false);
+    assert_eq!(done_none.header["result"]["error"]["kind"], "PermissionDenied");
+
+    // Restoring under `profile: "clock"` lets `clock` proceed and blocks `rand`!
+    let done_clock_only = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d2-clock-only",
+                "bytecode_hash": snap2.header["bytecode_hash"],
+                "grant": { "profile": "clock" },
+                "limits": {},
+                "clock_ms": snap2.header["clock_ms"],
+                "rng_state": snap2.header["rng_state"],
+                "replay_log": snap2.header["replay_log"],
+            }),
+            snap2.payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done_clock_only.op(), Some("done"));
+    assert_eq!(done_clock_only.header["result"]["ok"], false);
+    assert_eq!(done_clock_only.header["result"]["error"]["kind"], "PermissionDenied");
+    assert!(
+        done_clock_only.header["result"]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rand"),
+        "expected rand PermissionDenied, got: {:?}",
+        done_clock_only.header
+    );
+
+    // Verify `attenuate_restored_vm_caps` also disables `CapEntry::Cx` slots directly on restore!
+    let src_post_cx = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let h = cx.agents.spawn(Task::new("p")).await?;
+    let _ = cx.agents.wait(&h).await;
+    let _ = cx.clock.now().await?;
+    Ok(())
+}
+"#;
+    let hc_cx = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d2-cx-orig",
+            "source": src_post_cx,
+            "grant": { "profile": "all" },
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc_cx.op(), Some("host_call"));
+    let hc_cx2 = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "d2-cx-orig",
+            "reply": { "ok": true, "value": { "id": "a1" } }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc_cx2.header["method"], "wait");
+    let snap_cx = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "d2-cx-orig" })))
+        .into_iter()
+        .next()
+        .unwrap();
+    let err_cx = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d2-cx-none",
+                "bytecode_hash": snap_cx.header["bytecode_hash"],
+                "grant": { "profile": "none" },
+                "limits": {},
+                "clock_ms": snap_cx.header["clock_ms"],
+                "rng_state": snap_cx.header["rng_state"],
+                "replay_log": snap_cx.header["replay_log"],
+            }),
+            snap_cx.payload,
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(err_cx.op(), Some("error"));
+    assert_eq!(err_cx.header["kind"], "vm_error");
+    assert!(
+        err_cx.header["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cx.clock"),
+        "expected disabled cx.clock error, got: {:?}",
+        err_cx.header
+    );
+}
+
+#[test]
+fn d5_max_time_ms_overflow_returns_invalid_request() {
+    let tmp = TempDir::new().unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+    let src = "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }\n";
+
+    let err_start = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "id": "d5-start",
+            "session_id": "d5-s",
+            "source": src,
+            "grant": {},
+            "limits": { "max_time_ms": u64::MAX }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(err_start.op(), Some("error"));
+    assert_eq!(err_start.header["kind"], "invalid_request");
+    assert_eq!(err_start.header["id"], "d5-start");
+
+    // Also on restore!
+    let wait_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.transcript.read().await?;
+    Ok(())
+}
+"#;
+    let hc = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d5-base",
+            "source": wait_src,
+            "grant": {},
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc.op(), Some("host_call"));
+    let snap = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "d5-base" })))
+        .into_iter()
+        .next()
+        .unwrap();
+    let err_restore = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "id": "d5-restore",
+                "session_id": "d5-r",
+                "source": wait_src,
+                "grant": {},
+                "limits": { "max_time_ms": u64::MAX }
+            }),
+            snap.payload,
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(err_restore.op(), Some("error"));
+    assert_eq!(err_restore.header["kind"], "invalid_request");
+    assert_eq!(err_restore.header["id"], "d5-restore");
+}
+
+#[test]
+fn d6_max_sessions_stop_validation_module_get_cancel_and_same_id_race() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `max_sessions` enforcement + missing/empty `session_id` on `stop` in `handle_frame`.
+    let mut cfg = make_cfg(&tmp);
+    cfg.max_sessions = 2;
+    let mut srv = HostServer::new(cfg);
+
+    let pause_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.transcript.read().await?;
+    Ok(())
+}
+"#;
+    for sid in ["m1", "m2"] {
+        let f = srv.handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": sid,
+            "source": pause_src,
+            "grant": {},
+            "limits": {}
+        })));
+        assert_eq!(f[0].op(), Some("host_call"));
+    }
+    let m3 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "id": "m3-id",
+        "session_id": "m3",
+        "source": pause_src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(m3[0].op(), Some("error"));
+    assert_eq!(m3[0].header["kind"], "too_many_sessions");
+    assert_eq!(m3[0].header["id"], "m3-id");
+
+    // Missing or empty `session_id` on `stop` / `stop_session` returns `invalid_request`.
+    for bad_stop in [
+        json!({ "op": "stop", "id": "st-missing" }),
+        json!({ "op": "stop_session", "id": "st-empty", "session_id": "" }),
+        json!({ "op": "stop", "id": "st-int", "session_id": 123 }),
+    ] {
+        let res = srv.handle_frame(&RawFrame::json(bad_stop));
+        assert_eq!(res[0].op(), Some("error"));
+        assert_eq!(res[0].header["kind"], "invalid_request");
+    }
+
+    // 2. Streaming `serve`: `max_sessions`, `stop` missing `session_id`, `module_get` cancel, and `stop_session` + immediate `start_session` same-ID race!
+    let mut stream_cfg = make_cfg(&tmp);
+    stream_cfg.max_sessions = 2;
+    let ((mut c_r, mut c_w), (mut s_r, mut s_w)) = duplex_pipes();
+    let handle = thread::spawn(move || {
+        let mut s = HostServer::new(stream_cfg);
+        s.serve(&mut s_r, &mut s_w)
+    });
+
+    let codec = FrameCodec::default();
+    codec.client_handshake(&mut c_r, &mut c_w).unwrap();
+
+    // Missing/empty session_id on `stop` in stream
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "stop_session", "id": "bad-stop", "session_id": "" }), &[])
+        .unwrap();
+    let bad_stop_resp = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(bad_stop_resp.op(), Some("error"));
+    assert_eq!(bad_stop_resp.header["kind"], "invalid_request");
+    assert_eq!(bad_stop_resp.header["id"], "bad-stop");
+
+    // `module_get` wait cancelled cleanly by `stop` without sending `module_reply`!
+    let mod_prog = r#"
+use tine_std::prelude::*;
+use lib::never_sent::f;
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("{}", f());
+    Ok(())
+}
+"#;
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({ "op": "start", "session_id": "mod-wait", "source": mod_prog, "grant": {}, "limits": {} }),
+            &[],
+        )
+        .unwrap();
+    let mget = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(mget.op(), Some("module_get"));
+    assert_eq!(mget.header["name"], "never_sent");
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "stop", "session_id": "mod-wait" }), &[])
+        .unwrap();
+
+    // `stop_session` + immediate `start_session` same-ID race on a spinning VM!
+    let spin_src = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut x = 0i64;
+    loop { x = x.wrapping_add(1); }
+    Ok(())
+}
+"#;
+    let fast_src = r#"
+use tine_std::prelude::*;
+pub async fn run(_cx: Cx) -> Result<()> {
+    println!("fast-restarted");
+    Ok(())
+}
+"#;
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "session_id": "race-id",
+                "source": spin_src,
+                "grant": {},
+                "limits": { "max_fuel": 100_000_000_000u64 }
+            }),
+            &[],
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(15));
+    codec
+        .write_frame(&mut c_w, &json!({ "op": "stop_session", "session_id": "race-id" }), &[])
+        .unwrap();
+    codec
+        .write_frame(
+            &mut c_w,
+            &json!({
+                "op": "start_session",
+                "id": "race-new",
+                "session_id": "race-id",
+                "source": fast_src,
+                "grant": {},
+                "limits": {}
+            }),
+            &[],
+        )
+        .unwrap();
+    let restarted = codec.read_frame(&mut c_r).unwrap();
+    assert_eq!(restarted.op(), Some("done"));
+    assert_eq!(restarted.header["session_id"], "race-id");
+    assert_eq!(restarted.header["id"], "race-new");
+    assert_eq!(restarted.header["stdout"], "fast-restarted\n");
+
+    drop(c_w);
+    drop(c_r);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn d7_flat_resume_rejects_missing_result_and_preserves_vc_read_payload_fields() {
+    let tmp = TempDir::new().unwrap();
+    let blob_dir = tmp.path().join("blobs");
+    let mut cfg = make_cfg(&tmp);
+    cfg.blob_store_dir = Some(blob_dir);
+    cfg.vc_replay_by_object_id = true;
+    let mut srv = HostServer::new(cfg);
+
+    // 1. Flat resume `{ "op": "resume", "session_id": ..., "ok": true }` (missing result/value) fails closed!
+    let send_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let h = cx.agents.spawn(Task::new("t")).await?;
+    cx.agents.send(&h, "hi".to_string()).await?;
+    Ok(())
+}
+"#;
+    let hc1 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "d7-flat-unit",
+        "source": send_src,
+        "grant": {},
+        "limits": {}
+    })));
+    assert_eq!(hc1[0].header["method"], "spawn");
+    let hc2 = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "d7-flat-unit",
+        "ok": true,
+        "result": { "id": "a1" }
+    })));
+    assert_eq!(hc2[0].header["method"], "send");
+
+    let bad = srv.handle_frame(&RawFrame::json(json!({
+        "op": "resume",
+        "session_id": "d7-flat-unit",
+        "ok": true
+    })));
+    assert_eq!(bad[0].op(), Some("error"));
+    assert_eq!(bad[0].header["kind"], "bad_reply");
+    assert!(!srv.has_session("d7-flat-unit"));
+
+    // 2. Flat `vc.read` resume with top-level `"bytes_in_payload": true` & `"object_id"` preserves fields!
+    let payload = b"flat-vc-read-bytes".to_vec();
+    let oid = format!("blake3:{}", blake3::hash(&payload).to_hex());
+    let vc_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("r").await?.at("main").await?;
+    let bs = tree.read("a.bin").await?;
+    println!("len={}", bs.len());
+    Ok(())
+}
+"#;
+    let mut cur = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d7-vc-read",
+            "source": vc_src,
+            "grant": {},
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    for reply in [
+        json!({ "ok": true, "value": { "writable": false } }),
+        json!({ "ok": true, "value": { "rev": "main@1", "writable": false } }),
+    ] {
+        cur = srv
+            .handle_frame(&RawFrame::json(json!({
+                "op": "resume",
+                "session_id": "d7-vc-read",
+                "reply": reply
+            })))
+            .into_iter()
+            .next()
+            .unwrap();
+    }
+    assert_eq!(cur.header["method"], "read");
+    let done = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "resume",
+                "session_id": "d7-vc-read",
+                "ok": true,
+                "bytes_in_payload": true,
+                "object_id": oid
+            }),
+            payload.clone(),
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done.op(), Some("done"), "unexpected frame: {done:?}");
+    assert_eq!(done.header["stdout"], format!("len={}\n", payload.len()));
+    let log: HostCallLog = serde_json::from_value(done.header["replay_log"].clone()).unwrap();
+    let read_rec = log
+        .records
+        .iter()
+        .find(|r| r.capability == "vc" && r.method == "read")
+        .unwrap();
+    assert_eq!(read_rec.result.as_ref().unwrap()["object_id"].as_str(), Some(oid.as_str()));
+}
+
+#[test]
+fn d8_join_cap_reply_limit_does_not_duplicate_replay_log() {
+    let tmp = TempDir::new().unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+
+    // Use `join_all` with a capability future (`cx.transcript.read()`) so `JoinCapReply` decodes
+    // the reply string inside `resume_reply_step`.
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let f1 = cx.transcript.read();
+    let out = join_all(vec![f1]).await;
+    let turns = out[0].as_ref().unwrap();
+    println!("turns={},parts={}", turns.len(), turns[0].parts.len());
+    Ok(())
+}
+"#;
+    let hc = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "d8-tight",
+            "source": src,
+            "record_replay_log": true,
+            "grant": {},
+            "limits": { "max_memory_bytes": 4096 }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc.op(), Some("host_call"));
+    assert_eq!(hc.header["capability"], "transcript");
+    assert_eq!(hc.header["method"], "read");
+
+    let big_reply = json!([{ "id": "t1", "role": "user", "parts": ["Z".repeat(8192)] }]);
+    let lim = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "d8-tight",
+            "reply": { "ok": true, "value": big_reply.clone() }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(lim.op(), Some("limit"));
+    assert_eq!(lim.header["kind"], "mem_exhausted");
+    assert_eq!(lim.header["recoverable"], true);
+
+    let snap = srv
+        .handle_frame(&RawFrame::json(json!({ "op": "snapshot", "session_id": "d8-tight" })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(snap.op(), Some("snapshot"));
+    let mid_log: HostCallLog = serde_json::from_value(snap.header["replay_log"].clone()).unwrap();
+    assert!(
+        mid_log.records.is_empty(),
+        "failed JoinCapReply must NOT record transcript.read yet: {mid_log:?}"
+    );
+
+    // Restore with raised memory limit -> re-emits `transcript.read` -> resume succeeds -> exactly 1 record!
+    let restored_hc = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "session_id": "d8-recovered",
+                "source": src,
+                "record_replay_log": true,
+                "grant": {},
+                "limits": { "max_memory_bytes": 1048576 },
+                "clock_ms": snap.header["clock_ms"],
+                "rng_state": snap.header["rng_state"],
+                "replay_log": snap.header["replay_log"],
+            }),
+            snap.payload,
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(restored_hc.op(), Some("host_call"));
+    assert_eq!(restored_hc.header["method"], "read");
+
+    let done = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "resume",
+            "session_id": "d8-recovered",
+            "reply": { "ok": true, "value": big_reply }
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(done.op(), Some("done"));
+    assert_eq!(done.header["stdout"], "turns=1,parts=1\n");
+    let final_log: HostCallLog = serde_json::from_value(done.header["replay_log"].clone()).unwrap();
+    assert_eq!(final_log.records.len(), 1);
+    assert_eq!(final_log.records[0].capability, "transcript");
+    assert_eq!(final_log.records[0].method, "read");
+}
+
+#[test]
+fn d12_rng_state_validation_finished_snapshot_and_id_echo() {
+    let tmp = TempDir::new().unwrap();
+    let target_dir = tmp.path().join("target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let mut srv = HostServer::new(make_cfg(&tmp));
+
+    // 1. `id` echo on `start`, `snapshot`, `restore`, `overlay_commit` (success & error).
+    let pause_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.transcript.read().await?;
+    Ok(())
+}
+"#;
+    let hc = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "id": "req-start-1",
+            "session_id": "d12-s1",
+            "source": pause_src,
+            "grant": {},
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(hc.op(), Some("host_call"));
+    assert_eq!(hc.header["id"], "req-start-1");
+
+    let dup_start = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "id": "req-dup-1",
+            "session_id": "d12-s1",
+            "source": pause_src,
+            "grant": {},
+            "limits": {}
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(dup_start.header["kind"], "session_exists");
+    assert_eq!(dup_start.header["id"], "req-dup-1");
+
+    let snap = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "snapshot",
+            "id": "req-snap-1",
+            "session_id": "d12-s1"
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(snap.op(), Some("snapshot"));
+    assert_eq!(snap.header["id"], "req-snap-1");
+
+    let snap_missing = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "snapshot",
+            "id": "req-snap-miss",
+            "session_id": "no-such"
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(snap_missing.header["kind"], "session_not_found");
+    assert_eq!(snap_missing.header["id"], "req-snap-miss");
+
+    // 2. Malformed `rng_state` rejected as `invalid_request` (with `id` echoed).
+    for bad_rng in [json!("not-a-u64"), json!(-5), json!("+42"), json!(true)] {
+        let bad_rest = srv
+            .handle_frame(&RawFrame::new(
+                json!({
+                    "op": "restore",
+                    "id": "req-bad-rng",
+                    "session_id": "d12-bad-rng",
+                    "source": pause_src,
+                    "grant": {},
+                    "limits": {},
+                    "rng_state": bad_rng
+                }),
+                snap.payload.clone(),
+            ))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(bad_rest.op(), Some("error"));
+        assert_eq!(bad_rest.header["kind"], "invalid_request");
+        assert_eq!(bad_rest.header["id"], "req-bad-rng");
+    }
+
+    // Valid restore echoes `id`.
+    let ok_rest = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "id": "req-rest-1",
+                "session_id": "d12-s2",
+                "source": pause_src,
+                "grant": {},
+                "limits": {},
+                "rng_state": snap.header["rng_state"]
+            }),
+            snap.payload,
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(ok_rest.op(), Some("host_call"));
+    assert_eq!(ok_rest.header["id"], "req-rest-1");
+
+    // 3. `overlay_commit` echoes `id` on both success and error.
+    let base_hash = tine_host::overlay::compute_tree_hash(&target_dir).unwrap();
+    let ok_commit = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "overlay_commit",
+            "id": "req-oc-ok",
+            "manifest": {
+                "version": tine_host::overlay::OVERLAY_MANIFEST_VERSION,
+                "base_tree_hash": base_hash,
+                "total_bytes": 0,
+                "entries": {}
+            },
+            "target_dir": target_dir
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(ok_commit.op(), Some("overlay_committed"));
+    assert_eq!(ok_commit.header["id"], "req-oc-ok");
+
+    let bad_commit = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "overlay_commit",
+            "id": "req-oc-bad",
+            "manifest": {
+                "version": 999,
+                "base_tree_hash": base_hash,
+                "total_bytes": 0,
+                "entries": {}
+            },
+            "target_dir": target_dir
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(bad_commit.op(), Some("error"));
+    assert_eq!(bad_commit.header["kind"], "overlay_commit_error");
+    assert_eq!(bad_commit.header["id"], "req-oc-bad");
+
+    // 4. Finished (`Finished`) VM snapshot rejected cleanly on `restore`!
+    let fin_src = "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }\n";
+    let checked = check_source(fin_src, CheckOptions::default());
+    let bc = tine_bc::compile_program(&checked.program).unwrap();
+    let mut fin_vm = Vm::new_with_profile(bc, CapProfile::WOT, false, VmLimits::default()).unwrap();
+    assert!(matches!(fin_vm.run(), VmOutcome::Finished(_)));
+    let fin_snap = tine_snap::snapshot_vm(&fin_vm).unwrap();
+    let bad_fin_restore = srv
+        .handle_frame(&RawFrame::new(
+            json!({
+                "op": "restore",
+                "id": "req-fin-snap",
+                "session_id": "d12-fin",
+                "source": fin_src,
+                "grant": {},
+                "limits": { "max_fuel": 500_000_000u64 }
+            }),
+            fin_snap,
+        ))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(bad_fin_restore.op(), Some("error"));
+    assert_eq!(bad_fin_restore.header["kind"], "snapshot_mismatch");
+    assert_eq!(bad_fin_restore.header["id"], "req-fin-snap");
 }
 

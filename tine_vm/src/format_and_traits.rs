@@ -3251,6 +3251,10 @@ fn tine_json_encode_std(
         }
         CheckedTy::Unit => Ok(JsonValue::Null),
         CheckedTy::Bool => Ok(JsonValue::Bool(peeled.as_bool().unwrap_or(false))),
+        CheckedTy::Char => match peeled {
+            Value::Char(c) => Ok(JsonValue::String(c.to_string())),
+            _ => Err(VmError::InvalidBytecode("TineJson expected char".into())),
+        },
         CheckedTy::I8 => match peeled {
             Value::I8(i) => Ok(JsonValue::Int(i as i64)),
             _ => Err(VmError::InvalidBytecode("TineJson expected i8".into())),

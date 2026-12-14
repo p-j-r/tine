@@ -3,6 +3,8 @@
 //! `tine_oracle` — Differential testing oracle comparing `tine_vm` against
 //! `rustc --edition 2024 -C overflow-checks=yes` linked against `tine_std` (`test-host`).
 
+#[cfg(test)]
+mod guest_codec;
 mod prebuilt;
 mod runner;
 

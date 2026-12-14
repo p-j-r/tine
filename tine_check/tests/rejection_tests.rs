@@ -1415,4 +1415,247 @@ fn actionable_lint_help_for_forbidden_crates_fs_and_collections() {
     }
 }
 
+#[test]
+fn b1_to_b12_rejections() {
+    // B1: private visibility across sibling modules (fn, struct, enum, type alias, trait, const, inherent method)
+    assert_has_code(
+        "mod a { fn secret() {} }\nfn f() { a::secret(); }",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { struct Priv { x: i32 } }\nfn f() { let _ = a::Priv { x: 1 }; }",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { enum PrivE { A } }\nfn f() { let _ = a::PrivE::A; }",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { type PrivT = i32; }\nfn f(_x: a::PrivT) {}",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { trait PrivTr { fn m(&self); } }\nfn f<T: a::PrivTr>(_x: T) {}",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { const SECRET: i32 = 1; }\nfn f() -> i32 { a::SECRET }",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { pub struct S; impl S { fn priv_m(&self) {} } }\nfn f(s: a::S) { s.priv_m(); }",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { use super::b::PrivUse; }\nmod b { pub struct PrivUse; }\nfn f(_x: a::PrivUse) {}",
+        "T0104",
+    );
+    assert_has_code(
+        "mod a { fn priv_only() {} }\nmod b { use super::a::priv_only; }",
+        "T0104",
+    );
+
+    // B2: FnOnce called twice, FnMut on immutable binding, Box<dyn Fn()> rejecting FnOnce, closure ref outlive
+    assert_has_code(
+        "fn f() { let s = String::from(\"x\"); let c = || drop(s); c(); c(); }",
+        "T0201",
+    );
+    assert_has_code(
+        "fn f() { let mut n = 0i32; let c = || { n += 1; }; c(); }",
+        "T0204",
+    );
+    assert_has_code(
+        "fn f() { let s = String::from(\"x\"); let _b: Box<dyn Fn()> = Box::new(|| drop(s)); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn takes_fn<F: Fn()>(f: F) { f(); }\nfn main() { let s = String::from(\"x\"); takes_fn(|| drop(s)); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn f() { let _b: Box<dyn Fn(i32) -> i32> = Box::new(|s: String| s); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn f() { let _c = |x: i32| &x; }",
+        "T0203",
+    );
+
+    // B3: MaybeInit read / immutable reassign, PartialMoved union, Assign uninit base / index, Rc/RefCell/Cell ref escape
+    assert_has_code(
+        "fn f(c: bool) -> i32 { let x: i32; if c { x = 1; } x }",
+        "T0201",
+    );
+    assert_has_code(
+        "fn f(c: bool) { let x: i32; if c { x = 1; } x = 2; }",
+        "T0204",
+    );
+    assert_has_code(
+        "struct P { a: String, b: String }\nfn f(c: bool, p: P) { if c { drop(p.a); } else { drop(p.b); } let _ = p.b; }",
+        "T0201",
+    );
+    assert_has_code(
+        "struct S { x: i32 }\nfn f() { let mut s: S; s.x = 1; }",
+        "T0201",
+    );
+    assert_has_code(
+        "fn f() { let mut v: Vec<i32>; v[0] = 1; }",
+        "T0201",
+    );
+    assert_has_code(
+        "fn f() { let mut v = vec![1, 2]; let i: usize; v[i] = 3; }",
+        "T0201",
+    );
+    assert_has_code(
+        "use std::rc::Rc;\nfn f() -> Rc<&i32> { let x = 1i32; Rc::new(&x) }",
+        "T0203",
+    );
+    assert_has_code(
+        "use std::cell::RefCell;\nfn f() -> RefCell<&i32> { let x = 1i32; RefCell::new(&x) }",
+        "T0203",
+    );
+    assert_has_code(
+        "use std::cell::Cell;\nfn f() -> Cell<&i32> { let x = 1i32; Cell::new(&x) }",
+        "T0203",
+    );
+
+    // B4: conflicting two-phase mut arg, conflicting closure args, container escaping ref
+    assert_has_code(
+        "fn f() { let mut v = vec![1i32]; v.push({ v.push(2); 3 }); }",
+        "T0202",
+    );
+    assert_has_code(
+        "fn pair<A: FnMut(), B: FnMut()>(mut a: A, mut b: B) { a(); b(); }\nfn f() { let mut v = vec![1]; pair(|| v.push(2), || v.push(3)); }",
+        "T0202",
+    );
+    assert_has_code(
+        "fn f() -> usize { let mut v = Vec::new(); { let s = String::from(\"x\"); v.push(&s); } v.len() }",
+        "T0203",
+    );
+    assert_has_code(
+        "fn f() -> usize { let mut x = 1i32; let mut v = Vec::new(); v.push(&x); x = 2; v.len() }",
+        "T0202",
+    );
+
+    // B5: uncalled generic function still caught for exhaustiveness despite preceding concrete struct
+    assert_has_code(
+        "struct Conc { a: i32 }\nenum GE<T> { A(T), B }\nfn uncalled<T>(e: GE<T>) { match e { GE::A(_) => {} } }",
+        "T0120",
+    );
+
+    // B6: asymmetric `!` and non-`()` loop tails
+    assert_has_code("fn f() { let _x: ! = 42; }", "T0105");
+    assert_has_code("fn f() -> ! { 42 }", "T0105");
+    assert_has_code("fn f() -> ! {}", "T0105");
+    assert_has_code("fn f() -> ! { return; }", "T0105");
+    assert_has_code("fn f() { loop { 42 } }", "T0105");
+    assert_has_code("fn f(c: bool) { while c { 42 } }", "T0105");
+    assert_has_code("fn f(o: Option<i32>) { while let Some(_) = o { 42 } }", "T0105");
+    assert_has_code("fn f() { for _x in [1, 2] { 42 } }", "T0105");
+
+    // B7: TineJson &T / HashMap non-String key, HashMap/HashSet not Ord/Hash, &T not Default/FromStr/Iterator, String::from(&String), Vec<NonInto> -> Value
+    assert_has_code(
+        "use tine_std::json::to_json;\nfn f() { let x = 1i32; let _ = to_json(&(&x)); }",
+        "T0105",
+    );
+    assert_has_code(
+        "use tine_std::prelude::*;\nuse tine_std::json::to_json;\nfn f() { let mut m: HashMap<i64, String> = HashMap::new(); m.insert(1, String::from(\"a\")); let _ = to_json(&m); }",
+        "T0105",
+    );
+    assert_has_code(
+        "use tine_std::prelude::*;\nfn req_ord<T: Ord>(_x: T) {}\nfn f() { let m: HashMap<String, i32> = HashMap::new(); req_ord(m); }",
+        "T0105",
+    );
+    assert_has_code(
+        "use tine_std::prelude::*;\nfn req_hash<T: Hash>(_x: T) {}\nfn f() { let s: HashSet<i32> = HashSet::new(); req_hash(s); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn req_def<T: Default>(_x: T) {}\nfn f() { let x = 1i32; req_def(&x); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn req_iter<I: Iterator>(_it: I) {}\nfn f() { let it = 0..3i32; req_iter(&it); }",
+        "T0105",
+    );
+    assert_has_code(
+        "fn f(s: String) -> String { String::from(&s) }",
+        "T0105",
+    );
+    assert_has_code(
+        "use tine_std::json::Value;\nstruct NoJson;\nfn f() { let _: Value = vec![NoJson].into(); }",
+        "T0105",
+    );
+
+    // B9: wrong generic type-arg arity on CapMethod
+    assert_has_code(
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> { let _ = cx.work.read_to_string::<i32>(\"a\").await?; Ok(()) }",
+        "T0105",
+    );
+
+    // B10: slice refutability & array pattern length mismatch & partial CapStruct match
+    assert_has_code(
+        "fn f(s: &[i32]) { let [a, b] = s; let _ = a + b; }",
+        "T0121",
+    );
+    assert_has_code(
+        "fn f(a: [i32; 3]) { let [x, y] = a; let _ = x + y; }",
+        "T0105",
+    );
+    assert_has_code(
+        "use tine_std::prelude::*;\nfn f(m: Metadata) -> i32 { match m { Metadata { is_file: true, .. } => 1 } }",
+        "T0120",
+    );
+    assert_has_code(
+        "fn f(a: [bool; 2]) -> i32 { match a { [true, _] => 1 } }",
+        "T0120",
+    );
+
+    // B11: NamedStruct value ctor, <T as Tr>::Assoc, TypeAlias arity, unknown trait bound, duplicate inherent method, lib::* inherent impl
+    assert_has_code(
+        "mod m { pub struct Named { pub x: i32 } }\nuse m::Named;\nfn f() { let _ = Named; }",
+        "T0101",
+    );
+    assert_has_code(
+        "trait Tr { type Assoc; }\nfn f<T: Tr>(_x: <T as Tr>::Assoc) {}",
+        "T0014",
+    );
+    assert_has_code(
+        "type Pair<A, B> = (A, B);\nfn f(_x: Pair<i32>) {}",
+        "T0101",
+    );
+    assert_has_code(
+        "fn f<T: MissingTrait>(_x: T) {}",
+        "T0101",
+    );
+    assert_has_code(
+        "struct Dup;\nimpl Dup { fn a(&self) {} fn a(&self) {} }",
+        "T0100",
+    );
+
+    let mut prov = tine_check::MemoryModuleProvider::new();
+    prov.insert("ext", "pub struct Ext { pub v: i32 }");
+    let lib_imp_out = tine_check::check_source_with_provider(
+        "use lib::ext::Ext;\nimpl Ext { fn bad(&self) -> i32 { self.v } }",
+        &prov,
+        lib_opts(),
+    );
+    assert!(
+        lib_imp_out.diagnostics.iter().any(|d| d.code == "T0101"),
+        "expected T0101 for inherent impl on lib::* struct, got:\n{}",
+        lib_imp_out.render("lib_impl.rs")
+    );
+
+    // B12: disallowed macros, closure return ref, aliased mem::forget, invalid format specs, float overflow
+    assert_has_code("fn f() { dbg!(1); }", "T0008");
+    assert_has_code("fn f() { eprint!(\"x\"); }", "T0008");
+    assert_has_code("fn f() { unimplemented!(); }", "T0008");
+    assert_has_code("fn f() { let _ = |x: i32| -> &i32 { &x }; }", "T0013");
+    assert_has_code("use std::mem;\nfn f() { let s = String::from(\"x\"); mem::forget(s); }", "T0005");
+    assert_has_code("fn f() { let _ = format!(\"{:q}\", 1); }", "T0110");
+    assert_has_code("fn f() { let _ = format!(\"{:foo?}\", 1); }", "T0110");
+    assert_has_code("fn f() { let _x = 1e400; }", "T0105");
+    assert_has_code("fn f() { let _y = 1e50f32; }", "T0105");
+}
+
 

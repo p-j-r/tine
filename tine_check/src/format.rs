@@ -263,46 +263,97 @@ fn parse_format_spec(
             raw_spec: String::new(),
         });
     }
-    let mode = if raw_spec.ends_with("#?") {
-        FormatMode::DebugPretty
-    } else if raw_spec.ends_with('?') {
-        FormatMode::Debug
-    } else if raw_spec.ends_with('x') {
-        FormatMode::LowerHex
-    } else if raw_spec.ends_with('X') {
-        FormatMode::UpperHex
-    } else if raw_spec.ends_with('b') {
-        FormatMode::Binary
-    } else if raw_spec.ends_with('o') {
-        FormatMode::Octal
-    } else if raw_spec.ends_with('e') {
-        FormatMode::LowerExp
-    } else if raw_spec.ends_with('E') {
-        FormatMode::UpperExp
-    } else if raw_spec.ends_with('p') {
+    if raw_spec.contains('$') || raw_spec.contains(".*") {
         diags.push(
             Diagnostic::new(
                 "T0110",
-                format!("pointer format spec `:{raw_spec}` is forbidden in Tine"),
+                format!("dynamic width/precision format spec `:{raw_spec}` is not supported"),
                 span,
             )
-            .with_help("memory addresses are non-deterministic in Tine"),
+            .with_help("use constant width/precision such as `:.2` or `:04`"),
         );
         return None;
-    } else {
-        // Basic validation for alignment/width/precision specs like `.2`, `>10`, `04`, `*>`
-        if raw_spec.contains('$') || raw_spec.contains(".*") {
+    }
+
+    // Rust format_spec grammar: `[[fill]align][sign]['#']['0'][width]['.' precision]type`
+    let chars: Vec<char> = raw_spec.chars().collect();
+    let mut idx = 0usize;
+    if chars
+        .get(idx + 1)
+        .is_some_and(|c| matches!(c, '<' | '^' | '>'))
+    {
+        idx += 2;
+    } else if chars
+        .get(idx)
+        .is_some_and(|c| matches!(c, '<' | '^' | '>'))
+    {
+        idx += 1;
+    }
+    if chars.get(idx).is_some_and(|c| matches!(c, '+' | '-')) {
+        idx += 1;
+    }
+    let mut alternate = false;
+    if chars.get(idx) == Some(&'#') {
+        alternate = true;
+        idx += 1;
+    }
+    if chars.get(idx) == Some(&'0') {
+        idx += 1;
+    }
+    while chars.get(idx).is_some_and(char::is_ascii_digit) {
+        idx += 1;
+    }
+    if chars.get(idx) == Some(&'.') {
+        idx += 1;
+        if !chars.get(idx).is_some_and(char::is_ascii_digit) {
+            diags.push(Diagnostic::new(
+                "T0110",
+                format!("invalid precision in format spec `:{raw_spec}`"),
+                span,
+            ));
+            return None;
+        }
+        while chars.get(idx).is_some_and(char::is_ascii_digit) {
+            idx += 1;
+        }
+    }
+
+    let rest: String = chars[idx..].iter().collect();
+    let mode = match rest.as_str() {
+        "" => FormatMode::Display,
+        "?" => {
+            if alternate {
+                FormatMode::DebugPretty
+            } else {
+                FormatMode::Debug
+            }
+        }
+        "x?" | "X?" => FormatMode::Debug,
+        "x" => FormatMode::LowerHex,
+        "X" => FormatMode::UpperHex,
+        "b" => FormatMode::Binary,
+        "o" => FormatMode::Octal,
+        "e" => FormatMode::LowerExp,
+        "E" => FormatMode::UpperExp,
+        "p" => {
             diags.push(
                 Diagnostic::new(
                     "T0110",
-                    format!("dynamic width/precision format spec `:{raw_spec}` is not supported"),
+                    format!("pointer format spec `:{raw_spec}` is forbidden in Tine"),
                     span,
                 )
-                .with_help("use constant width/precision such as `:.2` or `:04`"),
+                .with_help("memory addresses are non-deterministic in Tine"),
             );
             return None;
         }
-        FormatMode::Display
+        _ => {
+            diags.push(Diagnostic::new(
+                "T0110",
+                format!("invalid or unsupported format spec `:{raw_spec}`"),
+                span,
+            ));
+            return None;
+        }
     };
     Some(FormatSpec {
         mode,

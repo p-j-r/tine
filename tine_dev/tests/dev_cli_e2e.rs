@@ -9,7 +9,7 @@ use serde_json::Value as JsonValue;
 use tine_bc::compile_program;
 use tine_check::{CheckOptions, check_source};
 use tine_proto::CapProfile;
-use tine_dev::FixtureJsonEnvelope;
+use tine_dev::{CheckerContentSpec, CheckerSpec, FixtureJsonEnvelope, validate_fixtures_path};
 use tine_snap::write_replay_jsonl;
 use tine_std::host::SimHost;
 use tine_vm::{Vm, VmLimits, VmOutcome};
@@ -309,6 +309,8 @@ fn dev_cli_bench_on_fixture_dir_writes_reports() {
         serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
     assert_eq!(written_json["total_tasks"], 1);
     assert_eq!(written_json["include_rustc"], false);
+    assert_eq!(written_json["target_check"]["overall_passed"], true);
+    assert!(written_json.get("section7_target").is_none());
 }
 
 #[test]
@@ -621,6 +623,159 @@ fn dev_cli_fixture_validate_rejects_malformed_missing_solution_and_unsafe_paths(
             stderr_str(&sym_out).contains("broken symlink"),
             "expected broken symlink error, got:\n{}",
             stderr_str(&sym_out)
+        );
+    }
+}
+
+#[test]
+fn dev_cli_checker_multiple_and_invalid_repo_selects_local_profile() {
+    let tmp = TestDir::new("checker_multi_and_local_profile");
+
+    // 1. Unified `CheckerSpec` accepts `work_file_contains: { "out.txt": ["a", "b"] }` and denies unknown keys.
+    let multi_dir = tmp.path().join("multi_checker_fixture");
+    fs::create_dir_all(multi_dir.join("repo")).unwrap();
+    fs::write(multi_dir.join("repo/in.txt"), "hello").unwrap();
+    fs::write(
+        multi_dir.join("fixture.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "id": "multi_checker_fixture",
+            "category": "coordination",
+            "allow_exec": false,
+            "checker": {
+                "stdout_contains": ["ok"],
+                "work_files_exist": ["out.txt"],
+                "work_file_contains": {
+                    "out.txt": ["a", "b"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        multi_dir.join("solution.rs"),
+        "use tine_std::prelude::*;\npub async fn run(cx: Cx) -> Result<()> {\n    let _ = cx.repo.read_to_string(\"in.txt\").await?;\n    cx.work.write(\"out.txt\", \"a b\").await?;\n    println!(\"ok\");\n    Ok(())\n}\n",
+    )
+    .unwrap();
+
+    let env = FixtureJsonEnvelope::from_dir(&multi_dir).unwrap();
+    let parsed_checker: CheckerSpec = env.parse_checker().unwrap().unwrap();
+    assert_eq!(
+        parsed_checker.work_file_contains.get("out.txt"),
+        Some(&CheckerContentSpec::Multiple(vec![
+            "a".to_string(),
+            "b".to_string()
+        ]))
+    );
+
+    let multi_out = run_tine_dev(&[
+        "fixture",
+        "validate",
+        multi_dir.to_str().unwrap(),
+        "--check-source",
+    ]);
+    assert!(
+        multi_out.status.success(),
+        "fixture validate failed on multiple work_file_contains:\n{}",
+        stderr_str(&multi_out)
+    );
+
+    let bad_env = FixtureJsonEnvelope::from_json_str(
+        r#"{"id":"bad","checker":{"work_file_contains":{"out.txt":["a"]},"extra_key":1}}"#,
+    )
+    .unwrap();
+    let bad_err = bad_env
+        .parse_checker()
+        .expect_err("unknown checker key should fail");
+    assert!(
+        bad_err.contains("unknown field"),
+        "expected unknown field error, got: {bad_err}"
+    );
+
+    // 2. When `repo/` exists with invalid contents, `validate_fixture_dir` still selects
+    //    `CapProfile::LOCAL` (rejecting `cx.vc`) instead of widening to `CapProfile::ALL`.
+    let vc_in_local_src = r#"use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let _ = cx.vc.repo("app").at("main@tip").list(".").await?;
+    Ok(())
+}
+"#;
+
+    // 2a. Cross-platform: `repo` exists as a regular file (invalid repo)
+    let file_repo_dir = tmp.path().join("invalid_repo_file");
+    fs::create_dir_all(&file_repo_dir).unwrap();
+    fs::write(
+        file_repo_dir.join("fixture.json"),
+        r#"{"id":"invalid_repo_file","category":"coordination","allow_exec":false}"#,
+    )
+    .unwrap();
+    fs::write(file_repo_dir.join("solution.rs"), vc_in_local_src).unwrap();
+    fs::write(file_repo_dir.join("repo"), "not a directory").unwrap();
+
+    let report = validate_fixtures_path(&file_repo_dir, true).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.fixtures.len(), 1);
+    let entry = &report.fixtures[0];
+    assert!(!entry.has_repo);
+    assert!(
+        entry
+            .errors
+            .iter()
+            .any(|e| e.contains("repo path is not a directory")),
+        "expected invalid repo error, got: {:?}",
+        entry.errors
+    );
+    assert!(
+        entry
+            .errors
+            .iter()
+            .any(|e| e.contains("tine_check failed") && e.contains("cx.vc")),
+        "expected CapProfile::LOCAL rejection of `cx.vc`, got: {:?}",
+        entry.errors
+    );
+
+    // 2b. Unix: `repo/` directory exists with invalid contents (broken symlink)
+    #[cfg(unix)]
+    {
+        let broken_repo_dir = tmp.path().join("invalid_repo_dir");
+        fs::create_dir_all(broken_repo_dir.join("repo")).unwrap();
+        fs::write(
+            broken_repo_dir.join("fixture.json"),
+            r#"{"id":"invalid_repo_dir","category":"coordination","allow_exec":false}"#,
+        )
+        .unwrap();
+        fs::write(broken_repo_dir.join("solution.rs"), vc_in_local_src).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("missing_target"),
+            broken_repo_dir.join("repo/dangling.rs"),
+        )
+        .unwrap();
+
+        let cli_out = run_tine_dev(&[
+            "fixture",
+            "validate",
+            broken_repo_dir.to_str().unwrap(),
+            "--check-source",
+            "--json",
+        ]);
+        assert_eq!(cli_out.status.code(), Some(1));
+        let parsed: JsonValue = serde_json::from_str(&stdout_str(&cli_out)).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["fixtures"][0]["has_repo"], false);
+        let errs: Vec<&str> = parsed["fixtures"][0]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            errs.iter().any(|e| e.contains("broken symlink")),
+            "expected broken symlink error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("tine_check failed") && e.contains("cx.vc")),
+            "expected CapProfile::LOCAL rejection of `cx.vc`, got: {errs:?}"
         );
     }
 }

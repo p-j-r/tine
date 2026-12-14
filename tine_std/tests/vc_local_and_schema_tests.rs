@@ -648,13 +648,25 @@ fn git_vc_backend_full_history_blame_diff_binary_exec_security_and_overlay() {
         assert_eq!(ov_blame[1].by, "bob");
         assert_eq!(ov_blame[2].rev, c1.rev_id);
 
-        let ov_log = tip.log(Some("src/extra.rs"), 10).await.unwrap();
+        assert!(
+            tip.log(Some("src/extra.rs"), 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "uncommitted overlay entry must not leak onto main@tip/base rev log"
+        );
+        let ov_log = ov_tree.log(Some("src/extra.rs"), 10).await.unwrap();
         assert_eq!(ov_log.len(), 1);
         assert_eq!(ov_log[0].rev, c1.rev_id);
 
         let sub_res = tip.submit("chg-git-1", &c1.rev_id, false).await.unwrap();
         assert_eq!(sub_res.state, "landed");
         assert_eq!(sub_res.main_seq, Some(3));
+
+        let tip_after = vc_repo.at("main@tip").await.unwrap();
+        let landed_log = tip_after.log(Some("src/extra.rs"), 10).await.unwrap();
+        assert_eq!(landed_log.len(), 1);
+        assert_eq!(landed_log[0].rev, c1.rev_id);
 
         let main3 = vc_repo.at("main@3").await.unwrap();
         assert_eq!(
@@ -853,4 +865,460 @@ fn hits_non_empty(sim: &SimHost) -> bool {
                 .as_ref()
                 .is_ok_and(|v| v.as_array().is_some_and(|a| a.len() == 1))
     })
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn vc_c3_c4_security_acl_subdir_collisions_log_conflicts_and_blame() {
+    // 1. GitVcBackend::open rejects subdirectory of enclosing monorepo & `.git` directly
+    let git_parent = TempDir::new().unwrap();
+    let repo_root = git_parent.path();
+    git_cmd(repo_root, &["init", "-b", "main"], "alice", "2025-01-01T00:00:00Z");
+    fs::create_dir_all(repo_root.join("pkg")).unwrap();
+    fs::write(repo_root.join("pkg/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(repo_root.join("bin.dat"), [0xffu8, 0x00, 0xfe]).unwrap();
+    git_cmd(repo_root, &["add", "."], "alice", "2025-01-01T00:00:00Z");
+    git_cmd(repo_root, &["commit", "-m", "init"], "alice", "2025-01-01T00:00:00Z");
+
+    let sub_mount_res = SimHost::new_unmounted(
+        SimFixture::default(),
+        SimHostConfig {
+            vc_mounts: vec![VcMountConfig::git("sub", repo_root.join("pkg"))],
+            ..Default::default()
+        },
+    );
+    assert!(matches!(sub_mount_res, Err(TineError::InvalidInput(_))));
+
+    let dotgit_mount_res = SimHost::new_unmounted(
+        SimFixture::default(),
+        SimHostConfig {
+            vc_mounts: vec![VcMountConfig::git("dotgit", repo_root.join(".git"))],
+            ..Default::default()
+        },
+    );
+    assert!(matches!(dotgit_mount_res, Err(TineError::InvalidInput(_))));
+
+    // 2. PlainDirVc: `.wot` ACL, internal symlink ACL bypasses, overlay collisions, empty dir alignment,
+    //    log scoping, concurrent submit conflicts, and non-UTF-8 blame alignment.
+    let plain_dir = TempDir::new().unwrap();
+    let root = plain_dir.path();
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+    fs::create_dir_all(root.join("parent/empty_sub")).unwrap();
+    fs::create_dir_all(root.join("secret")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".wot")).unwrap();
+
+    fs::write(root.join("dir/a.txt"), "hello dir\n").unwrap();
+    fs::write(root.join("dir/b.txt"), "second dir\n").unwrap();
+    fs::write(root.join("blob"), "old file\n").unwrap();
+    fs::write(root.join("nonutf8.bin"), [0xffu8, 0xfe, 0x00]).unwrap();
+    fs::write(root.join("secret/key.txt"), "top-secret\n").unwrap();
+    fs::write(root.join(".git/config"), "[core]\n").unwrap();
+    fs::write(root.join(".wot/policy"), "internal\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join(".git/config"), root.join("link_to_git")).unwrap();
+        std::os::unix::fs::symlink(root.join(".wot/policy"), root.join("link_to_wot")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret/key.txt"), root.join("link_to_secret"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("link_to_secret_dir")).unwrap();
+    }
+
+    // Also include a fixture VC repo to verify fixture VC `.git`/`.wot` blocking & `subdir` confinement & `log`
+    let mut fx_tip = BTreeMap::new();
+    fx_tip.insert("src/a.rs".to_string(), "fn a() {}\n".to_string());
+    fx_tip.insert("other/b.rs".to_string(), "fn b() {}\n".to_string());
+    let mut fx_revs = BTreeMap::new();
+    fx_revs.insert("main@tip".to_string(), fx_tip);
+    let mut fx_repos = BTreeMap::new();
+    fx_repos.insert(
+        "fx".to_string(),
+        SimVcRepo {
+            revisions: fx_revs,
+            log: vec![tine_std::cx::LogEntry {
+                seq: 1,
+                rev: "unmapped-rev".to_string(),
+                by: "alice".to_string(),
+                desc: "custom log".to_string(),
+                ts: 100,
+            }],
+            findings: {
+                let mut f = BTreeMap::new();
+                f.insert(
+                    "chg-f".to_string(),
+                    vec![
+                        tine_std::cx::Diagnostic {
+                            path: ".git/hooks/x".to_string(),
+                            start_line: 1,
+                            end_line: 1,
+                            severity: "err".to_string(),
+                            rule_id: "r1".to_string(),
+                            message: "hide git".to_string(),
+                        },
+                        tine_std::cx::Diagnostic {
+                            path: ".wot/policy".to_string(),
+                            start_line: 1,
+                            end_line: 1,
+                            severity: "err".to_string(),
+                            rule_id: "r2".to_string(),
+                            message: "hide wot".to_string(),
+                        },
+                        tine_std::cx::Diagnostic {
+                            path: "src/a.rs".to_string(),
+                            start_line: 1,
+                            end_line: 1,
+                            severity: "warn".to_string(),
+                            rule_id: "r3".to_string(),
+                            message: "visible".to_string(),
+                        },
+                    ],
+                );
+                f
+            },
+            ..Default::default()
+        },
+    );
+
+    let mount_plain = VcMountConfig::plain_dir("plain", root)
+        .with_deny_paths(vec!["secret".to_string()]);
+    let mount_git = VcMountConfig::git("gitrepo", repo_root);
+    let sim = Arc::new(
+        SimHost::new_unmounted(
+            SimFixture {
+                vc: SimVcFixture { repos: fx_repos },
+                ..Default::default()
+            },
+            SimHostConfig {
+                vc_mounts: vec![mount_plain, mount_git],
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let cx = Cx::from_backend(sim.clone());
+
+    block_on(async {
+        // .wot blocked alongside .git on MountedVcRepo
+        let plain_tree = cx.vc.repo("plain").await.unwrap().at("main@tip").await.unwrap();
+        assert!(matches!(
+            plain_tree.read(".wot/policy").await,
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            plain_tree.stat(".wot").await,
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            plain_tree.list(".wot").await,
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            plain_tree.subdir(".wot").await,
+            Err(TineError::PermissionDenied(_))
+        ));
+
+        // Internal symlink ACL bypasses blocked
+        #[cfg(unix)]
+        {
+            for p in [
+                "link_to_git",
+                "link_to_wot",
+                "link_to_secret",
+                "link_to_secret_dir/key.txt",
+            ] {
+                assert!(
+                    matches!(plain_tree.read(p).await, Err(TineError::PermissionDenied(_))),
+                    "expected PermissionDenied for {p}"
+                );
+                assert!(
+                    matches!(plain_tree.stat(p).await, Err(TineError::PermissionDenied(_))),
+                    "expected PermissionDenied stat for {p}"
+                );
+            }
+            let root_entries = plain_tree.list(".").await.unwrap();
+            let names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(!names.contains(&"link_to_git"));
+            assert!(!names.contains(&"link_to_wot"));
+            assert!(!names.contains(&"link_to_secret"));
+            assert!(!names.contains(&"link_to_secret_dir"));
+        }
+
+        // Non-UTF-8 blame error alignment across PlainDirVc, GitVcBackend, and overlay
+        assert!(matches!(
+            plain_tree.blame("nonutf8.bin").await,
+            Err(TineError::InvalidInput(_))
+        ));
+        let git_tree = cx.vc.repo("gitrepo").await.unwrap().at("main@tip").await.unwrap();
+        assert!(matches!(
+            git_tree.blame("bin.dat").await,
+            Err(TineError::InvalidInput(_))
+        ));
+
+        // Overlay file-over-dir (`dir` becomes file), dir-over-file (`blob` becomes dir),
+        // pre-existing empty base dir add+delete alignment, and non-UTF-8 overlay blame
+        let c_coll = plain_tree
+            .commit(CommitReq {
+                base_rev: "main@tip".to_string(),
+                change_id: "chg-coll".to_string(),
+                expected_change_rev: String::new(),
+                edits: vec![
+                    VcEdit {
+                        path: "dir".to_string(),
+                        content: Some(b"now a file\n".to_vec()),
+                    },
+                    VcEdit {
+                        path: "blob/child.txt".to_string(),
+                        content: Some(b"inside new dir\n".to_vec()),
+                    },
+                    VcEdit {
+                        path: "empty_dir/tmp.txt".to_string(),
+                        content: Some(b"temp\n".to_vec()),
+                    },
+                    VcEdit {
+                        path: "parent/empty_sub/tmp.txt".to_string(),
+                        content: Some(b"temp2\n".to_vec()),
+                    },
+                    VcEdit {
+                        path: "ov_bin.dat".to_string(),
+                        content: Some(vec![0xff, 0x00, 0xfe]),
+                    },
+                ],
+                description: "collisions".to_string(),
+            })
+            .await
+            .unwrap();
+        let c_coll2 = plain_tree
+            .commit(CommitReq {
+                base_rev: c_coll.rev_id.clone(),
+                change_id: "chg-coll".to_string(),
+                expected_change_rev: c_coll.rev_id.clone(),
+                edits: vec![
+                    VcEdit {
+                        path: "empty_dir/tmp.txt".to_string(),
+                        content: None,
+                    },
+                    VcEdit {
+                        path: "parent/empty_sub/tmp.txt".to_string(),
+                        content: None,
+                    },
+                ],
+                description: "empty pre-existing base dir".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let ov = cx.vc.repo("plain").await.unwrap().at(&c_coll2.rev_id).await.unwrap();
+        assert!(matches!(ov.blame("ov_bin.dat").await, Err(TineError::InvalidInput(_))));
+
+        // File-over-dir checks
+        assert_eq!(ov.read("dir").await.unwrap(), b"now a file\n");
+        assert!(matches!(ov.read("dir/a.txt").await, Err(TineError::NotFound(_))));
+        assert_eq!(ov.stat("dir").await.unwrap().kind, "file");
+        assert!(matches!(ov.stat("dir/a.txt").await, Err(TineError::NotFound(_))));
+        assert!(matches!(ov.list("dir").await, Err(TineError::NotFound(_))));
+        let hits = ov.search("hello dir", None).await.unwrap();
+        assert!(hits.is_empty(), "shadowed dir/a.txt must not appear in search: {hits:?}");
+
+        // Dir-over-file checks
+        assert!(matches!(ov.read("blob").await, Err(TineError::NotFound(_))));
+        assert_eq!(ov.read("blob/child.txt").await.unwrap(), b"inside new dir\n");
+        assert_eq!(ov.stat("blob").await.unwrap().kind, "dir");
+        let root_list = ov.list(".").await.unwrap();
+        assert_eq!(
+            root_list.iter().find(|e| e.name == "dir").unwrap().kind,
+            "file"
+        );
+        assert_eq!(
+            root_list.iter().find(|e| e.name == "blob").unwrap().kind,
+            "dir"
+        );
+        assert_eq!(ov.list("blob").await.unwrap().len(), 1);
+        assert!(matches!(ov.blame("blob").await, Err(TineError::NotFound(_))));
+
+        // Emptied pre-existing empty base dir alignment across stat and list
+        assert_eq!(ov.stat("empty_dir").await.unwrap().kind, "dir");
+        assert!(ov.list("empty_dir").await.unwrap().is_empty());
+        assert_eq!(ov.stat("parent/empty_sub").await.unwrap().kind, "dir");
+        assert!(ov.list("parent/empty_sub").await.unwrap().is_empty());
+        assert!(
+            ov.list("parent")
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "empty_sub")
+        );
+
+        // Concurrent changes: log isolation & submit conflict detection
+        let chg_a = plain_tree
+            .commit(CommitReq {
+                base_rev: "main@tip".to_string(),
+                change_id: "chg-a".to_string(),
+                expected_change_rev: String::new(),
+                edits: vec![VcEdit {
+                    path: "dir/a.txt".to_string(),
+                    content: Some(b"from A\n".to_vec()),
+                }],
+                description: "change A".to_string(),
+            })
+            .await
+            .unwrap();
+        let chg_b = plain_tree
+            .commit(CommitReq {
+                base_rev: "main@tip".to_string(),
+                change_id: "chg-b".to_string(),
+                expected_change_rev: String::new(),
+                edits: vec![VcEdit {
+                    path: "dir/a.txt".to_string(),
+                    content: Some(b"from B\n".to_vec()),
+                }],
+                description: "change B".to_string(),
+            })
+            .await
+            .unwrap();
+        let chg_c = plain_tree
+            .commit(CommitReq {
+                base_rev: "main@tip".to_string(),
+                change_id: "chg-c".to_string(),
+                expected_change_rev: String::new(),
+                edits: vec![VcEdit {
+                    path: "dir/c.txt".to_string(),
+                    content: Some(b"from C\n".to_vec()),
+                }],
+                description: "change C".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // main@tip log does not leak uncommitted chg-a/b/c; chg-a log does not leak chg-b
+        let tip_log = plain_tree.log(None, 20).await.unwrap();
+        assert_eq!(tip_log.len(), 1);
+        assert_eq!(tip_log[0].rev, "main@1");
+        let a_tree = cx.vc.repo("plain").await.unwrap().at(&chg_a.rev_id).await.unwrap();
+        let a_log = a_tree.log(None, 20).await.unwrap();
+        assert_eq!(a_log.len(), 2);
+        assert_eq!(a_log[0].rev, chg_a.rev_id);
+
+        // Land A, then B must fail with Conflict, while disjoint C rebases and lands cleanly
+        plain_tree.submit("chg-a", &chg_a.rev_id, false).await.unwrap();
+        assert!(matches!(
+            plain_tree.submit("chg-b", &chg_b.rev_id, false).await,
+            Err(TineError::Conflict(_))
+        ));
+        let b_status = plain_tree.status("chg-b").await.unwrap();
+        assert_eq!(b_status.conflicts, vec!["dir/a.txt".to_string()]);
+        plain_tree.submit("chg-c", &chg_c.rev_id, false).await.unwrap();
+
+        let new_tip = cx.vc.repo("plain").await.unwrap().at("main@tip").await.unwrap();
+        assert_eq!(new_tip.read("dir/a.txt").await.unwrap(), b"from A\n");
+        assert_eq!(new_tip.read("dir/c.txt").await.unwrap(), b"from C\n");
+
+        // Fixture VC: `.git` commit blocked, findings filters `.git`/`.wot`, unmapped log scoped to rev
+        let fx_tree = cx.vc.repo("fx").await.unwrap().at("main@tip").await.unwrap();
+        assert!(matches!(
+            fx_tree
+                .commit(CommitReq {
+                    base_rev: "main@tip".to_string(),
+                    change_id: "c-git".to_string(),
+                    expected_change_rev: String::new(),
+                    edits: vec![VcEdit {
+                        path: ".git/HEAD".to_string(),
+                        content: Some(b"bad".to_vec()),
+                    }],
+                    description: "bad".to_string(),
+                })
+                .await,
+            Err(TineError::PermissionDenied(_))
+        ));
+        let diags = fx_tree.findings("chg-f").await.unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].path, "src/a.rs");
+        assert!(
+            fx_tree
+                .log(Some("nonexistent.rs"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+
+    // Direct HostBackend checks for vc.subdir `root` confinement and fail-closed `writable`
+    let at_no_writable = sim
+        .call(HostRequest {
+            capability: "vc".into(),
+            method: "at".into(),
+            args: {
+                let mut m = BTreeMap::new();
+                m.insert("repo".into(), JsonValue::String("fx".into()));
+                m.insert("rev".into(), JsonValue::String("main@tip".into()));
+                JsonValue::Object(m)
+            },
+        })
+        .unwrap();
+    assert_eq!(at_no_writable["writable"].as_bool(), Some(false));
+
+    let subdir_escape = sim.call(HostRequest {
+        capability: "vc".into(),
+        method: "subdir".into(),
+        args: {
+            let mut m = BTreeMap::new();
+            m.insert("repo".into(), JsonValue::String("fx".into()));
+            m.insert("rev".into(), JsonValue::String("main@tip".into()));
+            m.insert("root".into(), JsonValue::String("src".into()));
+            m.insert("path".into(), JsonValue::String("other".into()));
+            JsonValue::Object(m)
+        },
+    });
+    assert!(matches!(subdir_escape, Err(TineError::PermissionDenied(_))));
+
+    let subdir_no_writable = sim
+        .call(HostRequest {
+            capability: "vc".into(),
+            method: "subdir".into(),
+            args: {
+                let mut m = BTreeMap::new();
+                m.insert("repo".into(), JsonValue::String("plain".into()));
+                m.insert("rev".into(), JsonValue::String("main@tip".into()));
+                m.insert("root".into(), JsonValue::String(".".into()));
+                m.insert("path".into(), JsonValue::String("dir".into()));
+                JsonValue::Object(m)
+            },
+        })
+        .unwrap();
+    assert_eq!(subdir_no_writable["writable"].as_bool(), Some(false));
+
+    // C5: Vc::repo and VcTree::subdir honor host-returned `repo` / `root`
+    struct CanonicalFieldHost;
+    impl HostBackend for CanonicalFieldHost {
+        fn call(&self, req: HostRequest) -> tine_std::Result<JsonValue> {
+            let mut m = BTreeMap::new();
+            match (req.capability.as_str(), req.method.as_str()) {
+                ("vc", "repo") => {
+                    m.insert("repo".into(), JsonValue::String("canon-repo".into()));
+                    m.insert("writable".into(), JsonValue::Bool(true));
+                }
+                ("vc", "at") => {
+                    m.insert("rev".into(), JsonValue::String("rev:canon".into()));
+                    m.insert("writable".into(), JsonValue::Bool(true));
+                }
+                ("vc", "subdir") => {
+                    m.insert("root".into(), JsonValue::String("canon/sub".into()));
+                    m.insert("writable".into(), JsonValue::Bool(true));
+                }
+                _ => return Err(TineError::Host("unexpected".into())),
+            }
+            Ok(JsonValue::Object(m))
+        }
+    }
+    let cx_canon = Cx::from_backend(Arc::new(CanonicalFieldHost));
+    block_on(async {
+        let r = cx_canon.vc.repo("alias").await.unwrap();
+        assert_eq!(r.repo(), "canon-repo");
+        let t = r.at("main@tip").await.unwrap();
+        assert_eq!(t.repo(), "canon-repo");
+        assert_eq!(t.rev(), "rev:canon");
+        let s = t.subdir("sub").await.unwrap();
+        assert_eq!(s.root(), "canon/sub");
+    });
 }

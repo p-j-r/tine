@@ -1033,3 +1033,392 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert!(!base_dir.join("out/guest.txt").exists());
     assert_eq!(fs::read_to_string(base_dir.join("docs/guide.md")).unwrap(), "base-guide");
 }
+
+#[test]
+fn overlay_dir_rename_tombstones_base_preserves_empty_dirs_and_blocks_resurrection() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    fs::create_dir_all(base_dir.join("dir_a/sub")).unwrap();
+    fs::create_dir_all(base_dir.join("dir_a/empty_sub")).unwrap();
+    fs::create_dir_all(base_dir.join("dir_a/file_to_dir_parent")).unwrap();
+    fs::write(base_dir.join("dir_a/sub/keep.txt"), "keep").unwrap();
+    fs::write(base_dir.join("dir_a/sub/deleted.txt"), "secret-deleted").unwrap();
+    fs::write(base_dir.join("dir_a/file_to_dir_parent/was_file"), "old").unwrap();
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&base_dir, store, 1024 * 1024, 256, true).unwrap();
+
+    // Delete base file inside `dir_a/sub`, and replace base file `was_file` with an overlay dir.
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "dir_a/sub/deleted.txt"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "dir_a/file_to_dir_parent/was_file"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "create_dir_all",
+        &TineJsonValue::from_serde_json(json!({"path": "dir_a/file_to_dir_parent/was_file"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(
+            json!({"path": "dir_a/file_to_dir_parent/was_file/child.txt", "contents": "new"}),
+        ),
+    )
+    .unwrap();
+
+    // Reject `.` and cycle renames.
+    assert!(matches!(
+        ov.handle_fs("rename", &TineJsonValue::from_serde_json(json!({"from": ".", "to": "x"}))),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ov.handle_fs(
+            "rename",
+            &TineJsonValue::from_serde_json(json!({"from": "dir_a", "to": "dir_a/into_self"}))
+        ),
+        Err(TineError::InvalidInput(_))
+    ));
+
+    // Rename `dir_a` -> `dir_b`.
+    ov.handle_fs(
+        "rename",
+        &TineJsonValue::from_serde_json(json!({"from": "dir_a", "to": "dir_b"})),
+    )
+    .unwrap();
+
+    // `dir_a` and all base entries under it must be gone.
+    assert_eq!(
+        ov.handle_fs("exists", &TineJsonValue::from_serde_json(json!({"path": "dir_a"})))
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "exists",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_a/empty_sub"}))
+        )
+        .unwrap()
+        .as_bool(),
+        Some(false)
+    );
+
+    // `dir_b` preserves live files + empty base subdirs, and NEVER resurrects `deleted.txt`.
+    assert_eq!(
+        ov.handle_fs(
+            "read_to_string",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_b/sub/keep.txt"}))
+        )
+        .unwrap()
+        .as_str(),
+        Some("keep")
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "read_to_string",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_b/file_to_dir_parent/was_file/child.txt"}))
+        )
+        .unwrap()
+        .as_str(),
+        Some("new")
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "metadata",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_b/empty_sub"}))
+        )
+        .unwrap()["is_dir"]
+            .as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "exists",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_b/sub/deleted.txt"}))
+        )
+        .unwrap()
+        .as_bool(),
+        Some(false)
+    );
+
+    // Re-creating `dir_a/sub` later must NOT resurrect base files or empty subdirs under `dir_a`.
+    ov.handle_fs(
+        "create_dir_all",
+        &TineJsonValue::from_serde_json(json!({"path": "dir_a/sub"})),
+    )
+    .unwrap();
+    assert_eq!(
+        ov.handle_fs(
+            "exists",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_a/sub/keep.txt"}))
+        )
+        .unwrap()
+        .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "exists",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_a/sub/deleted.txt"}))
+        )
+        .unwrap()
+        .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        ov.handle_fs(
+            "exists",
+            &TineJsonValue::from_serde_json(json!({"path": "dir_a/empty_sub"}))
+        )
+        .unwrap()
+        .as_bool(),
+        Some(false)
+    );
+    let dir_a_items = ov
+        .handle_fs("read_dir", &TineJsonValue::from_serde_json(json!({"path": "dir_a"})))
+        .unwrap();
+    assert_eq!(dir_a_items.as_array().unwrap().len(), 1);
+    assert_eq!(dir_a_items.as_array().unwrap()[0]["name"].as_str(), Some("sub"));
+}
+
+#[test]
+fn overlay_from_manifest_rejects_inconsistent_and_non_normalized() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    fs::create_dir_all(&base_dir).unwrap();
+    let base_hash = compute_tree_hash(&base_dir).unwrap();
+    let store = Arc::new(MemoryBlobStore::new());
+    let h = store.put(b"abc").unwrap();
+
+    // 1. Non-normalized path (`a//b` or `./a`)
+    let mut bad_norm = BTreeMap::new();
+    bad_norm.insert("a//b".to_string(), OverlayEntry::Dir);
+    let m_norm = OverlayManifest {
+        version: OVERLAY_MANIFEST_VERSION,
+        base_tree_hash: base_hash.clone(),
+        total_bytes: 0,
+        entries: bad_norm,
+    };
+    assert!(matches!(
+        OverlayFs::from_manifest(&base_dir, store.clone(), m_norm, 1024, 64, true),
+        Err(OverlayRestoreError::InvalidManifest(_))
+    ));
+
+    // 2. Live `File` beneath `Tombstone`
+    let mut tomb_parent = BTreeMap::new();
+    tomb_parent.insert("a".to_string(), OverlayEntry::Tombstone);
+    tomb_parent.insert("a/b.txt".to_string(), OverlayEntry::File { hash: h.clone(), len: 3 });
+    let m_tomb = OverlayManifest {
+        version: OVERLAY_MANIFEST_VERSION,
+        base_tree_hash: base_hash.clone(),
+        total_bytes: 3,
+        entries: tomb_parent,
+    };
+    assert!(matches!(
+        OverlayFs::from_manifest(&base_dir, store.clone(), m_tomb, 1024, 64, true),
+        Err(OverlayRestoreError::InvalidManifest(_))
+    ));
+
+    // 3. Live `Dir` beneath `File`
+    let mut file_parent = BTreeMap::new();
+    file_parent.insert("a".to_string(), OverlayEntry::File { hash: h, len: 3 });
+    file_parent.insert("a/sub".to_string(), OverlayEntry::Dir);
+    let m_file = OverlayManifest {
+        version: OVERLAY_MANIFEST_VERSION,
+        base_tree_hash: base_hash,
+        total_bytes: 3,
+        entries: file_parent,
+    };
+    assert!(matches!(
+        OverlayFs::from_manifest(&base_dir, store, m_file, 1024, 64, true),
+        Err(OverlayRestoreError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn overlay_commit_manifest_three_phase_file_dir_swap_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(base_dir.join("dir_to_file/nested")).unwrap();
+    fs::create_dir_all(base_dir.join("old_dir/inner")).unwrap();
+    fs::write(base_dir.join("file_to_dir"), "was-file").unwrap();
+    fs::write(base_dir.join("dir_to_file/nested/a.txt"), "in-dir").unwrap();
+    fs::write(base_dir.join("old_dir/inner/b.txt"), "drop-me").unwrap();
+
+    // Seed `target_dir` identically to `base_dir`.
+    fs::create_dir_all(target_dir.join("dir_to_file/nested")).unwrap();
+    fs::create_dir_all(target_dir.join("old_dir/inner")).unwrap();
+    fs::write(target_dir.join("file_to_dir"), "was-file").unwrap();
+    fs::write(target_dir.join("dir_to_file/nested/a.txt"), "in-dir").unwrap();
+    fs::write(target_dir.join("old_dir/inner/b.txt"), "drop-me").unwrap();
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&base_dir, store.clone(), 1024 * 1024, 256, true).unwrap();
+
+    // 1. file -> dir swap (`file_to_dir` -> directory with `child.txt`)
+    ov.handle_fs(
+        "remove_file",
+        &TineJsonValue::from_serde_json(json!({"path": "file_to_dir"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "create_dir_all",
+        &TineJsonValue::from_serde_json(json!({"path": "file_to_dir"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "file_to_dir/child.txt", "contents": "now-dir"})),
+    )
+    .unwrap();
+
+    // 2. dir -> file swap (`dir_to_file` renamed away, replaced by file `dir_to_file`)
+    ov.handle_fs(
+        "rename",
+        &TineJsonValue::from_serde_json(json!({"from": "dir_to_file", "to": "moved_dir"})),
+    )
+    .unwrap();
+    ov.handle_fs(
+        "write",
+        &TineJsonValue::from_serde_json(json!({"path": "dir_to_file", "contents": "now-file"})),
+    )
+    .unwrap();
+
+    // 3. Nested dir rename leaving dir tombstones (`old_dir` -> `new_dir`), then `remove_file` on a file shadowing dir?
+    ov.handle_fs(
+        "rename",
+        &TineJsonValue::from_serde_json(json!({"from": "old_dir", "to": "new_dir"})),
+    )
+    .unwrap();
+
+    let manifest = ov.manifest();
+    let stats = commit_manifest_to(store.as_ref(), &manifest, &target_dir).unwrap();
+    assert!(stats.files_written >= 3);
+    assert!(stats.files_removed >= 2);
+    assert_eq!(
+        fs::read_to_string(target_dir.join("file_to_dir/child.txt")).unwrap(),
+        "now-dir"
+    );
+    assert_eq!(
+        fs::read_to_string(target_dir.join("dir_to_file")).unwrap(),
+        "now-file"
+    );
+    assert_eq!(
+        fs::read_to_string(target_dir.join("moved_dir/nested/a.txt")).unwrap(),
+        "in-dir"
+    );
+    assert_eq!(
+        fs::read_to_string(target_dir.join("new_dir/inner/b.txt")).unwrap(),
+        "drop-me"
+    );
+    assert!(!target_dir.join("old_dir").exists());
+
+    // Symlink in commit target must be rejected before mutating.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_target = tmp.path().join("sym_target");
+        fs::create_dir_all(&sym_target).unwrap();
+        fs::write(sym_target.join("real.txt"), "x").unwrap();
+        symlink(sym_target.join("real.txt"), sym_target.join("link.txt")).unwrap();
+        let mut sym_entries = BTreeMap::new();
+        sym_entries.insert("link.txt".to_string(), OverlayEntry::Tombstone);
+        let sym_manifest = OverlayManifest {
+            version: OVERLAY_MANIFEST_VERSION,
+            base_tree_hash: compute_tree_hash(&sym_target).unwrap(),
+            total_bytes: 0,
+            entries: sym_entries,
+        };
+        assert!(matches!(
+            commit_manifest_to(store.as_ref(), &sym_manifest, &sym_target),
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(fs::symlink_metadata(sym_target.join("link.txt")).is_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_caps_and_overlay_read_dir_symlinks_tree_hash_determinism_and_dot_rename() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("real_dir")).unwrap();
+    fs::write(root.join("real_dir/file.txt"), "hello").unwrap();
+    fs::write(root.join("plain.txt"), "plain").unwrap();
+    // Internal symlink sorting BEFORE `real_dir` (`a_link -> real_dir`) + file symlink + cycle!
+    symlink(root.join("real_dir"), root.join("a_link")).unwrap();
+    symlink(root.join("plain.txt"), root.join("b_file_link")).unwrap();
+    symlink(root.join("real_dir"), root.join("real_dir/cycle")).unwrap();
+
+    // `compute_tree_hash` is deterministic and doesn't let `a_link` hide `real_dir` or spin on cycle.
+    let h1 = compute_tree_hash(&root).unwrap();
+    let h2 = compute_tree_hash(&root).unwrap();
+    assert_eq!(h1, h2);
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&root, store, 1024 * 1024, 128, true).unwrap();
+    let mut caps = LocalCaps::new(LocalCapsConfig {
+        repo_root: Some(root.clone()),
+        work_root: Some(root.clone()),
+        ..LocalCapsConfig::default()
+    })
+    .unwrap();
+
+    // `glob("**/*")` includes both `a_link/file.txt` and `real_dir/file.txt`.
+    let disk_glob = caps
+        .dispatch(&req("work", "glob", json!({"pattern": "**/*"})))
+        .unwrap();
+    let disk_paths: Vec<&str> = disk_glob
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(disk_paths.contains(&"a_link/file.txt"));
+    assert!(disk_paths.contains(&"real_dir/file.txt"));
+
+    // `read_dir` symlink `is_file`/`is_dir` matches between LocalCaps (disk) and OverlayFs.
+    let disk_rd = caps
+        .dispatch(&req("work", "read_dir", json!({"path": "."})))
+        .unwrap();
+    let ov_rd = ov
+        .handle_fs("read_dir", &TineJsonValue::from_serde_json(json!({"path": "."})))
+        .unwrap();
+    assert_eq!(disk_rd, ov_rd);
+
+    let find_entry = |arr: &TineJsonValue, name: &str| {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"].as_str() == Some(name))
+            .unwrap()
+            .clone()
+    };
+    let link_dir = find_entry(&disk_rd, "a_link");
+    assert_eq!(link_dir["is_dir"].as_bool(), Some(true));
+    assert_eq!(link_dir["is_file"].as_bool(), Some(false));
+    let link_file = find_entry(&disk_rd, "b_file_link");
+    assert_eq!(link_file["is_file"].as_bool(), Some(true));
+    assert_eq!(link_file["is_dir"].as_bool(), Some(false));
+
+    // `LocalCaps` disk rename rejects `.` or `""`.
+    for dot in [".", ""] {
+        assert!(matches!(
+            caps.dispatch(&req("work", "rename", json!({"from": dot, "to": "moved"}))),
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            caps.dispatch(&req("work", "rename", json!({"from": "plain.txt", "to": dot}))),
+            Err(TineError::PermissionDenied(_))
+        ));
+    }
+}

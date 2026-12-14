@@ -1751,3 +1751,269 @@ fn humanizes_syntax_kind_tokens_and_suppresses_cascading_errors() {
         out_macro.errors
     );
 }
+
+#[test]
+fn attr_meta_list_items_handles_chars_lifetimes_raw_strings_and_comments() {
+    use tine_syntax::ast::Attr;
+
+    let make_attr = |inner: &str| Attr {
+        is_inner: false,
+        name: "custom".to_owned(),
+        tokens_text: format!("({inner})"),
+        raw_text: format!("#[custom({inner})]"),
+        span: Span::new(0, 0),
+    };
+
+    // Char literals, byte/C strings, and raw strings containing commas and quotes.
+    let attr1 = make_attr(
+        r###"',', '\'', '\\', b',', b'\'', '\x2c', '\u{2c}', '🦀', "a, \"b\", c", b"d, e", c"f, g", r"h, i", r#"j, "k", l"#, br##"m, "#n"##, cr#"o, p"#"###,
+    );
+    assert_eq!(
+        attr1.meta_list_items().unwrap(),
+        vec![
+            "','",
+            r"'\''",
+            r"'\\'",
+            "b','",
+            r"b'\''",
+            r"'\x2c'",
+            r"'\u{2c}'",
+            "'🦀'",
+            r#""a, \"b\", c""#,
+            r#"b"d, e""#,
+            r#"c"f, g""#,
+            r#"r"h, i""#,
+            r###"r#"j, "k", l"#"###,
+            r###"br##"m, "#n"##"###,
+            r###"cr#"o, p"#"###,
+        ]
+    );
+
+    // Rust lifetimes (e.g. `'a, 'b`) must NOT be confused with char literals.
+    let attr_lt = make_attr("'a, 'b, (&'a str, &'b mut i32), T: 'a + 'b, r#type, r#match");
+    assert_eq!(
+        attr_lt.meta_list_items().unwrap(),
+        vec![
+            "'a",
+            "'b",
+            "(&'a str, &'b mut i32)",
+            "T: 'a + 'b",
+            "r#type",
+            "r#match",
+        ]
+    );
+
+    // Line comments and nested block comments containing commas and quotes.
+    let attr_comments = make_attr(
+        "first, // line, comment \"with, quotes'\nsecond /* nested /* , \" */ , */ , third",
+    );
+    assert_eq!(
+        attr_comments.meta_list_items().unwrap(),
+        vec![
+            "first",
+            "// line, comment \"with, quotes'\nsecond /* nested /* , \" */ , */",
+            "third",
+        ]
+    );
+
+    // Parse real source attributes containing comments and strings.
+    let src = r#"
+#[allow(dead_code, /* unused, var */ clippy::needless_return, // tail, comment
+    unused_variables)]
+#[doc = "ok"]
+fn f() {}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected fn");
+    };
+    let items = f.attrs[0].meta_list_items().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0], "dead_code");
+    assert!(items[1].ends_with("clippy::needless_return"));
+    assert!(items[2].ends_with("unused_variables"));
+
+    // Unclosed string/raw-string/block-comment must never panic.
+    let _ = make_attr(r#"a, "unclosed, b"#).meta_list_items();
+    let _ = make_attr(r#"a, r#"unclosed, b"#).meta_list_items();
+    let _ = make_attr("a, /* unclosed, b").meta_list_items();
+}
+
+#[test]
+fn parses_qualified_builtin_macros_and_excludes_disallowed_ones() {
+    use tine_syntax::ast::Expr;
+
+    let src = r#"
+fn qualified(mut buf: String, x: Option<i32>) {
+    std::println!("a = {}", 1);
+    std::eprintln!("b = {}", 2);
+    std::print!("c");
+    let s1 = std::format!("d = {}", 3);
+    let v1 = std::vec![1, 2, 3];
+    let m1 = std::matches!(x, Some(n) if n > 0);
+    std::assert!(1 < 2, "nope");
+    std::assert_eq!(1, 1);
+    std::assert_ne!(1, 2);
+    std::write!(buf, "w={}", 4);
+    std::writeln!(buf);
+    core::assert!(true);
+    let m2 = core::matches!(x, None);
+    ::core::assert_eq!(2, 2);
+    let v2 = alloc::vec![0; 5];
+    let s2 = ::alloc::format!("hi");
+    tine_std::prelude::assert_matches!(x, Some(v) if v > 0);
+    ::tine_std::prelude::assert_matches!(x, None);
+    tine_std::prelude::println!("ok");
+    let _ = (s1, v1, m1, m2, v2, s2);
+    if false {
+        std::panic!("p");
+    } else if false {
+        std::unreachable!("u");
+    } else if false {
+        std::todo!("t");
+    }
+    // Disallowed / non-built-in macros remain Raw with builtin_macro_name() == None.
+    let _ = cfg_select! { unix => 1, _ => 2 };
+    let _ = std::cfg_select! { unix => 1, _ => 2 };
+    debug_assert_matches!(x, Some(_));
+    core::debug_assert_matches!(x, Some(_));
+    eprint!("x");
+    std::eprint!("x");
+    dbg!(42);
+    std::dbg!(42);
+    unimplemented!("u");
+    std::unimplemented!("u");
+    user_mod::println!("user");
+}
+"#;
+    let out = parse(src);
+    assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    let Item::Fn(f) = &out.program.items[0] else {
+        panic!("expected fn");
+    };
+    let stmts = &f.body.as_ref().unwrap().stmts;
+
+    let extract_mc = |idx: usize| -> &tine_syntax::ast::MacroCall {
+        match &stmts[idx] {
+            Stmt::Expr(Expr::MacroCall(mc), _) => mc,
+            Stmt::Let(ls) => match ls.init.as_ref().unwrap() {
+                Expr::MacroCall(mc) => mc,
+                other => panic!("stmt {idx} expected MacroCall init, got {other:?}"),
+            },
+            other => panic!("stmt {idx} expected MacroCall, got {other:?}"),
+        }
+    };
+
+    assert_eq!(extract_mc(0).path.joined_names(), "std::println");
+    assert_eq!(extract_mc(0).builtin_macro_name(), Some("println"));
+    assert!(matches!(extract_mc(0).args, MacroArgs::Format { writer: None, .. }));
+
+    assert_eq!(extract_mc(1).builtin_macro_name(), Some("eprintln"));
+    assert!(matches!(extract_mc(1).args, MacroArgs::Format { .. }));
+
+    assert_eq!(extract_mc(2).builtin_macro_name(), Some("print"));
+    assert!(matches!(extract_mc(2).args, MacroArgs::Format { .. }));
+
+    assert_eq!(extract_mc(3).builtin_macro_name(), Some("format"));
+    assert!(matches!(extract_mc(3).args, MacroArgs::Format { .. }));
+
+    assert_eq!(extract_mc(4).builtin_macro_name(), Some("vec"));
+    assert!(matches!(&extract_mc(4).args, MacroArgs::Exprs(v) if v.len() == 3));
+
+    assert_eq!(extract_mc(5).builtin_macro_name(), Some("matches"));
+    assert!(matches!(extract_mc(5).args, MacroArgs::Matches { guard: Some(_), .. }));
+
+    assert_eq!(extract_mc(6).builtin_macro_name(), Some("assert"));
+    assert!(matches!(extract_mc(6).args, MacroArgs::Assert { .. }));
+
+    assert_eq!(extract_mc(7).builtin_macro_name(), Some("assert_eq"));
+    assert!(matches!(extract_mc(7).args, MacroArgs::AssertEq { .. }));
+
+    assert_eq!(extract_mc(8).builtin_macro_name(), Some("assert_ne"));
+    assert!(matches!(extract_mc(8).args, MacroArgs::AssertEq { .. }));
+
+    assert_eq!(extract_mc(9).builtin_macro_name(), Some("write"));
+    assert!(matches!(extract_mc(9).args, MacroArgs::Format { writer: Some(_), .. }));
+
+    assert_eq!(extract_mc(10).builtin_macro_name(), Some("writeln"));
+    assert!(matches!(extract_mc(10).args, MacroArgs::Format { writer: Some(_), .. }));
+
+    assert_eq!(extract_mc(11).path.joined_names(), "core::assert");
+    assert_eq!(extract_mc(11).builtin_macro_name(), Some("assert"));
+    assert!(matches!(extract_mc(11).args, MacroArgs::Assert { .. }));
+
+    assert_eq!(extract_mc(12).builtin_macro_name(), Some("matches"));
+    assert!(matches!(extract_mc(12).args, MacroArgs::Matches { .. }));
+
+    assert_eq!(extract_mc(13).path.joined_names(), "::core::assert_eq");
+    assert_eq!(extract_mc(13).builtin_macro_name(), Some("assert_eq"));
+    assert!(matches!(extract_mc(13).args, MacroArgs::AssertEq { .. }));
+
+    assert_eq!(extract_mc(14).path.joined_names(), "alloc::vec");
+    assert_eq!(extract_mc(14).builtin_macro_name(), Some("vec"));
+    assert!(matches!(extract_mc(14).args, MacroArgs::Repeat { .. }));
+
+    assert_eq!(extract_mc(15).path.joined_names(), "::alloc::format");
+    assert_eq!(extract_mc(15).builtin_macro_name(), Some("format"));
+    assert!(matches!(extract_mc(15).args, MacroArgs::Format { .. }));
+
+    assert_eq!(
+        extract_mc(16).path.joined_names(),
+        "tine_std::prelude::assert_matches"
+    );
+    assert_eq!(extract_mc(16).builtin_macro_name(), Some("assert_matches"));
+    assert!(matches!(extract_mc(16).args, MacroArgs::AssertMatches { .. }));
+
+    assert_eq!(
+        extract_mc(17).path.joined_names(),
+        "::tine_std::prelude::assert_matches"
+    );
+    assert_eq!(extract_mc(17).builtin_macro_name(), Some("assert_matches"));
+    assert!(matches!(extract_mc(17).args, MacroArgs::AssertMatches { .. }));
+
+    assert_eq!(extract_mc(18).builtin_macro_name(), Some("println"));
+    assert!(matches!(extract_mc(18).args, MacroArgs::Format { .. }));
+
+    // Check `std::panic!`, `std::unreachable!`, `std::todo!` inside the `if` chain (stmt 20).
+    let Stmt::Expr(Expr::If { then_branch, else_branch, .. }, false) = &stmts[20] else {
+        panic!("expected if stmt");
+    };
+    let Stmt::Expr(Expr::MacroCall(mc_panic), true) = &then_branch.stmts[0] else {
+        panic!("expected panic!");
+    };
+    assert_eq!(mc_panic.builtin_macro_name(), Some("panic"));
+    assert!(matches!(mc_panic.args, MacroArgs::Format { .. }));
+    let Some(Expr::If { then_branch: tb2, else_branch: Some(eb2), .. }) = else_branch.as_deref() else {
+        panic!("expected else if");
+    };
+    let Stmt::Expr(Expr::MacroCall(mc_unreach), true) = &tb2.stmts[0] else {
+        panic!("expected unreachable!");
+    };
+    assert_eq!(mc_unreach.builtin_macro_name(), Some("unreachable"));
+    assert!(matches!(mc_unreach.args, MacroArgs::Format { .. }));
+    let Expr::If { then_branch: tb3, .. } = eb2.as_ref() else {
+        panic!("expected final else if");
+    };
+    let Stmt::Expr(Expr::MacroCall(mc_todo), true) = &tb3.stmts[0] else {
+        panic!("expected todo!");
+    };
+    assert_eq!(mc_todo.builtin_macro_name(), Some("todo"));
+    assert!(matches!(mc_todo.args, MacroArgs::Format { .. }));
+
+    // Disallowed / non-built-in macros at stmts 21..=31.
+    for idx in 21..=31 {
+        let mc = extract_mc(idx);
+        assert_eq!(
+            mc.builtin_macro_name(),
+            None,
+            "expected disallowed macro `{}` at stmt {idx} to have builtin_macro_name() == None",
+            mc.path.joined_names()
+        );
+        assert!(
+            matches!(mc.args, MacroArgs::Raw(_)),
+            "expected Raw args for `{}`",
+            mc.path.joined_names()
+        );
+    }
+}

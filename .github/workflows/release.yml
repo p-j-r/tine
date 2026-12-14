@@ -94,7 +94,7 @@ jobs:
 
           cleanup() {
             if [ "${#orig_keychains[@]}" -gt 0 ]; then
-              security list-keychains -d user -s "${orig_keychains[@]}" >/dev/null 2>&1 || true
+              security list-keychains -d user -s ${orig_keychains[@]+"${orig_keychains[@]}"} >/dev/null 2>&1 || true
             fi
             security delete-keychain "${keychain_path}" >/dev/null 2>&1 || true
             rm -rf "${work_dir}"
@@ -104,7 +104,7 @@ jobs:
           security create-keychain -p "${keychain_pass}" "${keychain_path}"
           security set-keychain-settings -lut 21600 "${keychain_path}"
           security unlock-keychain -p "${keychain_pass}" "${keychain_path}"
-          security list-keychains -d user -s "${keychain_path}" "${orig_keychains[@]}"
+          security list-keychains -d user -s "${keychain_path}" ${orig_keychains[@]+"${orig_keychains[@]}"}
 
           printf '%s' "${APPLE_CERTIFICATE_P12_BASE64}" | base64 --decode > "${p12_path}"
           chmod 0600 "${p12_path}"
@@ -124,13 +124,48 @@ jobs:
 
           printf '%s' "${APPLE_NOTARY_KEY_P8_BASE64}" | base64 --decode > "${p8_path}"
           chmod 0600 "${p8_path}"
-          xcrun notarytool submit "${notary_zip}" \
+          notary_json="${work_dir}/notary-submit.json"
+          if ! xcrun notarytool submit "${notary_zip}" \
             --key "${p8_path}" \
             --key-id "${APPLE_NOTARY_KEY_ID}" \
             --issuer "${APPLE_NOTARY_ISSUER_ID}" \
-            --wait
+            --wait \
+            --output-format json > "${notary_json}"; then
+            echo "::error::xcrun notarytool submit failed" >&2
+            [ -s "${notary_json}" ] && cat "${notary_json}" >&2 || true
+            exit 1
+          fi
+          cat "${notary_json}"
+
+          notary_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "${notary_json}")"
+          notary_status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "${notary_json}")"
+          if [ "${notary_status}" != "Accepted" ]; then
+            echo "::error::Apple notarization failed (id=${notary_id:-unknown}, status=${notary_status:-unknown})" >&2
+            if [ -n "${notary_id}" ]; then
+              xcrun notarytool log "${notary_id}" \
+                --key "${p8_path}" \
+                --key-id "${APPLE_NOTARY_KEY_ID}" \
+                --issuer "${APPLE_NOTARY_ISSUER_ID}" >&2 || true
+            fi
+            exit 1
+          fi
+
+          if [ -n "${notary_id}" ]; then
+            notary_info_json="${work_dir}/notary-info.json"
+            xcrun notarytool info "${notary_id}" \
+              --key "${p8_path}" \
+              --key-id "${APPLE_NOTARY_KEY_ID}" \
+              --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+              --output-format json > "${notary_info_json}"
+            notary_info_status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "${notary_info_json}")"
+            if [ "${notary_info_status}" != "Accepted" ]; then
+              echo "::error::Apple notarization ticket check failed (id=${notary_id}, status=${notary_info_status:-unknown})" >&2
+              exit 1
+            fi
+          fi
 
           codesign --verify --strict --verbose=2 "${BIN}"
+          codesign --display --verbose=2 "${BIN}"
           echo "signed=true" >> "${GITHUB_OUTPUT}"
       - name: Clean temporary macOS signing material
         if: always() && endsWith(matrix.target, '-apple-darwin')
@@ -152,16 +187,21 @@ jobs:
         run: |
           set -euo pipefail
           pkg_dir="tine-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${pkg_dir}/docs/generated" "dist/${pkg_dir}/fixtures"
+          mkdir -p "dist/${pkg_dir}/docs/generated" "dist/${pkg_dir}/fixtures" "dist/${pkg_dir}/scripts"
           cp "target/${{ matrix.target }}/release/tine" "dist/${pkg_dir}/tine"
           chmod +x "dist/${pkg_dir}/tine"
           cp README.md "dist/${pkg_dir}/README.md"
           cp LICENSE-APACHE "dist/${pkg_dir}/LICENSE-APACHE"
           cp LICENSE-MIT "dist/${pkg_dir}/LICENSE-MIT"
+          cp DECISIONS.md "dist/${pkg_dir}/DECISIONS.md"
           cp docs/wire-protocol.md "dist/${pkg_dir}/wire-protocol.md"
           cp docs/wire-protocol.md "dist/${pkg_dir}/docs/wire-protocol.md"
+          cp docs/tine-spec-v1.md "dist/${pkg_dir}/docs/tine-spec-v1.md"
+          cp docs/bench-report.md "dist/${pkg_dir}/docs/bench-report.md"
           cp docs/generated/rust_tool_doc.md "dist/${pkg_dir}/rust_tool_doc.md"
           cp docs/generated/rust_tool_doc.md "dist/${pkg_dir}/docs/generated/rust_tool_doc.md"
+          cp scripts/install.sh "dist/${pkg_dir}/scripts/install.sh"
+          chmod 0755 "dist/${pkg_dir}/scripts/install.sh"
           cp fixtures/README.md "dist/${pkg_dir}/fixtures/README.md"
           cp -R fixtures/task_01_sql_audit "dist/${pkg_dir}/fixtures/task_01_sql_audit"
           cp -R fixtures/task_vc_demo "dist/${pkg_dir}/fixtures/task_vc_demo"
@@ -178,10 +218,14 @@ jobs:
             "${pkg_dir}/README.md" \
             "${pkg_dir}/LICENSE-APACHE" \
             "${pkg_dir}/LICENSE-MIT" \
+            "${pkg_dir}/DECISIONS.md" \
             "${pkg_dir}/wire-protocol.md" \
             "${pkg_dir}/rust_tool_doc.md" \
             "${pkg_dir}/docs/wire-protocol.md" \
+            "${pkg_dir}/docs/tine-spec-v1.md" \
+            "${pkg_dir}/docs/bench-report.md" \
             "${pkg_dir}/docs/generated/rust_tool_doc.md" \
+            "${pkg_dir}/scripts/install.sh" \
             "${pkg_dir}/fixtures/README.md" \
             "${pkg_dir}/fixtures/task_01_sql_audit/fixture.json" \
             "${pkg_dir}/fixtures/task_01_sql_audit/solution.rs" \

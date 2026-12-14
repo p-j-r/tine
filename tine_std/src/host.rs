@@ -376,7 +376,21 @@ mod sim_impl {
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
-    use vc_local::{MountedVcRepo, vc_confine_path, vc_path_denied, vc_under_root};
+    use vc_local::{
+        MountedVcRepo, is_skipped_walk_path, vc_confine_path, vc_path_denied, vc_under_root,
+    };
+
+    fn u64_to_json_int(v: u64, field: &str) -> Result<Value> {
+        i64::try_from(v)
+            .map(Value::Int)
+            .map_err(|_| TineError::InvalidInput(format!("{field} value {v} exceeds i64::MAX")))
+    }
+
+    fn usize_to_json_int(v: usize, field: &str) -> Result<Value> {
+        i64::try_from(v)
+            .map(Value::Int)
+            .map_err(|_| TineError::InvalidInput(format!("{field} value {v} exceeds i64::MAX")))
+    }
 
     /// Clock advancement policy for [`SimHost`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -432,6 +446,10 @@ mod sim_impl {
         pub vc_state: BTreeMap<String, SimVcRepoSnapshot>,
         pub mounted_vcs: Vec<SimVcMountSnapshot>,
         pub host_call_log: HostCallLog,
+        #[serde(default)]
+        pub work_files: BTreeMap<String, Vec<u8>>,
+        #[serde(default)]
+        pub work_dirs: Vec<String>,
     }
 
     #[derive(Debug, Clone)]
@@ -665,6 +683,17 @@ mod sim_impl {
                 .lock()
                 .expect("mounted vc configs lock")
                 .clone();
+            let mut work_files = BTreeMap::new();
+            let mut work_dirs = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            collect_work_snapshot(
+                &self.work_root,
+                &self.work_root,
+                &mut visited,
+                &mut work_files,
+                &mut work_dirs,
+            )?;
+            work_dirs.sort();
             Ok(SimHostSnapshot {
                 fixture: self.fixture.clone(),
                 repo_root: if self._repo_temp_dir.is_none() {
@@ -682,6 +711,8 @@ mod sim_impl {
                 vc_state,
                 mounted_vcs,
                 host_call_log: self.take_log(),
+                work_files,
+                work_dirs,
             })
         }
 
@@ -698,6 +729,28 @@ mod sim_impl {
             };
             let work_dir = TempDir::new()?;
             let work_root = fs::canonicalize(work_dir.path())?;
+
+            for rel_dir in &snap.work_dirs {
+                let norm = path::normalize(rel_dir)?;
+                if norm == "." {
+                    continue;
+                }
+                let target = Self::resolve_confined(&work_root, ".", &norm)?;
+                fs::create_dir_all(target)?;
+            }
+            for (rel_file, bytes) in &snap.work_files {
+                let norm = path::normalize(rel_file)?;
+                if norm == "." {
+                    return Err(TineError::InvalidInput(
+                        "snapshot work_files cannot contain `.`".into(),
+                    ));
+                }
+                let target = Self::resolve_confined(&work_root, ".", &norm)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(target, bytes)?;
+            }
 
             let mut vc_state = BTreeMap::new();
             for (name, rt) in snap.vc_state {
@@ -845,28 +898,10 @@ mod sim_impl {
                     "path '{norm_path}' escapes narrowed directory '{norm_root}'"
                 )));
             }
-            let joined = if norm_path == "." {
-                base.to_path_buf()
-            } else {
-                base.join(&norm_path)
-            };
-            // Verify existing parent or full target does not escape via symlink
-            if joined.exists() {
-                let canon = fs::canonicalize(&joined)?;
-                if !canon.starts_with(base) {
-                    return Err(TineError::PermissionDenied(
-                        "symlink escapes capability root".into(),
-                    ));
-                }
-            } else if let Some(parent) = find_existing_ancestor(&joined) {
-                let canon = fs::canonicalize(parent)?;
-                if !canon.starts_with(base) {
-                    return Err(TineError::PermissionDenied(
-                        "parent symlink escapes capability root".into(),
-                    ));
-                }
+            if norm_root != "." {
+                let _ = path::fs_confinement::resolve_confined_fs(base, &norm_root, false)?;
             }
-            Ok(joined)
+            path::fs_confinement::resolve_confined_fs(base, &norm_path, false)
         }
 
         fn handle_fs(&self, base: &Path, writable: bool, method: &str, args: &Value) -> Result<Value> {
@@ -875,11 +910,21 @@ mod sim_impl {
                 "glob" => {
                     let pattern = args["pattern"].as_str().unwrap_or("*");
                     let norm_root = path::normalize(root)?;
+                    let start_dir = if norm_root != "." {
+                        path::fs_confinement::resolve_confined_fs(base, &norm_root, false)?
+                    } else {
+                        base.to_path_buf()
+                    };
                     let glob = Glob::new(pattern)
                         .map_err(|e| TineError::InvalidInput(e.to_string()))?
                         .compile_matcher();
                     let mut matches = Vec::new();
-                    collect_files(base, base, &mut matches)?;
+                    let mut visited = std::collections::HashSet::new();
+                    if start_dir.is_dir() {
+                        collect_files(base, &start_dir, &mut visited, &mut matches)?;
+                    } else if start_dir.is_file() {
+                        matches.push(norm_root.clone());
+                    }
                     matches.sort();
                     let filtered: Vec<Value> = matches
                         .into_iter()
@@ -908,7 +953,7 @@ mod sim_impl {
                     let target = Self::resolve_confined(base, root, p)?;
                     let bytes = fs::read(target)?;
                     Ok(Value::Array(
-                        bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+                        bytes.into_iter().map(|b| Value::Int(i64::from(b))).collect(),
                     ))
                 }
                 "metadata" => {
@@ -920,7 +965,7 @@ mod sim_impl {
                     let mut obj = BTreeMap::new();
                     obj.insert("is_file".to_string(), Value::Bool(meta.is_file()));
                     obj.insert("is_dir".to_string(), Value::Bool(meta.is_dir()));
-                    obj.insert("len".to_string(), Value::Int(meta.len() as i64));
+                    obj.insert("len".to_string(), u64_to_json_int(meta.len(), "len")?);
                     Ok(Value::Object(obj))
                 }
                 "exists" => {
@@ -938,20 +983,34 @@ mod sim_impl {
                     let mut entries = Vec::new();
                     for entry in fs::read_dir(&target)? {
                         let entry = entry?;
+                        let entry_path = entry.path();
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        let rel = entry
-                            .path()
+                        let rel = entry_path
                             .strip_prefix(base)
-                            .unwrap_or(&entry.path())
+                            .unwrap_or(&entry_path)
                             .to_string_lossy()
                             .replace('\\', "/");
                         let ft = entry.file_type()?;
+                        let (is_file, is_dir) = if ft.is_symlink() {
+                            let Ok(canon) = fs::canonicalize(&entry_path) else {
+                                continue;
+                            };
+                            if !canon.starts_with(base) {
+                                continue;
+                            }
+                            match fs::metadata(&entry_path) {
+                                Ok(m) => (m.is_file(), m.is_dir()),
+                                Err(_) => continue,
+                            }
+                        } else {
+                            (ft.is_file(), ft.is_dir())
+                        };
                         let mut obj = BTreeMap::new();
-                        obj.insert("name".to_string(), Value::String(name));
+                        obj.insert("name".to_string(), Value::String(name.clone()));
                         obj.insert("path".to_string(), Value::String(rel));
-                        obj.insert("is_file".to_string(), Value::Bool(ft.is_file()));
-                        obj.insert("is_dir".to_string(), Value::Bool(ft.is_dir()));
-                        entries.push((entry.file_name().to_string_lossy().into_owned(), Value::Object(obj)));
+                        obj.insert("is_file".to_string(), Value::Bool(is_file));
+                        obj.insert("is_dir".to_string(), Value::Bool(is_dir));
+                        entries.push((name, Value::Object(obj)));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     Ok(Value::Array(entries.into_iter().map(|(_, v)| v).collect()))
@@ -1305,7 +1364,10 @@ mod sim_impl {
                             if let Some(fc) = rule.fail_closed {
                                 obj.insert("fail_closed".to_string(), Value::Bool(fc));
                             }
-                            obj.insert("latency_us".to_string(), Value::Int(rule.latency_us as i64));
+                            obj.insert(
+                                "latency_us".to_string(),
+                                u64_to_json_int(rule.latency_us, "latency_us")?,
+                            );
                             if let Some(reason) = &rule.reason {
                                 obj.insert("reason".to_string(), reason.clone());
                             }
@@ -1389,13 +1451,13 @@ mod sim_impl {
                         };
                         let mut obj = BTreeMap::new();
                         obj.insert("job_id".to_string(), Value::String(job_id));
-                        obj.insert("status".to_string(), Value::Int(status as i64));
+                        obj.insert("status".to_string(), Value::Int(i64::from(status)));
                         obj.insert(
                             "duration_ms".to_string(),
-                            Value::Int(rule.duration_ms.unwrap_or(1) as i64),
+                            u64_to_json_int(rule.duration_ms.unwrap_or(1), "duration_ms")?,
                         );
                         obj.insert("output".to_string(), Value::String(output));
-                        obj.insert("lines".to_string(), Value::Int(lines as i64));
+                        obj.insert("lines".to_string(), u64_to_json_int(lines, "lines")?);
                         obj.insert("truncated".to_string(), Value::Bool(rule.truncated));
                         if let Some(out_file) = &rule.out_file {
                             obj.insert("out_file".to_string(), Value::String(out_file.clone()));
@@ -1424,10 +1486,19 @@ mod sim_impl {
                         let raw = self.transcript.lock().expect("transcript lock").clone();
                         if raw.trim().is_empty() {
                             Ok(Value::Array(Vec::new()))
-                        } else if let Ok(Value::Array(arr)) = crate::json::parse(&raw) {
-                            Ok(Value::Array(arr))
+                        } else if let Ok(val) = crate::json::parse(&raw)
+                            && crate::reply_schema::decode_transcript_read(&val).is_ok()
+                        {
+                            Ok(val)
                         } else {
-                            Ok(Value::String(raw))
+                            let mut turn = BTreeMap::new();
+                            turn.insert("id".to_string(), Value::String("t0".to_string()));
+                            turn.insert("role".to_string(), Value::String("user".to_string()));
+                            turn.insert(
+                                "parts".to_string(),
+                                Value::Array(vec![Value::String(raw)]),
+                            );
+                            Ok(Value::Array(vec![Value::Object(turn)]))
                         }
                     }
                     "propose_edits" => {
@@ -1471,15 +1542,21 @@ mod sim_impl {
                         if let Some(st) = &self.fixture.transcript_stats {
                             obj.insert(
                                 "invalidated_tokens".to_string(),
-                                Value::Int(st.invalidated_tokens as i64),
+                                u64_to_json_int(st.invalidated_tokens, "invalidated_tokens")?,
                             );
                             obj.insert(
                                 "preserved_prefix_tokens".to_string(),
-                                Value::Int(st.preserved_prefix_tokens as i64),
+                                u64_to_json_int(
+                                    st.preserved_prefix_tokens,
+                                    "preserved_prefix_tokens",
+                                )?,
                             );
                             obj.insert(
                                 "estimated_recache_microusd".to_string(),
-                                Value::Int(st.estimated_recache_microusd as i64),
+                                u64_to_json_int(
+                                    st.estimated_recache_microusd,
+                                    "estimated_recache_microusd",
+                                )?,
                             );
                             obj.insert("stats".to_string(), Value::Object(st.stats.clone()));
                             obj.insert(
@@ -1487,17 +1564,25 @@ mod sim_impl {
                                 Value::String(st.formatted.clone()),
                             );
                         } else {
-                            let turn_count = match crate::json::parse(&raw) {
-                                Ok(Value::Array(arr)) => arr.len() as u64,
-                                _ => 0,
+                            let turn_count = if raw.trim().is_empty() {
+                                0u64
+                            } else if let Ok(val) = crate::json::parse(&raw)
+                                && let Ok(turns) = crate::reply_schema::decode_transcript_read(&val)
+                            {
+                                u64::try_from(turns.len()).unwrap_or(u64::MAX)
+                            } else {
+                                1u64
                             };
                             let tokens = turn_count.saturating_mul(64);
                             let mut stats_map = BTreeMap::new();
-                            stats_map.insert("turns".to_string(), Value::Int(turn_count as i64));
+                            stats_map.insert(
+                                "turns".to_string(),
+                                u64_to_json_int(turn_count, "turns")?,
+                            );
                             obj.insert("invalidated_tokens".to_string(), Value::Int(0));
                             obj.insert(
                                 "preserved_prefix_tokens".to_string(),
-                                Value::Int(tokens as i64),
+                                u64_to_json_int(tokens, "preserved_prefix_tokens")?,
                             );
                             obj.insert("estimated_recache_microusd".to_string(), Value::Int(0));
                             obj.insert("stats".to_string(), Value::Object(stats_map));
@@ -1608,7 +1693,7 @@ mod sim_impl {
                             format!("revision `{rev}` not found in `{repo_name}`"),
                         ));
                     }
-                    let writable = args["writable"].as_bool().unwrap_or(true);
+                    let writable = args["writable"].as_bool().unwrap_or(false);
                     let mut obj = BTreeMap::new();
                     obj.insert("rev".to_string(), Value::String(rev.to_string()));
                     obj.insert("writable".to_string(), Value::Bool(writable));
@@ -1616,6 +1701,7 @@ mod sim_impl {
                 }
                 "subdir" => {
                     let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                     let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                         TineError::from_wot_code(
                             "not_found",
@@ -1623,8 +1709,8 @@ mod sim_impl {
                         )
                     })?;
                     let p = args["path"].as_str().unwrap_or(".");
-                    let norm = path::normalize(p)?;
-                    if vc_path_denied(&deny_paths, &norm) {
+                    let norm = vc_confine_path(&root, p)?;
+                    if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to directory `{norm}`"),
@@ -1632,14 +1718,18 @@ mod sim_impl {
                     }
                     if norm != "." {
                         let prefix = format!("{norm}/");
-                        if !files.keys().any(|k| k.starts_with(&prefix)) {
+                        if !files.keys().any(|k| {
+                            k.starts_with(&prefix)
+                                && !is_skipped_walk_path(k)
+                                && !vc_path_denied(&deny_paths, k)
+                        }) {
                             return Err(TineError::from_wot_code(
                                 "not_found",
                                 format!("directory not found: {norm}"),
                             ));
                         }
                     }
-                    let writable = args["writable"].as_bool().unwrap_or(true);
+                    let writable = args["writable"].as_bool().unwrap_or(false);
                     let mut obj = BTreeMap::new();
                     obj.insert("root".to_string(), Value::String(norm));
                     obj.insert("writable".to_string(), Value::Bool(writable));
@@ -1652,7 +1742,7 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&deny_paths, &norm) {
+                    if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
@@ -1668,7 +1758,11 @@ mod sim_impl {
                         TineError::from_wot_code("not_found", format!("file not found: {norm}"))
                     })?;
                     Ok(Value::Array(
-                        content.as_bytes().iter().map(|b| Value::Int(*b as i64)).collect(),
+                        content
+                            .as_bytes()
+                            .iter()
+                            .map(|b| Value::Int(i64::from(*b)))
+                            .collect(),
                     ))
                 }
                 "list" => {
@@ -1676,7 +1770,7 @@ mod sim_impl {
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                     let p = args["path"].as_str().unwrap_or(".");
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&deny_paths, &norm) {
+                    if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
@@ -1695,7 +1789,7 @@ mod sim_impl {
                     };
                     let mut children: BTreeMap<String, (&str, u64)> = BTreeMap::new();
                     for (fpath, content) in files {
-                        if vc_path_denied(&deny_paths, fpath) {
+                        if is_skipped_walk_path(fpath) || vc_path_denied(&deny_paths, fpath) {
                             continue;
                         }
                         if let Some(rest) = fpath.strip_prefix(&prefix) {
@@ -1712,16 +1806,14 @@ mod sim_impl {
                             format!("directory not found: {norm}"),
                         ));
                     }
-                    let out = children
-                        .into_iter()
-                        .map(|(name, (kind, size))| {
-                            let mut obj = BTreeMap::new();
-                            obj.insert("name".to_string(), Value::String(name));
-                            obj.insert("kind".to_string(), Value::String(kind.to_string()));
-                            obj.insert("size".to_string(), Value::Int(size as i64));
-                            Value::Object(obj)
-                        })
-                        .collect();
+                    let mut out = Vec::with_capacity(children.len());
+                    for (name, (kind, size)) in children {
+                        let mut obj = BTreeMap::new();
+                        obj.insert("name".to_string(), Value::String(name));
+                        obj.insert("kind".to_string(), Value::String(kind.to_string()));
+                        obj.insert("size".to_string(), u64_to_json_int(size, "size")?);
+                        out.push(Value::Object(obj));
+                    }
                     Ok(Value::Array(out))
                 }
                 "stat" => {
@@ -1731,7 +1823,7 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&deny_paths, &norm) {
+                    if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
@@ -1746,11 +1838,18 @@ mod sim_impl {
                     let mut obj = BTreeMap::new();
                     if let Some(content) = files.get(&norm) {
                         obj.insert("kind".to_string(), Value::String("file".to_string()));
-                        obj.insert("size".to_string(), Value::Int(content.len() as i64));
+                        obj.insert(
+                            "size".to_string(),
+                            usize_to_json_int(content.len(), "size")?,
+                        );
                         obj.insert("executable".to_string(), Value::Bool(false));
                         Ok(Value::Object(obj))
                     } else if norm == "."
-                        || files.keys().any(|k| k.starts_with(&format!("{norm}/")))
+                        || files.keys().any(|k| {
+                            k.starts_with(&format!("{norm}/"))
+                                && !is_skipped_walk_path(k)
+                                && !vc_path_denied(&deny_paths, k)
+                        })
                     {
                         obj.insert("kind".to_string(), Value::String("dir".to_string()));
                         obj.insert("size".to_string(), Value::Int(0));
@@ -1771,6 +1870,14 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing rev b".into()))?;
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    if root != "."
+                        && (is_skipped_walk_path(&root) || vc_path_denied(&deny_paths, &root))
+                    {
+                        return Err(TineError::from_wot_code(
+                            "acl_denied",
+                            format!("access denied to `{root}`"),
+                        ));
+                    }
                     let tree_a = repo_runtime.data.revisions.get(a).ok_or_else(|| {
                         TineError::from_wot_code("not_found", format!("revision `{a}` not found"))
                     })?;
@@ -1780,7 +1887,10 @@ mod sim_impl {
                     let mut all_paths: std::collections::BTreeSet<&str> =
                         std::collections::BTreeSet::new();
                     for k in tree_a.keys().chain(tree_b.keys()) {
-                        if vc_under_root(&root, k) && !vc_path_denied(&deny_paths, k) {
+                        if vc_under_root(&root, k)
+                            && !is_skipped_walk_path(k)
+                            && !vc_path_denied(&deny_paths, k)
+                        {
                             all_paths.insert(k.as_str());
                         }
                     }
@@ -1798,6 +1908,14 @@ mod sim_impl {
                 "search" => {
                     let rev = args["rev"].as_str().unwrap_or("main@tip");
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    if root != "."
+                        && (is_skipped_walk_path(&root) || vc_path_denied(&deny_paths, &root))
+                    {
+                        return Err(TineError::from_wot_code(
+                            "acl_denied",
+                            format!("access denied to `{root}`"),
+                        ));
+                    }
                     let regex_str = args["regex"]
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing regex".into()))?;
@@ -1811,7 +1929,8 @@ mod sim_impl {
                                     TineError::InvalidInput("expected string path".into())
                                 })?;
                                 let norm = vc_confine_path(&root, raw)?;
-                                if vc_path_denied(&deny_paths, &norm) {
+                                if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm)
+                                {
                                     return Err(TineError::from_wot_code(
                                         "acl_denied",
                                         format!("access denied to `{norm}`"),
@@ -1833,7 +1952,10 @@ mod sim_impl {
                     })?;
                     let mut hits = Vec::new();
                     for (fpath, content) in files {
-                        if !vc_under_root(&root, fpath) || vc_path_denied(&deny_paths, fpath) {
+                        if !vc_under_root(&root, fpath)
+                            || is_skipped_walk_path(fpath)
+                            || vc_path_denied(&deny_paths, fpath)
+                        {
                             continue;
                         }
                         if let Some(ref fps) = filter_paths
@@ -1847,7 +1969,7 @@ mod sim_impl {
                                 obj.insert("path".to_string(), Value::String(fpath.clone()));
                                 obj.insert(
                                     "line_no".to_string(),
-                                    Value::Int((idx + 1) as i64),
+                                    usize_to_json_int(idx + 1, "line_no")?,
                                 );
                                 obj.insert("text".to_string(), Value::String(line.to_string()));
                                 hits.push(Value::Object(obj));
@@ -1857,10 +1979,19 @@ mod sim_impl {
                     Ok(Value::Array(hits))
                 }
                 "log" => {
+                    let rev = args["rev"].as_str().unwrap_or("main@tip");
+                    if !repo_runtime.data.revisions.is_empty()
+                        && !repo_runtime.data.revisions.contains_key(rev)
+                    {
+                        return Err(TineError::from_wot_code(
+                            "not_found",
+                            format!("revision `{rev}` not found"),
+                        ));
+                    }
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                     let filter_path = if let Some(raw_p) = args["path"].as_str() {
                         let norm = vc_confine_path(&root, raw_p)?;
-                        if vc_path_denied(&deny_paths, &norm) {
+                        if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                             return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("access denied to `{norm}`"),
@@ -1868,7 +1999,9 @@ mod sim_impl {
                         }
                         Some(norm)
                     } else {
-                        if root != "." && vc_path_denied(&deny_paths, &root) {
+                        if root != "."
+                            && (is_skipped_walk_path(&root) || vc_path_denied(&deny_paths, &root))
+                        {
                             return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("access denied to `{root}`"),
@@ -1877,46 +2010,57 @@ mod sim_impl {
                         None
                     };
                     let target_prefix = filter_path.as_deref().unwrap_or(&root);
-                    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-                    let entries = repo_runtime
-                        .data
-                        .log
+                    let limit =
+                        usize::try_from(args["limit"].as_u64().unwrap_or(50)).unwrap_or(usize::MAX);
+                    let log_slice: &[crate::cx::LogEntry] = if rev != "main@tip"
+                        && let Some(pos) = repo_runtime.data.log.iter().position(|e| e.rev == rev)
+                    {
+                        &repo_runtime.data.log[pos..]
+                    } else {
+                        &repo_runtime.data.log
+                    };
+                    let filtered_entries: Vec<&crate::cx::LogEntry> = log_slice
                         .iter()
                         .filter(|e| {
                             if target_prefix == "." {
                                 if let Some(paths) = repo_runtime.changed_paths_by_rev.get(&e.rev) {
                                     paths.is_empty()
-                                        || paths.iter().any(|p| !vc_path_denied(&deny_paths, p))
+                                        || paths.iter().any(|p| {
+                                            !is_skipped_walk_path(p)
+                                                && !vc_path_denied(&deny_paths, p)
+                                        })
                                 } else {
                                     true
                                 }
                             } else if let Some(paths) = repo_runtime.changed_paths_by_rev.get(&e.rev) {
                                 paths.iter().any(|p| {
                                     vc_under_root(target_prefix, p)
+                                        && !is_skipped_walk_path(p)
                                         && !vc_path_denied(&deny_paths, p)
                                 })
                             } else {
-                                repo_runtime.data.revisions.is_empty()
-                                    || repo_runtime.data.revisions.values().any(|files| {
-                                        files.keys().any(|k| {
-                                            vc_under_root(target_prefix, k)
-                                                && !vc_path_denied(&deny_paths, k)
-                                        })
+                                repo_runtime.data.revisions.get(rev).is_some_and(|files| {
+                                    files.keys().any(|k| {
+                                        vc_under_root(target_prefix, k)
+                                            && !is_skipped_walk_path(k)
+                                            && !vc_path_denied(&deny_paths, k)
                                     })
+                                })
                             }
                         })
                         .take(limit)
-                        .map(|e| {
-                            let mut obj = BTreeMap::new();
-                            obj.insert("seq".to_string(), Value::Int(e.seq as i64));
-                            obj.insert("rev".to_string(), Value::String(e.rev.clone()));
-                            obj.insert("by".to_string(), Value::String(e.by.clone()));
-                            obj.insert("desc".to_string(), Value::String(e.desc.clone()));
-                            obj.insert("ts".to_string(), Value::Int(e.ts as i64));
-                            Value::Object(obj)
-                        })
                         .collect();
-                    Ok(Value::Array(entries))
+                    let mut out = Vec::with_capacity(filtered_entries.len());
+                    for e in filtered_entries {
+                        let mut obj = BTreeMap::new();
+                        obj.insert("seq".to_string(), u64_to_json_int(e.seq, "seq")?);
+                        obj.insert("rev".to_string(), Value::String(e.rev.clone()));
+                        obj.insert("by".to_string(), Value::String(e.by.clone()));
+                        obj.insert("desc".to_string(), Value::String(e.desc.clone()));
+                        obj.insert("ts".to_string(), u64_to_json_int(e.ts, "ts")?);
+                        out.push(Value::Object(obj));
+                    }
+                    Ok(Value::Array(out))
                 }
                 "blame" => {
                     let rev = args["rev"].as_str().unwrap_or("main@tip");
@@ -1925,24 +2069,25 @@ mod sim_impl {
                         .as_str()
                         .ok_or_else(|| TineError::InvalidInput("missing path".into()))?;
                     let norm = vc_confine_path(&root, p)?;
-                    if vc_path_denied(&deny_paths, &norm) {
+                    if is_skipped_walk_path(&norm) || vc_path_denied(&deny_paths, &norm) {
                         return Err(TineError::from_wot_code(
                             "acl_denied",
                             format!("access denied to `{norm}`"),
                         ));
                     }
-                    let out = if let Some(lines) = repo_runtime.data.blame.get(&norm) {
-                        lines
-                            .iter()
-                            .map(|b| {
-                                let mut obj = BTreeMap::new();
-                                obj.insert("line_no".to_string(), Value::Int(b.line_no as i64));
-                                obj.insert("main_seq".to_string(), Value::Int(b.main_seq as i64));
-                                obj.insert("rev".to_string(), Value::String(b.rev.clone()));
-                                obj.insert("by".to_string(), Value::String(b.by.clone()));
-                                Value::Object(obj)
-                            })
-                            .collect()
+                    let mut out = Vec::new();
+                    if let Some(lines) = repo_runtime.data.blame.get(&norm) {
+                        for b in lines {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("line_no".to_string(), Value::Int(i64::from(b.line_no)));
+                            obj.insert(
+                                "main_seq".to_string(),
+                                u64_to_json_int(b.main_seq, "main_seq")?,
+                            );
+                            obj.insert("rev".to_string(), Value::String(b.rev.clone()));
+                            obj.insert("by".to_string(), Value::String(b.by.clone()));
+                            out.push(Value::Object(obj));
+                        }
                     } else {
                         let files = repo_runtime.data.revisions.get(rev).ok_or_else(|| {
                             TineError::from_wot_code(
@@ -1951,24 +2096,17 @@ mod sim_impl {
                             )
                         })?;
                         let content = files.get(&norm).ok_or_else(|| {
-                            TineError::from_wot_code(
-                                "not_found",
-                                format!("file not found: {norm}"),
-                            )
+                            TineError::from_wot_code("not_found", format!("file not found: {norm}"))
                         })?;
-                        content
-                            .lines()
-                            .enumerate()
-                            .map(|(i, _)| {
-                                let mut obj = BTreeMap::new();
-                                obj.insert("line_no".to_string(), Value::Int((i + 1) as i64));
-                                obj.insert("main_seq".to_string(), Value::Int(1));
-                                obj.insert("rev".to_string(), Value::String(rev.to_string()));
-                                obj.insert("by".to_string(), Value::String("operator".to_string()));
-                                Value::Object(obj)
-                            })
-                            .collect()
-                    };
+                        for (i, _) in content.lines().enumerate() {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("line_no".to_string(), usize_to_json_int(i + 1, "line_no")?);
+                            obj.insert("main_seq".to_string(), Value::Int(1));
+                            obj.insert("rev".to_string(), Value::String(rev.to_string()));
+                            obj.insert("by".to_string(), Value::String("operator".to_string()));
+                            out.push(Value::Object(obj));
+                        }
+                    }
                     Ok(Value::Array(out))
                 }
                 "findings" => {
@@ -1981,17 +2119,22 @@ mod sim_impl {
                         .get(change_id)
                         .map(|list| {
                             list.iter()
-                                .filter(|d| !vc_path_denied(&deny_paths, &d.path))
+                                .filter(|d| {
+                                    let norm_or_raw = path::normalize(&d.path)
+                                        .unwrap_or_else(|_| d.path.clone());
+                                    !is_skipped_walk_path(&norm_or_raw)
+                                        && !vc_path_denied(&deny_paths, &norm_or_raw)
+                                })
                                 .map(|d| {
                                     let mut obj = BTreeMap::new();
                                     obj.insert("path".to_string(), Value::String(d.path.clone()));
                                     obj.insert(
                                         "start_line".to_string(),
-                                        Value::Int(d.start_line as i64),
+                                        Value::Int(i64::from(d.start_line)),
                                     );
                                     obj.insert(
                                         "end_line".to_string(),
-                                        Value::Int(d.end_line as i64),
+                                        Value::Int(i64::from(d.end_line)),
                                     );
                                     obj.insert(
                                         "severity".to_string(),
@@ -2039,6 +2182,14 @@ mod sim_impl {
                         ));
                     }
                     let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                    if root != "."
+                        && (is_skipped_walk_path(&root) || vc_path_denied(&deny_paths, &root))
+                    {
+                        return Err(TineError::from_wot_code(
+                            "acl_denied",
+                            format!("access denied to `{root}`"),
+                        ));
+                    }
                     let base_rev = args["base_rev"].as_str().unwrap_or("main@tip");
                     let change_id_in = args["change_id"].as_str().unwrap_or("");
                     let expected_change_rev = args["expected_change_rev"].as_str().unwrap_or("");
@@ -2080,7 +2231,10 @@ mod sim_impl {
                             .as_str()
                             .ok_or_else(|| TineError::InvalidInput("missing edit path".into()))?;
                         let norm = vc_confine_path(&root, p)?;
-                        if path::is_protected_vc_path(&norm) || vc_path_denied(&deny_paths, &norm) {
+                        if path::is_protected_vc_path(&norm)
+                            || is_skipped_walk_path(&norm)
+                            || vc_path_denied(&deny_paths, &norm)
+                        {
                             return Err(TineError::from_wot_code(
                                 "acl_denied",
                                 format!("cannot modify protected or denied path `{norm}`"),
@@ -2236,7 +2390,7 @@ mod sim_impl {
                     let mut obj = BTreeMap::new();
                     obj.insert("state".to_string(), Value::String(sub.state));
                     if let Some(seq) = sub.main_seq {
-                        obj.insert("main_seq".to_string(), Value::Int(seq as i64));
+                        obj.insert("main_seq".to_string(), u64_to_json_int(seq, "main_seq")?);
                     } else {
                         obj.insert("main_seq".to_string(), Value::Null);
                     }
@@ -2260,37 +2414,102 @@ mod sim_impl {
         }
     }
 
-    fn find_existing_ancestor(p: &Path) -> Option<&Path> {
-        let mut cur = p.parent();
-        while let Some(dir) = cur {
-            if dir.exists() {
-                return Some(dir);
-            }
-            cur = dir.parent();
+    fn collect_files(
+        root: &Path,
+        dir: &Path,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            return Ok(());
+        };
+        if !canon_dir.starts_with(root) || !visited.insert(canon_dir) {
+            return Ok(());
         }
-        None
-    }
-
-    fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| {
+            let is_sym = fs::symlink_metadata(e.path())
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            (is_sym, e.file_name())
+        });
+        for entry in entries {
             let path = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                let canon = fs::canonicalize(&path)?;
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
                 if !canon.starts_with(root) {
                     continue;
                 }
+                if canon.is_dir() {
+                    collect_files(root, &path, visited, out)?;
+                } else if canon.is_file()
+                    && let Ok(rel_p) = path.strip_prefix(root)
+                {
+                    out.push(rel_p.to_string_lossy().replace('\\', "/"));
+                }
+            } else if meta.is_dir() {
+                collect_files(root, &path, visited, out)?;
+            } else if meta.is_file()
+                && let Ok(rel_p) = path.strip_prefix(root)
+            {
+                out.push(rel_p.to_string_lossy().replace('\\', "/"));
             }
-            if ft.is_dir() {
-                collect_files(root, &path, out)?;
-            } else if ft.is_file() {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push(rel);
+        }
+        Ok(())
+    }
+
+    fn collect_work_snapshot(
+        root: &Path,
+        dir: &Path,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        work_files: &mut BTreeMap<String, Vec<u8>>,
+        work_dirs: &mut Vec<String>,
+    ) -> Result<()> {
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            return Ok(());
+        };
+        if !canon_dir.starts_with(root) || !visited.insert(canon_dir) {
+            return Ok(());
+        }
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| {
+            let is_sym = fs::symlink_metadata(e.path())
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            (is_sym, e.file_name())
+        });
+        for entry in entries {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(rel_p) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(root) {
+                    continue;
+                }
+                if canon.is_dir() {
+                    work_dirs.push(rel);
+                    collect_work_snapshot(root, &path, visited, work_files, work_dirs)?;
+                } else if canon.is_file() {
+                    work_files.insert(rel, fs::read(&canon)?);
+                }
+            } else if meta.is_dir() {
+                work_dirs.push(rel);
+                collect_work_snapshot(root, &path, visited, work_files, work_dirs)?;
+            } else if meta.is_file() {
+                work_files.insert(rel, fs::read(&path)?);
             }
         }
         Ok(())

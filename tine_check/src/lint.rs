@@ -26,19 +26,7 @@ pub const ALLOWED_MACROS: &[&str] = &[
 ];
 
 pub(crate) fn allowed_macro_name(path: &Path) -> Option<&str> {
-    if let Some(name) = path.as_ident() {
-        return Some(name);
-    }
-    if path.qualified_self.is_none()
-        && path.segments.len() == 2
-        && matches!(path.segments[0].ident.as_str(), "std" | "core")
-        && path.segments[0].args.is_none()
-        && path.segments[1].args.is_none()
-        && path.segments[1].ident == "assert_matches"
-    {
-        return Some("assert_matches");
-    }
-    None
+    path.builtin_macro_name().or_else(|| path.as_ident())
 }
 
 /// Supported traits for `#[derive(...)]` in Tine.
@@ -78,14 +66,14 @@ const FORBIDDEN_SYNC_CONCURRENCY_TYPES: &[&str] = &[
     "AtomicPtr",
 ];
 
-/// Runs the T1 subset linter (§2.3) over `program`, pushing `T0001`–`T0016`
+/// Runs the T1 subset linter (§2.3) over `program`, pushing `T0001`–`T0015`
 /// diagnostics into `diags`.
 pub fn lint_program(program: &Program, diags: &mut Vec<Diagnostic>) {
     lint_program_with_profile(program, CapProfile::default(), diags);
 }
 
 /// Runs the T1 subset linter (§2.3) over `program` under `profile`, pushing
-/// `T0001`–`T0016` diagnostics into `diags`.
+/// `T0001`–`T0015` diagnostics into `diags`.
 pub fn lint_program_with_profile(
     program: &Program,
     profile: CapProfile,
@@ -111,7 +99,9 @@ pub fn lint_program_with_lib_exports_and_profile(
     profile: CapProfile,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut linter = Linter::new(diags, lib_exports, profile);
+    let mut inline_mod_exports = BTreeMap::new();
+    collect_inline_mod_exports(&program.items, &[], &mut inline_mod_exports);
+    let mut linter = Linter::new(diags, lib_exports, inline_mod_exports, profile);
     linter.check_attrs(&program.attrs, AttrTarget::Other);
     linter.push_module_items(&program.items);
     for item in &program.items {
@@ -137,8 +127,11 @@ enum TyPos {
 struct Linter<'a> {
     diags: &'a mut Vec<Diagnostic>,
     lib_exports: &'a BTreeMap<String, Vec<String>>,
+    inline_mod_exports: BTreeMap<Vec<String>, BTreeSet<String>>,
+    mod_path: Vec<String>,
     profile: CapProfile,
     scopes: Vec<BTreeSet<String>>,
+    use_aliases: Vec<BTreeMap<String, Vec<String>>>,
     in_async_ctx: bool,
 }
 
@@ -146,6 +139,7 @@ impl<'a> Linter<'a> {
     fn new(
         diags: &'a mut Vec<Diagnostic>,
         lib_exports: &'a BTreeMap<String, Vec<String>>,
+        inline_mod_exports: BTreeMap<Vec<String>, BTreeSet<String>>,
         profile: CapProfile,
     ) -> Self {
         let mut root = BTreeSet::new();
@@ -231,8 +225,11 @@ impl<'a> Linter<'a> {
         Self {
             diags,
             lib_exports,
+            inline_mod_exports,
+            mod_path: Vec::new(),
             profile,
             scopes: vec![root],
+            use_aliases: vec![BTreeMap::new()],
             in_async_ctx: false,
         }
     }
@@ -244,15 +241,69 @@ impl<'a> Linter<'a> {
 
     fn push_scope(&mut self) {
         self.scopes.push(BTreeSet::new());
+        self.use_aliases.push(BTreeMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.use_aliases.pop();
     }
 
     fn insert_name(&mut self, name: impl Into<String>) {
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name.into());
+        }
+    }
+
+    fn insert_use_alias(&mut self, alias: impl Into<String>, segments: Vec<String>) {
+        if let Some(top) = self.use_aliases.last_mut() {
+            top.insert(alias.into(), segments);
+        }
+    }
+
+    fn resolve_use_alias(&self, ident: &str) -> Option<&[String]> {
+        for scope in self.use_aliases.iter().rev() {
+            if let Some(target) = scope.get(ident) {
+                return Some(target.as_slice());
+            }
+        }
+        None
+    }
+
+    fn resolve_local_mod_path(&self, segs: &[String]) -> Option<Vec<String>> {
+        if segs.is_empty() {
+            return None;
+        }
+        let mut cur = match segs[0].as_str() {
+            "crate" => Vec::new(),
+            "self" => self.mod_path.clone(),
+            "super" => {
+                if self.mod_path.is_empty() {
+                    return None;
+                }
+                let mut parent = self.mod_path.clone();
+                parent.pop();
+                parent
+            }
+            _ => {
+                let mut rel = self.mod_path.clone();
+                rel.push(segs[0].clone());
+                rel
+            }
+        };
+        for seg in &segs[1..] {
+            match seg.as_str() {
+                "self" => {}
+                "super" => {
+                    cur.pop()?;
+                }
+                _ => cur.push(seg.clone()),
+            }
+        }
+        if self.inline_mod_exports.contains_key(&cur) {
+            Some(cur)
+        } else {
+            None
         }
     }
 
@@ -382,11 +433,22 @@ impl<'a> Linter<'a> {
                             && flat.segments.get(1).map(String::as_str) == Some("error")
                         {
                             self.insert_name("Error");
+                        } else if let Some(mod_path) = self.resolve_local_mod_path(&flat.segments)
+                            && let Some(exports) = self.inline_mod_exports.get(&mod_path).cloned()
+                        {
+                            for exp in exports {
+                                self.insert_name(exp);
+                            }
                         }
-                    } else if let Some(alias) = &flat.alias {
-                        self.insert_name(alias);
-                    } else if let Some(last) = flat.segments.last() {
-                        self.insert_name(last);
+                    } else {
+                        let bound_name = flat
+                            .alias
+                            .clone()
+                            .or_else(|| flat.segments.last().cloned());
+                        if let Some(name) = bound_name {
+                            self.insert_name(&name);
+                            self.insert_use_alias(name, flat.segments.clone());
+                        }
                     }
                 }
             }
@@ -877,11 +939,13 @@ impl<'a> Linter<'a> {
     fn check_mod(&mut self, m: &ModDef) {
         self.check_attrs(&m.attrs, AttrTarget::Other);
         if let Some(items) = &m.items {
+            self.mod_path.push(m.name.clone());
             self.push_module_items(items);
             for item in items {
                 self.check_item(item, false);
             }
             self.pop_scope();
+            self.mod_path.pop();
         } else {
             self.emit(
                 "T0014",
@@ -1266,8 +1330,23 @@ impl<'a> Linter<'a> {
         }
 
         let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
-        let emitted_t0005 = self.check_forbidden_std_path(&segs, false, path.span);
-        self.check_forbidden_sync_primitives(&segs, path.span);
+        let expanded_storage: Option<Vec<String>> = if !path.leading_colon
+            && path.qualified_self.is_none()
+            && let Some(first) = segs.first()
+            && let Some(target) = self.resolve_use_alias(first)
+        {
+            let mut full = target.to_vec();
+            full.extend(segs[1..].iter().map(|s| (*s).to_string()));
+            Some(full)
+        } else {
+            None
+        };
+        let check_segs: Vec<&str> = match &expanded_storage {
+            Some(full) => full.iter().map(String::as_str).collect(),
+            None => segs.clone(),
+        };
+        let emitted_t0005 = self.check_forbidden_std_path(&check_segs, false, path.span);
+        self.check_forbidden_sync_primitives(&check_segs, path.span);
 
         if !emitted_t0005 && path.qualified_self.is_none() && (segs.len() >= 2 || path.leading_colon)
             && let Some(&root) = segs.first()
@@ -1298,14 +1377,17 @@ impl<'a> Linter<'a> {
             }
         }
 
-        let is_box_path = !is_expr_value_path
-            && matches!(
-                segs.as_slice(),
-                ["Box"] | ["std", "boxed", "Box"] | ["alloc", "boxed", "Box"]
-            );
         let seg_count = path.segments.len();
         for (seg_idx, seg) in path.segments.iter().enumerate() {
-            let allow_dyn_in_arg = is_box_path && seg_idx + 1 == seg_count;
+            let prefix_is_box = matches!(
+                &segs[..=seg_idx],
+                ["Box"] | ["std", "boxed", "Box"] | ["alloc", "boxed", "Box"]
+            );
+            let allow_dyn_in_arg = prefix_is_box
+                && ((!is_expr_value_path && seg_idx + 1 == seg_count)
+                    || (is_expr_value_path
+                        && seg_idx + 2 == seg_count
+                        && segs[seg_idx + 1] == "new"));
             if let Some(args) = &seg.args {
                 match args {
                     PathArgs::AngleBracketed { args, .. } => {
@@ -1551,6 +1633,18 @@ impl<'a> Linter<'a> {
         }
 
         self.push_scope();
+        collect_inline_mod_exports(
+            &block
+                .stmts
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::Item(it) => Some((**it).clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            &self.mod_path,
+            &mut self.inline_mod_exports,
+        );
         for stmt in &block.stmts {
             if let Stmt::Item(it) = stmt {
                 self.register_item_name(it);
@@ -1792,6 +1886,14 @@ impl<'a> Linter<'a> {
                     }
                 }
                 if let Some(rt) = ret_ty {
+                    if ty_contains_direct_ref(rt) {
+                        self.emit(
+                            "T0013",
+                            "closures returning references are forbidden in Tine",
+                            rt.span(),
+                            "return an owned value instead of a reference",
+                        );
+                    }
                     self.check_ty(rt, TyPos::Other);
                 }
                 let prev_async = self.in_async_ctx;
@@ -2073,4 +2175,47 @@ fn external_crate_help(root: &str, fallback: &'static str) -> &'static str {
         }
         _ => fallback,
     }
+}
+
+fn collect_inline_mod_exports(
+    items: &[Item],
+    prefix: &[String],
+    out: &mut BTreeMap<Vec<String>, BTreeSet<String>>,
+) {
+    let mut names = BTreeSet::new();
+    for item in items {
+        match item {
+            Item::Struct(s) => {
+                names.insert(s.name.clone());
+            }
+            Item::Enum(e) => {
+                names.insert(e.name.clone());
+            }
+            Item::Trait(t) => {
+                names.insert(t.name.clone());
+            }
+            Item::TypeAlias(ta) => {
+                names.insert(ta.name.clone());
+            }
+            Item::Mod(m) => {
+                names.insert(m.name.clone());
+                if let Some(sub) = &m.items {
+                    let mut child_prefix = prefix.to_vec();
+                    child_prefix.push(m.name.clone());
+                    collect_inline_mod_exports(sub, &child_prefix, out);
+                }
+            }
+            Item::Use(u) => {
+                for flat in u.tree.flatten() {
+                    if !flat.is_glob
+                        && let Some(name) = flat.alias.clone().or_else(|| flat.segments.last().cloned())
+                    {
+                        names.insert(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.entry(prefix.to_vec()).or_default().extend(names);
 }

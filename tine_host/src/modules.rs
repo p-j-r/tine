@@ -66,7 +66,7 @@ pub struct ModuleRegistry {
 
 impl std::fmt::Debug for ModuleRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("ModuleRegistry")
             .field("modules", &guard.modules.keys().collect::<Vec<_>>())
             .field("has_fetcher", &guard.fetcher.is_some())
@@ -104,12 +104,12 @@ impl ModuleRegistry {
     where
         F: Fn(&str) -> Result<Option<ModuleEntry>, String> + Send + Sync + 'static,
     {
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.fetcher = Some(Arc::new(fetcher));
     }
 
     pub fn clear_fetcher(&self) {
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.fetcher = None;
     }
 
@@ -121,7 +121,7 @@ impl ModuleRegistry {
         source: impl Into<String>,
     ) -> ModuleEntry {
         let entry = ModuleEntry::new(name, version, source);
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.modules.insert(entry.name.clone(), entry.clone());
         entry
     }
@@ -136,7 +136,7 @@ impl ModuleRegistry {
                 compute_module_hash(&entry.source)
             ));
         }
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.modules.insert(entry.name.clone(), entry.clone());
         Ok(entry)
     }
@@ -158,34 +158,34 @@ impl ModuleRegistry {
                 entry.name, entry.blake3_hash
             ));
         }
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.modules.insert(entry.name.clone(), entry.clone());
         Ok(entry)
     }
 
     pub fn get(&self, name: &str) -> Option<ModuleEntry> {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.modules.get(name).cloned()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.modules.contains_key(name)
     }
 
     pub fn remove(&self, name: &str) -> Option<ModuleEntry> {
-        let mut guard = self.inner.write().expect("module registry lock");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.modules.remove(name)
     }
 
     pub fn list(&self) -> Vec<ModuleEntry> {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.modules.values().cloned().collect()
     }
 
-    /// Returns a snapshot of `module_name -> source` for fast-path compilation.
+    /// Returns a snapshot of `module_name -> source` for all registered modules.
     pub fn source_map(&self) -> BTreeMap<String, String> {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .modules
             .iter()
@@ -196,7 +196,7 @@ impl ModuleRegistry {
     /// Computes a deterministic BLAKE3 fingerprint over sorted `(name, blake3_hash)` entries,
     /// invalidating cached bytecode whenever any `lib::*` module is registered or updated.
     pub fn fingerprint(&self) -> [u8; 32] {
-        let guard = self.inner.read().expect("module registry lock");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"tine-module-registry-v1\0");
         hasher.update(&(guard.modules.len() as u64).to_be_bytes());
@@ -216,7 +216,7 @@ impl ModuleRegistry {
         fallback_fetcher: Option<ModuleFetchFn<'_>>,
     ) -> Result<Option<String>, String> {
         let registered_fetcher = {
-            let guard = self.inner.read().expect("module registry lock");
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.modules.get(name) {
                 return Ok(Some(entry.source.clone()));
             }
@@ -239,7 +239,7 @@ impl ModuleRegistry {
                     ));
                 }
                 let src = entry.source.clone();
-                let mut guard = self.inner.write().expect("module registry lock");
+                let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
                 guard.modules.insert(entry.name.clone(), entry);
                 Ok(Some(src))
             }

@@ -105,3 +105,21 @@ impl From<std::num::ParseFloatError> for TineError {
         TineError::InvalidInput(err.to_string())
     }
 }
+
+impl From<std::str::ParseBoolError> for TineError {
+    fn from(err: std::str::ParseBoolError) -> Self {
+        TineError::InvalidInput(err.to_string())
+    }
+}
+
+impl From<std::char::ParseCharError> for TineError {
+    fn from(err: std::char::ParseCharError) -> Self {
+        TineError::InvalidInput(err.to_string())
+    }
+}
+
+impl From<std::convert::Infallible> for TineError {
+    fn from(err: std::convert::Infallible) -> Self {
+        match err {}
+    }
+}

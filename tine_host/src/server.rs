@@ -1,7 +1,7 @@
 //! Appendix A.4 `eh-tine` protocol multiplexer (`check`, `start`, `resume`, `snapshot`,
 //! `restore`, `stop`, `module_get`/`module_reply`) over §2.2 framed streams.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +27,8 @@ use tine_std::reply_schema::{
     ParsedHostReply, ReplyDecodeError, ReplyValidateOpts, validate_host_reply,
 };
 use tine_vm::{
-    HeapObj, LimitKind, MeteredHeap, PendingHostCall, PendingHostCallKind, Value, Vm, VmError,
-    VmLimits, VmOutcome,
+    CapEntry, CapId, HeapObj, LimitKind, MeteredHeap, PendingHostCall, PendingHostCallKind, Value,
+    Vm, VmError, VmLimits, VmOutcome,
 };
 
 use crate::frame::{FrameCodec, FrameError, FrameLimits, RawFrame};
@@ -42,11 +42,18 @@ use crate::overlay::{
 /// Default bounded LRU capacity for compiled [`BcModule`] entries.
 pub const DEFAULT_BYTECODE_CACHE_CAPACITY: usize = 256;
 
+/// Default maximum number of concurrent active sessions allowed by [`HostServer`].
+pub const DEFAULT_MAX_SESSIONS: usize = 256;
+
 /// Maximum UTF-8 byte length for error message fields emitted in `done.result.error` and `error` frames (`P12`).
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 64 * 1024;
 
 fn default_bytecode_cache_capacity() -> usize {
     DEFAULT_BYTECODE_CACHE_CAPACITY
+}
+
+fn default_max_sessions() -> usize {
+    DEFAULT_MAX_SESSIONS
 }
 
 /// Configuration for [`HostServer`].
@@ -69,6 +76,9 @@ pub struct HostServerConfig {
     /// Whether sessions record full `replay_log` entries by default (`false` for lean memory).
     #[serde(default)]
     pub default_record_replay_log: bool,
+    /// Maximum number of concurrent active sessions allowed by [`HostServer`].
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
 }
 
 impl Default for HostServerConfig {
@@ -80,6 +90,7 @@ impl Default for HostServerConfig {
             bytecode_cache_capacity: DEFAULT_BYTECODE_CACHE_CAPACITY,
             worker_threads: 0,
             default_record_replay_log: false,
+            max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }
 }
@@ -326,7 +337,10 @@ impl HostServer {
 
     /// Returns `(hits, misses)` recorded by the bounded LRU bytecode cache.
     pub fn bytecode_cache_stats(&self) -> (u64, u64) {
-        let cache = self.bytecode_cache.lock().expect("bytecode cache lock");
+        let cache = self
+            .bytecode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         (cache.hits, cache.misses)
     }
 
@@ -334,7 +348,7 @@ impl HostServer {
     pub fn cached_bytecode_count(&self) -> usize {
         self.bytecode_cache
             .lock()
-            .expect("bytecode cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .by_hash
             .len()
     }
@@ -375,7 +389,51 @@ impl HostServer {
 
         enum SessionSlot {
             Idle(Box<SessionState>),
-            Running { cancel: Arc<AtomicBool> },
+            Running {
+                slot_id: u64,
+                cancel: Arc<AtomicBool>,
+            },
+        }
+
+        struct ActiveSessions {
+            next_slot_id: u64,
+            slots: HashMap<String, SessionSlot>,
+            draining: HashSet<u64>,
+        }
+
+        impl ActiveSessions {
+            fn allocate_slot_id(&mut self) -> u64 {
+                let id = self.next_slot_id;
+                self.next_slot_id = self.next_slot_id.wrapping_add(1);
+                id
+            }
+
+            fn total_sessions(&self) -> usize {
+                self.slots.len() + self.draining.len()
+            }
+
+            fn finish_running(
+                &mut self,
+                sid: &str,
+                slot_id: u64,
+                next_idle: Option<SessionState>,
+            ) -> bool {
+                self.draining.remove(&slot_id);
+                if matches!(
+                    self.slots.get(sid),
+                    Some(SessionSlot::Running { slot_id: cur, .. }) if *cur == slot_id
+                ) {
+                    if let Some(s) = next_idle {
+                        self.slots
+                            .insert(sid.to_string(), SessionSlot::Idle(Box::new(s)));
+                    } else {
+                        self.slots.remove(sid);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         enum WorkerJob {
@@ -388,16 +446,21 @@ impl HostServer {
             Start {
                 req: StartReq,
                 payload: Vec<u8>,
+                slot_id: u64,
+                id_hint: Option<JsonValue>,
                 cancel: Arc<AtomicBool>,
             },
             Restore {
                 req: RestoreReq,
                 payload: Vec<u8>,
+                slot_id: u64,
+                id_hint: Option<JsonValue>,
                 cancel: Arc<AtomicBool>,
             },
             Resume {
                 sid: String,
                 sess: Box<SessionState>,
+                slot_id: u64,
                 call_id: Option<String>,
                 id_hint: Option<JsonValue>,
                 raw_reply: JsonValue,
@@ -407,6 +470,8 @@ impl HostServer {
             Snapshot {
                 sid: String,
                 sess: Box<SessionState>,
+                slot_id: u64,
+                id_hint: Option<JsonValue>,
                 cancel: Arc<AtomicBool>,
             },
         }
@@ -418,9 +483,13 @@ impl HostServer {
         }
 
         type ModuleWaiterTx = mpsc::Sender<Result<Option<ModuleEntry>, String>>;
+        struct ModuleWaiter {
+            session_key: Option<(String, u64)>,
+            tx: ModuleWaiterTx,
+        }
         struct PendingModuleGets {
             closed: bool,
-            waiters: HashMap<String, Vec<ModuleWaiterTx>>,
+            waiters: HashMap<String, Vec<ModuleWaiter>>,
         }
 
         struct ScopedStreamModuleProvider<'a> {
@@ -428,16 +497,27 @@ impl HostServer {
             pending: &'a Mutex<PendingModuleGets>,
             out_tx: &'a mpsc::Sender<RawFrame>,
             session_id: Option<&'a str>,
+            slot_id: Option<u64>,
+            cancel: Option<&'a AtomicBool>,
         }
 
         impl<'a> ModuleProvider for ScopedStreamModuleProvider<'a> {
             fn load_module(&self, name: &str) -> Result<Option<String>, String> {
+                if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("session stopped while waiting for module_reply".to_string());
+                }
                 if let Some(entry) = self.modules.get(name) {
                     return Ok(Some(entry.source));
                 }
 
                 let rx = {
-                    let mut guard = self.pending.lock().expect("pending module gets lock");
+                    let mut guard = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err("session stopped while waiting for module_reply".to_string());
+                    }
                     if let Some(entry) = self.modules.get(name) {
                         return Ok(Some(entry.source));
                     }
@@ -445,11 +525,14 @@ impl HostServer {
                         return Err("stream closed while waiting for module_reply".to_string());
                     }
                     let (tx, rx) = mpsc::channel();
+                    let session_key = self
+                        .session_id
+                        .and_then(|sid| self.slot_id.map(|id| (sid.to_string(), id)));
                     guard
                         .waiters
                         .entry(name.to_string())
                         .or_default()
-                        .push(tx);
+                        .push(ModuleWaiter { session_key, tx });
                     rx
                 };
 
@@ -466,20 +549,31 @@ impl HostServer {
                     return Err("output stream closed while requesting module".to_string());
                 }
 
-                match rx.recv() {
-                    Ok(Ok(Some(entry))) => {
-                        if !entry.verify_hash() {
-                            return Err(format!(
-                                "module `{name}` failed blake3_hash verification"
-                            ));
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Ok(Some(entry))) => {
+                            if !entry.verify_hash() {
+                                return Err(format!(
+                                    "module `{name}` failed blake3_hash verification"
+                                ));
+                            }
+                            let src = entry.source.clone();
+                            self.modules.register_entry(entry)?;
+                            return Ok(Some(src));
                         }
-                        let src = entry.source.clone();
-                        self.modules.register_entry(entry)?;
-                        Ok(Some(src))
+                        Ok(Ok(None)) => return Ok(None),
+                        Ok(Err(e)) => return Err(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                return Err(
+                                    "session stopped while waiting for module_reply".to_string(),
+                                );
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("stream closed while waiting for module_reply".to_string());
+                        }
                     }
-                    Ok(Ok(None)) => Ok(None),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err("stream closed while waiting for module_reply".to_string()),
                 }
             }
         }
@@ -489,7 +583,11 @@ impl HostServer {
             .drain()
             .map(|(k, v)| (k, SessionSlot::Idle(Box::new(v))))
             .collect();
-        let active = Mutex::new(initial_slots);
+        let active = Mutex::new(ActiveSessions {
+            next_slot_id: 1,
+            slots: initial_slots,
+            draining: HashSet::new(),
+        });
         let queue_pair = (
             Mutex::new(WorkQueueState {
                 jobs: VecDeque::new(),
@@ -516,8 +614,8 @@ impl HostServer {
                                 // On abrupt pipe disconnect (e.g., BrokenPipe), preempt active VMs
                                 // so workers don't spin without a consumer, then stop writing.
                                 if let Ok(guard) = active_for_writer.lock() {
-                                    for slot in guard.values() {
-                                        if let SessionSlot::Running { cancel } = slot {
+                                    for slot in guard.slots.values() {
+                                        if let SessionSlot::Running { cancel, .. } = slot {
                                             cancel.store(true, Ordering::Release);
                                         }
                                     }
@@ -537,9 +635,21 @@ impl HostServer {
                                 if resp.op() == Some("host_call")
                                     && let Some(ref sid_str) = sid
                                     && let Ok(mut guard) = active_for_writer.lock()
-                                    && matches!(guard.get(sid_str), Some(SessionSlot::Idle(_)))
                                 {
-                                    guard.remove(sid_str);
+                                    match guard.slots.get(sid_str) {
+                                        Some(SessionSlot::Idle(_)) => {
+                                            guard.slots.remove(sid_str);
+                                        }
+                                        Some(SessionSlot::Running { .. }) => {
+                                            if let Some(SessionSlot::Running { slot_id, cancel }) =
+                                                guard.slots.remove(sid_str)
+                                            {
+                                                cancel.store(true, Ordering::Release);
+                                                guard.draining.insert(slot_id);
+                                            }
+                                        }
+                                        None => {}
+                                    }
                                 }
                                 let kind = match &other {
                                     FrameError::FrameTooLarge { .. } => "frame_too_large",
@@ -559,8 +669,8 @@ impl HostServer {
                                         FrameError::Io(_) | FrameError::UnexpectedEof
                                     ) {
                                         if let Ok(guard) = active_for_writer.lock() {
-                                            for slot in guard.values() {
-                                                if let SessionSlot::Running { cancel } = slot {
+                                            for slot in guard.slots.values() {
+                                                if let SessionSlot::Running { cancel, .. } = slot {
                                                     cancel.store(true, Ordering::Release);
                                                 }
                                             }
@@ -578,8 +688,10 @@ impl HostServer {
                                             FrameError::Io(_) | FrameError::UnexpectedEof
                                         ) {
                                             if let Ok(guard) = active_for_writer.lock() {
-                                                for slot in guard.values() {
-                                                    if let SessionSlot::Running { cancel } = slot {
+                                                for slot in guard.slots.values() {
+                                                    if let SessionSlot::Running { cancel, .. } =
+                                                        slot
+                                                    {
                                                         cancel.store(true, Ordering::Release);
                                                     }
                                                 }
@@ -607,7 +719,7 @@ impl HostServer {
                     let (q_lock, q_cvar) = queue_ref;
                     loop {
                         let job = {
-                            let mut q = q_lock.lock().expect("work queue lock");
+                            let mut q = q_lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if q.aborted {
                                     return;
@@ -618,7 +730,7 @@ impl HostServer {
                                 if q.closed {
                                     return;
                                 }
-                                q = q_cvar.wait(q).expect("work queue condvar");
+                                q = q_cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
                         };
 
@@ -634,6 +746,8 @@ impl HostServer {
                                     pending: pending_ref,
                                     out_tx: &worker_out,
                                     session_id: sid_hint.as_deref(),
+                                    slot_id: None,
+                                    cancel: None,
                                 };
                                 let resp = op_check_with_ctx(ctx, frame, &provider);
                                 let _ = worker_out.send(resp);
@@ -645,12 +759,16 @@ impl HostServer {
                             WorkerJob::Start {
                                 req,
                                 payload,
+                                slot_id,
+                                id_hint,
                                 cancel,
                             } => {
                                 let sid = req.session_id.clone();
                                 if cancel.load(Ordering::Acquire) {
-                                    let mut guard = active_ref.lock().expect("active lock");
-                                    guard.remove(&sid);
+                                    active_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .finish_running(&sid, slot_id, None);
                                     continue;
                                 }
                                 let provider = ScopedStreamModuleProvider {
@@ -658,11 +776,17 @@ impl HostServer {
                                     pending: pending_ref,
                                     out_tx: &worker_out,
                                     session_id: Some(&sid),
+                                    slot_id: Some(slot_id),
+                                    cancel: Some(&cancel),
                                 };
                                 match build_start_session(ctx, req, payload, &provider) {
-                                    Err(err_frame) => {
-                                        active_ref.lock().expect("active lock").remove(&sid);
+                                    Err(mut err_frame) => {
+                                        active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .finish_running(&sid, slot_id, None);
                                         if !cancel.load(Ordering::Acquire) {
+                                            attach_optional_id(&mut err_frame.header, id_hint);
                                             let _ = worker_out.send(err_frame);
                                         }
                                     }
@@ -673,20 +797,17 @@ impl HostServer {
                                             None,
                                             Some(Arc::clone(&cancel)),
                                         );
-                                        let mut guard = active_ref.lock().expect("active lock");
+                                        let mut guard = active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         if cancel.load(Ordering::Acquire) {
-                                            guard.remove(&sid);
-                                            drop(guard);
-                                        } else if let Some(s) = sess_opt {
-                                            guard.insert(sid, SessionSlot::Idle(Box::new(s)));
-                                            drop(guard);
-                                            if let Some(f) = frame_opt {
-                                                let _ = worker_out.send(f);
-                                            }
+                                            guard.finish_running(&sid, slot_id, None);
                                         } else {
-                                            guard.remove(&sid);
+                                            let still_live =
+                                                guard.finish_running(&sid, slot_id, sess_opt);
                                             drop(guard);
-                                            if let Some(f) = frame_opt {
+                                            if still_live && let Some(mut f) = frame_opt {
+                                                attach_optional_id(&mut f.header, id_hint);
                                                 let _ = worker_out.send(f);
                                             }
                                         }
@@ -696,11 +817,16 @@ impl HostServer {
                             WorkerJob::Restore {
                                 req,
                                 payload,
+                                slot_id,
+                                id_hint,
                                 cancel,
                             } => {
                                 let sid = req.session_id.clone();
                                 if cancel.load(Ordering::Acquire) {
-                                    active_ref.lock().expect("active lock").remove(&sid);
+                                    active_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .finish_running(&sid, slot_id, None);
                                     continue;
                                 }
                                 let provider = ScopedStreamModuleProvider {
@@ -708,11 +834,17 @@ impl HostServer {
                                     pending: pending_ref,
                                     out_tx: &worker_out,
                                     session_id: Some(&sid),
+                                    slot_id: Some(slot_id),
+                                    cancel: Some(&cancel),
                                 };
                                 match build_restore_session(ctx, req, payload, &provider) {
-                                    Err(err_frame) => {
-                                        active_ref.lock().expect("active lock").remove(&sid);
+                                    Err(mut err_frame) => {
+                                        active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .finish_running(&sid, slot_id, None);
                                         if !cancel.load(Ordering::Acquire) {
+                                            attach_optional_id(&mut err_frame.header, id_hint);
                                             let _ = worker_out.send(err_frame);
                                         }
                                     }
@@ -723,20 +855,17 @@ impl HostServer {
                                             None,
                                             Some(Arc::clone(&cancel)),
                                         );
-                                        let mut guard = active_ref.lock().expect("active lock");
+                                        let mut guard = active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         if cancel.load(Ordering::Acquire) {
-                                            guard.remove(&sid);
-                                            drop(guard);
-                                        } else if let Some(s) = sess_opt {
-                                            guard.insert(sid, SessionSlot::Idle(Box::new(s)));
-                                            drop(guard);
-                                            if let Some(f) = frame_opt {
-                                                let _ = worker_out.send(f);
-                                            }
+                                            guard.finish_running(&sid, slot_id, None);
                                         } else {
-                                            guard.remove(&sid);
+                                            let still_live =
+                                                guard.finish_running(&sid, slot_id, sess_opt);
                                             drop(guard);
-                                            if let Some(f) = frame_opt {
+                                            if still_live && let Some(mut f) = frame_opt {
+                                                attach_optional_id(&mut f.header, id_hint);
                                                 let _ = worker_out.send(f);
                                             }
                                         }
@@ -746,6 +875,7 @@ impl HostServer {
                             WorkerJob::Resume {
                                 sid,
                                 mut sess,
+                                slot_id,
                                 call_id,
                                 id_hint,
                                 raw_reply,
@@ -753,7 +883,10 @@ impl HostServer {
                                 cancel,
                             } => {
                                 if cancel.load(Ordering::Acquire) {
-                                    active_ref.lock().expect("active lock").remove(&sid);
+                                    active_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .finish_running(&sid, slot_id, None);
                                     continue;
                                 }
                                 match resume_session_with_call_id(
@@ -767,23 +900,27 @@ impl HostServer {
                                     Some(Arc::clone(&cancel)),
                                 ) {
                                     ResumeOutcome::Evict(err_frame) => {
-                                        // Evict failed `Resume` session immediately — never
-                                        // re-insert into `SessionSlot::Idle` after failure.
-                                        active_ref.lock().expect("active lock").remove(&sid);
+                                        active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .finish_running(&sid, slot_id, None);
                                         if !cancel.load(Ordering::Acquire) {
                                             let _ = worker_out.send(err_frame);
                                         }
                                     }
                                     ResumeOutcome::KeepIdle(err_frame) => {
-                                        // Keep session intact and idle on call_id mismatch or limit_exhausted.
-                                        let mut guard = active_ref.lock().expect("active lock");
+                                        let mut guard = active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         if cancel.load(Ordering::Acquire) {
-                                            guard.remove(&sid);
-                                            drop(guard);
+                                            guard.finish_running(&sid, slot_id, None);
                                         } else {
-                                            guard.insert(sid, SessionSlot::Idle(sess));
+                                            let still_live =
+                                                guard.finish_running(&sid, slot_id, Some(*sess));
                                             drop(guard);
-                                            let _ = worker_out.send(err_frame);
+                                            if still_live {
+                                                let _ = worker_out.send(err_frame);
+                                            }
                                         }
                                     }
                                     ResumeOutcome::Continue(initial_outcome) => {
@@ -793,40 +930,49 @@ impl HostServer {
                                             Some(initial_outcome),
                                             Some(Arc::clone(&cancel)),
                                         );
-                                        let mut guard = active_ref.lock().expect("active lock");
+                                        let mut guard = active_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         if cancel.load(Ordering::Acquire) {
-                                            guard.remove(&sid);
-                                            drop(guard);
-                                        } else if let Some(s) = sess_opt {
-                                            guard.insert(sid, SessionSlot::Idle(Box::new(s)));
-                                            drop(guard);
-                                            if let Some(f) = frame_opt {
-                                                let _ = worker_out.send(f);
-                                            }
+                                            guard.finish_running(&sid, slot_id, None);
                                         } else {
-                                            guard.remove(&sid);
+                                            let still_live =
+                                                guard.finish_running(&sid, slot_id, sess_opt);
                                             drop(guard);
-                                            if let Some(f) = frame_opt {
+                                            if still_live && let Some(f) = frame_opt {
                                                 let _ = worker_out.send(f);
                                             }
                                         }
                                     }
                                 }
                             }
-                            WorkerJob::Snapshot { sid, sess, cancel } => {
+                            WorkerJob::Snapshot {
+                                sid,
+                                sess,
+                                slot_id,
+                                id_hint,
+                                cancel,
+                            } => {
                                 if cancel.load(Ordering::Acquire) {
-                                    active_ref.lock().expect("active lock").remove(&sid);
+                                    active_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .finish_running(&sid, slot_id, None);
                                     continue;
                                 }
-                                let snap_frame = build_snapshot_frame(&sid, &sess);
-                                let mut guard = active_ref.lock().expect("active lock");
+                                let snap_frame = build_snapshot_frame(&sid, &sess, id_hint);
+                                let mut guard = active_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
                                 if cancel.load(Ordering::Acquire) {
-                                    guard.remove(&sid);
-                                    drop(guard);
+                                    guard.finish_running(&sid, slot_id, None);
                                 } else {
-                                    guard.insert(sid, SessionSlot::Idle(sess));
+                                    let still_live =
+                                        guard.finish_running(&sid, slot_id, Some(*sess));
                                     drop(guard);
-                                    let _ = worker_out.send(snap_frame);
+                                    if still_live {
+                                        let _ = worker_out.send(snap_frame);
+                                    }
                                 }
                             }
                         }
@@ -837,7 +983,7 @@ impl HostServer {
             // Reader loop on the `serve` caller thread.
             let enqueue = |job: WorkerJob| {
                 let (q_lock, q_cvar) = &queue_pair;
-                let mut q = q_lock.lock().expect("work queue lock");
+                let mut q = q_lock.lock().unwrap_or_else(|e| e.into_inner());
                 q.jobs.push_back(job);
                 q_cvar.notify_one();
             };
@@ -849,11 +995,11 @@ impl HostServer {
                         // non-blocked jobs finish, then flush writer.
                         let mut p = pending_module_gets
                             .lock()
-                            .expect("pending module gets lock");
+                            .unwrap_or_else(|e| e.into_inner());
                         p.closed = true;
                         for (_, waiters) in p.waiters.drain() {
-                            for tx in waiters {
-                                let _ = tx.send(Err(
+                            for w in waiters {
+                                let _ = w.tx.send(Err(
                                     "stream closed while waiting for module_reply".to_string(),
                                 ));
                             }
@@ -861,7 +1007,7 @@ impl HostServer {
                         drop(p);
 
                         let (q_lock, q_cvar) = &queue_pair;
-                        let mut q = q_lock.lock().expect("work queue lock");
+                        let mut q = q_lock.lock().unwrap_or_else(|e| e.into_inner());
                         q.closed = true;
                         q_cvar.notify_all();
                         break Ok(());
@@ -876,8 +1022,8 @@ impl HostServer {
                         // Fatal framing/IO error: cancel all running sessions, abort queue,
                         // wake waiters, and send a best-effort final error frame.
                         if let Ok(guard) = active.lock() {
-                            for slot in guard.values() {
-                                if let SessionSlot::Running { cancel } = slot {
+                            for slot in guard.slots.values() {
+                                if let SessionSlot::Running { cancel, .. } = slot {
                                     cancel.store(true, Ordering::Release);
                                 }
                             }
@@ -885,13 +1031,13 @@ impl HostServer {
                         if let Ok(mut p) = pending_module_gets.lock() {
                             p.closed = true;
                             for (_, waiters) in p.waiters.drain() {
-                                for tx in waiters {
-                                    let _ = tx.send(Err(e.to_string()));
+                                for w in waiters {
+                                    let _ = w.tx.send(Err(e.to_string()));
                                 }
                             }
                         }
                         let (q_lock, q_cvar) = &queue_pair;
-                        let mut q = q_lock.lock().expect("work queue lock");
+                        let mut q = q_lock.lock().unwrap_or_else(|e| e.into_inner());
                         q.aborted = true;
                         q.closed = true;
                         q.jobs.clear();
@@ -924,16 +1070,49 @@ impl HostServer {
                                 let _ = out_tx.send(pong_frame(&codec, id_hint));
                             }
                             "stop" | "stop_session" => {
-                                if let Some(sid) = sid_hint.as_deref() {
-                                    let mut guard = active.lock().expect("active lock");
-                                    match guard.get(sid) {
-                                        Some(SessionSlot::Idle(_)) => {
-                                            guard.remove(sid);
-                                        }
-                                        Some(SessionSlot::Running { cancel }) => {
+                                let Some(sid) = sid_hint.as_deref().filter(|s| !s.is_empty()) else {
+                                    let _ = out_tx.send(error_frame_with_id(
+                                        sid_hint.as_deref(),
+                                        id_hint,
+                                        "invalid_request",
+                                        "invalid stop request: missing non-empty string `session_id`",
+                                    ));
+                                    continue;
+                                };
+                                let stopped_running = {
+                                    let mut guard = active
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    match guard.slots.remove(sid) {
+                                        Some(SessionSlot::Idle(_)) | None => None,
+                                        Some(SessionSlot::Running { slot_id, cancel }) => {
                                             cancel.store(true, Ordering::Release);
+                                            guard.draining.insert(slot_id);
+                                            Some(slot_id)
                                         }
-                                        None => {}
+                                    }
+                                };
+                                if let Some(slot_id) = stopped_running {
+                                    let mut p = pending_module_gets
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    for waiters in p.waiters.values_mut() {
+                                        let mut idx = 0;
+                                        while idx < waiters.len() {
+                                            if waiters[idx]
+                                                .session_key
+                                                .as_ref()
+                                                .is_some_and(|(s, id)| s == sid && *id == slot_id)
+                                            {
+                                                let w = waiters.swap_remove(idx);
+                                                let _ = w.tx.send(Err(
+                                                    "session stopped while waiting for module_reply"
+                                                        .to_string(),
+                                                ));
+                                            } else {
+                                                idx += 1;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -983,7 +1162,7 @@ impl HostServer {
                                 let waiters = {
                                     let mut p = pending_module_gets
                                         .lock()
-                                        .expect("pending module gets lock");
+                                        .unwrap_or_else(|e| e.into_inner());
                                     p.waiters.remove(&mod_name).unwrap_or_default()
                                 };
                                 if let Err(ref e) = resolved
@@ -996,8 +1175,8 @@ impl HostServer {
                                         e.clone(),
                                     ));
                                 }
-                                for tx in waiters {
-                                    let _ = tx.send(resolved.clone());
+                                for w in waiters {
+                                    let _ = w.tx.send(resolved.clone());
                                 }
                             }
                             "check" => {
@@ -1020,9 +1199,11 @@ impl HostServer {
                                     }
                                 };
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                {
-                                    let mut guard = active.lock().expect("active lock");
-                                    if guard.contains_key(&req.session_id) {
+                                let slot_id = {
+                                    let mut guard = active
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.slots.contains_key(&req.session_id) {
                                         let sid = req.session_id;
                                         drop(guard);
                                         let _ = out_tx.send(error_frame_with_id(
@@ -1033,16 +1214,35 @@ impl HostServer {
                                         ));
                                         continue;
                                     }
-                                    guard.insert(
+                                    if guard.total_sessions() >= ctx.config.max_sessions {
+                                        let sid = req.session_id;
+                                        drop(guard);
+                                        let _ = out_tx.send(error_frame_with_id(
+                                            Some(&sid),
+                                            id_hint,
+                                            "too_many_sessions",
+                                            format!(
+                                                "maximum concurrent sessions ({}) reached",
+                                                ctx.config.max_sessions
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                    let slot_id = guard.allocate_slot_id();
+                                    guard.slots.insert(
                                         req.session_id.clone(),
                                         SessionSlot::Running {
+                                            slot_id,
                                             cancel: Arc::clone(&cancel),
                                         },
                                     );
-                                }
+                                    slot_id
+                                };
                                 enqueue(WorkerJob::Start {
                                     req,
                                     payload: frame.payload,
+                                    slot_id,
+                                    id_hint,
                                     cancel,
                                 });
                             }
@@ -1060,9 +1260,11 @@ impl HostServer {
                                     }
                                 };
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                {
-                                    let mut guard = active.lock().expect("active lock");
-                                    if guard.contains_key(&req.session_id) {
+                                let slot_id = {
+                                    let mut guard = active
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.slots.contains_key(&req.session_id) {
                                         let sid = req.session_id;
                                         drop(guard);
                                         let _ = out_tx.send(error_frame_with_id(
@@ -1073,16 +1275,35 @@ impl HostServer {
                                         ));
                                         continue;
                                     }
-                                    guard.insert(
+                                    if guard.total_sessions() >= ctx.config.max_sessions {
+                                        let sid = req.session_id;
+                                        drop(guard);
+                                        let _ = out_tx.send(error_frame_with_id(
+                                            Some(&sid),
+                                            id_hint,
+                                            "too_many_sessions",
+                                            format!(
+                                                "maximum concurrent sessions ({}) reached",
+                                                ctx.config.max_sessions
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                    let slot_id = guard.allocate_slot_id();
+                                    guard.slots.insert(
                                         req.session_id.clone(),
                                         SessionSlot::Running {
+                                            slot_id,
                                             cancel: Arc::clone(&cancel),
                                         },
                                     );
-                                }
+                                    slot_id
+                                };
                                 enqueue(WorkerJob::Restore {
                                     req,
                                     payload: frame.payload,
+                                    slot_id,
+                                    id_hint,
                                     cancel,
                                 });
                             }
@@ -1096,9 +1317,11 @@ impl HostServer {
                                         }
                                     };
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                let taken_sess = {
-                                    let mut guard = active.lock().expect("active lock");
-                                    match guard.get(&sid) {
+                                let (taken_sess, slot_id) = {
+                                    let mut guard = active
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    match guard.slots.get(&sid) {
                                         None => {
                                             drop(guard);
                                             let _ = out_tx.send(error_frame_with_id(
@@ -1122,21 +1345,24 @@ impl HostServer {
                                             continue;
                                         }
                                         Some(SessionSlot::Idle(_)) => {
-                                            let Some(SessionSlot::Idle(s)) = guard.insert(
+                                            let slot_id = guard.allocate_slot_id();
+                                            let Some(SessionSlot::Idle(s)) = guard.slots.insert(
                                                 sid.clone(),
                                                 SessionSlot::Running {
+                                                    slot_id,
                                                     cancel: Arc::clone(&cancel),
                                                 },
                                             ) else {
                                                 unreachable!();
                                             };
-                                            s
+                                            (s, slot_id)
                                         }
                                     }
                                 };
                                 enqueue(WorkerJob::Resume {
                                     sid,
                                     sess: taken_sess,
+                                    slot_id,
                                     call_id,
                                     id_hint: id_hint_res,
                                     raw_reply,
@@ -1159,9 +1385,11 @@ impl HostServer {
                                 };
                                 let sid = req.session_id;
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                let taken_sess = {
-                                    let mut guard = active.lock().expect("active lock");
-                                    match guard.get(&sid) {
+                                let (taken_sess, slot_id) = {
+                                    let mut guard = active
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    match guard.slots.get(&sid) {
                                         None => {
                                             drop(guard);
                                             let _ = out_tx.send(error_frame_with_id(
@@ -1185,21 +1413,25 @@ impl HostServer {
                                             continue;
                                         }
                                         Some(SessionSlot::Idle(_)) => {
-                                            let Some(SessionSlot::Idle(s)) = guard.insert(
+                                            let slot_id = guard.allocate_slot_id();
+                                            let Some(SessionSlot::Idle(s)) = guard.slots.insert(
                                                 sid.clone(),
                                                 SessionSlot::Running {
+                                                    slot_id,
                                                     cancel: Arc::clone(&cancel),
                                                 },
                                             ) else {
                                                 unreachable!();
                                             };
-                                            s
+                                            (s, slot_id)
                                         }
                                     }
                                 };
                                 enqueue(WorkerJob::Snapshot {
                                     sid,
                                     sess: taken_sess,
+                                    slot_id,
+                                    id_hint,
                                     cancel,
                                 });
                             }
@@ -1222,7 +1454,7 @@ impl HostServer {
 
         // Reclaim any remaining idle sessions into `self.sessions`.
         if let Ok(mut guard) = active.into_inner() {
-            for (k, slot) in guard.drain() {
+            for (k, slot) in guard.slots.drain() {
                 if let SessionSlot::Idle(sess) = slot {
                     self.sessions.insert(k, *sess);
                 }
@@ -1243,25 +1475,34 @@ impl HostServer {
         frame: RawFrame,
         provider: &dyn ModuleProvider,
     ) -> Vec<RawFrame> {
+        let id_hint = frame.header.get("id").cloned();
         let Some(op) = frame.op() else {
-            return vec![error_frame(
+            return vec![error_frame_with_id(
                 None,
+                id_hint,
                 "invalid_request",
                 "missing string `op` field in frame header",
             )];
         };
 
         match op {
-            "ping" => vec![pong_frame(&self.codec, frame.header.get("id").cloned())],
+            "ping" => vec![pong_frame(&self.codec, id_hint)],
             "check" => vec![op_check_with_ctx(self.ctx(), frame, provider)],
             "start" | "start_session" => vec![self.op_start(frame, provider)],
             "resume" => vec![self.op_resume(frame)],
             "snapshot" => vec![self.op_snapshot(frame)],
             "restore" => vec![self.op_restore(frame, provider)],
             "stop" | "stop_session" => {
-                if let Some(sid) = frame.header.get("session_id").and_then(|v| v.as_str()) {
-                    self.sessions.remove(sid);
-                }
+                let sid_val = frame.header.get("session_id").and_then(|v| v.as_str());
+                let Some(sid) = sid_val.filter(|s| !s.is_empty()) else {
+                    return vec![error_frame_with_id(
+                        sid_val,
+                        id_hint,
+                        "invalid_request",
+                        "invalid stop request: missing non-empty string `session_id`",
+                    )];
+                };
+                self.sessions.remove(sid);
                 Vec::new()
             }
             "overlay_commit" => vec![op_overlay_commit_with_ctx(self.ctx(), frame)],
@@ -1275,21 +1516,23 @@ impl HostServer {
                             src,
                             reply.blake3_hash.as_deref(),
                         ) {
-                            return vec![error_frame(None, "invalid_request", e)];
+                            return vec![error_frame_with_id(None, id_hint, "invalid_request", e)];
                         }
                     }
                     Vec::new()
                 }
-                Err(e) => vec![error_frame(
+                Err(e) => vec![error_frame_with_id(
                     None,
+                    id_hint,
                     "invalid_request",
                     format!("invalid module_reply: {e}"),
                 )],
             },
             other => {
                 let sid = frame.header.get("session_id").and_then(|v| v.as_str());
-                vec![error_frame(
+                vec![error_frame_with_id(
                     sid,
+                    id_hint,
                     "invalid_request",
                     format!("unknown op `{other}`"),
                 )]
@@ -1298,6 +1541,7 @@ impl HostServer {
     }
 
     fn op_start(&mut self, frame: RawFrame, provider: &dyn ModuleProvider) -> RawFrame {
+        let id_hint = frame.header.get("id").cloned();
         let sid_hint = frame
             .header
             .get("session_id")
@@ -1306,8 +1550,9 @@ impl HostServer {
         let req: StartReq = match serde_json::from_value(frame.header) {
             Ok(r) => r,
             Err(e) => {
-                return error_frame(
+                return error_frame_with_id(
                     sid_hint.as_deref(),
+                    id_hint,
                     "invalid_request",
                     format!("invalid start request: {e}"),
                 );
@@ -1316,27 +1561,43 @@ impl HostServer {
         let sid = req.session_id.clone();
 
         if self.sessions.contains_key(&sid) {
-            return error_frame(
+            return error_frame_with_id(
                 Some(&sid),
+                id_hint,
                 "session_exists",
                 format!("session `{sid}` is already active"),
+            );
+        }
+        if self.sessions.len() >= self.config.max_sessions {
+            return error_frame_with_id(
+                Some(&sid),
+                id_hint,
+                "too_many_sessions",
+                format!(
+                    "maximum concurrent sessions ({}) reached",
+                    self.config.max_sessions
+                ),
             );
         }
 
         let ctx = self.ctx();
         let sess = match build_start_session(ctx, req, frame.payload, provider) {
             Ok(s) => s,
-            Err(err_frame) => return err_frame,
+            Err(mut err_frame) => {
+                attach_optional_id(&mut err_frame.header, id_hint);
+                return err_frame;
+            }
         };
         let (sess_opt, resp_opt) = drive_session_loop(&sid, sess, None, None);
         match resp_opt {
-            Some(resp) => {
+            Some(mut resp) => {
                 if let Some(s) = sess_opt {
                     self.sessions.insert(sid, s);
                 }
+                attach_optional_id(&mut resp.header, id_hint);
                 resp
             }
-            None => error_frame(Some(&sid), "cancelled", "session cancelled"),
+            None => error_frame_with_id(Some(&sid), id_hint, "cancelled", "session cancelled"),
         }
     }
 
@@ -1389,6 +1650,7 @@ impl HostServer {
     }
 
     fn op_snapshot(&mut self, frame: RawFrame) -> RawFrame {
+        let id_hint = frame.header.get("id").cloned();
         let sid_hint = frame
             .header
             .get("session_id")
@@ -1397,8 +1659,9 @@ impl HostServer {
         let req: SessionIdReq = match serde_json::from_value(frame.header) {
             Ok(r) => r,
             Err(e) => {
-                return error_frame(
+                return error_frame_with_id(
                     sid_hint.as_deref(),
+                    id_hint,
                     "invalid_request",
                     format!("invalid snapshot request: {e}"),
                 );
@@ -1406,16 +1669,18 @@ impl HostServer {
         };
         let sid = &req.session_id;
         let Some(sess) = self.sessions.get(sid) else {
-            return error_frame(
+            return error_frame_with_id(
                 Some(sid),
+                id_hint,
                 "session_not_found",
                 format!("session `{sid}` not found or already terminated"),
             );
         };
-        build_snapshot_frame(sid, sess)
+        build_snapshot_frame(sid, sess, id_hint)
     }
 
     fn op_restore(&mut self, frame: RawFrame, provider: &dyn ModuleProvider) -> RawFrame {
+        let id_hint = frame.header.get("id").cloned();
         let sid_hint = frame
             .header
             .get("session_id")
@@ -1424,8 +1689,9 @@ impl HostServer {
         let req: RestoreReq = match serde_json::from_value(frame.header) {
             Ok(r) => r,
             Err(e) => {
-                return error_frame(
+                return error_frame_with_id(
                     sid_hint.as_deref(),
+                    id_hint,
                     "invalid_request",
                     format!("invalid restore request: {e}"),
                 );
@@ -1434,27 +1700,43 @@ impl HostServer {
         let sid = req.session_id.clone();
 
         if self.sessions.contains_key(&sid) {
-            return error_frame(
+            return error_frame_with_id(
                 Some(&sid),
+                id_hint,
                 "session_exists",
                 format!("session `{sid}` is already active"),
+            );
+        }
+        if self.sessions.len() >= self.config.max_sessions {
+            return error_frame_with_id(
+                Some(&sid),
+                id_hint,
+                "too_many_sessions",
+                format!(
+                    "maximum concurrent sessions ({}) reached",
+                    self.config.max_sessions
+                ),
             );
         }
 
         let ctx = self.ctx();
         let sess = match build_restore_session(ctx, req, frame.payload, provider) {
             Ok(s) => s,
-            Err(err_frame) => return err_frame,
+            Err(mut err_frame) => {
+                attach_optional_id(&mut err_frame.header, id_hint);
+                return err_frame;
+            }
         };
         let (sess_opt, resp_opt) = drive_session_loop(&sid, sess, None, None);
         match resp_opt {
-            Some(resp) => {
+            Some(mut resp) => {
                 if let Some(s) = sess_opt {
                     self.sessions.insert(sid, s);
                 }
+                attach_optional_id(&mut resp.header, id_hint);
                 resp
             }
-            None => error_frame(Some(&sid), "cancelled", "session cancelled"),
+            None => error_frame_with_id(Some(&sid), id_hint, "cancelled", "session cancelled"),
         }
     }
 }
@@ -1492,7 +1774,7 @@ fn op_check_with_ctx(
     if let Some((hash, _)) = ctx
         .bytecode_cache
         .lock()
-        .expect("bytecode cache lock")
+        .unwrap_or_else(|e| e.into_inner())
         .get_by_source(&key)
     {
         let mut header = serde_json::json!({
@@ -1534,7 +1816,7 @@ fn op_check_with_ctx(
             };
             ctx.bytecode_cache
                 .lock()
-                .expect("bytecode cache lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(Some(post_key), hash.clone(), Arc::new(bc));
             let mut header = serde_json::json!({
                 "op": "checked",
@@ -1565,24 +1847,30 @@ fn op_check_with_ctx(
 }
 
 fn op_overlay_commit_with_ctx(ctx: ServerCtx<'_>, frame: RawFrame) -> RawFrame {
+    let id_hint = frame.header.get("id").cloned();
     let req: OverlayCommitReq = match serde_json::from_value(frame.header) {
         Ok(r) => r,
         Err(e) => {
-            return error_frame(
+            return error_frame_with_id(
                 None,
+                id_hint,
                 "invalid_request",
                 format!("invalid overlay_commit request: {e}"),
             );
         }
     };
     match commit_manifest_to(ctx.blob_store.as_ref(), &req.manifest, &req.target_dir) {
-        Ok(stats) => RawFrame::json(serde_json::json!({
-            "op": "overlay_committed",
-            "files_written": stats.files_written,
-            "dirs_created": stats.dirs_created,
-            "files_removed": stats.files_removed,
-        })),
-        Err(e) => error_frame(None, "overlay_commit_error", e.to_string()),
+        Ok(stats) => {
+            let mut header = serde_json::json!({
+                "op": "overlay_committed",
+                "files_written": stats.files_written,
+                "dirs_created": stats.dirs_created,
+                "files_removed": stats.files_removed,
+            });
+            attach_optional_id(&mut header, id_hint);
+            RawFrame::json(header)
+        }
+        Err(e) => error_frame_with_id(None, id_hint, "overlay_commit_error", e.to_string()),
     }
 }
 
@@ -1641,7 +1929,7 @@ fn resolve_source_or_hash(
         if let Some(bc_arc) = ctx
             .bytecode_cache
             .lock()
-            .expect("bytecode cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get_by_hash(hash)
         {
             return Ok((hash.to_string(), bc_arc));
@@ -1670,7 +1958,7 @@ fn resolve_source_or_hash(
             let bc_arc = ctx
                 .bytecode_cache
                 .lock()
-                .expect("bytecode cache lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(Some(key), actual_hash.clone(), Arc::new(bc));
             return Ok((actual_hash, bc_arc));
         }
@@ -1693,7 +1981,7 @@ fn resolve_source_or_hash(
         if let Some(hit) = ctx
             .bytecode_cache
             .lock()
-            .expect("bytecode cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get_by_source(&key)
         {
             return Ok(hit);
@@ -1711,7 +1999,7 @@ fn resolve_source_or_hash(
         let bc_arc = ctx
             .bytecode_cache
             .lock()
-            .expect("bytecode cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(Some(post_key), hash.clone(), Arc::new(bc));
         return Ok((hash, bc_arc));
     }
@@ -1721,6 +2009,88 @@ fn resolve_source_or_hash(
         "invalid_request",
         "request requires `source`, `bytecode_hash`, or bytecode payload",
     ))
+}
+
+fn compute_deadline(sid: &str, max_time_ms: Option<u64>) -> Result<Option<Instant>, RawFrame> {
+    match max_time_ms {
+        None => Ok(None),
+        Some(ms) => {
+            if ms > i64::MAX as u64 {
+                return Err(error_frame(
+                    Some(sid),
+                    "invalid_request",
+                    format!("max_time_ms `{ms}` overflows maximum timeout"),
+                ));
+            }
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .map(Some)
+                .ok_or_else(|| {
+                    error_frame(
+                        Some(sid),
+                        "invalid_request",
+                        format!("max_time_ms `{ms}` overflows host clock Instant"),
+                    )
+                })
+        }
+    }
+}
+
+fn attenuate_restored_vm_caps(vm: &mut Vm, profile: CapProfile, grant: &mut GrantConfig) {
+    let eff_allow_exec = vm.allow_exec && grant.allow_exec && profile.has(CapProfile::EXEC);
+    vm.allow_exec = eff_allow_exec;
+    grant.allow_exec = eff_allow_exec;
+
+    for entry in &mut vm.caps.entries {
+        match entry {
+            CapEntry::Cx {
+                repo,
+                work,
+                agents,
+                judge,
+                exec,
+                transcript,
+                clock,
+                rand,
+                vc,
+            } => {
+                if !profile.has(CapProfile::REPO) {
+                    *repo = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::WORK) {
+                    *work = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::AGENTS) || !grant.allow_agents {
+                    *agents = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::JUDGE) || !grant.allow_judge {
+                    *judge = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::EXEC) {
+                    *exec = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::TRANSCRIPT) || !grant.allow_transcript {
+                    *transcript = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::CLOCK) || !grant.allow_clock {
+                    *clock = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::RAND) || !grant.allow_rand {
+                    *rand = CapId::DISABLED;
+                }
+                if !profile.has(CapProfile::VC) || !grant.allow_vc {
+                    *vc = CapId::DISABLED;
+                }
+            }
+            CapEntry::Exec { allowed, .. } => {
+                *allowed = *allowed && eff_allow_exec;
+            }
+            CapEntry::VcRepo { writable, .. } | CapEntry::VcTree { writable, .. } => {
+                *writable = *writable && profile.allows_vc_write() && grant.allow_vc;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn build_start_session(
@@ -1762,7 +2132,7 @@ fn build_start_session(
         let bc_arc = ctx
             .bytecode_cache
             .lock()
-            .expect("bytecode cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(None, actual_hash.clone(), Arc::new(bc));
         (actual_hash, bc_arc)
     } else {
@@ -1782,19 +2152,32 @@ fn build_start_session(
         .record_replay_log
         .unwrap_or(ctx.config.default_record_replay_log || ctx.config.vc_replay_by_object_id);
 
+    let repo_root = profile
+        .has(CapProfile::REPO)
+        .then(|| req.grant.repo_dir.clone())
+        .flatten();
+    let work_root = profile
+        .has(CapProfile::WORK)
+        .then(|| req.grant.work_dir.clone())
+        .flatten();
+    let allow_clock = req.grant.allow_clock && profile.has(CapProfile::CLOCK);
+    let allow_rand = req.grant.allow_rand && profile.has(CapProfile::RAND);
+
     let mut local_caps = LocalCaps::new(LocalCapsConfig {
-        repo_root: req.grant.repo_dir.clone(),
-        work_root: req.grant.work_dir.clone(),
+        repo_root,
+        work_root,
         clock_seed: req.clock_seed,
         rand_seed: req.rand_seed,
-        allow_clock: req.grant.allow_clock,
-        allow_rand: req.grant.allow_rand,
+        allow_clock,
+        allow_rand,
         record_replay_log,
     })
     .and_then(|caps| caps.with_fs_grant(req.grant.fs.clone()))
     .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?;
 
-    if let Some(ref ov_cfg) = req.grant.work_overlay {
+    if profile.has(CapProfile::WORK)
+        && let Some(ref ov_cfg) = req.grant.work_overlay
+    {
         let Some(base_dir) = ov_cfg
             .base_dir
             .clone()
@@ -1820,19 +2203,15 @@ fn build_start_session(
 
     let vm_limits = host_limits_to_vm_limits(&req.limits);
 
-    let mut vm = Vm::new_with_profile(
+    let vm = Vm::new_with_profile(
         Arc::clone(&bc_module),
         profile,
         req.grant.allow_exec,
         vm_limits,
     )
     .map_err(|e| error_frame(Some(&sid), "vm_error", e.to_string()))?;
-    vm.set_binary_vc_payload(true);
 
-    let deadline = req
-        .limits
-        .max_time_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = compute_deadline(&sid, req.limits.max_time_ms)?;
 
     let _ = bytecode_hash;
     Ok(SessionState {
@@ -1850,7 +2229,7 @@ fn build_start_session(
 
 fn build_restore_session(
     ctx: ServerCtx<'_>,
-    req: RestoreReq,
+    mut req: RestoreReq,
     payload: Vec<u8>,
     provider: &dyn ModuleProvider,
 ) -> Result<SessionState, RawFrame> {
@@ -1897,7 +2276,7 @@ fn build_restore_session(
             let bc_arc = ctx
                 .bytecode_cache
                 .lock()
-                .expect("bytecode cache lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(None, hash.clone(), Arc::new(bc));
             (hash, bc_arc, rest)
         } else {
@@ -1963,9 +2342,24 @@ fn build_restore_session(
                 format!("snapshot restore rejected: {e}"),
             )
         })?;
-    vm.set_binary_vc_payload(true);
     let restored_vm_limits = host_limits_to_vm_limits(&req.limits);
     let limit_res = if vm.finished {
+        if vm.frames.is_empty() {
+            return Err(error_frame(
+                Some(&sid),
+                "snapshot_mismatch",
+                "snapshot restore rejected: VM already finished",
+            ));
+        }
+        if restored_vm_limits.max_fuel <= vm.limits.max_fuel
+            && restored_vm_limits.max_memory_bytes <= vm.limits.max_memory_bytes
+        {
+            return Err(error_frame(
+                Some(&sid),
+                "snapshot_mismatch",
+                "snapshot restore rejected: finished snapshot requires raised fuel or memory limits",
+            ));
+        }
         vm.resume_after_limit(restored_vm_limits)
     } else {
         vm.apply_restored_limits(restored_vm_limits)
@@ -1978,15 +2372,30 @@ fn build_restore_session(
         )
     })?;
 
+    attenuate_restored_vm_caps(&mut vm, profile, &mut req.grant);
+
     let clock_ms = req.clock_ms.unwrap_or(req.clock_seed);
-    let rng_state = req
-        .rng_state
-        .as_ref()
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
-        .unwrap_or(req.rand_seed);
+    let rng_state = match req.rng_state.as_ref() {
+        None | Some(JsonValue::Null) => req.rand_seed,
+        Some(val) => val
+            .as_u64()
+            .or_else(|| {
+                val.as_str().and_then(|s| {
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                        s.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .ok_or_else(|| {
+                error_frame(
+                    Some(&sid),
+                    "invalid_request",
+                    "invalid `rng_state` in restore: expected u64 or decimal u64 string",
+                )
+            })?,
+    };
 
     let has_explicit_replay_log = matches!(req.replay_log, Some(ref v) if !v.is_null());
     let restored_log: HostCallLog = match req.replay_log {
@@ -2005,20 +2414,33 @@ fn build_restore_session(
             || has_explicit_replay_log,
     );
 
+    let repo_root = profile
+        .has(CapProfile::REPO)
+        .then(|| req.grant.repo_dir.clone())
+        .flatten();
+    let work_root = profile
+        .has(CapProfile::WORK)
+        .then(|| req.grant.work_dir.clone())
+        .flatten();
+    let allow_clock = req.grant.allow_clock && profile.has(CapProfile::CLOCK);
+    let allow_rand = req.grant.allow_rand && profile.has(CapProfile::RAND);
+
     let mut local_caps = LocalCaps::from_restored_with_recording(
-        req.grant.repo_dir.clone(),
-        req.grant.work_dir.clone(),
+        repo_root,
+        work_root,
         clock_ms,
         rng_state,
-        req.grant.allow_clock,
-        req.grant.allow_rand,
+        allow_clock,
+        allow_rand,
         restored_log,
         record_replay_log,
     )
     .and_then(|caps| caps.with_fs_grant(req.grant.fs.clone()))
     .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?;
 
-    if req.work_overlay.is_some() || req.grant.work_overlay.is_some() {
+    if req.work_overlay.is_some()
+        || (profile.has(CapProfile::WORK) && req.grant.work_overlay.is_some())
+    {
         let ov_cfg = req.grant.work_overlay.clone().unwrap_or_default();
         let Some(base_dir) = ov_cfg
             .base_dir
@@ -2065,10 +2487,14 @@ fn build_restore_session(
         local_caps = local_caps.with_work_overlay(overlay);
     }
 
-    let deadline = req
-        .limits
-        .max_time_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = compute_deadline(&sid, req.limits.max_time_ms)?;
+    let pending_brain_req = if record_replay_log {
+        vm.pending_host_call
+            .as_ref()
+            .map(|p| p.request.to_host_request())
+    } else {
+        None
+    };
 
     Ok(SessionState {
         vm,
@@ -2076,7 +2502,7 @@ fn build_restore_session(
         grant: req.grant,
         profile,
         deadline,
-        pending_brain_req: None,
+        pending_brain_req,
         next_call_seq: 0,
         active_call_id: None,
         limit_exhausted: None,
@@ -2187,14 +2613,17 @@ fn normalize_flat_resume_reply(
 ) -> JsonValue {
     match ok_val.as_bool() {
         Some(true) => {
-            let value = obj
-                .get("result")
-                .or_else(|| obj.get("value"))
-                .cloned()
-                .unwrap_or(JsonValue::Null);
             let mut out = serde_json::Map::new();
             out.insert("ok".to_string(), JsonValue::Bool(true));
-            out.insert("value".to_string(), value);
+            if let Some(val) = obj.get("result").or_else(|| obj.get("value")) {
+                out.insert("value".to_string(), val.clone());
+            }
+            if let Some(bip) = obj.get("bytes_in_payload") {
+                out.insert("bytes_in_payload".to_string(), bip.clone());
+            }
+            if let Some(oid) = obj.get("object_id") {
+                out.insert("object_id".to_string(), oid.clone());
+            }
             if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
                 out.insert("error".to_string(), err.clone());
             }
@@ -2340,27 +2769,33 @@ fn resume_session_once(
     let has_raw_payload = !payload.is_empty();
     let is_recording = sess.local_caps.is_recording();
 
-    // Validate the raw reply envelope AND inner method schema BEFORE touching `record_external`
-    // (preventing replay-log poisoning) and BEFORE `vm.resume_with_payload`.
-    let parsed = match validate_host_reply(&cap, &method, raw_reply, has_raw_payload, opts) {
+    // Convert to `TineJsonValue` and validate BOTH envelope and inner method schema
+    // BEFORE touching `record_external` or VM state so non-representable `u64 > i64::MAX`
+    // fails closed cleanly as `bad_reply`.
+    let tine_raw = TineJsonValue::from_serde_json(raw_reply.clone());
+    let parsed = match validate_host_reply(&cap, &method, &tine_raw, has_raw_payload, opts) {
         Ok(p) => p,
         Err(ReplyDecodeError::BadReply(msg)) => {
             return Err(error_frame(Some(sid), "bad_reply", msg));
         }
         Err(e @ ReplyDecodeError::GuestError { .. }) => {
             let guest_err: Result<TineJsonValue, TineError> = Err(e.into_tine_error());
-            if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
-                sess.local_caps
-                    .record_external(pending_req, guest_err.clone());
-            }
-            sess.pending_brain_req = None;
-            return Ok(sess.resume_vm_with_payload(guest_err, None, cancel));
+            return commit_vm_reply_and_record(
+                ctx,
+                sid,
+                sess,
+                guest_err.clone(),
+                None,
+                guest_err,
+                is_recording,
+                cancel,
+            );
         }
     };
 
     match parsed {
         ParsedHostReply::VcReadRawPayload { object_id } => {
-            if ctx.config.vc_replay_by_object_id {
+            let log_reply_val = if ctx.config.vc_replay_by_object_id {
                 if let Some(ref oid) = object_id {
                     validate_blake3_hash(oid)
                         .map_err(|e| error_frame(Some(sid), "bad_reply", e.to_string()))?;
@@ -2378,41 +2813,46 @@ fn resume_session_once(
                         format!("vc.read object_id mismatch: header `{oid}`, actual `{actual_hash}`"),
                     ));
                 }
-                if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+                if is_recording {
                     let mut compact = BTreeMap::new();
                     compact.insert(
                         "object_id".to_string(),
                         TineJsonValue::String(actual_hash),
                     );
-                    sess.local_caps
-                        .record_external(pending_req, Ok(TineJsonValue::Object(compact)));
+                    TineJsonValue::Object(compact)
+                } else {
+                    TineJsonValue::Null
                 }
-            } else if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
+            } else if is_recording {
                 let arr: Vec<TineJsonValue> = payload
                     .iter()
                     .map(|&b| TineJsonValue::Int(i64::from(b)))
                     .collect();
-                let logged_val = if let Some(oid) = object_id {
+                if let Some(oid) = object_id {
                     let mut m = BTreeMap::new();
                     m.insert("object_id".to_string(), TineJsonValue::String(oid));
                     m.insert("bytes".to_string(), TineJsonValue::Array(arr));
                     TineJsonValue::Object(m)
                 } else {
                     TineJsonValue::Array(arr)
-                };
-                sess.local_caps
-                    .record_external(pending_req, Ok(logged_val));
-            }
+                }
+            } else {
+                TineJsonValue::Null
+            };
 
-            sess.pending_brain_req = None;
-            Ok(sess.resume_vm_with_payload(
+            commit_vm_reply_and_record(
+                ctx,
+                sid,
+                sess,
                 Ok(TineJsonValue::Null),
                 Some(payload),
+                Ok(log_reply_val),
+                is_recording,
                 cancel,
-            ))
+            )
         }
         ParsedHostReply::Value(val) => {
-            let tine_val = TineJsonValue::from_serde_json(val.clone());
+            let tine_val = val.clone();
             let mut recorded_override: Option<Result<TineJsonValue, TineError>> = None;
             if ctx.config.vc_replay_by_object_id
                 && cap == "vc"
@@ -2453,26 +2893,105 @@ fn resume_session_once(
             }
 
             let reply: Result<TineJsonValue, TineError> = Ok(tine_val);
-            if is_recording && let Some(pending_req) = sess.take_pending_host_request() {
-                let log_reply = recorded_override.unwrap_or_else(|| reply.clone());
-                sess.local_caps.record_external(pending_req, log_reply);
-            }
-            sess.pending_brain_req = None;
-
-            Ok(sess.resume_vm_with_payload(reply, None, cancel))
+            let log_reply = recorded_override.unwrap_or_else(|| reply.clone());
+            commit_vm_reply_and_record(
+                ctx,
+                sid,
+                sess,
+                reply,
+                None,
+                log_reply,
+                is_recording,
+                cancel,
+            )
         }
     }
 }
 
-fn build_snapshot_frame(sid: &str, sess: &SessionState) -> RawFrame {
+fn compact_vc_commit_args_for_replay(
+    args: &mut TineJsonValue,
+    store: &dyn OverlayBlobStore,
+) -> Result<(), String> {
+    let Some(edits) = args
+        .as_object_mut()
+        .and_then(|m| m.get_mut("edits"))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return Ok(());
+    };
+    for edit in edits {
+        let Some(edit_map) = edit.as_object_mut() else {
+            continue;
+        };
+        if matches!(edit_map.get("content"), Some(TineJsonValue::Array(_))) {
+            let Some(TineJsonValue::Array(arr)) = edit_map.remove("content") else {
+                unreachable!();
+            };
+            let mut raw = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(b) = v.as_u64().and_then(|u| u8::try_from(u).ok()) else {
+                    return Err("vc.commit replay edit byte out of range".to_string());
+                };
+                raw.push(b);
+            }
+            let oid = store.put(&raw).map_err(|e| e.to_string())?;
+            edit_map.insert(
+                "content_object_id".to_string(),
+                TineJsonValue::String(oid),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_vm_reply_and_record(
+    ctx: ServerCtx<'_>,
+    sid: &str,
+    sess: &mut SessionState,
+    reply: Result<TineJsonValue, TineError>,
+    payload: Option<Vec<u8>>,
+    log_result: Result<TineJsonValue, TineError>,
+    is_recording: bool,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<VmOutcome, RawFrame> {
+    match sess.apply_reply_step(reply, payload, cancel.clone()) {
+        Ok(chained_opt) => {
+            if is_recording && let Some(mut pending_req) = sess.take_pending_host_request() {
+                if ctx.config.vc_replay_by_object_id
+                    && pending_req.capability == "vc"
+                    && pending_req.method == "commit"
+                    && let Err(e) =
+                        compact_vc_commit_args_for_replay(&mut pending_req.args, ctx.blob_store.as_ref())
+                {
+                    return Err(error_frame(Some(sid), "blob_store_error", e));
+                }
+                sess.local_caps.record_external(pending_req, log_result);
+            } else {
+                sess.pending_brain_req = None;
+            }
+            match chained_opt {
+                Some(outcome) => Ok(outcome),
+                None => Ok(sess.run_vm(cancel)),
+            }
+        }
+        Err(VmOutcome::Error(VmError::BadReply(msg))) => {
+            Err(error_frame(Some(sid), "bad_reply", msg))
+        }
+        Err(VmOutcome::Error(e)) => Err(error_frame(Some(sid), "vm_error", e.to_string())),
+        Err(outcome) => Ok(outcome),
+    }
+}
+
+fn build_snapshot_frame(sid: &str, sess: &SessionState, id_hint: Option<JsonValue>) -> RawFrame {
     let bytes = match tine_snap::snapshot_vm(&sess.vm) {
         Ok(b) => b,
-        Err(e) => return error_frame(Some(sid), "snapshot_error", e.to_string()),
+        Err(e) => return error_frame_with_id(Some(sid), id_hint, "snapshot_error", e.to_string()),
     };
 
     let meta = match tine_snap::inspect(&bytes) {
         Ok(m) => m,
-        Err(e) => return error_frame(Some(sid), "snapshot_error", e.to_string()),
+        Err(e) => return error_frame_with_id(Some(sid), id_hint, "snapshot_error", e.to_string()),
     };
 
     let mut header = serde_json::json!({
@@ -2494,7 +3013,136 @@ fn build_snapshot_frame(sid: &str, sess: &SessionState) -> RawFrame {
             serde_json::to_value(manifest).unwrap_or(JsonValue::Null),
         );
     }
+    attach_optional_id(&mut header, id_hint);
     RawFrame::new(header, bytes)
+}
+
+fn split_vc_commit_wire_payload(args: &mut JsonValue) -> Result<Vec<u8>, String> {
+    let Some(edits) = args.get_mut("edits").and_then(|v| v.as_array_mut()) else {
+        return Err("vc.commit missing `edits` array".to_string());
+    };
+    let mut payload = Vec::new();
+    for (i, edit) in edits.iter_mut().enumerate() {
+        let Some(obj) = edit.as_object_mut() else {
+            return Err(format!("vc.commit edit[{i}] is not an object"));
+        };
+        match obj.get("content") {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::Array(_)) => {
+                let Some(JsonValue::Array(arr)) = obj.remove("content") else {
+                    unreachable!();
+                };
+                let offset = payload.len();
+                let len = arr.len();
+                payload.reserve(len);
+                for (j, v) in arr.into_iter().enumerate() {
+                    let b = v
+                        .as_u64()
+                        .and_then(|u| u8::try_from(u).ok())
+                        .ok_or_else(|| {
+                            format!("vc.commit edit[{i}].content[{j}] is not a valid u8")
+                        })?;
+                    payload.push(b);
+                }
+                obj.insert("content_offset".to_string(), JsonValue::from(offset as u64));
+                obj.insert("content_len".to_string(), JsonValue::from(len as u64));
+            }
+            Some(other) => {
+                return Err(format!(
+                    "vc.commit edit[{i}].content expected byte array or null, got {other}"
+                ));
+            }
+        }
+    }
+    Ok(payload)
+}
+
+fn authorize_host_call(sess: &SessionState, req: &tine_vm::HostCallRequest) -> Option<String> {
+    match req.capability.as_str() {
+        "repo" => {
+            if !sess.profile.has(CapProfile::REPO) {
+                Some("cx.repo is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "work" => {
+            if !sess.profile.has(CapProfile::WORK) {
+                Some("cx.work is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "clock" => {
+            if !sess.grant.allow_clock || !sess.profile.has(CapProfile::CLOCK) {
+                Some("cx.clock is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "rand" => {
+            if !sess.grant.allow_rand || !sess.profile.has(CapProfile::RAND) {
+                Some("cx.rand is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "exec" => {
+            if !sess.grant.allow_exec || !sess.profile.has(CapProfile::EXEC) {
+                Some("cx.exec is not granted at Tier 0".to_string())
+            } else {
+                None
+            }
+        }
+        "judge" => {
+            if !sess.grant.allow_judge || !sess.profile.has(CapProfile::JUDGE) {
+                Some("cx.judge is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "transcript" => {
+            if !sess.grant.allow_transcript || !sess.profile.has(CapProfile::TRANSCRIPT) {
+                Some("cx.transcript is not granted for this session".to_string())
+            } else {
+                None
+            }
+        }
+        "agents" => {
+            if !sess.grant.allow_agents || !sess.profile.has(CapProfile::AGENTS) {
+                Some("cx.agents is not granted for this session".to_string())
+            } else if req.method == "spawn" {
+                let args_json = req.args.to_serde_json();
+                authorize_spawn_grants(sess, &args_json).err()
+            } else {
+                None
+            }
+        }
+        "vc" => {
+            if !sess.grant.allow_vc || !sess.profile.has(CapProfile::VC) {
+                Some("cx.vc is not granted for this session".to_string())
+            } else {
+                let args_json = req.args.to_serde_json();
+                if (req.method == "commit" || req.method == "submit")
+                    && !sess.profile.allows_vc_write()
+                {
+                    Some(format!(
+                        "vc.{} is disabled by capability profile `{}`",
+                        req.method, sess.profile
+                    ))
+                } else if (req.method == "commit" || req.method == "submit")
+                    && args_json.get("writable").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    Some(format!("cannot {} using a read-only vc handle", req.method))
+                } else if let Some(ref vc_grant) = sess.grant.vc {
+                    vc_grant.authorize(&req.method, &args_json).err()
+                } else {
+                    None
+                }
+            }
+        }
+        other => Some(format!("unknown capability `{other}`")),
+    }
 }
 
 fn drive_session_loop(
@@ -2525,15 +3173,32 @@ fn drive_session_loop(
         let outcome = if let Some(out) = next_outcome.take() {
             out
         } else {
-            sess.vm.set_cancel_flag(cancel.clone());
-            sess.vm.set_deadline(sess.deadline);
-            let out = sess.vm.run();
-            sess.vm.set_cancel_flag(None);
-            out
+            sess.run_vm(cancel.clone())
         };
 
         match outcome {
             VmOutcome::HostCall(req) => {
+                if let Some(reason) = authorize_host_call(&sess, &req) {
+                    let err = Err(TineError::PermissionDenied(reason));
+                    match sess.apply_reply_step(err.clone(), None, cancel.clone()) {
+                        Ok(Some(chained)) => {
+                            if sess.local_caps.is_recording() {
+                                sess.local_caps.record_external(req.to_host_request(), err);
+                            }
+                            next_outcome = Some(chained);
+                        }
+                        Ok(None) => {
+                            if sess.local_caps.is_recording() {
+                                sess.local_caps.record_external(req.to_host_request(), err);
+                            }
+                        }
+                        Err(err_outcome) => {
+                            next_outcome = Some(err_outcome);
+                        }
+                    }
+                    continue;
+                }
+
                 if is_local_capability(&req.capability) {
                     let host_req = req.to_host_request();
                     let reply = sess.local_caps.dispatch(&host_req);
@@ -2545,73 +3210,15 @@ fn drive_session_loop(
                     continue;
                 }
 
-                let denied = match req.capability.as_str() {
-                    "exec" if !sess.grant.allow_exec => {
-                        Some("cx.exec is not granted at Tier 0".to_string())
-                    }
-                    "agents" if !sess.grant.allow_agents || !sess.profile.has(CapProfile::AGENTS) => {
-                        Some("cx.agents is not granted for this session".to_string())
-                    }
-                    "agents" if req.method == "spawn" => {
-                        let args_json = req.args.to_serde_json();
-                        authorize_spawn_grants(&sess, &args_json).err()
-                    }
-                    "judge" if !sess.grant.allow_judge => {
-                        Some("cx.judge is not granted for this session".to_string())
-                    }
-                    "transcript" if !sess.grant.allow_transcript => {
-                        Some("cx.transcript is not granted for this session".to_string())
-                    }
-                    "vc" if !sess.grant.allow_vc || !sess.profile.has(CapProfile::VC) => {
-                        Some("cx.vc is not granted for this session".to_string())
-                    }
-                    "vc" => {
-                        let args_json = req.args.to_serde_json();
-                        if (req.method == "commit" || req.method == "submit")
-                            && !sess.profile.allows_vc_write()
-                        {
-                            Some(format!(
-                                "vc.{} is disabled by capability profile `{}`",
-                                req.method, sess.profile
-                            ))
-                        } else if (req.method == "commit" || req.method == "submit")
-                            && args_json.get("writable").and_then(|v| v.as_bool()) == Some(false)
-                        {
-                            Some(format!(
-                                "cannot {} using a read-only vc handle",
-                                req.method
-                            ))
-                        } else if let Some(ref vc_grant) = sess.grant.vc {
-                            vc_grant.authorize(&req.method, &args_json).err()
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(reason) = denied {
-                    let err = Err(TineError::PermissionDenied(reason));
-                    if sess.local_caps.is_recording() {
-                        sess.local_caps
-                            .record_external(req.to_host_request(), err.clone());
-                    }
-                    next_outcome = Some(sess.resume_vm_with_payload(
-                        err,
-                        None,
-                        cancel.clone(),
-                    ));
-                    continue;
-                }
-
                 sess.next_call_seq += 1;
                 let call_id = format!("call-{}", sess.next_call_seq);
                 sess.active_call_id = Some(call_id.clone());
                 sess.limit_exhausted = None;
 
-                let args_json = req.args.to_serde_json();
+                let mut args_json = req.args.to_serde_json();
                 let cap = req.capability.clone();
                 let method = req.method.clone();
-                let payload = req.payload;
+                let mut payload = req.payload;
                 sess.pending_brain_req = if sess.local_caps.is_recording() {
                     Some(tine_std::host::HostRequest {
                         capability: cap.clone(),
@@ -2621,6 +3228,14 @@ fn drive_session_loop(
                 } else {
                     None
                 };
+                if cap == "vc" && method == "commit" {
+                    match split_vc_commit_wire_payload(&mut args_json) {
+                        Ok(split_payload) => payload = split_payload,
+                        Err(msg) => {
+                            return (None, Some(error_frame(Some(sid), "vm_error", msg)));
+                        }
+                    }
+                }
                 let frame = RawFrame::new(
                     serde_json::json!({
                         "op": "host_call",
@@ -2759,6 +3374,27 @@ impl SessionState {
             .or_else(|| self.pending_vm_request().map(|vm_req| vm_req.to_host_request()))
     }
 
+    fn apply_reply_step(
+        &mut self,
+        reply: Result<TineJsonValue, TineError>,
+        payload: Option<Vec<u8>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<VmOutcome>, VmOutcome> {
+        self.vm.set_cancel_flag(cancel);
+        self.vm.set_deadline(self.deadline);
+        let res = self.vm.resume_reply_step(reply, payload);
+        self.vm.set_cancel_flag(None);
+        res
+    }
+
+    fn run_vm(&mut self, cancel: Option<Arc<AtomicBool>>) -> VmOutcome {
+        self.vm.set_cancel_flag(cancel);
+        self.vm.set_deadline(self.deadline);
+        let out = self.vm.run();
+        self.vm.set_cancel_flag(None);
+        out
+    }
+
     fn resume_vm_with_payload(
         &mut self,
         reply: Result<TineJsonValue, TineError>,
@@ -2798,6 +3434,28 @@ impl SessionState {
 }
 
 fn authorize_spawn_grants(sess: &SessionState, args: &JsonValue) -> Result<(), String> {
+    if let Some(profile_val) = args.get("profile")
+        && !profile_val.is_null()
+    {
+        let profile_str = profile_val
+            .as_str()
+            .ok_or_else(|| "invalid `profile` in agents.spawn: expected string".to_string())?;
+        let child_profile = CapProfile::from_name(profile_str)
+            .map_err(|e| format!("invalid `profile` in agents.spawn: {e}"))?;
+        if (child_profile.bits() & !sess.profile.bits()) != 0 {
+            return Err(format!(
+                "cannot widen child capability profile `{child_profile}` beyond parent `{}`",
+                sess.profile
+            ));
+        }
+        if child_profile.has(CapProfile::VC_WRITE) && !sess.profile.allows_vc_write() {
+            return Err(format!(
+                "cannot grant vc-write in child profile `{child_profile}` under parent `{}`",
+                sess.profile
+            ));
+        }
+    }
+
     if let Some(fs_val) = args.get("fs")
         && !fs_val.is_null()
     {
@@ -2894,21 +3552,35 @@ fn authorize_spawn_grants(sess: &SessionState, args: &JsonValue) -> Result<(), S
                     ));
                 }
                 if let Some(ref vc_grant) = sess.grant.vc {
-                    if item.get("repo").and_then(|v| v.as_str()).is_some() {
-                        vc_grant.authorize("repo", item)?;
+                    let repo_opt = match item.get("repo") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(JsonValue::String(s)) if !s.is_empty() => Some(s.as_str()),
+                        Some(JsonValue::String(_)) => {
+                            return Err("empty `repo` in vc spawn grant".to_string());
+                        }
+                        Some(_) => {
+                            return Err("non-string `repo` in vc spawn grant".to_string());
+                        }
+                    };
+                    if !vc_grant.repos.is_empty() && repo_opt.is_none() {
+                        return Err("missing non-empty `repo` in vc spawn grant".to_string());
                     }
                     let root = item.get("root").and_then(|v| v.as_str()).unwrap_or(".");
                     let norm_root = tine_proto::normalize_relative_path(root)?;
+                    let mut auth_args = serde_json::Map::new();
+                    if let Some(repo) = repo_opt {
+                        auth_args.insert("repo".to_string(), JsonValue::String(repo.to_string()));
+                    }
                     if writable {
-                        vc_grant.authorize(
-                            "submit",
-                            &serde_json::json!({ "root": norm_root, "writable": true }),
-                        )?;
+                        auth_args.insert("root".to_string(), JsonValue::String(norm_root));
+                        auth_args.insert("writable".to_string(), JsonValue::Bool(true));
+                        vc_grant.authorize("submit", &JsonValue::Object(auth_args))?;
                     } else if norm_root == "." {
-                        vc_grant.authorize("status", &serde_json::json!({ "root": "." }))?;
+                        auth_args.insert("root".to_string(), JsonValue::String(".".to_string()));
+                        vc_grant.authorize("status", &JsonValue::Object(auth_args))?;
                     } else {
-                        vc_grant
-                            .authorize("subdir", &serde_json::json!({ "path": norm_root }))?;
+                        auth_args.insert("path".to_string(), JsonValue::String(norm_root));
+                        vc_grant.authorize("subdir", &JsonValue::Object(auth_args))?;
                     }
                 }
             }

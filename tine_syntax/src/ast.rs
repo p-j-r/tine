@@ -36,23 +36,83 @@ fn split_top_level_commas(input: &str) -> Vec<String> {
     let mut depth_paren = 0usize;
     let mut depth_brack = 0usize;
     let mut depth_brace = 0usize;
-    let mut in_string = false;
-    let mut escape = false;
     let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
 
-    for (idx, ch) in input.char_indices() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
             }
             continue;
         }
+        if rest.starts_with(b"/*") {
+            let mut comment_depth = 1usize;
+            i += 2;
+            while i < bytes.len() && comment_depth > 0 {
+                let c_rest = &bytes[i..];
+                if c_rest.starts_with(b"/*") {
+                    comment_depth += 1;
+                    i += 2;
+                } else if c_rest.starts_with(b"*/") {
+                    comment_depth -= 1;
+                    i += 2;
+                } else if let Some(ch) = input[i..].chars().next() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some((content_start, hashes)) = try_raw_string_start(input, i) {
+            i = content_start;
+            while i < bytes.len() {
+                if bytes[i] == b'"' && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#')) {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut escape = false;
+            while i < bytes.len() {
+                let Some(ch) = input[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if let Some(len) = try_parse_char_literal(&input[i..]) {
+                i += len;
+            } else {
+                // Lifetime token (e.g. `'a, T`) or malformed quote: advance past `'` only.
+                i += 1;
+            }
+            continue;
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         match ch {
-            '"' => in_string = true,
             '(' => depth_paren += 1,
             ')' => depth_paren = depth_paren.saturating_sub(1),
             '[' => depth_brack += 1,
@@ -60,20 +120,103 @@ fn split_top_level_commas(input: &str) -> Vec<String> {
             '{' => depth_brace += 1,
             '}' => depth_brace = depth_brace.saturating_sub(1),
             ',' if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
-                let piece = input[start..idx].trim();
+                let piece = input[start..i].trim();
                 if !piece.is_empty() {
                     result.push(piece.to_owned());
                 }
-                start = idx + 1;
+                start = i + 1;
             }
             _ => {}
         }
+        i += ch.len_utf8();
     }
     let tail = input[start..].trim();
     if !tail.is_empty() {
         result.push(tail.to_owned());
     }
     result
+}
+
+fn try_raw_string_start(input: &str, idx: usize) -> Option<(usize, usize)> {
+    if let Some(prev) = input[..idx].chars().next_back()
+        && (prev.is_alphanumeric() || prev == '_')
+    {
+        return None;
+    }
+    let rest = &input.as_bytes()[idx..];
+    let prefix_len = if rest.starts_with(b"br") || rest.starts_with(b"cr") {
+        2
+    } else if rest.starts_with(b"r") {
+        1
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while rest.get(prefix_len + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if rest.get(prefix_len + hashes) == Some(&b'"') {
+        Some((idx + prefix_len + hashes + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn try_parse_char_literal(rest: &str) -> Option<usize> {
+    let after_open = rest.strip_prefix('\'')?;
+    let mut chars = after_open.char_indices();
+    let (_, first) = chars.next()?;
+    match first {
+        '\'' | '\n' | '\r' => None,
+        '\\' => {
+            let (_, esc) = chars.next()?;
+            match esc {
+                '\'' | '"' | '\\' | 'n' | 'r' | 't' | '0' => {}
+                'x' => {
+                    for _ in 0..2 {
+                        let (_, h) = chars.next()?;
+                        if !h.is_ascii_hexdigit() {
+                            return None;
+                        }
+                    }
+                }
+                'u' => {
+                    let (_, open_brace) = chars.next()?;
+                    if open_brace != '{' {
+                        return None;
+                    }
+                    let mut hex_count = 0usize;
+                    let mut closed = false;
+                    for (_, c) in chars.by_ref() {
+                        if c == '}' {
+                            closed = true;
+                            break;
+                        }
+                        if c == '_' {
+                            continue;
+                        }
+                        if !c.is_ascii_hexdigit() {
+                            return None;
+                        }
+                        hex_count += 1;
+                        if hex_count > 6 {
+                            return None;
+                        }
+                    }
+                    if !closed || hex_count == 0 {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            let (close_idx, close_ch) = chars.next()?;
+            (close_ch == '\'').then_some(1 + close_idx + 1)
+        }
+        _ => {
+            let (close_idx, close_ch) = chars.next()?;
+            (close_ch == '\'').then_some(1 + close_idx + 1)
+        }
+    }
 }
 
 /// Visibility modifier on an item or struct field.
@@ -673,6 +816,43 @@ impl Path {
         }
         out
     }
+
+    /// Returns the canonical built-in macro name when this path names one of Tine's
+    /// 15 supported built-in macros either unqualified or via `[::]{std,core,alloc}::`
+    /// or `[::]tine_std::prelude::`.
+    pub fn builtin_macro_name(&self) -> Option<&str> {
+        if self.qualified_self.is_some() || self.segments.iter().any(|s| s.args.is_some()) {
+            return None;
+        }
+        let name = match self.segments.as_slice() {
+            [single] if !self.leading_colon => single.ident.as_str(),
+            [root, mac] if matches!(root.ident.as_str(), "std" | "core" | "alloc") => {
+                mac.ident.as_str()
+            }
+            [krate, module, mac] if krate.ident == "tine_std" && module.ident == "prelude" => {
+                mac.ident.as_str()
+            }
+            _ => return None,
+        };
+        match name {
+            "println"
+            | "eprintln"
+            | "print"
+            | "format"
+            | "write"
+            | "writeln"
+            | "vec"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "assert_matches"
+            | "matches"
+            | "panic"
+            | "unreachable"
+            | "todo" => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// Qualified self type anchor (`<T as Trait>` or `<T>`).
@@ -1211,6 +1391,13 @@ impl MacroCall {
     /// Returns the macro identifier if this is a simple unqualified macro call (e.g. `"println"`).
     pub fn macro_name(&self) -> Option<&str> {
         self.path.as_ident()
+    }
+
+    /// Returns the canonical built-in macro name for unqualified or standard/prelude-qualified
+    /// calls to one of Tine's 15 built-in macros (excluding disallowed macros such as
+    /// `cfg_select!` and `debug_assert_matches!`).
+    pub fn builtin_macro_name(&self) -> Option<&str> {
+        self.path.builtin_macro_name()
     }
 }
 

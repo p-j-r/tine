@@ -18,7 +18,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 ## Tine Rust Subset Overview
 
 - **Capability-only I/O:** No ambient `std::fs`, `std::env`, `std::net`, `std::process`, `std::time`, threads/`Arc`/`Mutex`/`atomics`, raw pointer casts, `{:p}`, or `unsafe`. All external effects go through `cx`.
-- **Primitives & prelude (`use tine_std::prelude::*;`):** Supports `bool`, `char`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, and `()`. Prelude exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `Regex`, `Match`, `Captures`, `Future`, `IntoFuture`, `JoinAllItem`, `JoinAnyItem`, `join_all`, `join_any`, and all `Cx` capability/companion types.
+- **Primitives & prelude (`use tine_std::prelude::*;`):** Supports `bool`, `char`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, and `()`. Prelude exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `parent_dir`, `Regex`, `Match`, `Captures`, `assert_matches!`, `JoinAllItem`, `JoinAnyItem`, `join_all`, `join_any`, and all `Cx` capability/companion types (`Future` and `IntoFuture` are not in the prelude — import `use std::future::{Future, IntoFuture};` when needed).
 - **Additional `tine_std` & allowed `std` modules:** `tine_std::{csv, diff, hash, path}`, `std::fmt` (`Display`, `Debug`, `Formatter` padding/alignment/precision and `debug_struct`/`debug_tuple`/`debug_list`/`debug_set`/`debug_map`), `std::iter` (`Iterator`, `IntoIterator`, `FromIterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `once`/`repeat`/`empty`/`from_fn`/`successors`), `std::ops` (arithmetic/bitwise/assign ops, `Index`, `IndexMut`), `std::error::Error` (with `?` -> `TineError` via `From`), `std::rc::{Rc, Weak}`, `std::cell::{RefCell, Cell}`, `std::future::{Future, IntoFuture}`, `std::cmp::Ordering`, and `std::str::FromStr`.
 - **Async & control flow:** `async`/`await`, `async {}`, `async move {}`, `async ||`, `async move ||`, `.await` inside closures/blocks, futures as values (`Vec`), `AgentHandle::into_future`, and generic `join_all`/`join_any` over `AgentHandle` or `Future` values (with deterministic `0..n` polling from index `0` each round). Standard `println!` / `eprintln!` / `print!` / `format!` / `write!` / `writeln!` / `vec!` / `matches!` / `assert!` / `panic!` macros and harmless attributes (`#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[warn]`, `#[expect]`, `#[allow]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, `#[clippy::...]`) are supported.
 - **Types & borrows:** Structs, enums, `impl` blocks, user traits, `&self`/`&mut self` reference-returning getters, private `impl Iterator<Item = T>` helpers, and single-threaded `Rc`/`Weak`/`RefCell`/`Cell` are supported without explicit `'a` lifetimes.
@@ -31,8 +31,8 @@ Note: **Wot (`cx.vc`) is the default repository interface** (`cx.repo` is availa
 
 | Field | Type | Routing | Description |
 | --- | --- | --- | --- |
-| `cx.repo` | `Dir` | `local` | Capability handle granting access to a directory tree (`cx.repo` or `cx.work`). |
-| `cx.work` | `Dir` | `local` | Capability handle granting access to a directory tree (`cx.repo` or `cx.work`). |
+| `cx.repo` | `Dir` | `local` | Read-only local workspace directory capability (`cx.repo`; enabled by `--repo`, `--fixture`, `--profile local`, or `grant.repo_dir`). |
+| `cx.work` | `Dir` | `local` | Read-write scratch directory capability (`cx.work`). |
 | `cx.agents` | `Agents` | `brain` | Capability handle for spawning and coordinating child agents. |
 | `cx.judge` | `Judge` | `brain` | System-1 judge capability (`cx.judge`). |
 | `cx.exec` | `Exec` | `brain` | Tier-1 command execution capability (`cx.exec`). |

@@ -30,9 +30,9 @@ use tine_host::{
     OVERLAY_MANIFEST_VERSION, OverlayEntry, commit_manifest_to,
 };
 use tine_host::{
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES,
-    FsBlobStore, HostServer, HostServerConfig, MemoryBlobStore, ModuleRegistry, OverlayBlobStore,
-    OverlayDiffEntry, OverlayFs, OverlayManifest, serve_nouse_stdio, serve_stdio,
+    DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES, FsBlobStore, HostServer,
+    HostServerConfig, MemoryBlobStore, ModuleRegistry, OverlayBlobStore, OverlayDiffEntry,
+    OverlayFs, OverlayManifest, serve_nouse_stdio, serve_stdio,
 };
 use tine_proto::CapProfile;
 use tine_snap::{
@@ -78,7 +78,7 @@ const RUN_AFTER_HELP: &str = concat!(
 
 #[cfg(not(feature = "sim"))]
 const RUN_AFTER_HELP: &str = concat!(
-    "Compiled features in this binary: sim=disabled (rebuild with `--features sim` for `--vc`, `--fixture`, and `--clock real`)\n\n",
+    "Compiled features in this binary: sim=disabled (rebuild with `--features sim` for `tine resume`, `--vc`, `--fixture`, and `--clock real`)\n\n",
     profile_after_help_str!()
 );
 
@@ -141,7 +141,7 @@ pub struct CheckArgs {
     /// Local read-only repository directory for `cx.repo` (enables the `repo` capability).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Emit structured JSON (`{ ok, diagnostics, bytecode_hash }`) to stdout.
+    /// Emit structured JSON (`{ ok, diagnostics, bytecode_hash, error? }`) to stdout.
     #[arg(long)]
     pub json: bool,
 }
@@ -322,7 +322,7 @@ pub struct RunArgs {
     /// Maximum dirty bytes allowed in the copy-on-write overlay.
     #[arg(long, value_name = "BYTES")]
     pub overlay_max_bytes: Option<u64>,
-    /// Emit structured JSON (`{ ok, stdout, stderr, error?, fuel_used, fuel_limit, peak_memory_bytes, bytecode_hash }`) to stdout.
+    /// Emit structured JSON (`{ ok, paused?, stdout, stderr, error?, fuel_used, fuel_limit, peak_memory_bytes, bytecode_hash, snapshot_path?, paused_at? }`; `error` may include `error.limit_kind` and `error.hint`) to stdout.
     #[arg(long)]
     pub json: bool,
     /// Print resource usage (`used / max` limits) to stderr.
@@ -366,7 +366,7 @@ pub struct ResumeArgs {
     /// Write the copy-on-write overlay manifest and diff summary to a JSON file.
     #[arg(long, value_name = "FILE.JSON")]
     pub overlay_manifest: Option<PathBuf>,
-    /// Emit structured JSON (`{ ok, stdout, stderr, error?, fuel_used, fuel_limit, peak_memory_bytes, bytecode_hash }`) to stdout.
+    /// Emit structured JSON (`{ ok, paused?, stdout, stderr, error?, fuel_used, fuel_limit, peak_memory_bytes, bytecode_hash, snapshot_path?, paused_at? }`; `error` may include `error.limit_kind` and `error.hint`) to stdout.
     #[arg(long)]
     pub json: bool,
     /// Print resource usage (`used / max` limits) to stderr.
@@ -389,11 +389,11 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
     /// Maximum instruction fuel budget (default: 100000000).
-    #[arg(long, alias = "fuel-limit", value_name = "N")]
-    pub fuel: Option<u64>,
+    #[arg(long = "fuel-limit", alias = "fuel", value_name = "N")]
+    pub fuel_limit: Option<u64>,
     /// Maximum VM heap memory in bytes (default: 67108864).
-    #[arg(long, alias = "mem-bytes", value_name = "BYTES")]
-    pub mem: Option<u64>,
+    #[arg(long = "mem-bytes", alias = "mem", value_name = "BYTES")]
+    pub mem_bytes: Option<u64>,
     /// Maximum call recursion depth (default: 512).
     #[arg(long, value_name = "N")]
     pub max_depth: Option<usize>,
@@ -409,6 +409,9 @@ pub struct ReplayArgs {
     /// Fail if the replay log has no provenance header or if source, bytecode, profile, or exec permissions mismatch.
     #[arg(long)]
     pub strict: bool,
+    /// Emit structured JSON (`{ ok, stdout, stderr, error?, fuel_used, fuel_limit, peak_memory_bytes, bytecode_hash }`) to stdout.
+    #[arg(long)]
+    pub json: bool,
     /// Print resource usage (`used / max` limits) to stderr.
     #[arg(short, long)]
     pub verbose: bool,
@@ -477,9 +480,9 @@ pub struct SnapVerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Maximum control frame body size in bytes.
-    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
-    pub max_frame_bytes: usize,
+    /// Maximum control frame body size in bytes (default: 4194304 / 4 MiB when neither `--config` nor `--max-frame-bytes` sets it).
+    #[arg(long, value_name = "BYTES")]
+    pub max_frame_bytes: Option<usize>,
     /// Pre-load shared helper modules from `<DIR>/<name>.rs` for `lib::<name>` imports.
     #[arg(long, value_name = "DIR")]
     pub lib_dir: Option<PathBuf>,
@@ -566,6 +569,14 @@ fn format_tine_error_concise(err: &TineError) -> String {
 }
 
 fn cmd_check(args: CheckArgs) -> Result<u8, String> {
+    match cmd_check_inner(&args) {
+        Ok(code) => Ok(code),
+        Err(msg) if args.json => emit_check_error_json(&msg),
+        Err(msg) => Err(msg),
+    }
+}
+
+fn cmd_check_inner(args: &CheckArgs) -> Result<u8, String> {
     let mut profile = parse_profile_arg(args.profile.as_deref())?;
     if args.repo.is_some() {
         profile = profile.with(CapProfile::REPO);
@@ -635,6 +646,19 @@ fn cmd_check(args: CheckArgs) -> Result<u8, String> {
             )
         }
     }
+}
+
+fn emit_check_error_json(message: &str) -> Result<u8, String> {
+    let payload = json!({
+        "ok": false,
+        "error": message,
+        "diagnostics": [],
+        "bytecode_hash": JsonValue::Null,
+    });
+    let rendered = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize check JSON: {e}"))?;
+    println!("{rendered}");
+    Ok(1)
 }
 
 fn emit_check_result(
@@ -948,6 +972,18 @@ fn cmd_resume(args: ResumeArgs) -> Result<u8, String> {
     finish_run_command("tine resume", res, default_fuel_limit, args.json, args.verbose)
 }
 
+fn compute_timeout_deadline(ms: u64) -> Result<Instant, String> {
+    if i64::try_from(ms).is_err() {
+        return Err(format!(
+            "invalid --timeout-ms `{ms}`: exceeds maximum supported timeout ({} ms)",
+            i64::MAX
+        ));
+    }
+    Instant::now()
+        .checked_add(Duration::from_millis(ms))
+        .ok_or_else(|| format!("invalid --timeout-ms `{ms}`: overflows host clock deadline"))
+}
+
 #[cfg(not(feature = "sim"))]
 fn resume_inner(_args: &ResumeArgs) -> Result<RunOutcomeReport, RunPrepError> {
     Err(RunPrepError::Message(
@@ -958,34 +994,13 @@ fn resume_inner(_args: &ResumeArgs) -> Result<RunOutcomeReport, RunPrepError> {
 
 #[cfg(feature = "sim")]
 fn resume_inner(args: &ResumeArgs) -> Result<RunOutcomeReport, RunPrepError> {
+    if let Some(ms) = args.timeout_ms {
+        let _ = compute_timeout_deadline(ms)?;
+    }
+
     let snap_bytes = read_bytes_file(&args.snapshot)?;
     let meta = inspect(&snap_bytes).map_err(|e| format!("snapshot inspect failed: {e}"))?;
-
-    let sidecar_path = sidecar_host_json_path(&args.snapshot);
-    let sidecar_raw = fs::read_to_string(&sidecar_path).map_err(|e| {
-        format!(
-            "failed to read host sidecar `{}`: {e} (snapshots must be created with `tine run --pause-at ... --snapshot-out ...`)",
-            sidecar_path.display()
-        )
-    })?;
-    let sidecar: SnapshotHostSidecar = serde_json::from_str(&sidecar_raw).map_err(|e| {
-        format!(
-            "invalid host sidecar `{}`: {e}",
-            sidecar_path.display()
-        )
-    })?;
-    if sidecar.version != 1 {
-        return Err(RunPrepError::Message(format!(
-            "unsupported host sidecar version {}; expected 1",
-            sidecar.version
-        )));
-    }
-    if sidecar.bytecode_hash != meta.bytecode_hash {
-        return Err(RunPrepError::Message(format!(
-            "snapshot metadata mismatch: sidecar has bytecode_hash `{}`, snapshot has `{}`",
-            sidecar.bytecode_hash, meta.bytecode_hash
-        )));
-    }
+    let sidecar = load_host_sidecar(&args.snapshot, &meta.bytecode_hash)?;
 
     let profile = parse_profile_arg(Some(&sidecar.profile))?;
     let src = read_utf8_file(&args.file)?;
@@ -1035,7 +1050,8 @@ fn resume_inner(args: &ResumeArgs) -> Result<RunOutcomeReport, RunPrepError> {
 
     let deadline = args
         .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+        .map(compute_timeout_deadline)
+        .transpose()?;
     vm.set_wall_time_limit_ms(args.timeout_ms);
     vm.set_deadline(deadline);
 
@@ -1140,6 +1156,9 @@ fn run_inner(args: &RunArgs) -> Result<RunOutcomeReport, RunPrepError> {
         return Err(RunPrepError::Message(
             "--snapshot-out requires --pause-at <CAP.METHOD[:N]>".to_string(),
         ));
+    }
+    if let Some(ms) = args.timeout_ms {
+        let _ = compute_timeout_deadline(ms)?;
     }
 
     let clock_mode = args.clock.unwrap_or(CliClockMode::Virtual);
@@ -1495,7 +1514,8 @@ fn run_with_sim(
     let mut vm = build_vm(module, profile, allow_exec, limits)?;
     let deadline = args
         .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+        .map(compute_timeout_deadline)
+        .transpose()?;
     vm.set_wall_time_limit_ms(args.timeout_ms);
     vm.set_deadline(deadline);
 
@@ -1542,13 +1562,18 @@ fn run_with_sim(
                         format_tine_error_concise(&e)
                     )
                 })?;
+                let overlay_store_dir = args
+                    .overlay_store
+                    .as_deref()
+                    .map(resolve_absolute_path)
+                    .transpose()?;
                 let sidecar = SnapshotHostSidecar {
                     version: 1,
                     bytecode_hash: bytecode_hash.to_string(),
                     profile: profile.to_string(),
                     allow_exec,
                     use_overlay: true,
-                    overlay_store_dir: args.overlay_store.clone(),
+                    overlay_store_dir,
                     overlay_manifest: Some(overlay_manifest),
                     overlay_max_bytes: max_bytes,
                     work_dir_manifest: None,
@@ -1717,7 +1742,8 @@ fn run_with_local_caps(
     let mut vm = build_vm(module, profile, args.allow_exec, limits)?;
     let deadline = args
         .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+        .map(compute_timeout_deadline)
+        .transpose()?;
     vm.set_wall_time_limit_ms(args.timeout_ms);
     vm.set_deadline(deadline);
 
@@ -1775,16 +1801,24 @@ fn run_with_local_caps(
 }
 
 fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
+    let default_fuel_limit = args
+        .fuel_limit
+        .unwrap_or_else(|| VmLimits::default().max_fuel);
+    let res = replay_inner(&args);
+    finish_run_command("tine replay", res, default_fuel_limit, args.json, args.verbose)
+}
+
+fn replay_inner(args: &ReplayArgs) -> Result<RunOutcomeReport, RunPrepError> {
     let src = read_utf8_file(&args.file)?;
     let log_raw = read_utf8_file(&args.log)?;
     let (header_opt, log) = read_replay_jsonl_with_header(&log_raw)
         .map_err(|e| format!("failed to parse {}: {e}", args.log.display()))?;
 
     if args.strict && header_opt.is_none() {
-        return Err(format!(
+        return Err(RunPrepError::Message(format!(
             "replay log `{}` has no provenance header (--strict requires a provenance header)",
             args.log.display()
-        ));
+        )));
     }
 
     let profile = match args.profile.as_deref() {
@@ -1825,7 +1859,7 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
                         hdr.profile
                     );
                     if args.strict {
-                        return Err(msg);
+                        return Err(RunPrepError::Message(msg));
                     }
                     eprintln!("warning: {msg}");
                 }
@@ -1833,7 +1867,7 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
             Err(e) => {
                 let msg = format!("invalid profile `{}` in recorded header: {e}", hdr.profile);
                 if args.strict {
-                    return Err(msg);
+                    return Err(RunPrepError::Message(msg));
                 }
                 eprintln!("warning: {msg}");
             }
@@ -1844,7 +1878,7 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
                 hdr.allow_exec
             );
             if args.strict {
-                return Err(msg);
+                return Err(RunPrepError::Message(msg));
             }
             eprintln!("warning: {msg}");
         }
@@ -1854,29 +1888,26 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
                 hdr.source_hash
             );
             if args.strict {
-                return Err(msg);
+                return Err(RunPrepError::Message(msg));
             }
             eprintln!("warning: {msg}");
         }
     }
 
     let limits = build_vm_limits(
-        args.fuel,
-        args.mem,
+        args.fuel_limit,
+        args.mem_bytes,
         args.max_depth,
         args.max_output,
         args.max_host_calls,
     );
 
-    let module = match check_and_compile_inner(&args.file, &src, args.lib_dir.as_deref(), profile)
-    {
-        Ok(m) => Arc::new(m),
-        Err(RunPrepError::Check { rendered }) => {
-            eprint!("{rendered}");
-            return Ok(1);
-        }
-        Err(RunPrepError::Message(msg)) => return Err(msg),
-    };
+    let module = Arc::new(check_and_compile_inner(
+        &args.file,
+        &src,
+        args.lib_dir.as_deref(),
+        profile,
+    )?);
 
     let actual_bytecode_hash = module.blake3_hash();
     if let Some(hdr) = header_opt.as_ref()
@@ -1887,7 +1918,7 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
             hdr.bytecode_hash
         );
         if args.strict {
-            return Err(msg);
+            return Err(RunPrepError::Message(msg));
         }
         eprintln!("warning: {msg}");
     }
@@ -1898,16 +1929,19 @@ fn cmd_replay(args: ReplayArgs) -> Result<u8, String> {
     let outcome = session.run_vm(&mut vm).map_err(|e| e.to_string())?;
 
     if !session.is_exhausted() {
-        return Err(format!(
+        return Err(RunPrepError::Message(format!(
             "replay log not exhausted: {} of {} record(s) remaining",
             session.remaining(),
             session.len()
-        ));
+        )));
     }
 
-    let report = classify_vm_outcome_report(&vm, outcome, &actual_bytecode_hash, false);
-    emit_run_human("tine replay", &report, args.verbose);
-    Ok(if report.ok { 0 } else { 1 })
+    Ok(classify_vm_outcome_report(
+        &vm,
+        outcome,
+        &actual_bytecode_hash,
+        false,
+    ))
 }
 
 fn cmd_snap_inspect(args: SnapInspectArgs) -> Result<u8, String> {
@@ -2023,7 +2057,9 @@ fn cmd_serve(args: ServeArgs) -> Result<u8, String> {
     } else {
         HostServerConfig::default()
     };
-    config.frame_limits.max_frame_bytes = args.max_frame_bytes;
+    if let Some(max_frame) = args.max_frame_bytes {
+        config.frame_limits.max_frame_bytes = max_frame;
+    }
     if args.blob_store.is_some() {
         config.blob_store_dir = args.blob_store;
     }
@@ -2458,6 +2494,116 @@ fn sidecar_blobs_dir_path(snap_path: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "sim")]
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    if matches!(out.components().next_back(), Some(Component::ParentDir)) {
+                        out.push(comp);
+                    } else {
+                        out.pop();
+                    }
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+#[cfg(feature = "sim")]
+fn resolve_absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return fs::canonicalize(path)
+            .map_err(|e| format!("failed to canonicalize path {}: {e}", path.display()));
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to determine current directory: {e}"))?;
+        cwd.join(path)
+    };
+    Ok(normalize_lexical_path(&abs))
+}
+
+#[cfg(feature = "sim")]
+fn resolve_loaded_overlay_store_dir(
+    sidecar_path: &Path,
+    store_dir: &Path,
+) -> Result<PathBuf, String> {
+    if store_dir.is_absolute() {
+        return Ok(store_dir.to_path_buf());
+    }
+    let sidecar_parent = sidecar_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = sidecar_parent {
+        let candidate = parent.join(store_dir);
+        if candidate.exists() {
+            return resolve_absolute_path(&candidate);
+        }
+    }
+    if store_dir.exists() {
+        return resolve_absolute_path(store_dir);
+    }
+    if let Some(parent) = sidecar_parent {
+        return resolve_absolute_path(&parent.join(store_dir));
+    }
+    resolve_absolute_path(store_dir)
+}
+
+#[cfg(feature = "sim")]
+fn load_host_sidecar(
+    snap_path: &Path,
+    expected_bytecode_hash: &str,
+) -> Result<SnapshotHostSidecar, String> {
+    let sidecar_path = sidecar_host_json_path(snap_path);
+    let sidecar_raw = fs::read_to_string(&sidecar_path).map_err(|e| {
+        format!(
+            "failed to read host sidecar `{}`: {e} (snapshots must be created with `tine run --pause-at ... --snapshot-out ...`)",
+            sidecar_path.display()
+        )
+    })?;
+    let mut sidecar: SnapshotHostSidecar = serde_json::from_str(&sidecar_raw).map_err(|e| {
+        format!(
+            "invalid host sidecar `{}`: {e}",
+            sidecar_path.display()
+        )
+    })?;
+    if sidecar.version != 1 {
+        return Err(format!(
+            "unsupported host sidecar version {}; expected 1",
+            sidecar.version
+        ));
+    }
+    if sidecar.bytecode_hash != expected_bytecode_hash {
+        return Err(format!(
+            "snapshot metadata mismatch: sidecar has bytecode_hash `{}`, snapshot has `{expected_bytecode_hash}`",
+            sidecar.bytecode_hash
+        ));
+    }
+    if let Some(store_dir) = sidecar.overlay_store_dir.take() {
+        sidecar.overlay_store_dir = Some(resolve_loaded_overlay_store_dir(
+            &sidecar_path,
+            &store_dir,
+        )?);
+    }
+    Ok(sidecar)
+}
+
+#[cfg(feature = "sim")]
 fn write_host_sidecar(snap_path: &Path, sidecar: &SnapshotHostSidecar) -> Result<(), String> {
     let sidecar_path = sidecar_host_json_path(snap_path);
     let rendered = serde_json::to_string_pretty(sidecar)
@@ -2851,17 +2997,46 @@ mod tests {
             "local",
             "--lib-dir",
             "libs",
+            "--fuel-limit",
+            "5000",
+            "--mem-bytes",
+            "1024",
             "--max-depth",
             "128",
             "--strict",
+            "--json",
         ])
         .unwrap();
         assert!(matches!(
             c3.command,
             Command::Replay(ReplayArgs {
                 profile: Some(_),
+                fuel_limit: Some(5000),
+                mem_bytes: Some(1024),
                 max_depth: Some(128),
                 strict: true,
+                json: true,
+                ..
+            })
+        ));
+        let c3_alias = Cli::try_parse_from([
+            "tine",
+            "replay",
+            "sol.rs",
+            "--log",
+            "log.jsonl",
+            "--fuel",
+            "4000",
+            "--mem",
+            "2048",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c3_alias.command,
+            Command::Replay(ReplayArgs {
+                fuel_limit: Some(4000),
+                mem_bytes: Some(2048),
+                json: false,
                 ..
             })
         ));
@@ -3020,8 +3195,17 @@ mod tests {
         assert!(matches!(
             c8.command,
             Command::Serve(ServeArgs {
-                max_frame_bytes: 8192,
+                max_frame_bytes: Some(8192),
                 nouse_stdio: true,
+                ..
+            })
+        ));
+        let c8_default = Cli::try_parse_from(["tine", "serve"]).unwrap();
+        assert!(matches!(
+            c8_default.command,
+            Command::Serve(ServeArgs {
+                max_frame_bytes: None,
+                nouse_stdio: false,
                 ..
             })
         ));
@@ -3095,5 +3279,39 @@ mod tests {
         }"#;
         let err = parse_sim_fixture_json(with_typo).unwrap_err();
         assert!(err.contains("unknown field"), "err: {err}");
+    }
+
+    #[test]
+    fn timeout_deadline_rejects_overflow_and_accepts_bounds() {
+        assert!(compute_timeout_deadline(0).is_ok());
+        assert!(compute_timeout_deadline(1_000).is_ok());
+        let overflow_err = compute_timeout_deadline(u64::MAX).unwrap_err();
+        assert!(overflow_err.contains("timeout"), "err: {overflow_err}");
+        let above_i64_max = (i64::MAX as u64) + 1;
+        assert!(compute_timeout_deadline(above_i64_max).is_err());
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn resolve_loaded_overlay_store_handles_relative_and_absolute_paths() {
+        let tmp = TempDirGuard::new("tine_cli_sidecar_paths").unwrap();
+        let snap_dir = tmp.path().join("snaps");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let snap_path = snap_dir.join("mid.snap");
+        let rel_store = snap_dir.join("rel_blobs");
+        fs::create_dir_all(&rel_store).unwrap();
+
+        let sidecar_path = sidecar_host_json_path(&snap_path);
+        let resolved_rel =
+            resolve_loaded_overlay_store_dir(&sidecar_path, Path::new("rel_blobs")).unwrap();
+        assert_eq!(resolved_rel, fs::canonicalize(&rel_store).unwrap());
+
+        let abs_dir = tmp.path().join("abs_blobs");
+        let resolved_abs = resolve_loaded_overlay_store_dir(&sidecar_path, &abs_dir).unwrap();
+        assert_eq!(resolved_abs, abs_dir);
+
+        let uncreated_rel = resolve_absolute_path(Path::new("nested/../future_blobs")).unwrap();
+        assert!(uncreated_rel.is_absolute());
+        assert!(uncreated_rel.ends_with("future_blobs"));
     }
 }

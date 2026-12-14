@@ -2107,32 +2107,22 @@ impl<'a> LowerCtx<'a> {
         args_span: Span,
         tt_info: Option<&(ast::TokenTree, u32)>,
     ) -> MacroArgs {
-        if let Some(name) = path.as_ident() {
-            return match name {
-                "vec" => self.parse_vec_macro(args_text, args_span),
-                "matches" => self.parse_matches_macro(args_text, args_span, tt_info),
-                "assert_matches" => {
-                    self.parse_assert_matches_macro(args_text, args_span, tt_info)
-                }
-                "println" | "eprintln" | "print" | "format" | "panic" | "unreachable"
-                | "todo" => self.parse_format_macro(args_text, args_span, false),
-                "write" | "writeln" => self.parse_format_macro(args_text, args_span, true),
-                "assert" => self.parse_assert_macro(args_text, args_span),
-                "assert_eq" | "assert_ne" => self.parse_assert_eq_macro(args_text, args_span),
-                _ => MacroArgs::Raw(args_text.to_owned()),
-            };
-        }
+        let Some(name) = path.builtin_macro_name() else {
+            return MacroArgs::Raw(args_text.to_owned());
+        };
 
-        if path.qualified_self.is_none()
-            && path.segments.len() == 2
-            && matches!(path.segments[0].ident.as_str(), "std" | "core")
-            && path.segments[1].ident == "assert_matches"
-            && path.segments.iter().all(|s| s.args.is_none())
-        {
-            return self.parse_assert_matches_macro(args_text, args_span, tt_info);
+        match name {
+            "vec" => self.parse_vec_macro(args_text, args_span),
+            "matches" => self.parse_matches_macro(args_text, args_span, tt_info),
+            "assert_matches" => self.parse_assert_matches_macro(args_text, args_span, tt_info),
+            "println" | "eprintln" | "print" | "format" | "panic" | "unreachable" | "todo" => {
+                self.parse_format_macro(args_text, args_span, false)
+            }
+            "write" | "writeln" => self.parse_format_macro(args_text, args_span, true),
+            "assert" => self.parse_assert_macro(args_text, args_span),
+            "assert_eq" | "assert_ne" => self.parse_assert_eq_macro(args_text, args_span),
+            _ => MacroArgs::Raw(args_text.to_owned()),
         }
-
-        MacroArgs::Raw(args_text.to_owned())
     }
 
     fn parse_vec_macro(&mut self, args_text: &str, args_span: Span) -> MacroArgs {

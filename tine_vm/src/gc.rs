@@ -11,7 +11,19 @@ use crate::heap::{
 };
 use crate::iter::{IterEvalState, IterFinishTarget, IterFramePhase, IterNode, SliceRootKind};
 use crate::value::{HeapId, Place, PlaceRoot, Value};
-use crate::vm::{CallFrame, ReturnTarget};
+use crate::vm::{CallFrame, JoinEvalState, ReturnTarget};
+
+/// Additional live roots held temporarily on the Rust stack during an operation
+/// that triggers a garbage collection pass.
+#[allow(dead_code)]
+pub(crate) enum GcExtraRoots<'a> {
+    None,
+    Iter(&'a IterEvalState),
+    Fmt(&'a FormatEvalState),
+    Join(&'a JoinEvalState, Option<&'a Value>),
+    Pending(&'a PendingHostCall),
+    Values(&'a [Value]),
+}
 
 /// Result of one deterministic mark-and-sweep garbage collection cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,12 +693,16 @@ pub fn visit_call_frame_ids(frame: &CallFrame, emit: &mut impl FnMut(HeapId)) {
         }
     }
     if let Some(join) = &frame.active_join {
-        for &hid in &join.slots {
-            emit(hid);
-        }
-        for v in join.results.iter().flatten() {
-            visit_value_ids(v, emit);
-        }
+        visit_join_eval_ids(join, emit);
+    }
+}
+
+fn visit_join_eval_ids(join: &JoinEvalState, emit: &mut impl FnMut(HeapId)) {
+    for &hid in &join.slots {
+        emit(hid);
+    }
+    for v in join.results.iter().flatten() {
+        visit_value_ids(v, emit);
     }
 }
 
@@ -1140,6 +1156,7 @@ pub fn visit_heap_obj_ids_mut(
 
 /// Runs one deterministic mark-and-sweep collection pass, updating `gc.free_list`, `gc.freed_mask`,
 /// `gc.next_gc_bytes`, `heap.used_bytes`, and returning deterministic cycle metrics (`fuel_cost`).
+#[allow(dead_code)]
 pub fn mark_and_sweep(
     heap: &mut MeteredHeap,
     gc: &mut HeapGcState,
@@ -1147,6 +1164,26 @@ pub fn mark_and_sweep(
     const_vals: &[Option<Value>],
     pending_host_call: Option<&PendingHostCall>,
     limits: &VmLimits,
+) -> GcCycleStats {
+    mark_and_sweep_with(
+        heap,
+        gc,
+        frames,
+        const_vals,
+        pending_host_call,
+        limits,
+        GcExtraRoots::None,
+    )
+}
+
+pub(crate) fn mark_and_sweep_with(
+    heap: &mut MeteredHeap,
+    gc: &mut HeapGcState,
+    frames: &[CallFrame],
+    const_vals: &[Option<Value>],
+    pending_host_call: Option<&PendingHostCall>,
+    limits: &VmLimits,
+    extra: GcExtraRoots<'_>,
 ) -> GcCycleStats {
     let slot_count = heap.slots.len();
     gc.freed_mask.resize(slot_count, false);
@@ -1169,6 +1206,23 @@ pub fn mark_and_sweep(
         }
         if let Some(pending) = pending_host_call {
             visit_pending_host_call_ids(pending, &mut mark_push);
+        }
+        match extra {
+            GcExtraRoots::None => {}
+            GcExtraRoots::Iter(iter_state) => visit_iter_eval_ids(iter_state, &mut mark_push),
+            GcExtraRoots::Fmt(fmt_state) => visit_fmt_eval_ids(fmt_state, &mut mark_push),
+            GcExtraRoots::Join(join_state, extra_val) => {
+                visit_join_eval_ids(join_state, &mut mark_push);
+                if let Some(v) = extra_val {
+                    visit_value_ids(v, &mut mark_push);
+                }
+            }
+            GcExtraRoots::Pending(pending) => visit_pending_host_call_ids(pending, &mut mark_push),
+            GcExtraRoots::Values(vals) => {
+                for v in vals {
+                    visit_value_ids(v, &mut mark_push);
+                }
+            }
         }
         // Preserve leaked `Rc` reference cycles (`strong > 0`) to match Rust ownership semantics.
         for (idx, slot) in heap.slots.iter().enumerate() {

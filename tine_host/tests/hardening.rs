@@ -1718,7 +1718,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             "fs": {
                 "ro": ["./docs/", "src/*.rs"],
                 "rw": ["out"],
-                "deny": ["docs/secret", "*.key", "out/locked/**"],
+                "deny": ["docs/secret", "**/*.key", "out/locked/**"],
                 "unknown_meta": 123
             }
         }),

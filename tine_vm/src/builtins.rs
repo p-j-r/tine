@@ -416,6 +416,7 @@ pub fn estimate_builtin_fuel(
             let sl = est_str_len(module, heap, locals, args.first());
             if sl > 0 { 1 + sl / 16 } else { 1 }
         }
+        "Default::default" => 4,
         "tine_std::json::parse" => 5 + est_str_len(module, heap, locals, args.first()) / 4,
         "tine_std::json::from_json_str" => 8 + est_str_len(module, heap, locals, args.first()) / 4,
         "tine_std::json::to_string" | "tine_std::json::to_string_pretty" => {
@@ -446,10 +447,13 @@ pub fn estimate_builtin_fuel(
         "ExecOpts::new" | "ExecOpts::default" => 4,
         "tine_std::diff::diff_lines"
         | "tine_std::diff::unified_diff"
+        | "tine_std::diff::unified_diff_file"
+        | "tine_std::diff::unified_diff_bytes"
         | "tine_std::diff::apply_patch" => {
-            let a = est_str_len(module, heap, locals, args.first());
-            let b = est_str_len(module, heap, locals, args.get(1));
-            10 + a.saturating_add(b) / 4
+            let a = est_val_work(module, heap, locals, args.first(), 4096);
+            let b = est_val_work(module, heap, locals, args.get(1), 4096);
+            let c = est_str_len(module, heap, locals, args.get(2));
+            10 + a.saturating_add(b).saturating_add(c) / 4
         }
         "tine_std::path::normalize" => 3 + est_str_len(module, heap, locals, args.first()) / 16,
         "tine_std::path::join" => {
@@ -489,11 +493,67 @@ pub fn estimate_method_fuel(
         ("ToString", "to_string") => {
             let sl = est_str_len(module, heap, locals, Some(receiver));
             if sl > 0 {
-                3 + sl / 16
+                4 + sl / 16
             } else {
-                3 + est_val_work(module, heap, locals, Some(receiver), 4096) / 16
+                4 + est_val_work(module, heap, locals, Some(receiver), 4096) / 16
             }
         }
+        ("Formatter", "write_str") => 2 + est_str_len(module, heap, locals, args.first()) / 16,
+        ("Formatter", "write_char") => 2,
+        ("Formatter", "pad") => {
+            let s_len = est_str_len(module, heap, locals, args.first());
+            let min_w = match peel_ref_or_box(module, heap, locals, receiver) {
+                Ok(Value::Heap(hid)) => match heap.get(hid) {
+                    Ok(HeapObj::Formatter(st)) => st.width.unwrap_or(0) as u64,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            3 + s_len.max(min_w) / 16
+        }
+        (
+            "Formatter",
+            "debug_struct" | "debug_tuple" | "debug_list" | "debug_set" | "debug_map",
+        ) => 3,
+        (
+            "DebugStruct" | "DebugTuple" | "DebugList" | "DebugSet" | "DebugMap",
+            "field" | "entry" | "key" | "value",
+        ) => {
+            let a0 = est_val_work(module, heap, locals, args.first(), 4096);
+            let a1 = est_val_work(module, heap, locals, args.get(1), 4096);
+            4 + a0.saturating_add(a1) / 16
+        }
+        ("DebugList" | "DebugSet" | "DebugMap", "entries") => 4,
+        (
+            "DebugStruct" | "DebugTuple" | "DebugList" | "DebugSet" | "DebugMap",
+            "finish" | "finish_non_exhaustive",
+        ) => {
+            let extra = match peel_ref_or_box(module, heap, locals, receiver) {
+                Ok(Value::Heap(hid)) => match heap.get(hid) {
+                    Ok(HeapObj::DebugBuilder(st)) => {
+                        let sum: usize = st.entries.iter().map(|(k, v)| k.as_deref().map_or(0, str::len) + v.len() + 8).sum();
+                        ((st.name.len() + sum) as u64) / 16 + 4
+                    }
+                    _ => 4,
+                },
+                _ => 4,
+            };
+            4 + extra
+        }
+        ("Ord", "cmp") | ("PartialOrd", "partial_cmp") => 4,
+        ("Vec", "push" | "pop" | "clear" | "truncate" | "retain" | "as_slice" | "as_mut_slice")
+        | ("String", "push" | "pop" | "clear" | "truncate")
+        | ("Option", "take" | "replace")
+        | ("BTreeMap" | "HashMap", "clear" | "entry")
+        | ("BTreeSet" | "HashSet", "clear")
+        | ("Weak", "clone" | "upgrade")
+        | ("Rc", "clone")
+        | ("RefCell", "borrow" | "borrow_mut" | "try_borrow" | "try_borrow_mut" | "replace")
+        | ("Cell", "set" | "replace" | "swap" | "take") => 3,
+        ("Vec", "swap_remove") => 2,
+        ("BTreeMap" | "HashMap", "insert" | "remove")
+        | ("BTreeSet" | "HashSet", "insert" | "remove")
+        | ("MapEntry", "or_insert" | "or_insert_with" | "and_modify" | "or_default") => 3,
         ("String" | "str", "push_str") => 2 + est_str_len(module, heap, locals, args.first()) / 16,
         ("String", "into_bytes") => 3 + est_str_len(module, heap, locals, Some(receiver)) / 16,
         (
@@ -1257,13 +1317,24 @@ pub fn eval_builtin_gc<L: LocalWriter>(
                     _ => arg.clone(),
                 };
                 let peeled_inner = peel_ref_or_box(module, heap, locals, &inner)?;
-                let dyn_val = if matches!(peeled_inner, Value::Heap(hid) if matches!(heap.get(hid)?, HeapObj::DynError(_))) {
+                let already_dyn = matches!(
+                    peeled_inner,
+                    Value::Heap(hid) if matches!(heap.get(hid)?, HeapObj::DynError(_))
+                );
+                let pre_bytes = if already_dyn { 32u64 } else { 80u64 };
+                heap.precheck_bytes(pre_bytes)?;
+                let dyn_val = if already_dyn {
                     peeled_inner
                 } else {
                     let dyn_hid = heap.alloc(HeapObj::DynError(inner))?;
                     Value::Heap(dyn_hid)
                 };
                 let box_hid = heap.alloc(HeapObj::Box(dyn_val))?;
+                if let Value::Heap(old_hid) = arg
+                    && matches!(heap.get(*old_hid)?, HeapObj::Box(_))
+                {
+                    *heap.get_mut(*old_hid)? = HeapObj::Box(Value::Unit);
+                }
                 Ok((Value::Heap(box_hid), 2))
             } else {
                 let inner = peel_ref_or_box(module, heap, locals, arg)?;
@@ -1370,6 +1441,38 @@ pub fn eval_builtin_gc<L: LocalWriter>(
             let new_label = read_str(module, heap, locals, &args[3])?.to_string();
             let fuel = 10 + ((old_s.len() + new_s.len()) as u64) / 4;
             let out = tine_std::diff::unified_diff(&old_s, &new_s, &old_label, &new_label);
+            let hid = heap.alloc_string(out)?;
+            Ok((Value::Heap(hid), fuel))
+        }
+        "tine_std::diff::unified_diff_file" => {
+            let old_s = read_opt_str_arg(module, heap, locals, &args[0])?;
+            let new_s = read_opt_str_arg(module, heap, locals, &args[1])?;
+            let path_s = read_str(module, heap, locals, &args[2])?.to_string();
+            let total_in = old_s.as_deref().map_or(0, str::len)
+                + new_s.as_deref().map_or(0, str::len)
+                + path_s.len();
+            let fuel = 10 + (total_in as u64) / 4;
+            let out = tine_std::diff::unified_diff_file(
+                old_s.as_deref(),
+                new_s.as_deref(),
+                &path_s,
+            );
+            let hid = heap.alloc_string(out)?;
+            Ok((Value::Heap(hid), fuel))
+        }
+        "tine_std::diff::unified_diff_bytes" => {
+            let old_b = read_opt_bytes_arg(module, heap, locals, &args[0])?;
+            let new_b = read_opt_bytes_arg(module, heap, locals, &args[1])?;
+            let path_s = read_str(module, heap, locals, &args[2])?.to_string();
+            let total_in = old_b.as_deref().map_or(0, <[u8]>::len)
+                + new_b.as_deref().map_or(0, <[u8]>::len)
+                + path_s.len();
+            let fuel = 10 + (total_in as u64) / 4;
+            let out = tine_std::diff::unified_diff_bytes(
+                old_b.as_deref(),
+                new_b.as_deref(),
+                &path_s,
+            );
             let hid = heap.alloc_string(out)?;
             Ok((Value::Heap(hid), fuel))
         }
@@ -1980,6 +2083,48 @@ pub fn value_to_grant(
     }
 }
 
+fn read_opt_str_arg(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+) -> Result<Option<String>, VmError> {
+    let peeled = peel_ref_or_box(module, heap, locals, val)?;
+    let Value::Heap(hid) = peeled else {
+        return Err(VmError::InvalidBytecode(format!(
+            "expected Option<&str>, got {peeled:?}"
+        )));
+    };
+    match heap.get(hid)? {
+        HeapObj::Option(None) => Ok(None),
+        HeapObj::Option(Some(inner)) => Ok(Some(read_str(module, heap, locals, inner)?.to_string())),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected Option<&str>, got {other:?}"
+        ))),
+    }
+}
+
+fn read_opt_bytes_arg(
+    module: &BcModule,
+    heap: &MeteredHeap,
+    locals: &dyn LocalReader,
+    val: &Value,
+) -> Result<Option<Vec<u8>>, VmError> {
+    let peeled = peel_ref_or_box(module, heap, locals, val)?;
+    let Value::Heap(hid) = peeled else {
+        return Err(VmError::InvalidBytecode(format!(
+            "expected Option<&[u8]>, got {peeled:?}"
+        )));
+    };
+    match heap.get(hid)? {
+        HeapObj::Option(None) => Ok(None),
+        HeapObj::Option(Some(inner)) => Ok(Some(read_bytes_arg(module, heap, locals, inner)?)),
+        other => Err(VmError::InvalidBytecode(format!(
+            "expected Option<&[u8]>, got {other:?}"
+        ))),
+    }
+}
+
 fn read_bytes_arg(
     module: &BcModule,
     heap: &MeteredHeap,
@@ -2114,6 +2259,7 @@ pub fn construct_default_value_gc(
         CheckedTy::HashMap { .. } => Ok(Value::Heap(heap.alloc(HeapObj::HashMap(DetHashMap::new()))?)),
         CheckedTy::HashSet(_) => Ok(Value::Heap(heap.alloc(HeapObj::HashSet(DetHashMap::new()))?)),
         CheckedTy::JsonValue => Ok(Value::Heap(heap.alloc(HeapObj::Json(JsonRepr::Null))?)),
+        CheckedTy::FmtError => Ok(Value::FmtError),
         CheckedTy::Box(inner) => {
             let iv = construct_default_value(module, heap, inner, depth + 1)?;
             Ok(Value::Heap(heap.alloc(HeapObj::Box(iv))?))
@@ -2149,9 +2295,18 @@ pub fn construct_default_value_gc(
             let _ = heap.precheck_array_bytes(*len, SLOT_BYTES)?;
             let mut vals = Vec::with_capacity(*len);
             for _ in 0..*len {
-                vals.push(construct_default_value(module, heap, elem, depth + 1)?);
+                match construct_default_value_gc(module, heap, elem, depth + 1) {
+                    Ok(v) => vals.push(v),
+                    Err(e) => {
+                        for v in vals {
+                            let _ = heap.drop_value(v);
+                        }
+                        return Err(e);
+                    }
+                }
             }
-            Ok(Value::Heap(heap.alloc(HeapObj::Array(vals))?))
+            let hid = heap.alloc(HeapObj::Array(vals))?;
+            Ok(Value::Heap(hid))
         }
         CheckedTy::Struct(sid) => {
             let desc = module.structs.get(sid.0).ok_or_else(|| {
@@ -2244,10 +2399,35 @@ pub fn make_source_iter_gc(
         }
         IterKind::VecIntoIter | IterKind::ArrayIntoIter => {
             let peeled = peel_ref_or_box(module, heap, locals, src)?;
-            let items = match peeled {
-                Value::Heap(hid) => match heap.get_mut(hid)? {
-                    HeapObj::Vec(v) => std::mem::take(v),
-                    HeapObj::Array(a) => a.clone(),
+            match peeled {
+                Value::Heap(hid) => match heap.get(hid)? {
+                    HeapObj::Vec(v) => {
+                        let len = v.len();
+                        let need = 32u64.saturating_add((len as u64).saturating_mul(SLOT_BYTES));
+                        let iter_hid =
+                            heap.alloc_with_cost(HeapObj::Iter(IterNode::Empty), need)?;
+                        let items = match heap.get_mut(hid)? {
+                            HeapObj::Vec(v) => std::mem::take(v),
+                            _ => unreachable!(),
+                        };
+                        heap.shrink_slot_cost(hid)?;
+                        *heap.get_mut(iter_hid)? = HeapObj::Iter(IterNode::VecIntoIter {
+                            items,
+                            front: 0,
+                            back: len,
+                        });
+                        heap.sync_slot_cost(iter_hid)?;
+                        return Ok((Value::Heap(iter_hid), 3));
+                    }
+                    HeapObj::Array(a) => {
+                        let items = a.clone();
+                        let len = items.len();
+                        IterNode::VecIntoIter {
+                            items,
+                            front: 0,
+                            back: len,
+                        }
+                    }
                     other => {
                         return Err(VmError::InvalidBytecode(format!(
                             "Vec/ArrayIntoIter on {other:?}"
@@ -2259,22 +2439,19 @@ pub fn make_source_iter_gc(
                         && matches!(p.root, PlaceRoot::StaticBytes(_)) =>
                 {
                     let rs = resolve_slice(module, heap, locals, &peeled)?;
-                    read_slice_elems(module, heap, &rs)?
+                    let items = read_slice_elems(module, heap, &rs)?;
+                    let len = items.len();
+                    IterNode::VecIntoIter {
+                        items,
+                        front: 0,
+                        back: len,
+                    }
                 }
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "Vec/ArrayIntoIter on non-heap {other:?}"
                     )));
                 }
-            };
-            if let Value::Heap(hid) = peeled {
-                heap.sync_slot_cost(hid)?;
-            }
-            let len = items.len();
-            IterNode::VecIntoIter {
-                items,
-                front: 0,
-                back: len,
             }
         }
         IterKind::SliceIter | IterKind::SliceIterMut => {
@@ -2348,35 +2525,38 @@ pub fn make_source_iter_gc(
             let Value::Heap(map_hid) = peeled else {
                 return Err(VmError::InvalidBytecode("MapIntoIter on non-heap".into()));
             };
-            let entries: Vec<(Value, Value)> = match heap.get_mut(map_hid)? {
-                HeapObj::BTreeMap(m) => {
-                    let old = std::mem::take(m);
-                    old.into_values().collect()
-                }
-                HeapObj::HashMap(m) => {
-                    let old = std::mem::take(m);
-                    old.into_iter().map(|(_, pair)| pair).collect()
-                }
+            let len = match heap.get(map_hid)? {
+                HeapObj::BTreeMap(m) => m.len(),
+                HeapObj::HashMap(m) => m.len(),
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "MapIntoIter on {other:?}"
                     )));
                 }
             };
-            heap.sync_slot_cost(map_hid)?;
+            let need = 32u64.saturating_add((len as u64).saturating_mul(MAP_ENTRY_BYTES));
+            let iter_hid = heap.alloc_with_cost(HeapObj::Iter(IterNode::Empty), need)?;
+            let entries: Vec<(Value, Value)> = match heap.get_mut(map_hid)? {
+                HeapObj::BTreeMap(m) => std::mem::take(m).into_values().collect(),
+                HeapObj::HashMap(m) => std::mem::take(m).into_iter().map(|(_, pair)| pair).collect(),
+                _ => unreachable!(),
+            };
+            heap.shrink_slot_cost(map_hid)?;
             let mkind = match kind {
                 IterKind::MapIntoIter => MapIntoKind::Entries,
                 IterKind::MapIntoKeys => MapIntoKind::Keys,
                 IterKind::MapIntoValues => MapIntoKind::Values,
                 _ => unreachable!(),
             };
-            let len = entries.len();
-            IterNode::MapIntoIter {
+            let actual_len = entries.len();
+            *heap.get_mut(iter_hid)? = HeapObj::Iter(IterNode::MapIntoIter {
                 entries,
                 front: 0,
-                back: len,
+                back: actual_len,
                 kind: mkind,
-            }
+            });
+            heap.sync_slot_cost(iter_hid)?;
+            return Ok((Value::Heap(iter_hid), 3));
         }
         IterKind::SetIter => {
             let peeled = peel_ref_or_box(module, heap, locals, src)?;
@@ -2404,22 +2584,31 @@ pub fn make_source_iter_gc(
             let Value::Heap(set_hid) = peeled else {
                 return Err(VmError::InvalidBytecode("SetIntoIter on non-heap".into()));
             };
-            let items: Vec<Value> = match heap.get_mut(set_hid)? {
-                HeapObj::BTreeSet(s) => std::mem::take(s).into_values().collect(),
-                HeapObj::HashSet(s) => std::mem::take(s).into_iter().map(|(_, v)| v).collect(),
+            let len = match heap.get(set_hid)? {
+                HeapObj::BTreeSet(s) => s.len(),
+                HeapObj::HashSet(s) => s.len(),
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "SetIntoIter on {other:?}"
                     )));
                 }
             };
-            heap.sync_slot_cost(set_hid)?;
-            let len = items.len();
-            IterNode::SetIntoIter {
+            let need = 32u64.saturating_add((len as u64).saturating_mul(SLOT_BYTES));
+            let iter_hid = heap.alloc_with_cost(HeapObj::Iter(IterNode::Empty), need)?;
+            let items: Vec<Value> = match heap.get_mut(set_hid)? {
+                HeapObj::BTreeSet(s) => std::mem::take(s).into_values().collect(),
+                HeapObj::HashSet(s) => std::mem::take(s).into_iter().map(|(_, v)| v).collect(),
+                _ => unreachable!(),
+            };
+            heap.shrink_slot_cost(set_hid)?;
+            let actual_len = items.len();
+            *heap.get_mut(iter_hid)? = HeapObj::Iter(IterNode::SetIntoIter {
                 items,
                 front: 0,
-                back: len,
-            }
+                back: actual_len,
+            });
+            heap.sync_slot_cost(iter_hid)?;
+            return Ok((Value::Heap(iter_hid), 3));
         }
         IterKind::OptionIter => {
             let peeled = peel_ref_or_box(module, heap, locals, src)?;
@@ -2808,7 +2997,7 @@ pub fn eval_method_gc<L: LocalWriter>(
         "BTreeMap" | "HashMap" => {
             eval_map_method(module, heap, locals, owner == "BTreeMap", method, receiver, args)
         }
-        "MapEntry" => eval_map_entry_method(module, heap, locals, method, receiver, args),
+        "MapEntry" => eval_map_entry_method(module, heap, locals, method, type_args, receiver, args),
         "BTreeSet" | "HashSet" => {
             eval_set_method(module, heap, locals, owner == "BTreeSet", method, receiver, args)
         }
@@ -2854,20 +3043,38 @@ fn debug_spec(alternate: bool) -> FormatSpec {
     }
 }
 
-fn append_to_fmt_buf(heap: &mut GcHeapMut<'_>, fmt_hid: HeapId, add: &str) -> Result<(), VmError> {
+fn append_to_fmt_buf_ok(
+    heap: &mut GcHeapMut<'_>,
+    fmt_hid: HeapId,
+    add: &str,
+) -> Result<Value, VmError> {
+    let slot_info = heap.slots.get(fmt_hid.0 as usize).ok_or_else(|| {
+        VmError::InvalidBytecode(format!("invalid HeapId({})", fmt_hid.0))
+    })?;
+    if !matches!(slot_info.obj, HeapObj::Formatter(_)) {
+        return Err(VmError::InvalidBytecode(format!(
+            "expected Formatter, got {:?}",
+            slot_info.obj
+        )));
+    }
+    let add_bytes = add.len() as u64;
+    let new_actual = slot_info.obj.estimated_bytes().saturating_add(add_bytes);
+    let growth_delta = new_actual.saturating_sub(slot_info.byte_cost);
+    heap.precheck_bytes(
+        growth_delta
+            .saturating_add(BASE_OBJ_BYTES)
+            .saturating_add(SLOT_BYTES),
+    )?;
     if !add.is_empty() {
-        heap.ensure_growth(fmt_hid, add.len() as u64)?;
+        heap.ensure_growth(fmt_hid, add_bytes)?;
     }
-    match heap.get_mut(fmt_hid)? {
-        HeapObj::Formatter(st) => st.buf.push_str(add),
-        other => {
-            return Err(VmError::InvalidBytecode(format!(
-                "expected Formatter, got {other:?}"
-            )));
-        }
-    }
+    let ok_res = alloc_result_ok(heap, Value::Unit)?;
+    let HeapObj::Formatter(st) = heap.get_mut(fmt_hid)? else {
+        unreachable!();
+    };
+    st.buf.push_str(add);
     heap.sync_slot_cost(fmt_hid)?;
-    Ok(())
+    Ok(ok_res)
 }
 
 fn eval_formatter_method<L: LocalWriter>(
@@ -2883,9 +3090,9 @@ fn eval_formatter_method<L: LocalWriter>(
         "write_str" => {
             let s = read_str(module, heap, locals, &args[0])?.to_string();
             let fuel = 2 + (s.len() as u64) / 16;
-            append_to_fmt_buf(heap, fmt_hid, &s)?;
+            let ok_res = append_to_fmt_buf_ok(heap, fmt_hid, &s)?;
             Ok(MethodAction::Done {
-                val: alloc_result_ok(heap, Value::Unit)?,
+                val: ok_res,
                 fuel,
             })
         }
@@ -2897,9 +3104,9 @@ fn eval_formatter_method<L: LocalWriter>(
             };
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            append_to_fmt_buf(heap, fmt_hid, s)?;
+            let ok_res = append_to_fmt_buf_ok(heap, fmt_hid, s)?;
             Ok(MethodAction::Done {
-                val: alloc_result_ok(heap, Value::Unit)?,
+                val: ok_res,
                 fuel: 2,
             })
         }
@@ -2912,9 +3119,9 @@ fn eval_formatter_method<L: LocalWriter>(
                 format_pad_str(&s, st)
             };
             let fuel = 3 + (padded.len() as u64) / 16;
-            append_to_fmt_buf(heap, fmt_hid, &padded)?;
+            let ok_res = append_to_fmt_buf_ok(heap, fmt_hid, &padded)?;
             Ok(MethodAction::Done {
-                val: alloc_result_ok(heap, Value::Unit)?,
+                val: ok_res,
                 fuel,
             })
         }
@@ -3293,9 +3500,9 @@ fn eval_debug_builder_method<L: LocalWriter>(
             };
             let _ = kind;
             let fuel = 4 + (rendered.len() as u64) / 16;
-            append_to_fmt_buf(heap, fmt_hid, &rendered)?;
+            let ok_res = append_to_fmt_buf_ok(heap, fmt_hid, &rendered)?;
             Ok(MethodAction::Done {
-                val: alloc_result_ok(heap, Value::Unit)?,
+                val: ok_res,
                 fuel,
             })
         }
@@ -3401,12 +3608,16 @@ fn eval_string_method<L: LocalWriter>(
         }
         "pop" => {
             let hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+            if !matches!(heap.get(hid)?, HeapObj::String(_)) {
+                return Err(VmError::InvalidBytecode("expected String".into()));
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
             let ch = match heap.get_mut(hid)? {
                 HeapObj::String(s) => s.pop(),
-                other => return Err(VmError::InvalidBytecode(format!("expected String, got {other:?}"))),
+                _ => unreachable!(),
             };
-            heap.sync_slot_cost(hid)?;
-            let ohid = heap.alloc(HeapObj::Option(ch.map(Value::Char)))?;
+            *heap.get_mut(ohid)? = HeapObj::Option(ch.map(Value::Char));
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Heap(ohid),
                 fuel: 2,
@@ -3418,7 +3629,7 @@ fn eval_string_method<L: LocalWriter>(
                 HeapObj::String(s) => s.clear(),
                 other => return Err(VmError::InvalidBytecode(format!("expected String, got {other:?}"))),
             }
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -3438,7 +3649,7 @@ fn eval_string_method<L: LocalWriter>(
                 }
                 other => return Err(VmError::InvalidBytecode(format!("expected String, got {other:?}"))),
             }
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -3852,12 +4063,16 @@ fn eval_vec_method<L: LocalWriter>(
         }
         "pop" => {
             let hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+            if !matches!(heap.get(hid)?, HeapObj::Vec(_)) {
+                return Err(VmError::InvalidBytecode("Vec::pop on non-Vec".into()));
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
             let item = match heap.get_mut(hid)? {
                 HeapObj::Vec(v) => v.pop(),
-                other => return Err(VmError::InvalidBytecode(format!("Vec::pop on {other:?}"))),
+                _ => unreachable!(),
             };
-            heap.sync_slot_cost(hid)?;
-            let ohid = heap.alloc(HeapObj::Option(item))?;
+            *heap.get_mut(ohid)? = HeapObj::Option(item);
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Heap(ohid),
                 fuel: 2,
@@ -3908,7 +4123,7 @@ fn eval_vec_method<L: LocalWriter>(
                 }
                 _ => unreachable!(),
             };
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             let fuel = if method == "remove" {
                 2 + ((len - idx) as u64) / 8
             } else {
@@ -3925,7 +4140,7 @@ fn eval_vec_method<L: LocalWriter>(
             for item in drained.into_iter().rev() {
                 heap.drop_value(item)?;
             }
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -3951,7 +4166,7 @@ fn eval_vec_method<L: LocalWriter>(
             for item in drained.into_iter().rev() {
                 heap.drop_value(item)?;
             }
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -3978,7 +4193,7 @@ fn eval_vec_method<L: LocalWriter>(
                 HeapObj::Vec(v) => *v = kept,
                 _ => unreachable!(),
             }
-            heap.sync_slot_cost(hid)?;
+            heap.shrink_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2 + (orig_len as u64) / 4,
@@ -3993,24 +4208,33 @@ fn eval_vec_method<L: LocalWriter>(
                     fuel: 2,
                 });
             }
-            let moved = match heap.get_mut(src_hid)? {
-                HeapObj::Vec(v) => std::mem::take(v),
+            if !matches!(heap.get(dst_hid)?, HeapObj::Vec(_)) {
+                return Err(VmError::InvalidBytecode(format!(
+                    "Vec::append dst {:?}",
+                    heap.get(dst_hid)?
+                )));
+            }
+            let src_len = match heap.get(src_hid)? {
+                HeapObj::Vec(v) => v.len(),
                 other => return Err(VmError::InvalidBytecode(format!("Vec::append arg {other:?}"))),
             };
-            heap.sync_slot_cost(src_hid)?;
-            let moved_len = moved.len();
-            let extra = (moved_len as u64)
+            let extra = (src_len as u64)
                 .checked_mul(SLOT_BYTES)
                 .ok_or(VmError::Limit(LimitKind::Memory))?;
             heap.ensure_growth(dst_hid, extra)?;
+            let moved = match heap.get_mut(src_hid)? {
+                HeapObj::Vec(v) => std::mem::take(v),
+                _ => unreachable!(),
+            };
+            heap.shrink_slot_cost(src_hid)?;
             match heap.get_mut(dst_hid)? {
                 HeapObj::Vec(v) => v.extend(moved),
-                other => return Err(VmError::InvalidBytecode(format!("Vec::append dst {other:?}"))),
+                _ => unreachable!(),
             }
             heap.sync_slot_cost(dst_hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
-                fuel: 2 + (moved_len as u64) / 8,
+                fuel: 2 + (src_len as u64) / 8,
             })
         }
         "resize" => {
@@ -4030,21 +4254,33 @@ fn eval_vec_method<L: LocalWriter>(
                     heap.drop_value(item)?;
                 }
                 heap.drop_value(fill_val)?;
+                heap.shrink_slot_cost(hid)?;
                 2
             } else {
                 let extra_count = new_len - old_len;
-                heap.precheck_array_bytes(extra_count, SLOT_BYTES)?;
+                let extra_bytes = (extra_count as u64)
+                    .checked_mul(SLOT_BYTES)
+                    .ok_or(VmError::Limit(LimitKind::Memory))?;
+                heap.ensure_growth(hid, extra_bytes)?;
                 let mut cloned = Vec::with_capacity(extra_count);
                 for _ in 0..(extra_count - 1) {
-                    cloned.push(heap.deep_clone_value(&fill_val)?);
+                    match heap.deep_clone_value(&fill_val) {
+                        Ok(v) => cloned.push(v),
+                        Err(e) => {
+                            for item in cloned {
+                                let _ = heap.drop_value(item);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
                 cloned.push(fill_val);
                 if let HeapObj::Vec(v) = heap.get_mut(hid)? {
                     v.extend(cloned);
                 }
+                heap.sync_slot_cost(hid)?;
                 2 + (extra_count as u64) / 4
             };
-            heap.sync_slot_cost(hid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel,
@@ -4166,7 +4402,15 @@ fn eval_slice_method<L: LocalWriter>(
             let _ = heap.precheck_array_bytes(elems.len(), SLOT_BYTES)?;
             let mut out = Vec::with_capacity(elems.len());
             for e in &elems {
-                out.push(heap.deep_clone_value(e)?);
+                match heap.deep_clone_value(e) {
+                    Ok(v) => out.push(v),
+                    Err(err) => {
+                        for item in out {
+                            let _ = heap.drop_value(item);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             let fuel = 2 + (out.len() as u64) / 8;
             let hid = heap.alloc(HeapObj::Vec(out))?;
@@ -4206,6 +4450,9 @@ fn eval_slice_method<L: LocalWriter>(
                 other => return Err(VmError::InvalidBytecode(format!("Slice::sort on {other:?}"))),
             };
             let n = window.len();
+            if n > 1 {
+                let _ = heap.precheck_array_bytes(n, SLOT_BYTES)?;
+            }
             let fuel = if n <= 1 {
                 2
             } else {
@@ -4419,6 +4666,7 @@ fn fallible_sort_values(
     if n <= 1 {
         return Ok(a);
     }
+    let _ = heap.precheck_array_bytes(n, SLOT_BYTES)?;
     let mut b = a.clone();
     let mut width = 1usize;
     let mut from_a = true;
@@ -4604,30 +4852,40 @@ fn eval_option_method<L: LocalWriter>(
         }
         "take" => {
             let mut_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
+            if !matches!(heap.get(mut_hid)?, HeapObj::Option(_)) {
+                return Err(VmError::InvalidBytecode("expected Option".into()));
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
             let old = match heap.get_mut(mut_hid)? {
                 HeapObj::Option(o) => std::mem::take(o),
-                other => {
-                    return Err(VmError::InvalidBytecode(format!(
-                        "expected Option, got {other:?}"
-                    )));
-                }
+                _ => unreachable!(),
             };
-            heap.sync_slot_cost(mut_hid)?;
-            let ohid = heap.alloc(HeapObj::Option(old))?;
+            *heap.get_mut(ohid)? = HeapObj::Option(old);
+            heap.shrink_slot_cost(mut_hid)?;
             Value::Heap(ohid)
         }
         "replace" => {
             let mut_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
-            let old = match heap.get_mut(mut_hid)? {
-                HeapObj::Option(o) => o.replace(args[0].clone()),
+            let is_some = match heap.get(mut_hid)? {
+                HeapObj::Option(o) => o.is_some(),
                 other => {
                     return Err(VmError::InvalidBytecode(format!(
                         "expected Option, got {other:?}"
                     )));
                 }
             };
+            let ret_cost = BASE_OBJ_BYTES + SLOT_BYTES;
+            heap.precheck_bytes((if !is_some { SLOT_BYTES } else { 0 }).saturating_add(ret_cost))?;
+            if !is_some {
+                heap.ensure_growth(mut_hid, SLOT_BYTES)?;
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
+            let old = match heap.get_mut(mut_hid)? {
+                HeapObj::Option(o) => o.replace(args[0].clone()),
+                _ => unreachable!(),
+            };
+            *heap.get_mut(ohid)? = HeapObj::Option(old);
             heap.sync_slot_cost(mut_hid)?;
-            let ohid = heap.alloc(HeapObj::Option(old))?;
             Value::Heap(ohid)
         }
         _ => {
@@ -4797,7 +5055,7 @@ fn eval_map_method<L: LocalWriter>(
                 heap.drop_value(v)?;
                 heap.drop_value(k)?;
             }
-            heap.sync_slot_cost(mhid)?;
+            heap.shrink_slot_cost(mhid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -4847,11 +5105,22 @@ fn eval_map_method<L: LocalWriter>(
             let k_val = args[0].clone();
             let v_val = args[1].clone();
             let vk = value_to_key(heap, &k_val)?;
-            heap.ensure_growth(mhid, MAP_ENTRY_BYTES)?;
+            let exists = match heap.get(mhid)? {
+                HeapObj::BTreeMap(m) => m.contains_key(&vk),
+                HeapObj::HashMap(m) => m.contains_key(&vk),
+                other => return Err(VmError::InvalidBytecode(format!("Map::insert on {other:?}"))),
+            };
+            let growth = if !exists { MAP_ENTRY_BYTES } else { 0 };
+            let ret_cost = 32u64;
+            heap.precheck_bytes(growth.saturating_add(ret_cost))?;
+            if !exists {
+                heap.ensure_growth(mhid, MAP_ENTRY_BYTES)?;
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
             let removed_pair = match heap.get_mut(mhid)? {
                 HeapObj::BTreeMap(m) => m.insert(vk, (k_val, v_val)),
                 HeapObj::HashMap(m) => m.insert(vk, (k_val, v_val)),
-                other => return Err(VmError::InvalidBytecode(format!("Map::insert on {other:?}"))),
+                _ => unreachable!(),
             };
             let old = match removed_pair {
                 Some((old_k, old_v)) => {
@@ -4860,8 +5129,8 @@ fn eval_map_method<L: LocalWriter>(
                 }
                 None => None,
             };
+            *heap.get_mut(ohid)? = HeapObj::Option(old);
             heap.sync_slot_cost(mhid)?;
-            let ohid = heap.alloc(HeapObj::Option(old))?;
             Ok(MethodAction::Done {
                 val: Value::Heap(ohid),
                 fuel: 3,
@@ -4870,10 +5139,14 @@ fn eval_map_method<L: LocalWriter>(
         "remove" => {
             let mhid = resolve_mut_heap_id(module, heap, locals, receiver)?;
             let vk = lookup_value_to_key(module, heap, locals, &args[0])?;
+            if !matches!(heap.get(mhid)?, HeapObj::BTreeMap(_) | HeapObj::HashMap(_)) {
+                return Err(VmError::InvalidBytecode("Map::remove on non-Map".into()));
+            }
+            let ohid = heap.alloc(HeapObj::Option(None))?;
             let removed_pair = match heap.get_mut(mhid)? {
                 HeapObj::BTreeMap(m) => m.remove(&vk),
                 HeapObj::HashMap(m) => m.remove(&vk),
-                other => return Err(VmError::InvalidBytecode(format!("Map::remove on {other:?}"))),
+                _ => unreachable!(),
             };
             let old = match removed_pair {
                 Some((old_k, old_v)) => {
@@ -4882,8 +5155,8 @@ fn eval_map_method<L: LocalWriter>(
                 }
                 None => None,
             };
-            heap.sync_slot_cost(mhid)?;
-            let ohid = heap.alloc(HeapObj::Option(old))?;
+            *heap.get_mut(ohid)? = HeapObj::Option(old);
+            heap.shrink_slot_cost(mhid)?;
             Ok(MethodAction::Done {
                 val: Value::Heap(ohid),
                 fuel: 3,
@@ -4915,6 +5188,7 @@ fn eval_map_entry_method<L: LocalWriter>(
     heap: &mut GcHeapMut<'_>,
     locals: &mut L,
     method: &str,
+    type_args: &[CheckedTy],
     receiver: &Value,
     args: &[Value],
 ) -> Result<MethodAction, VmError> {
@@ -4952,6 +5226,46 @@ fn eval_map_entry_method<L: LocalWriter>(
                     }
                     HeapObj::HashMap(m) => {
                         m.insert(key.clone(), (key_val, args[0].clone()));
+                    }
+                    _ => unreachable!(),
+                }
+                heap.sync_slot_cost(map_hid)?;
+            } else if let Some(unused) = args.first() {
+                heap.drop_value(unused.clone())?;
+            }
+            Ok(MethodAction::Done {
+                val: Value::Ref(Place {
+                    root: PlaceRoot::Heap(map_hid),
+                    proj: vec![Projection::MapKey(key)],
+                    is_mut: true,
+                }),
+                fuel: 3,
+            })
+        }
+        "or_default" => {
+            let exists = match heap.get(map_hid)? {
+                HeapObj::BTreeMap(m) => m.contains_key(&key),
+                HeapObj::HashMap(m) => m.contains_key(&key),
+                other => return Err(VmError::InvalidBytecode(format!("expected Map, got {other:?}"))),
+            };
+            if !exists {
+                let def_val = if let Some(val_ty) = type_args.first() {
+                    construct_default_value_gc(module, heap, val_ty, 0)?
+                } else {
+                    return Err(VmError::InvalidBytecode(
+                        "MapEntry::or_default missing value type_arg".into(),
+                    ));
+                };
+                if let Err(err) = heap.ensure_growth(map_hid, MAP_ENTRY_BYTES) {
+                    let _ = heap.drop_value(def_val);
+                    return Err(err);
+                }
+                match heap.get_mut(map_hid)? {
+                    HeapObj::BTreeMap(m) => {
+                        m.insert(key.clone(), (key_val, def_val));
+                    }
+                    HeapObj::HashMap(m) => {
+                        m.insert(key.clone(), (key_val, def_val));
                     }
                     _ => unreachable!(),
                 }
@@ -5076,7 +5390,7 @@ fn eval_set_method<L: LocalWriter>(
             for v in drained {
                 heap.drop_value(v)?;
             }
-            heap.sync_slot_cost(shid)?;
+            heap.shrink_slot_cost(shid)?;
             Ok(MethodAction::Done {
                 val: Value::Unit,
                 fuel: 2,
@@ -5086,11 +5400,18 @@ fn eval_set_method<L: LocalWriter>(
             let shid = resolve_mut_heap_id(module, heap, locals, receiver)?;
             let elem = args[0].clone();
             let vk = value_to_key(heap, &elem)?;
-            heap.ensure_growth(shid, 40)?;
+            let (exists, entry_bytes) = match heap.get(shid)? {
+                HeapObj::BTreeSet(s) => (s.contains_key(&vk), 32u64),
+                HeapObj::HashSet(s) => (s.contains_key(&vk), 40u64),
+                other => return Err(VmError::InvalidBytecode(format!("Set::insert on {other:?}"))),
+            };
+            if !exists {
+                heap.ensure_growth(shid, entry_bytes)?;
+            }
             let old = match heap.get_mut(shid)? {
                 HeapObj::BTreeSet(s) => s.insert(vk, elem),
                 HeapObj::HashSet(s) => s.insert(vk, elem),
-                other => return Err(VmError::InvalidBytecode(format!("Set::insert on {other:?}"))),
+                _ => unreachable!(),
             };
             let inserted = if let Some(prev) = old {
                 heap.drop_value(prev)?;
@@ -5130,7 +5451,7 @@ fn eval_set_method<L: LocalWriter>(
             } else {
                 false
             };
-            heap.sync_slot_cost(shid)?;
+            heap.shrink_slot_cost(shid)?;
             Ok(MethodAction::Done {
                 val: Value::Bool(removed),
                 fuel: 3,
@@ -5388,17 +5709,37 @@ fn eval_json_method<L: LocalWriter>(
         "as_i64" => {
             let opt = match jr {
                 JsonRepr::Int(i) => Some(Value::I64(i)),
+                JsonRepr::Float(f)
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                            .contains(&f) =>
+                {
+                    let i = f as i64;
+                    if (i as f64) == f {
+                        Some(Value::I64(i))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             Value::Heap(heap.alloc(HeapObj::Option(opt))?)
         }
         "as_u64" => {
             let opt = match jr {
-                JsonRepr::Int(i) if i >= 0 => Some(Value::U64(i as u64)),
+                JsonRepr::Int(i) => u64::try_from(i).ok().map(Value::U64),
                 JsonRepr::Float(f)
-                    if f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) =>
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && (0.0..18_446_744_073_709_551_616.0).contains(&f) =>
                 {
-                    Some(Value::U64(f as u64))
+                    let u = f as u64;
+                    if (u as f64) == f {
+                        Some(Value::U64(u))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -6313,20 +6654,21 @@ fn eval_weak_method<L: LocalWriter>(
             })
         }
         "upgrade" => {
-            let upgraded = if let Some(hid) = opt_hid {
-                let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? else {
+            let can_upgrade = if let Some(hid) = opt_hid {
+                let HeapObj::RcBox { strong, .. } = heap.get(hid)? else {
                     return Err(VmError::InvalidBytecode("Weak target not RcBox".into()));
                 };
-                if *strong > 0 {
-                    *strong = strong.saturating_add(1);
-                    Some(Value::Rc(hid))
-                } else {
-                    None
-                }
+                *strong > 0
             } else {
-                None
+                false
             };
-            let ohid = heap.alloc(HeapObj::Option(upgraded))?;
+            let ohid = heap.alloc(HeapObj::Option(None))?;
+            if can_upgrade && let Some(hid) = opt_hid {
+                if let HeapObj::RcBox { strong, .. } = heap.get_mut(hid)? {
+                    *strong = strong.saturating_add(1);
+                }
+                *heap.get_mut(ohid)? = HeapObj::Option(Some(Value::Rc(hid)));
+            }
             Ok(MethodAction::Done {
                 val: Value::Heap(ohid),
                 fuel: 2,
@@ -6373,25 +6715,27 @@ fn eval_refcell_method<L: LocalWriter>(
     let cell_hid = resolve_mut_heap_id(module, heap, locals, receiver)?;
     match method {
         "borrow" => {
-            let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? else {
+            let HeapObj::RefCell { borrow_state, .. } = heap.get(cell_hid)? else {
                 return Err(VmError::InvalidBytecode("RefCell::borrow on non-RefCell".into()));
             };
             if *borrow_state < 0 {
                 return Err(vm_panic("RefCell already mutably borrowed"));
             }
-            *borrow_state += 1;
             let ghid = heap.alloc(HeapObj::RefGuard {
                 cell_hid,
                 is_mut: false,
                 active: true,
             })?;
+            if let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? {
+                *borrow_state += 1;
+            }
             Ok(MethodAction::Done {
                 val: Value::RefGuard(ghid),
                 fuel: 2,
             })
         }
         "borrow_mut" => {
-            let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? else {
+            let HeapObj::RefCell { borrow_state, .. } = heap.get(cell_hid)? else {
                 return Err(VmError::InvalidBytecode(
                     "RefCell::borrow_mut on non-RefCell".into(),
                 ));
@@ -6399,78 +6743,102 @@ fn eval_refcell_method<L: LocalWriter>(
             if *borrow_state != 0 {
                 return Err(vm_panic("RefCell already borrowed"));
             }
-            *borrow_state = -1;
             let ghid = heap.alloc(HeapObj::RefGuard {
                 cell_hid,
                 is_mut: true,
                 active: true,
             })?;
+            if let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? {
+                *borrow_state = -1;
+            }
             Ok(MethodAction::Done {
                 val: Value::RefGuard(ghid),
                 fuel: 2,
             })
         }
         "try_borrow" => {
-            let can_borrow = match heap.get_mut(cell_hid)? {
-                HeapObj::RefCell { borrow_state, .. } => {
-                    if *borrow_state < 0 {
-                        false
-                    } else {
-                        *borrow_state += 1;
-                        true
-                    }
-                }
+            let can_borrow = match heap.get(cell_hid)? {
+                HeapObj::RefCell { borrow_state, .. } => *borrow_state >= 0,
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "RefCell::try_borrow on non-RefCell".into(),
                     ));
                 }
             };
-            let res = if can_borrow {
-                let ghid = heap.alloc(HeapObj::RefGuard {
-                    cell_hid,
-                    is_mut: false,
-                    active: true,
-                })?;
-                Ok(Value::RefGuard(ghid))
+            let (inner_obj, inner_cost) = if can_borrow {
+                (
+                    HeapObj::RefGuard {
+                        cell_hid,
+                        is_mut: false,
+                        active: false,
+                    },
+                    32u64,
+                )
             } else {
-                let ehid = heap.alloc(HeapObj::BorrowError)?;
-                Err(Value::Heap(ehid))
+                (HeapObj::BorrowError, 16u64)
             };
-            let rhid = heap.alloc(HeapObj::Result(res))?;
+            heap.precheck_bytes(
+                inner_cost
+                    .saturating_add(BASE_OBJ_BYTES)
+                    .saturating_add(SLOT_BYTES),
+            )?;
+            let inner_hid = heap.alloc(inner_obj)?;
+            let rhid = heap.alloc(HeapObj::Result(Ok(Value::Unit)))?;
+            if can_borrow {
+                if let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? {
+                    *borrow_state += 1;
+                }
+                if let HeapObj::RefGuard { active, .. } = heap.get_mut(inner_hid)? {
+                    *active = true;
+                }
+                *heap.get_mut(rhid)? = HeapObj::Result(Ok(Value::RefGuard(inner_hid)));
+            } else {
+                *heap.get_mut(rhid)? = HeapObj::Result(Err(Value::Heap(inner_hid)));
+            }
             Ok(MethodAction::Done {
                 val: Value::Heap(rhid),
                 fuel: 2,
             })
         }
         "try_borrow_mut" => {
-            let can_borrow = match heap.get_mut(cell_hid)? {
-                HeapObj::RefCell { borrow_state, .. } => {
-                    if *borrow_state != 0 {
-                        false
-                    } else {
-                        *borrow_state = -1;
-                        true
-                    }
-                }
+            let can_borrow = match heap.get(cell_hid)? {
+                HeapObj::RefCell { borrow_state, .. } => *borrow_state == 0,
                 _ => {
                     return Err(VmError::InvalidBytecode(
                         "RefCell::try_borrow_mut on non-RefCell".into(),
                     ));
                 }
             };
-            let res = if can_borrow {
-                let ghid = heap.alloc(HeapObj::RefGuard {
-                    cell_hid,
-                    is_mut: true,
-                    active: true,
-                })?;
-                Ok(Value::RefGuard(ghid))
+            let (inner_obj, inner_cost) = if can_borrow {
+                (
+                    HeapObj::RefGuard {
+                        cell_hid,
+                        is_mut: true,
+                        active: false,
+                    },
+                    32u64,
+                )
             } else {
-                let ehid = heap.alloc(HeapObj::BorrowMutError)?;
-                Err(Value::Heap(ehid))
+                (HeapObj::BorrowMutError, 16u64)
             };
-            let rhid = heap.alloc(HeapObj::Result(res))?;
+            heap.precheck_bytes(
+                inner_cost
+                    .saturating_add(BASE_OBJ_BYTES)
+                    .saturating_add(SLOT_BYTES),
+            )?;
+            let inner_hid = heap.alloc(inner_obj)?;
+            let rhid = heap.alloc(HeapObj::Result(Ok(Value::Unit)))?;
+            if can_borrow {
+                if let HeapObj::RefCell { borrow_state, .. } = heap.get_mut(cell_hid)? {
+                    *borrow_state = -1;
+                }
+                if let HeapObj::RefGuard { active, .. } = heap.get_mut(inner_hid)? {
+                    *active = true;
+                }
+                *heap.get_mut(rhid)? = HeapObj::Result(Ok(Value::RefGuard(inner_hid)));
+            } else {
+                *heap.get_mut(rhid)? = HeapObj::Result(Err(Value::Heap(inner_hid)));
+            }
             Ok(MethodAction::Done {
                 val: Value::Heap(rhid),
                 fuel: 2,

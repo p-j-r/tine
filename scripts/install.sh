@@ -16,7 +16,7 @@ TINE_BASE_URL="${TINE_BASE_URL:-}"
 tmp_dir=""
 stage_bin=""
 
-cleanup() {
+cleanup_paths() {
   if [ -n "${stage_bin:-}" ]; then
     rm -f "$stage_bin" 2>/dev/null || true
   fi
@@ -24,7 +24,21 @@ cleanup() {
     rm -rf "$tmp_dir" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+
+cleanup() {
+  rc=$?
+  sig="${1:-EXIT}"
+  trap - EXIT INT TERM
+  cleanup_paths
+  case "$sig" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    *) exit "$rc" ;;
+  esac
+}
+trap 'cleanup EXIT' EXIT
+trap 'cleanup INT' INT
+trap 'cleanup TERM' TERM
 
 die() {
   printf 'error: %s\n' "$*" >&2
@@ -36,7 +50,7 @@ validate_slug() {
   label="$2"
   [ -n "$val" ] || die "${label} must not be empty"
   case "$val" in
-    *[[:space:]]*|*..*|*\\*)
+    *[[:space:]]*|*..*|*\\*|*"?"*|*"#"*|*"&"*)
       die "invalid ${label}: ${val}"
       ;;
   esac

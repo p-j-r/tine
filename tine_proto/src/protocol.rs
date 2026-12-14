@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use globset::{Glob, GlobMatcher};
+use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -259,11 +259,14 @@ impl VcGrantConfig {
     /// Authorizes a single `cx.vc` method invocation against this host grant before
     /// forwarding it to the brain.
     pub fn authorize(&self, method: &str, args: &JsonValue) -> Result<(), String> {
-        if !self.repos.is_empty()
-            && let Some(repo) = args.get("repo").and_then(|v| v.as_str())
-            && !self.repos.iter().any(|r| r == repo)
-        {
-            return Err(format!("vc repository `{repo}` is not in grant repos"));
+        if !self.repos.is_empty() {
+            let repo = args
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing or non-string `repo` in vc call".to_string())?;
+            if !self.repos.iter().any(|r| r == repo) {
+                return Err(format!("vc repository `{repo}` is not in grant repos"));
+            }
         }
 
         let root = args.get("root").and_then(|v| v.as_str()).unwrap_or(".");
@@ -369,8 +372,102 @@ pub struct FsGrantConfig {
     pub deny: Vec<String>,
 }
 
+const MAX_BRACE_EXPANSIONS: usize = 64;
+
 fn is_glob_pattern(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[') || s.contains(']') || s.contains('{') || s.contains('}')
+}
+
+fn find_top_level_brace(pat: &str) -> Result<Option<(usize, usize, Vec<usize>)>, String> {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut class_start = 0;
+    let mut depth: usize = 0;
+    let mut open_idx: Option<usize> = None;
+    let mut commas = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_class {
+            if b == b']' {
+                let is_first_after_open = i == class_start + 1
+                    || (i == class_start + 2 && matches!(bytes[class_start + 1], b'!' | b'^'));
+                if !is_first_after_open {
+                    in_class = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                class_start = i;
+            }
+            b'{' => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            b',' if depth == 1 => {
+                commas.push(i);
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Err(format!("unmatched `}}` in fs glob pattern `{pat}`"));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    let start = open_idx.expect("open_idx set when depth > 0");
+                    return Ok(Some((start, i, commas)));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if depth > 0 {
+        return Err(format!("unclosed `{{` in fs glob pattern `{pat}`"));
+    }
+    Ok(None)
+}
+
+fn expand_braces(norm_rule: &str, max_patterns: usize) -> Result<Vec<String>, String> {
+    let mut pending = vec![norm_rule.to_string()];
+    let mut out = Vec::new();
+    while let Some(cur) = pending.pop() {
+        let Some((open, close, commas)) = find_top_level_brace(&cur)? else {
+            if out.len() >= max_patterns {
+                return Err(format!(
+                    "fs glob pattern `{norm_rule}` exceeds maximum brace expansion limit ({max_patterns})"
+                ));
+            }
+            out.push(cur);
+            continue;
+        };
+        let prefix = &cur[..open];
+        let suffix = &cur[close + 1..];
+        let alt_count = commas.len() + 1;
+        if out.len() + pending.len() + alt_count > max_patterns {
+            return Err(format!(
+                "fs glob pattern `{norm_rule}` exceeds maximum brace expansion limit ({max_patterns})"
+            ));
+        }
+        let mut branches = Vec::with_capacity(alt_count);
+        let mut prev = open + 1;
+        for comma in commas {
+            branches.push(&cur[prev..comma]);
+            prev = comma + 1;
+        }
+        branches.push(&cur[prev..close]);
+        for branch in branches.into_iter().rev() {
+            pending.push(format!("{prefix}{branch}{suffix}"));
+        }
+    }
+    Ok(out)
 }
 
 fn split_glob_segments(norm: &str) -> Vec<&str> {
@@ -412,34 +509,43 @@ fn literal_segment_prefix(norm_rule: &str) -> Option<String> {
     }
 }
 
-fn strip_trailing_glob_all(norm_rule: &str) -> Option<&str> {
-    if let Some(p) = norm_rule.strip_suffix("/**")
-        && !p.is_empty()
-        && !is_glob_pattern(p)
-    {
-        return Some(p);
+fn strip_trailing_glob_all_raw(norm_rule: &str) -> Option<&str> {
+    let mut s = norm_rule.strip_suffix("/*").unwrap_or(norm_rule);
+    let mut stripped_globstar = false;
+    while let Some(prefix) = s.strip_suffix("/**") {
+        s = prefix;
+        stripped_globstar = true;
     }
-    if let Some(p) = norm_rule.strip_suffix("/*")
-        && !p.is_empty()
-        && !is_glob_pattern(p)
+    if stripped_globstar && !s.is_empty() {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_glob_all(norm_rule: &str) -> Option<&str> {
+    strip_trailing_glob_all_raw(norm_rule).filter(|p| !is_glob_pattern(p))
+}
+
+fn strip_global_ext_suffix(norm_rule: &str) -> Option<(&str, bool)> {
+    if let Some(rest) = norm_rule.strip_prefix("**/*")
+        && !rest.is_empty()
+        && !rest.contains('/')
+        && !is_glob_pattern(rest)
     {
-        return Some(p);
+        return Some((rest, true));
+    }
+    if let Some(rest) = norm_rule.strip_prefix('*')
+        && !rest.is_empty()
+        && !rest.contains('/')
+        && !is_glob_pattern(rest)
+    {
+        return Some((rest, false));
     }
     None
 }
 
-fn strip_global_ext_suffix(norm_rule: &str) -> Option<&str> {
-    let rest = norm_rule
-        .strip_prefix("**/*")
-        .or_else(|| norm_rule.strip_prefix('*'))?;
-    if rest.is_empty() || rest.contains('/') || is_glob_pattern(rest) {
-        None
-    } else {
-        Some(rest)
-    }
-}
-
-fn strip_prefix_ext_glob(norm_rule: &str) -> Option<(&str, &str)> {
+fn strip_prefix_ext_glob(norm_rule: &str) -> Option<(&str, &str, bool)> {
     if let Some((prefix, suffix)) = norm_rule.split_once("/**/*")
         && !prefix.is_empty()
         && !is_glob_pattern(prefix)
@@ -447,7 +553,7 @@ fn strip_prefix_ext_glob(norm_rule: &str) -> Option<(&str, &str)> {
         && !suffix.contains('/')
         && !is_glob_pattern(suffix)
     {
-        return Some((prefix, suffix));
+        return Some((prefix, suffix, true));
     }
     if let Some((prefix, suffix)) = norm_rule.split_once("/*")
         && !prefix.is_empty()
@@ -456,7 +562,7 @@ fn strip_prefix_ext_glob(norm_rule: &str) -> Option<(&str, &str)> {
         && !suffix.contains('/')
         && !is_glob_pattern(suffix)
     {
-        return Some((prefix, suffix));
+        return Some((prefix, suffix, false));
     }
     None
 }
@@ -473,9 +579,17 @@ fn compile_fs_rules(rules: &[String]) -> Result<Vec<CompiledFsRule>, String> {
     let mut out = Vec::with_capacity(rules.len());
     for raw in rules {
         let norm = FsGrantConfig::normalize_rule(raw)?;
-        out.push(CompiledFsRule::compile(norm)?);
+        let expanded = expand_braces(&norm, MAX_BRACE_EXPANSIONS)?;
+        for branch in expanded {
+            let branch_norm = FsGrantConfig::normalize_rule(&branch)?;
+            out.push(CompiledFsRule::compile(branch_norm)?);
+        }
     }
     Ok(out)
+}
+
+fn is_single_segment_rule(norm_rule: &str) -> bool {
+    !norm_rule.is_empty() && !norm_rule.contains('/') && norm_rule != "**"
 }
 
 fn rule_covers(parent: &str, child: &str) -> bool {
@@ -483,7 +597,7 @@ fn rule_covers(parent: &str, child: &str) -> bool {
         return true;
     }
     if child.is_empty() {
-        return matches!(parent, "**" | "**/*" | "*");
+        return matches!(parent, "**" | "**/*");
     }
     if !is_glob_pattern(parent) {
         if !is_glob_pattern(child) {
@@ -493,25 +607,38 @@ fn rule_covers(parent: &str, child: &str) -> bool {
             .is_some_and(|cl| prefix_covers_norm(parent, &cl));
     }
 
-    if matches!(parent, "**" | "**/*" | "*") {
+    if matches!(parent, "**" | "**/*") {
         return true;
+    }
+    if parent == "*" {
+        return is_single_segment_rule(child);
     }
 
     if let Some(parent_prefix) = strip_trailing_glob_all(parent) {
         return child.starts_with(&format!("{parent_prefix}/"));
     }
 
-    if let Some((parent_prefix, ext)) = strip_prefix_ext_glob(parent)
+    if let Some(parent_prefix) = parent.strip_suffix("/*")
+        && !parent_prefix.is_empty()
+        && !is_glob_pattern(parent_prefix)
         && is_glob_pattern(child)
-        && child.starts_with(&format!("{parent_prefix}/"))
-        && child.ends_with(ext)
+        && let Some(rest) = child.strip_prefix(&format!("{parent_prefix}/"))
+        && is_single_segment_rule(rest)
     {
         return true;
     }
 
-    if let Some(ext) = strip_global_ext_suffix(parent)
-        && is_glob_pattern(child)
+    if let Some((parent_prefix, ext, recursive)) = strip_prefix_ext_glob(parent)
+        && let Some(rest) = child.strip_prefix(&format!("{parent_prefix}/"))
+        && rest.ends_with(ext)
+        && (recursive || is_single_segment_rule(rest))
+    {
+        return true;
+    }
+
+    if let Some((ext, recursive)) = strip_global_ext_suffix(parent)
         && child.ends_with(ext)
+        && (recursive || is_single_segment_rule(child))
     {
         return true;
     }
@@ -519,17 +646,47 @@ fn rule_covers(parent: &str, child: &str) -> bool {
     false
 }
 
+fn rule_literal_ancestors_hit_deny(deny: &CompiledFsRule, child_rule: &str) -> bool {
+    let prefix_owned;
+    let target = if !is_glob_pattern(child_rule) {
+        child_rule
+    } else if let Some(prefix) = literal_segment_prefix(child_rule) {
+        prefix_owned = prefix;
+        &prefix_owned
+    } else {
+        return false;
+    };
+    if target.is_empty() {
+        return deny.matches("");
+    }
+    let mut cur = String::new();
+    for seg in target.split('/') {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if deny.matches(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
 fn rule_hits_deny(compiled_deny: &[CompiledFsRule], child_rule: &str) -> bool {
     compiled_deny.iter().any(|d| {
         rule_covers(d.norm(), child_rule)
-            || (!is_glob_pattern(child_rule) && d.matches(child_rule))
+            || rule_literal_ancestors_hit_deny(d, child_rule)
             || d.covers_subtree(child_rule)
     })
 }
 
+fn has_leading_wildcard(norm_rule: &str) -> bool {
+    norm_rule.split('/').next().is_some_and(is_glob_pattern)
+}
+
 #[derive(Debug, Clone)]
 enum SegmentMatcher {
-    Wildcard,
+    GlobStar,
     Literal(String),
     SingleGlob(GlobMatcher),
 }
@@ -549,15 +706,19 @@ impl CompiledFsRule {
         if !is_glob_pattern(&norm) {
             return Ok(Self::Literal(norm));
         }
-        let matcher = Glob::new(&norm)
+        let matcher = GlobBuilder::new(&norm)
+            .literal_separator(true)
+            .build()
             .map_err(|e| format!("invalid fs glob pattern `{norm}`: {e}"))?
             .compile_matcher();
         let mut segments = Vec::new();
-        for seg in split_glob_segments(&norm) {
-            if seg.contains('*') || (seg.contains('{') && seg.contains('/')) {
-                segments.push(SegmentMatcher::Wildcard);
+        for seg in norm.split('/') {
+            if seg == "**" {
+                segments.push(SegmentMatcher::GlobStar);
             } else if is_glob_pattern(seg) {
-                let seg_matcher = Glob::new(seg)
+                let seg_matcher = GlobBuilder::new(seg)
+                    .literal_separator(true)
+                    .build()
                     .map_err(|e| format!("invalid fs glob segment `{seg}` in `{norm}`: {e}"))?
                     .compile_matcher();
                 segments.push(SegmentMatcher::SingleGlob(seg_matcher));
@@ -589,11 +750,28 @@ impl CompiledFsRule {
         match self {
             Self::Literal(p) => prefix_covers_norm(p, norm_dir),
             Self::Glob { norm, matcher, .. } => {
-                if matcher.is_match(norm_dir) || matches!(norm.as_str(), "*" | "**" | "**/*") {
+                if matcher.is_match(norm_dir) || matches!(norm.as_str(), "**" | "**/*") {
                     return true;
                 }
                 if let Some(prefix) = strip_trailing_glob_all(norm) {
                     return prefix_covers_norm(prefix, norm_dir);
+                }
+                if let Some(glob_prefix) = strip_trailing_glob_all_raw(norm)
+                    && let Ok(glob) = GlobBuilder::new(glob_prefix).literal_separator(true).build()
+                {
+                    let prefix_matcher = glob.compile_matcher();
+                    if !norm_dir.is_empty() {
+                        let mut cur = String::new();
+                        for seg in norm_dir.split('/') {
+                            if !cur.is_empty() {
+                                cur.push('/');
+                            }
+                            cur.push_str(seg);
+                            if prefix_matcher.is_match(&cur) {
+                                return true;
+                            }
+                        }
+                    }
                 }
                 false
             }
@@ -615,23 +793,43 @@ impl CompiledFsRule {
                 if matcher.is_match(norm_dir) {
                     return true;
                 }
-                for (idx, dseg) in norm_dir.split('/').enumerate() {
-                    match segments.get(idx) {
-                        Some(SegmentMatcher::Wildcard) => return true,
-                        Some(SegmentMatcher::Literal(lit)) => {
-                            if dseg != lit {
-                                return false;
+                let dsegs: Vec<&str> = norm_dir.split('/').collect();
+                let m = dsegs.len();
+                let mut dp = vec![false; m + 1];
+                dp[0] = true;
+                for rseg in segments {
+                    let mut next = vec![false; m + 1];
+                    match rseg {
+                        SegmentMatcher::GlobStar => {
+                            let mut seen = false;
+                            for j in 0..=m {
+                                if dp[j] {
+                                    seen = true;
+                                }
+                                next[j] = seen;
                             }
                         }
-                        Some(SegmentMatcher::SingleGlob(seg_matcher)) => {
-                            if !seg_matcher.is_match(dseg) {
-                                return false;
+                        SegmentMatcher::Literal(lit) => {
+                            for j in 0..m {
+                                if dp[j] && dsegs[j] == lit {
+                                    next[j + 1] = true;
+                                }
                             }
                         }
-                        None => return false,
+                        SegmentMatcher::SingleGlob(seg_matcher) => {
+                            for j in 0..m {
+                                if dp[j] && seg_matcher.is_match(dsegs[j]) {
+                                    next[j + 1] = true;
+                                }
+                            }
+                        }
+                    }
+                    dp = next;
+                    if dp[m] {
+                        return true;
                     }
                 }
-                true
+                false
             }
         }
     }
@@ -735,31 +933,15 @@ impl CompiledFsGrant {
         self.rw.iter().any(|r| r.can_dir_match(norm_dir))
     }
 
-    /// Returns `true` if any `deny` rule explicitly targets a static path inside `norm_dir`.
+    /// Returns `true` if any `deny` rule may affect paths inside `norm_dir` (including
+    /// leading-wildcard denies or glob denies that can match under `norm_dir/...`).
     pub fn has_deny_inside_dir(&self, norm_dir: &str) -> bool {
         if self.is_subtree_denied(norm_dir) {
             return true;
         }
-        self.deny.iter().any(|d| {
-            let lit = match d {
-                CompiledFsRule::Literal(p) => Some(p.as_str()),
-                CompiledFsRule::Glob { norm, .. } => {
-                    // Check leading literal segment prefix of glob deny rules (e.g. `out/secret/*.key`).
-                    if norm_dir.is_empty() {
-                        Some(norm.as_str())
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(p) = lit {
-                return norm_dir.is_empty() || p.starts_with(&format!("{norm_dir}/"));
-            }
-            if let Some(prefix) = literal_segment_prefix(d.norm()) {
-                return prefix == norm_dir || prefix.starts_with(&format!("{norm_dir}/"));
-            }
-            false
-        })
+        self.deny
+            .iter()
+            .any(|d| has_leading_wildcard(d.norm()) || d.can_dir_match(norm_dir))
     }
 }
 
@@ -1004,20 +1186,33 @@ impl GrantConfig {
             return Err("cannot widen or redirect work_dir grant".to_string());
         }
 
-        if let (Some(p_ov), Some(c_ov)) = (&self.work_overlay, &child.work_overlay) {
-            if c_ov.max_bytes > p_ov.max_bytes {
-                return Err("cannot widen work_overlay max_bytes".to_string());
+        let work_overlay = match (&self.work_overlay, &child.work_overlay) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err("cannot widen or enable work_overlay when parent grant has none".to_string());
             }
-            if c_ov.max_entries > p_ov.max_entries {
-                return Err("cannot widen work_overlay max_entries".to_string());
+            (Some(p_ov), None) => Some(p_ov.clone()),
+            (Some(p_ov), Some(c_ov)) => {
+                if c_ov.max_bytes > p_ov.max_bytes {
+                    return Err("cannot widen work_overlay max_bytes".to_string());
+                }
+                if c_ov.max_entries > p_ov.max_entries {
+                    return Err("cannot widen work_overlay max_entries".to_string());
+                }
+                if p_ov.verify_base_hash && !c_ov.verify_base_hash {
+                    return Err("cannot disable work_overlay verify_base_hash".to_string());
+                }
+                if c_ov.base_dir.is_some() && p_ov.base_dir != c_ov.base_dir {
+                    return Err("cannot redirect work_overlay base_dir".to_string());
+                }
+                Some(OverlayGrantConfig {
+                    base_dir: c_ov.base_dir.clone().or_else(|| p_ov.base_dir.clone()),
+                    max_bytes: p_ov.max_bytes.min(c_ov.max_bytes),
+                    max_entries: p_ov.max_entries.min(c_ov.max_entries),
+                    verify_base_hash: p_ov.verify_base_hash || c_ov.verify_base_hash,
+                })
             }
-            if p_ov.verify_base_hash && !c_ov.verify_base_hash {
-                return Err("cannot disable work_overlay verify_base_hash".to_string());
-            }
-            if c_ov.base_dir.is_some() && p_ov.base_dir != c_ov.base_dir {
-                return Err("cannot redirect work_overlay base_dir".to_string());
-            }
-        }
+        };
 
         let fs = match (&self.fs, &child.fs) {
             (Some(p), Some(c)) => Some(p.attenuate(c)?),
@@ -1029,7 +1224,24 @@ impl GrantConfig {
         let vc = match (&self.vc, &child.vc) {
             (Some(p), Some(c)) => Some(p.attenuate(c)?),
             (Some(p), None) => Some(p.clone()),
-            (None, Some(c)) => Some(c.clone()),
+            (None, Some(c)) => {
+                let default_parent = VcGrantConfig {
+                    repos: Vec::new(),
+                    ro: if parent_eff.has(CapProfile::VC) {
+                        vec![".".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    rw: if parent_eff.allows_vc_write() {
+                        vec![".".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    deny: Vec::new(),
+                    protected_paths: default_protected_vc_paths(),
+                };
+                Some(default_parent.attenuate(c)?)
+            }
             (None, None) => None,
         };
 
@@ -1037,7 +1249,7 @@ impl GrantConfig {
             profile: Some(child_eff),
             repo_dir: child.repo_dir.clone(),
             work_dir: child.work_dir.clone(),
-            work_overlay: child.work_overlay.clone().or_else(|| self.work_overlay.clone()),
+            work_overlay,
             allow_exec: child.allow_exec && self.allow_exec,
             allow_agents: child.allow_agents && self.allow_agents,
             allow_judge: child.allow_judge && self.allow_judge,
@@ -1230,4 +1442,66 @@ pub struct ModuleReplyMsg {
     pub blake3_hash: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompiledFsRule, expand_braces, rule_covers, strip_trailing_glob_all};
+
+    #[test]
+    fn fs_glob_internal_helpers_work_uniformly() {
+        assert_eq!(strip_trailing_glob_all("dir/**/*"), Some("dir"));
+        assert_eq!(strip_trailing_glob_all("dir/**"), Some("dir"));
+        assert_eq!(strip_trailing_glob_all("dir/**/**"), Some("dir"));
+        assert_eq!(strip_trailing_glob_all("dir/**/**/*"), Some("dir"));
+        assert_eq!(strip_trailing_glob_all("a/b/**/*"), Some("a/b"));
+        assert_eq!(strip_trailing_glob_all("dir/*"), None);
+        assert_eq!(strip_trailing_glob_all("**/*"), None);
+        assert_eq!(strip_trailing_glob_all("**"), None);
+        assert_eq!(strip_trailing_glob_all("*/**/*"), None);
+
+        assert_eq!(expand_braces("{a/b,c}", 64).unwrap(), vec!["a/b", "c"]);
+        assert_eq!(
+            expand_braces("src/{a/b,c}/*.rs", 64).unwrap(),
+            vec!["src/a/b/*.rs", "src/c/*.rs"]
+        );
+
+        let dir_globstar = CompiledFsRule::compile("dir/**".to_string()).unwrap();
+        assert!(!dir_globstar.matches("dir"));
+        assert!(dir_globstar.matches("dir/a"));
+        assert!(dir_globstar.matches("dir/a/b"));
+        assert!(dir_globstar.can_dir_match("dir"));
+        assert!(dir_globstar.covers_subtree("dir"));
+
+        let leading_globstar = CompiledFsRule::compile("**/a".to_string()).unwrap();
+        assert!(leading_globstar.matches("a"));
+        assert!(leading_globstar.matches("x/y/a"));
+        assert!(leading_globstar.can_dir_match("x/y"));
+
+        let mid_globstar = CompiledFsRule::compile("a/**/b".to_string()).unwrap();
+        assert!(mid_globstar.matches("a/b"));
+        assert!(mid_globstar.matches("a/x/y/b"));
+        assert!(mid_globstar.can_dir_match("a/x"));
+
+        let seg_globstar = CompiledFsRule::compile("src/a**b".to_string()).unwrap();
+        assert!(seg_globstar.matches("src/axxb"));
+        assert!(!seg_globstar.matches("src/a/x/b"));
+
+        assert!(rule_covers("dir/**/*", "dir/sub/a.rs"));
+        assert!(rule_covers("dir/**/*", "dir/sub"));
+        assert!(!rule_covers("dir/**/*", "dir"));
+        assert!(!rule_covers("dir/**", "dir"));
+        assert!(rule_covers("dir/**", "dir/sub"));
+        assert!(rule_covers("*", "foo.txt"));
+        assert!(rule_covers("*", "*.rs"));
+        assert!(!rule_covers("*", "src/foo.txt"));
+        assert!(!rule_covers("*", "**"));
+        assert!(!rule_covers("*", "**/*"));
+        assert!(rule_covers("**", "src/a/b.rs"));
+        assert!(rule_covers("**/*", "src/a/b.rs"));
+        assert!(rule_covers("src/**/*.rs", "src/main.rs"));
+        assert!(rule_covers("src/*.rs", "src/main.rs"));
+        assert!(!rule_covers("src/*.rs", "src/sub/main.rs"));
+        assert!(!rule_covers("dir/*", "dir/sub"));
+    }
 }

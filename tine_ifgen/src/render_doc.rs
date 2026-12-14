@@ -34,7 +34,7 @@ pub fn render_rust_tool_doc_for_profile(iface: &CxInterface, profile: CapProfile
     out.push_str("## Tine Rust Subset Overview\n\n");
     out.push_str(
         "- **Capability-only I/O:** No ambient `std::fs`, `std::env`, `std::net`, `std::process`, `std::time`, threads/`Arc`/`Mutex`/`atomics`, raw pointer casts, `{:p}`, or `unsafe`. All external effects go through `cx`.\n\
-         - **Primitives & prelude (`use tine_std::prelude::*;`):** Supports `bool`, `char`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, and `()`. Prelude exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `Regex`, `Match`, `Captures`, `Future`, `IntoFuture`, `JoinAllItem`, `JoinAnyItem`, `join_all`, `join_any`, and all `Cx` capability/companion types.\n\
+         - **Primitives & prelude (`use tine_std::prelude::*;`):** Supports `bool`, `char`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, and `()`. Prelude exports `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `Result`, `TineError`, `JsonValue`, `TineJson`, `from_json`, `from_json_str`, `to_json`, `to_json_string`, `parent_dir`, `Regex`, `Match`, `Captures`, `assert_matches!`, `JoinAllItem`, `JoinAnyItem`, `join_all`, `join_any`, and all `Cx` capability/companion types (`Future` and `IntoFuture` are not in the prelude — import `use std::future::{Future, IntoFuture};` when needed).\n\
          - **Additional `tine_std` & allowed `std` modules:** `tine_std::{csv, diff, hash, path}`, `std::fmt` (`Display`, `Debug`, `Formatter` padding/alignment/precision and `debug_struct`/`debug_tuple`/`debug_list`/`debug_set`/`debug_map`), `std::iter` (`Iterator`, `IntoIterator`, `FromIterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `once`/`repeat`/`empty`/`from_fn`/`successors`), `std::ops` (arithmetic/bitwise/assign ops, `Index`, `IndexMut`), `std::error::Error` (with `?` -> `TineError` via `From`), `std::rc::{Rc, Weak}`, `std::cell::{RefCell, Cell}`, `std::future::{Future, IntoFuture}`, `std::cmp::Ordering`, and `std::str::FromStr`.\n\
          - **Async & control flow:** `async`/`await`, `async {}`, `async move {}`, `async ||`, `async move ||`, `.await` inside closures/blocks, futures as values (`Vec`), `AgentHandle::into_future`, and generic `join_all`/`join_any` over `AgentHandle` or `Future` values (with deterministic `0..n` polling from index `0` each round). Standard `println!` / `eprintln!` / `print!` / `format!` / `write!` / `writeln!` / `vec!` / `matches!` / `assert!` / `panic!` macros and harmless attributes (`#[inline]`, `#[must_use]`, `#[cold]`, `#[doc]`, `#[warn]`, `#[expect]`, `#[allow]`, `#[non_exhaustive]`, `#[rustfmt::skip]`, `#[clippy::...]`) are supported.\n\
          - **Types & borrows:** Structs, enums, `impl` blocks, user traits, `&self`/`&mut self` reference-returning getters, private `impl Iterator<Item = T>` helpers, and single-threaded `Rc`/`Weak`/`RefCell`/`Cell` are supported without explicit `'a` lifetimes.\n\n",
@@ -65,15 +65,7 @@ pub fn render_rust_tool_doc_for_profile(iface: &CxInterface, profile: CapProfile
         out.push_str("| --- | --- | --- | --- |\n");
         for field in &active_cx_fields {
             let routing = field.routing.map(|r| r.as_str()).unwrap_or("unknown");
-            let ty_doc = iface
-                .find_cap_type(&field.ty)
-                .map(|t| first_sentence(&t.doc))
-                .unwrap_or_default();
-            let desc = if !field.doc.is_empty() {
-                first_sentence(&field.doc)
-            } else {
-                ty_doc
-            };
+            let desc = cx_field_description(iface, field);
             let _ = writeln!(
                 out,
                 "| `cx.{}` | `{}` | `{}` | {} |",
@@ -460,8 +452,38 @@ fn format_free_fn_signature(free_fn: &FreeFnSpec) -> String {
     )
 }
 
+fn cx_field_description(iface: &CxInterface, field: &FieldSpec) -> String {
+    if !field.doc.is_empty() {
+        return first_sentence(&field.doc);
+    }
+    match (field.name.as_str(), field.ty.as_str()) {
+        ("repo", "Dir") => {
+            "Read-only local workspace directory capability (`cx.repo`; enabled by `--repo`, `--fixture`, `--profile local`, or `grant.repo_dir`).".to_string()
+        }
+        ("work", "Dir") => "Read-write scratch directory capability (`cx.work`).".to_string(),
+        _ => iface
+            .find_cap_type(&field.ty)
+            .map(|t| first_sentence(&t.doc))
+            .unwrap_or_default(),
+    }
+}
+
 fn first_sentence(doc: &str) -> String {
-    collapse_whitespace(doc)
+    let collapsed = collapse_whitespace(doc);
+    let mut in_backticks = false;
+    for (idx, ch) in collapsed.char_indices() {
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if !in_backticks && ch == '.' {
+            let rest = &collapsed[idx + 1..];
+            if rest.is_empty() || rest.starts_with(' ') {
+                return collapsed[..=idx].to_string();
+            }
+        }
+    }
+    collapsed
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -474,7 +496,7 @@ fn escape_table_cell(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_type_idents, render_rust_tool_doc_for_profile};
+    use super::{extract_type_idents, first_sentence, render_rust_tool_doc_for_profile};
     use crate::{
         CapRouting, CapTypeSpec, CxInterface, EnumVariantSpec, FieldSpec, FreeFnSpec, MethodSpec,
         ParamSpec, ReceiverKind,
@@ -654,5 +676,59 @@ mod tests {
         assert!(local_doc.contains("### `HopOneEnum`"));
         assert!(local_doc.contains("### `HopTwoStruct`"));
         assert!(local_doc.contains("### `HopThreeLeaf`"));
+    }
+
+    #[test]
+    fn first_sentence_extracts_first_sentence_respecting_backticks_and_versions() {
+        assert_eq!(first_sentence(""), "");
+        assert_eq!(first_sentence("Single sentence."), "Single sentence.");
+        assert_eq!(
+            first_sentence("First sentence.\nSecond sentence here."),
+            "First sentence."
+        );
+        assert_eq!(
+            first_sentence("Uses `cx.vc` and `a. b` in v0.3.0. Second sentence."),
+            "Uses `cx.vc` and `a. b` in v0.3.0."
+        );
+        assert_eq!(first_sentence("No trailing period"), "No trailing period");
+    }
+
+    #[test]
+    fn repo_and_work_fields_render_distinct_descriptions_and_accurate_prelude() {
+        let iface = CxInterface {
+            cx_doc: "Root.".to_string(),
+            cx_fields: vec![
+                FieldSpec {
+                    name: "repo".to_string(),
+                    ty: "Dir".to_string(),
+                    routing: Some(CapRouting::Local),
+                    doc: String::new(),
+                },
+                FieldSpec {
+                    name: "work".to_string(),
+                    ty: "Dir".to_string(),
+                    routing: Some(CapRouting::Local),
+                    doc: String::new(),
+                },
+            ],
+            cap_types: vec![CapTypeSpec {
+                name: "Dir".to_string(),
+                doc: "Generic Dir doc. Extra details.".to_string(),
+                is_capability: true,
+                is_enum: false,
+                routing: Some(CapRouting::Local),
+                fields: Vec::new(),
+                variants: Vec::new(),
+                methods: Vec::new(),
+            }],
+            free_fns: Vec::new(),
+        };
+        let doc = render_rust_tool_doc_for_profile(&iface, CapProfile::ALL);
+        assert!(doc.contains("`parent_dir`"));
+        assert!(doc.contains("`assert_matches!`"));
+        assert!(doc.contains("use std::future::{Future, IntoFuture};"));
+        assert!(doc.contains("`Future` and `IntoFuture` are not in the prelude"));
+        assert!(doc.contains("Read-only local workspace directory capability"));
+        assert!(doc.contains("Read-write scratch directory capability"));
     }
 }

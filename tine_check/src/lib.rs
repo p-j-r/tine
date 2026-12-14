@@ -1,5 +1,5 @@
 //! `tine_check` — Tine T1 subset linter, T2 full type/trait/exhaustiveness checker,
-//! local borrow checker, async lowering, T7 shared module resolver, and purity analyzer.
+//! local borrow checker, T7 shared module resolver, and monomorphization pass.
 
 pub mod generated_caps;
 

@@ -53,8 +53,37 @@ pub fn monomorphize_and_verify(
     mono.enqueue_non_generic_fns();
     mono.drain_worklist();
 
-    // Also validate any uncalled generic functions polymorphically (exhaustiveness + borrow)
+    // Snapshot concrete tables before polymorphic validation of uncalled generic templates.
+    let saved_structs_len = mono.structs.len();
+    let saved_enums_len = mono.enums.len();
+    let saved_traits_len = mono.traits.len();
+    let saved_vtables_len = mono.vtables.len();
+    let saved_functions_len = mono.functions.len();
+    let saved_closures_len = mono.closures.len();
+
     let uncalled_generic_fns = mono.lower_uncalled_generic_templates();
+    if !uncalled_generic_fns.is_empty() {
+        let mut temp_prog = CheckedProgram {
+            structs: mono.structs.clone(),
+            enums: mono.enums.clone(),
+            traits: mono.traits.clone(),
+            vtables: mono.vtables.clone(),
+            functions: uncalled_generic_fns,
+            closures: mono.closures.clone(),
+            consts: Vec::new(),
+            entry_fn: None,
+        };
+        check_exhaustiveness_program(&temp_prog, mono.diags);
+        borrow_check_program(&temp_prog, mono.diags);
+        let _ = &mut temp_prog;
+    }
+
+    mono.structs.truncate(saved_structs_len);
+    mono.enums.truncate(saved_enums_len);
+    mono.traits.truncate(saved_traits_len);
+    mono.vtables.truncate(saved_vtables_len);
+    mono.functions.truncate(saved_functions_len);
+    mono.closures.truncate(saved_closures_len);
 
     let mut program = CheckedProgram {
         structs: mono.structs,
@@ -69,22 +98,6 @@ pub fn monomorphize_and_verify(
 
     // Exhaustiveness & refutability checking across concrete functions & closures
     check_exhaustiveness_program(&program, diags);
-    // And across uncalled generic templates
-    if !uncalled_generic_fns.is_empty() {
-        let mut temp_prog = CheckedProgram {
-            structs: program.structs.clone(),
-            enums: program.enums.clone(),
-            traits: program.traits.clone(),
-            vtables: program.vtables.clone(),
-            functions: uncalled_generic_fns,
-            closures: program.closures.clone(),
-            consts: Vec::new(),
-            entry_fn: None,
-        };
-        check_exhaustiveness_program(&temp_prog, diags);
-        borrow_check_program(&temp_prog, diags);
-        let _ = &mut temp_prog;
-    }
 
     // Local borrow checking (T0201–T0205)
     borrow_check_program(&program, diags);
@@ -142,6 +155,7 @@ struct SubstCtx {
     generics: Vec<CheckedTy>,
     self_ty: Option<CheckedTy>,
     opaque_mode: bool,
+    allow_opaque_mono: bool,
 }
 
 impl<'a> Monomorphizer<'a> {
@@ -155,6 +169,7 @@ impl<'a> Monomorphizer<'a> {
                 generics: Vec::new(),
                 self_ty: None,
                 opaque_mode: true,
+                allow_opaque_mono: false,
             };
             let methods = rtr
                 .methods
@@ -187,6 +202,7 @@ impl<'a> Monomorphizer<'a> {
             generics: Vec::new(),
             self_ty: None,
             opaque_mode: false,
+            allow_opaque_mono: false,
         };
         for rcid in cids {
             let rc = self.inferred.raw.consts[rcid.0].clone();
@@ -221,6 +237,7 @@ impl<'a> Monomorphizer<'a> {
             generics: Vec::new(),
             self_ty: None,
             opaque_mode: false,
+            allow_opaque_mono: false,
         };
         for fid in fids {
             let (has_body, has_gp, owner_self_ty, span) = {
@@ -317,6 +334,7 @@ impl<'a> Monomorphizer<'a> {
                                 generics: type_args.clone(),
                                 self_ty: None,
                                 opaque_mode: false,
+                                allow_opaque_mono: false,
                             };
                             self.lower_ty(t, &s, f_span)
                         })
@@ -325,6 +343,7 @@ impl<'a> Monomorphizer<'a> {
                         generics: type_args,
                         self_ty: effective_self,
                         opaque_mode: false,
+                        allow_opaque_mono: false,
                     };
                     let checked_fn = self.lower_fn_body(raw_id, out_id, &subst);
                     self.functions[out_id.0] = checked_fn;
@@ -375,10 +394,12 @@ impl<'a> Monomorphizer<'a> {
                         generics: generics.clone(),
                         self_ty: None,
                         opaque_mode: true,
+                        allow_opaque_mono: true,
                     };
                     self.lower_ty(t, &s, f_span)
                 }),
                 opaque_mode: true,
+                allow_opaque_mono: true,
             };
             out.push(self.lower_fn_body(fid, FnId(0), &subst));
         }
@@ -449,8 +470,6 @@ impl<'a> Monomorphizer<'a> {
         for l in &mut locals {
             l.ty = remap_closure_ids_in_ty(&l.ty, &self.current_closure_map);
         }
-        self.current_closure_map = prev_cl_map;
-        self.current_ret_ty = prev_ret;
         // Append any new VarIds created inside pattern bindings during lowering
         for (&raw_vid, &mapped_vid) in &var_map {
             if !locals.iter().any(|l| l.id == mapped_vid)
@@ -466,6 +485,8 @@ impl<'a> Monomorphizer<'a> {
                 });
             }
         }
+        self.current_closure_map = prev_cl_map;
+        self.current_ret_ty = prev_ret;
 
         if keep_body {
             self.inferred.fn_bodies.insert(raw_id, body_inf);
@@ -523,10 +544,12 @@ impl<'a> Monomorphizer<'a> {
 
         if self.mono_depth < MAX_MONO_DEPTH {
             self.mono_depth += 1;
+            let has_opaque = args.iter().any(checked_ty_contains_opaque);
             let subst = SubstCtx {
                 generics: args.clone(),
                 self_ty: Some(CheckedTy::Struct(id)),
-                opaque_mode: false,
+                opaque_mode: has_opaque,
+                allow_opaque_mono: has_opaque,
             };
             let kind = match &sdef.kind {
                 RawStructKind::Named(fields) => CheckedStructKind::Named(
@@ -573,18 +596,20 @@ impl<'a> Monomorphizer<'a> {
                 span: sdef.span,
             };
             let concrete_ty = CheckedTy::Struct(id);
-            let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
-            let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
-            let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
-            let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
-            let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
-            let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
-            self.structs[id.0].display_fn = display_fn;
-            self.structs[id.0].debug_fn = debug_fn;
-            self.structs[id.0].error_source_fn = error_source_fn;
-            self.structs[id.0].iter_next_fn = iter_next_fn;
-            self.structs[id.0].iter_next_back_fn = iter_next_back_fn;
-            self.structs[id.0].iter_len_fn = iter_len_fn;
+            if !has_opaque {
+                let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
+                let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
+                let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
+                let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
+                let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
+                let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
+                self.structs[id.0].display_fn = display_fn;
+                self.structs[id.0].debug_fn = debug_fn;
+                self.structs[id.0].error_source_fn = error_source_fn;
+                self.structs[id.0].iter_next_fn = iter_next_fn;
+                self.structs[id.0].iter_next_back_fn = iter_next_back_fn;
+                self.structs[id.0].iter_len_fn = iter_len_fn;
+            }
             self.mono_depth -= 1;
         }
         id
@@ -621,10 +646,12 @@ impl<'a> Monomorphizer<'a> {
 
         if self.mono_depth < MAX_MONO_DEPTH {
             self.mono_depth += 1;
+            let has_opaque = args.iter().any(checked_ty_contains_opaque);
             let subst = SubstCtx {
                 generics: args.clone(),
                 self_ty: Some(CheckedTy::Enum(id)),
-                opaque_mode: false,
+                opaque_mode: has_opaque,
+                allow_opaque_mono: has_opaque,
             };
             let variants: Vec<CheckedVariant> = edef
                 .variants
@@ -683,18 +710,20 @@ impl<'a> Monomorphizer<'a> {
                 span: edef.span,
             };
             let concrete_ty = CheckedTy::Enum(id);
-            let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
-            let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
-            let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
-            let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
-            let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
-            let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
-            self.enums[id.0].display_fn = display_fn;
-            self.enums[id.0].debug_fn = debug_fn;
-            self.enums[id.0].error_source_fn = error_source_fn;
-            self.enums[id.0].iter_next_fn = iter_next_fn;
-            self.enums[id.0].iter_next_back_fn = iter_next_back_fn;
-            self.enums[id.0].iter_len_fn = iter_len_fn;
+            if !has_opaque {
+                let display_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Display, "fmt");
+                let debug_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Debug, "fmt");
+                let error_source_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Error, "source");
+                let iter_next_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::Iterator, "next");
+                let iter_next_back_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::DoubleEndedIterator, "next_back");
+                let iter_len_fn = self.find_builtin_trait_hook(&concrete_ty, &args, BuiltinTrait::ExactSizeIterator, "len");
+                self.enums[id.0].display_fn = display_fn;
+                self.enums[id.0].debug_fn = debug_fn;
+                self.enums[id.0].error_source_fn = error_source_fn;
+                self.enums[id.0].iter_next_fn = iter_next_fn;
+                self.enums[id.0].iter_next_back_fn = iter_next_back_fn;
+                self.enums[id.0].iter_len_fn = iter_len_fn;
+            }
             self.mono_depth -= 1;
         }
         id
@@ -717,6 +746,54 @@ impl<'a> Monomorphizer<'a> {
             }
         })?;
         Some(self.get_or_enqueue_fn(fid, owner_args.to_vec(), Some(concrete_ty.clone())))
+    }
+
+    fn resolve_from_impl(
+        &mut self,
+        src_ty: &CheckedTy,
+        target_ty: &CheckedTy,
+        span: Span,
+    ) -> Option<FnId> {
+        let fallback_args = self.owner_args_for_checked(target_ty);
+        let mut matched = None;
+        for idx in 0..self.inferred.raw.trait_impls.len() {
+            let imp = &self.inferred.raw.trait_impls[idx];
+            if imp.trait_target != ResolvedTraitTarget::Builtin(BuiltinTrait::From) {
+                continue;
+            }
+            let mut bindings = BTreeMap::new();
+            if !self.match_checked_to_raw_impl(target_ty, &imp.self_ty, &mut bindings) {
+                continue;
+            }
+            let Some(&fid) = imp.methods.get("from") else {
+                continue;
+            };
+            let Some(arg0) = imp.trait_args.first().cloned() else {
+                continue;
+            };
+            let _ = self.match_checked_to_raw_impl(src_ty, &arg0, &mut bindings);
+            let gp_len = imp.generic_params.len();
+            let imp_args: Vec<CheckedTy> = (0..gp_len)
+                .map(|i| {
+                    bindings
+                        .get(&i)
+                        .cloned()
+                        .or_else(|| fallback_args.get(i).cloned())
+                        .unwrap_or(CheckedTy::Unit)
+                })
+                .collect();
+            let tmp_subst = SubstCtx {
+                generics: imp_args.clone(),
+                self_ty: Some(target_ty.clone()),
+                opaque_mode: false,
+                allow_opaque_mono: false,
+            };
+            if self.lower_ty(&arg0, &tmp_subst, span) == *src_ty {
+                matched = Some((fid, imp_args));
+                break;
+            }
+        }
+        matched.map(|(fid, imp_args)| self.get_or_enqueue_fn(fid, imp_args, Some(target_ty.clone())))
     }
 
     fn owner_args_for_checked(&self, ty: &CheckedTy) -> Vec<CheckedTy> {
@@ -776,8 +853,19 @@ impl<'a> Monomorphizer<'a> {
             };
             for m in &rtrait.methods {
                 if let Some(&fid) = imp.methods.get(&m.name) {
-                    let fn_id = self.get_or_enqueue_fn(fid, owner_args.clone(), Some(concrete_ty.clone()));
+                    let fn_id =
+                        self.get_or_enqueue_fn(fid, owner_args.clone(), Some(concrete_ty.clone()));
                     method_fn_ids.push(fn_id);
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        "T0107",
+                        format!(
+                            "not all trait items implemented, missing: `{}` in `impl {}`",
+                            m.name, rtrait.name
+                        ),
+                        imp.span,
+                    ));
+                    method_fn_ids.push(FnId(0));
                 }
             }
         }
@@ -903,14 +991,24 @@ impl<'a> Monomorphizer<'a> {
                 span,
             });
         }
+        let raw_self = CheckedExpr {
+            kind: CheckedExprKind::Var(VarId(0)),
+            ty: self_param_ty,
+            span,
+        };
+        let callee_expr = match kind {
+            ClosureKind::Fn | ClosureKind::FnMut => CheckedExpr {
+                kind: CheckedExprKind::AutoDeref(Box::new(raw_self)),
+                ty: concrete_ty.clone(),
+                span,
+            },
+            ClosureKind::FnOnce => raw_self,
+        };
         let body_expr = CheckedExpr {
             kind: CheckedExprKind::CallClosure {
-                callee: Box::new(CheckedExpr {
-                    kind: CheckedExprKind::Var(VarId(0)),
-                    ty: self_param_ty,
-                    span,
-                }),
+                callee: Box::new(callee_expr),
                 args: call_args,
+                kind,
             },
             ty: ret_ty.clone(),
             span,
@@ -1366,8 +1464,15 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|a| self.lower_ty(a, subst, span))
                     .collect();
-                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    CheckedTy::Struct(StructId(id.0))
+                if subst.opaque_mode
+                    && !subst.allow_opaque_mono
+                    && cargs.iter().any(checked_ty_contains_opaque)
+                {
+                    let sdef = &self.inferred.raw.structs[id.0];
+                    CheckedTy::OpaqueParam {
+                        name: format!("{}<{}>", sdef.qual_name, format_checked_tys(&cargs)),
+                        is_copy: false,
+                    }
                 } else {
                     CheckedTy::Struct(self.mono_struct(id, cargs, span))
                 }
@@ -1377,8 +1482,15 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|a| self.lower_ty(a, subst, span))
                     .collect();
-                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    CheckedTy::Enum(EnumId(id.0))
+                if subst.opaque_mode
+                    && !subst.allow_opaque_mono
+                    && cargs.iter().any(checked_ty_contains_opaque)
+                {
+                    let edef = &self.inferred.raw.enums[id.0];
+                    CheckedTy::OpaqueParam {
+                        name: format!("{}<{}>", edef.qual_name, format_checked_tys(&cargs)),
+                        is_copy: false,
+                    }
                 } else {
                     CheckedTy::Enum(self.mono_enum(id, cargs, span))
                 }
@@ -1600,7 +1712,7 @@ impl<'a> Monomorphizer<'a> {
                     self.precheck_unresolved_lets_in_expr(a);
                 }
             }
-            InferredExprKind::CallClosure { callee, args } => {
+            InferredExprKind::CallClosure { callee, args, .. } => {
                 self.precheck_unresolved_lets_in_expr(callee);
                 for a in args {
                     self.precheck_unresolved_lets_in_expr(a);
@@ -1962,10 +2074,28 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|t| self.lower_ty(t, subst, expr.span))
                     .collect();
-                if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    CheckedExprKind::FnRef(FnId(fn_id.0))
+                if subst.opaque_mode && cargs.iter().any(checked_ty_contains_opaque) {
+                    let existing = self
+                        .fn_map
+                        .iter()
+                        .find_map(|((rid, ta, _), id)| (*rid == *fn_id && *ta == cargs).then_some(*id))
+                        .unwrap_or(FnId(usize::MAX));
+                    CheckedExprKind::FnRef(existing)
                 } else {
-                    CheckedExprKind::FnRef(self.get_or_enqueue_fn(*fn_id, cargs, None))
+                    let fn_self_ty =
+                        self.inferred.raw.fns[fn_id.0]
+                            .owner_self_ty
+                            .clone()
+                            .map(|raw_st| {
+                                let tmp_subst = SubstCtx {
+                                    generics: cargs.clone(),
+                                    self_ty: None,
+                                    opaque_mode: subst.opaque_mode,
+                                    allow_opaque_mono: subst.allow_opaque_mono,
+                                };
+                                self.lower_ty(&raw_st, &tmp_subst, expr.span)
+                            });
+                    CheckedExprKind::FnRef(self.get_or_enqueue_fn(*fn_id, cargs, fn_self_ty))
                 }
             }
             InferredExprKind::BuiltinFnRef { path, type_args } => CheckedExprKind::BuiltinFnRef {
@@ -2001,8 +2131,11 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|t| self.lower_ty(t, subst, expr.span))
                     .collect();
-                let c_sid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    StructId(struct_id.0)
+                let c_sid = if subst.opaque_mode
+                    && !subst.allow_opaque_mono
+                    && cargs.iter().any(checked_ty_contains_opaque)
+                {
+                    StructId(usize::MAX)
                 } else {
                     self.mono_struct(*struct_id, cargs, expr.span)
                 };
@@ -2034,8 +2167,11 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|t| self.lower_ty(t, subst, expr.span))
                     .collect();
-                let c_eid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    EnumId(enum_id.0)
+                let c_eid = if subst.opaque_mode
+                    && !subst.allow_opaque_mono
+                    && cargs.iter().any(checked_ty_contains_opaque)
+                {
+                    EnumId(usize::MAX)
                 } else {
                     self.mono_enum(*enum_id, cargs, expr.span)
                 };
@@ -2162,6 +2298,8 @@ impl<'a> Monomorphizer<'a> {
                                 cret,
                                 expr.span,
                             );
+                            let mut ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
+                            let _ = &mut ty;
                             return CheckedExpr {
                                 kind: CheckedExprKind::CallFn {
                                     fn_id: upcast_fid,
@@ -2222,40 +2360,7 @@ impl<'a> Monomorphizer<'a> {
                             && let Some(CheckedTy::Result { err: ret_err, .. }) = self.current_ret_ty.clone()
                             && **src_err != *ret_err
                         {
-                            let owner_args = self.owner_args_for_checked(&ret_err);
-                            let from_cands: Vec<(RawFnId, Option<InferTy>)> = self
-                                .inferred
-                                .raw
-                                .trait_impls
-                                .iter()
-                                .filter(|imp| {
-                                    imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
-                                        && self.checked_matches_raw(&ret_err, &imp.self_ty)
-                                })
-                                .filter_map(|imp| {
-                                    imp.methods
-                                        .get("from")
-                                        .copied()
-                                        .map(|fid| (fid, imp.trait_args.first().cloned()))
-                                })
-                                .collect();
-                            let mut raw_fid = None;
-                            for (fid, arg0) in from_cands {
-                                if let Some(a) = arg0 {
-                                    let tmp_subst = SubstCtx {
-                                        generics: owner_args.clone(),
-                                        self_ty: Some((*ret_err).clone()),
-                                        opaque_mode: false,
-                                    };
-                                    if self.lower_ty(&a, &tmp_subst, expr.span) == **src_err {
-                                        raw_fid = Some(fid);
-                                        break;
-                                    }
-                                }
-                            }
-                            raw_fid.map(|fid| {
-                                self.get_or_enqueue_fn(fid, owner_args, Some((*ret_err).clone()))
-                            })
+                            self.resolve_from_impl(src_err, &ret_err, expr.span)
                         } else {
                             None
                         };
@@ -2283,10 +2388,26 @@ impl<'a> Monomorphizer<'a> {
                     .iter()
                     .map(|t| self.lower_ty(t, subst, expr.span))
                     .collect();
-                let mono_fid = if subst.opaque_mode && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. })) {
-                    FnId(fn_id.0)
+                let mono_fid = if subst.opaque_mode && cargs.iter().any(checked_ty_contains_opaque) {
+                    self.fn_map
+                        .iter()
+                        .find_map(|((rid, ta, _), id)| (*rid == *fn_id && *ta == cargs).then_some(*id))
+                        .unwrap_or(FnId(usize::MAX))
                 } else {
-                    self.get_or_enqueue_fn(*fn_id, cargs, None)
+                    let fn_self_ty =
+                        self.inferred.raw.fns[fn_id.0]
+                            .owner_self_ty
+                            .clone()
+                            .map(|raw_st| {
+                                let tmp_subst = SubstCtx {
+                                    generics: cargs.clone(),
+                                    self_ty: None,
+                                    opaque_mode: subst.opaque_mode,
+                                    allow_opaque_mono: subst.allow_opaque_mono,
+                                };
+                                self.lower_ty(&raw_st, &tmp_subst, expr.span)
+                            });
+                    self.get_or_enqueue_fn(*fn_id, cargs, fn_self_ty)
                 };
                 CheckedExprKind::CallFn {
                     fn_id: mono_fid,
@@ -2350,56 +2471,27 @@ impl<'a> Monomorphizer<'a> {
                         .map(|t| self.lower_ty(t, subst, expr.span))
                         .unwrap_or_else(|| recv_out.ty.clone());
                     if !subst.opaque_mode && from_ty == ty {
+                        let ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
                         return CheckedExpr {
                             kind: recv_out.kind,
                             ty,
                             span: expr.span,
                         };
                     }
-                    if !subst.opaque_mode {
-                        let owner_args = self.owner_args_for_checked(&ty);
-                        let from_cands: Vec<(RawFnId, Option<InferTy>)> = self
-                            .inferred
-                            .raw
-                            .trait_impls
-                            .iter()
-                            .filter(|imp| {
-                                imp.trait_target == ResolvedTraitTarget::Builtin(BuiltinTrait::From)
-                                    && self.checked_matches_raw(&ty, &imp.self_ty)
-                            })
-                            .filter_map(|imp| {
-                                imp.methods
-                                    .get("from")
-                                    .copied()
-                                    .map(|fid| (fid, imp.trait_args.first().cloned()))
-                            })
-                            .collect();
-                        let mut matched_fid = None;
-                        for (fid, arg0) in from_cands {
-                            if let Some(a) = arg0 {
-                                let tmp_subst = SubstCtx {
-                                    generics: owner_args.clone(),
-                                    self_ty: Some(ty.clone()),
-                                    opaque_mode: false,
-                                };
-                                if self.lower_ty(&a, &tmp_subst, expr.span) == from_ty {
-                                    matched_fid = Some(fid);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(fid) = matched_fid {
-                            let mono_fid = self.get_or_enqueue_fn(fid, owner_args, Some(ty.clone()));
-                            return CheckedExpr {
-                                kind: CheckedExprKind::CallFn {
-                                    fn_id: mono_fid,
-                                    args: vec![recv_out],
-                                },
-                                ty,
-                                span: expr.span,
-                            };
-                        }
+                    if !subst.opaque_mode
+                        && let Some(mono_fid) = self.resolve_from_impl(&from_ty, &ty, expr.span)
+                    {
+                        let ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
+                        return CheckedExpr {
+                            kind: CheckedExprKind::CallFn {
+                                fn_id: mono_fid,
+                                args: vec![recv_out],
+                            },
+                            ty,
+                            span: expr.span,
+                        };
                     }
+                    let ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
                     return CheckedExpr {
                         kind: CheckedExprKind::CallBuiltin {
                             path: "From::from".to_string(),
@@ -2416,10 +2508,15 @@ impl<'a> Monomorphizer<'a> {
                             .iter()
                             .map(|t| self.lower_ty(t, subst, expr.span))
                             .collect();
-                        if subst.opaque_mode
-                            && cargs.iter().any(|a| matches!(a, CheckedTy::OpaqueParam { .. }))
-                        {
-                            MethodTarget::Fn(FnId(fn_id.0))
+                        if subst.opaque_mode && cargs.iter().any(checked_ty_contains_opaque) {
+                            let existing = self
+                                .fn_map
+                                .iter()
+                                .find_map(|((rid, ta, _), id)| {
+                                    (*rid == *fn_id && *ta == cargs).then_some(*id)
+                                })
+                                .unwrap_or(FnId(usize::MAX));
+                            MethodTarget::Fn(existing)
                         } else {
                             let recv_self = peel_ref_checked(&recv_out.ty);
                             MethodTarget::Fn(self.get_or_enqueue_fn(*fn_id, cargs, Some(recv_self)))
@@ -2531,6 +2628,7 @@ impl<'a> Monomorphizer<'a> {
                         cargs.push(recv_out.ty.clone());
                     }
                     let mono_fid = self.get_or_enqueue_fn(fid, cargs, Some(ty.clone()));
+                    let ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
                     return CheckedExpr {
                         kind: CheckedExprKind::CallFn {
                             fn_id: mono_fid,
@@ -2547,17 +2645,32 @@ impl<'a> Monomorphizer<'a> {
                     args: args_out,
                 }
             }
-            InferredExprKind::CallClosure { callee, args } => CheckedExprKind::CallClosure {
-                callee: Box::new(self.lower_expr(callee, subst, var_map)),
-                args: args
+            InferredExprKind::CallClosure { callee, args, kind } => {
+                let lowered_callee = self.lower_expr(callee, subst, var_map);
+                let lowered_args = args
                     .iter()
                     .map(|a| self.lower_expr(a, subst, var_map))
-                    .collect(),
-            },
+                    .collect();
+                let effective_kind = match &lowered_callee.ty {
+                    CheckedTy::Closure { id, .. } => self
+                        .closures
+                        .get(id.0)
+                        .map(|c| c.kind)
+                        .or(*kind)
+                        .unwrap_or(ClosureKind::Fn),
+                    CheckedTy::FnPtr { .. } => ClosureKind::Fn,
+                    _ => kind.unwrap_or(ClosureKind::Fn),
+                };
+                CheckedExprKind::CallClosure {
+                    callee: Box::new(lowered_callee),
+                    args: lowered_args,
+                    kind: effective_kind,
+                }
+            }
             InferredExprKind::Closure(rcid) => {
                 let cid = self.lower_closure(*rcid, subst, var_map);
                 self.current_closure_map.insert(*rcid, cid);
-                let out_ty = match ty {
+                let out_ty = match remap_closure_ids_in_ty(&ty, &self.current_closure_map) {
                     CheckedTy::Closure { params, ret, .. } => CheckedTy::Closure {
                         id: cid,
                         params,
@@ -2714,6 +2827,7 @@ impl<'a> Monomorphizer<'a> {
                         generics: oargs,
                         self_ty: Some(iter_out.ty.clone()),
                         opaque_mode: false,
+                        allow_opaque_mono: false,
                     };
                     let ii_ty = self.lower_ty(&into_iter_raw, &tmp_subst, expr.span);
                     iter_out = CheckedExpr {
@@ -2828,6 +2942,7 @@ impl<'a> Monomorphizer<'a> {
                     .map(|(t, a)| (t.clone(), self.lower_format_args(a, subst, var_map))),
             },
         };
+        let ty = remap_closure_ids_in_ty(&ty, &self.current_closure_map);
         CheckedExpr {
             kind,
             ty,
@@ -3146,11 +3261,17 @@ fn expr_consumes_var_mode(
                     .iter()
                     .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums))
         }
-        CheckedExprKind::CallClosure { callee, args } => {
-            expr_consumes_var_mode(callee, target, false, closures, structs, enums)
-                || args
-                    .iter()
-                    .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums))
+        CheckedExprKind::CallClosure { callee, args, kind } => {
+            expr_consumes_var_mode(
+                callee,
+                target,
+                *kind == ClosureKind::FnOnce,
+                closures,
+                structs,
+                enums,
+            ) || args
+                .iter()
+                .any(|a| expr_consumes_var_mode(a, target, true, closures, structs, enums))
         }
         CheckedExprKind::Block(b) => block_consumes_var(b, target, closures, structs, enums),
         CheckedExprKind::If {
@@ -3633,7 +3754,7 @@ fn check_exhaust_expr(expr: &CheckedExpr, program: &CheckedProgram, diags: &mut 
                 check_exhaust_expr(a, program, diags);
             }
         }
-        CheckedExprKind::CallClosure { callee, args } => {
+        CheckedExprKind::CallClosure { callee, args, .. } => {
             check_exhaust_expr(callee, program, diags);
             for a in args {
                 check_exhaust_expr(a, program, diags);
@@ -3750,6 +3871,42 @@ fn verify_entrypoint(
     Some(fid)
 }
 
+fn checked_ty_contains_opaque(ty: &CheckedTy) -> bool {
+    match ty {
+        CheckedTy::OpaqueParam { .. } => true,
+        CheckedTy::Ref { inner, .. }
+        | CheckedTy::Slice(inner)
+        | CheckedTy::Array { elem: inner, .. }
+        | CheckedTy::Vec(inner)
+        | CheckedTy::Option(inner)
+        | CheckedTy::Box(inner)
+        | CheckedTy::Rc(inner)
+        | CheckedTy::Weak(inner)
+        | CheckedTy::RefCell(inner)
+        | CheckedTy::Cell(inner)
+        | CheckedTy::RefGuard { inner, .. }
+        | CheckedTy::BTreeSet(inner)
+        | CheckedTy::HashSet(inner)
+        | CheckedTy::Range(inner)
+        | CheckedTy::RangeInclusive(inner)
+        | CheckedTy::Iterator { item: inner, .. }
+        | CheckedTy::Future(inner) => checked_ty_contains_opaque(inner),
+        CheckedTy::Result { ok, err } => {
+            checked_ty_contains_opaque(ok) || checked_ty_contains_opaque(err)
+        }
+        CheckedTy::BTreeMap { key, val }
+        | CheckedTy::HashMap { key, val }
+        | CheckedTy::MapEntry { key, val, .. } => {
+            checked_ty_contains_opaque(key) || checked_ty_contains_opaque(val)
+        }
+        CheckedTy::Tuple(ts) => ts.iter().any(checked_ty_contains_opaque),
+        CheckedTy::FnPtr { params, ret } | CheckedTy::Closure { params, ret, .. } => {
+            params.iter().any(checked_ty_contains_opaque) || checked_ty_contains_opaque(ret)
+        }
+        _ => false,
+    }
+}
+
 fn remap_closure_ids_in_ty(ty: &CheckedTy, map: &BTreeMap<RawClosureId, ClosureId>) -> CheckedTy {
     if map.is_empty() {
         return ty.clone();
@@ -3763,9 +3920,57 @@ fn remap_closure_ids_in_ty(ty: &CheckedTy, map: &BTreeMap<RawClosureId, ClosureI
                 .collect(),
             ret: Box::new(remap_closure_ids_in_ty(ret, map)),
         },
+        CheckedTy::FnPtr { params, ret } => CheckedTy::FnPtr {
+            params: params
+                .iter()
+                .map(|p| remap_closure_ids_in_ty(p, map))
+                .collect(),
+            ret: Box::new(remap_closure_ids_in_ty(ret, map)),
+        },
+        CheckedTy::Ref { is_mut, inner } => CheckedTy::Ref {
+            is_mut: *is_mut,
+            inner: Box::new(remap_closure_ids_in_ty(inner, map)),
+        },
+        CheckedTy::Slice(t) => CheckedTy::Slice(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Array { elem, len } => CheckedTy::Array {
+            elem: Box::new(remap_closure_ids_in_ty(elem, map)),
+            len: *len,
+        },
         CheckedTy::Box(t) => CheckedTy::Box(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Rc(t) => CheckedTy::Rc(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Weak(t) => CheckedTy::Weak(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::RefCell(t) => CheckedTy::RefCell(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Cell(t) => CheckedTy::Cell(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::RefGuard { mut_borrow, inner } => CheckedTy::RefGuard {
+            mut_borrow: *mut_borrow,
+            inner: Box::new(remap_closure_ids_in_ty(inner, map)),
+        },
         CheckedTy::Option(t) => CheckedTy::Option(Box::new(remap_closure_ids_in_ty(t, map))),
         CheckedTy::Vec(t) => CheckedTy::Vec(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::BTreeSet(t) => CheckedTy::BTreeSet(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::HashSet(t) => CheckedTy::HashSet(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Range(t) => CheckedTy::Range(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::RangeInclusive(t) => {
+            CheckedTy::RangeInclusive(Box::new(remap_closure_ids_in_ty(t, map)))
+        }
+        CheckedTy::Future(t) => CheckedTy::Future(Box::new(remap_closure_ids_in_ty(t, map))),
+        CheckedTy::Iterator { item, kind } => CheckedTy::Iterator {
+            item: Box::new(remap_closure_ids_in_ty(item, map)),
+            kind: kind.clone(),
+        },
+        CheckedTy::BTreeMap { key, val } => CheckedTy::BTreeMap {
+            key: Box::new(remap_closure_ids_in_ty(key, map)),
+            val: Box::new(remap_closure_ids_in_ty(val, map)),
+        },
+        CheckedTy::HashMap { key, val } => CheckedTy::HashMap {
+            key: Box::new(remap_closure_ids_in_ty(key, map)),
+            val: Box::new(remap_closure_ids_in_ty(val, map)),
+        },
+        CheckedTy::MapEntry { key, val, is_btree } => CheckedTy::MapEntry {
+            key: Box::new(remap_closure_ids_in_ty(key, map)),
+            val: Box::new(remap_closure_ids_in_ty(val, map)),
+            is_btree: *is_btree,
+        },
         CheckedTy::Tuple(ts) => CheckedTy::Tuple(
             ts.iter()
                 .map(|t| remap_closure_ids_in_ty(t, map))

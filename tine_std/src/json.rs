@@ -56,8 +56,14 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(i) => Some(*i),
-            Value::Float(f) if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => {
-                Some(*f as i64)
+            Value::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= -9_223_372_036_854_775_808.0
+                    && *f < 9_223_372_036_854_775_808.0 =>
+            {
+                let i = *f as i64;
+                if (i as f64) == *f { Some(i) } else { None }
             }
             _ => None,
         }
@@ -65,9 +71,15 @@ impl Value {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Value::Int(i) if *i >= 0 => Some(*i as u64),
-            Value::Float(f) if f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64 => {
-                Some(*f as u64)
+            Value::Int(i) => u64::try_from(*i).ok(),
+            Value::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= 0.0
+                    && *f < 18_446_744_073_709_551_616.0 =>
+            {
+                let u = *f as u64;
+                if (u as f64) == *f { Some(u) } else { None }
             }
             _ => None,
         }
@@ -313,6 +325,30 @@ impl TineJson for bool {
     }
 }
 
+impl TineJson for i8 {
+    fn to_json(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        let i = v
+            .as_i64()
+            .ok_or_else(|| TineError::Json("expected integer".into()))?;
+        i8::try_from(i).map_err(|_| TineError::Json("i8 overflow".into()))
+    }
+}
+
+impl TineJson for i16 {
+    fn to_json(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        let i = v
+            .as_i64()
+            .ok_or_else(|| TineError::Json("expected integer".into()))?;
+        i16::try_from(i).map_err(|_| TineError::Json("i16 overflow".into()))
+    }
+}
+
 impl TineJson for i32 {
     fn to_json(&self) -> Value {
         Value::Int(*self as i64)
@@ -335,6 +371,38 @@ impl TineJson for i64 {
     }
 }
 
+impl TineJson for i128 {
+    fn to_json(&self) -> Value {
+        if let Ok(i) = i64::try_from(*self) {
+            Value::Int(i)
+        } else {
+            Value::String(self.to_string())
+        }
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        if let Some(i) = v.as_i64() {
+            Ok(i as i128)
+        } else if let Some(s) = v.as_str() {
+            s.parse::<i128>()
+                .map_err(|_| TineError::Json("expected i128".into()))
+        } else {
+            Err(TineError::Json("expected i128".into()))
+        }
+    }
+}
+
+impl TineJson for isize {
+    fn to_json(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        let i = v
+            .as_i64()
+            .ok_or_else(|| TineError::Json("expected isize".into()))?;
+        isize::try_from(i).map_err(|_| TineError::Json("isize overflow".into()))
+    }
+}
+
 impl TineJson for u8 {
     fn to_json(&self) -> Value {
         Value::Int(*self as i64)
@@ -344,6 +412,18 @@ impl TineJson for u8 {
             .as_u64()
             .ok_or_else(|| TineError::Json("expected unsigned integer".into()))?;
         u8::try_from(i).map_err(|_| TineError::Json("u8 overflow".into()))
+    }
+}
+
+impl TineJson for u16 {
+    fn to_json(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        let i = v
+            .as_u64()
+            .ok_or_else(|| TineError::Json("expected u16".into()))?;
+        u16::try_from(i).map_err(|_| TineError::Json("u16 overflow".into()))
     }
 }
 
@@ -373,6 +453,26 @@ impl TineJson for u64 {
     }
 }
 
+impl TineJson for u128 {
+    fn to_json(&self) -> Value {
+        if let Ok(i) = i64::try_from(*self) {
+            Value::Int(i)
+        } else {
+            Value::String(self.to_string())
+        }
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        if let Some(u) = v.as_u64() {
+            Ok(u as u128)
+        } else if let Some(s) = v.as_str() {
+            s.parse::<u128>()
+                .map_err(|_| TineError::Json("expected u128".into()))
+        } else {
+            Err(TineError::Json("expected u128".into()))
+        }
+    }
+}
+
 impl TineJson for usize {
     fn to_json(&self) -> Value {
         if let Ok(i) = i64::try_from(*self) {
@@ -389,6 +489,17 @@ impl TineJson for usize {
     }
 }
 
+impl TineJson for f32 {
+    fn to_json(&self) -> Value {
+        Value::Float(*self as f64)
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        v.as_f64()
+            .map(|f| f as f32)
+            .ok_or_else(|| TineError::Json("expected f32".into()))
+    }
+}
+
 impl TineJson for f64 {
     fn to_json(&self) -> Value {
         Value::Float(*self)
@@ -396,6 +507,25 @@ impl TineJson for f64 {
     fn from_json(v: &Value) -> Result<Self> {
         v.as_f64()
             .ok_or_else(|| TineError::Json("expected f64".into()))
+    }
+}
+
+impl TineJson for char {
+    fn to_json(&self) -> Value {
+        Value::String(self.to_string())
+    }
+    fn from_json(v: &Value) -> Result<Self> {
+        let s = v
+            .as_str()
+            .ok_or_else(|| TineError::Json("expected char string".into()))?;
+        let mut chars = s.chars();
+        let ch = chars
+            .next()
+            .ok_or_else(|| TineError::Json("empty char string".into()))?;
+        if chars.next().is_some() {
+            return Err(TineError::Json("expected single char".into()));
+        }
+        Ok(ch)
     }
 }
 

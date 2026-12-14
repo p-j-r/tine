@@ -160,12 +160,81 @@ fn has_path_segment(norm_path: &str, target: &str) -> bool {
     norm_path != "." && norm_path.split('/').any(|seg| seg == target)
 }
 
-fn is_git_internal_path(norm_path: &str) -> bool {
-    has_path_segment(norm_path, ".git")
+fn check_resolved_acl(resolved_rel: &str, deny_paths: &[String]) -> Result<()> {
+    if resolved_rel != "."
+        && (is_skipped_walk_path(resolved_rel) || vc_path_denied(deny_paths, resolved_rel))
+    {
+        return Err(TineError::from_wot_code(
+            "acl_denied",
+            format!("access denied to `{resolved_rel}`"),
+        ));
+    }
+    Ok(())
 }
 
-fn is_skipped_walk_path(norm_path: &str) -> bool {
+pub(crate) fn is_skipped_walk_path(norm_path: &str) -> bool {
     has_path_segment(norm_path, ".git") || has_path_segment(norm_path, ".wot")
+}
+
+fn is_shadowed_by_skip(norm_path: &str, skip_paths: &BTreeSet<String>) -> bool {
+    if skip_paths.is_empty() {
+        return false;
+    }
+    if skip_paths.contains(norm_path) {
+        return true;
+    }
+    let mut cur = norm_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if skip_paths.contains(parent) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn has_ancestor_write(entries: &BTreeMap<String, OverlayEdit>, norm_path: &str) -> bool {
+    let mut cur = norm_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if matches!(entries.get(parent), Some(OverlayEdit::Write { .. })) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn has_ancestor_delete(entries: &BTreeMap<String, OverlayEdit>, norm_path: &str) -> bool {
+    let mut cur = norm_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if matches!(entries.get(parent), Some(OverlayEdit::Delete)) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn has_descendant_write(entries: &BTreeMap<String, OverlayEdit>, norm_dir: &str) -> bool {
+    if norm_dir == "." {
+        return entries
+            .values()
+            .any(|v| matches!(v, OverlayEdit::Write { .. }));
+    }
+    let prefix = format!("{norm_dir}/");
+    entries
+        .iter()
+        .any(|(k, v)| k.starts_with(&prefix) && matches!(v, OverlayEdit::Write { .. }))
+}
+
+fn paths_conflict(a: &str, b: &str) -> bool {
+    a == b || vc_under_root(a, b) || vc_under_root(b, a)
+}
+
+fn u64_to_json_int(v: u64, field: &str) -> Result<Value> {
+    i64::try_from(v)
+        .map(Value::Int)
+        .map_err(|_| TineError::InvalidInput(format!("{field} value {v} exceeds i64::MAX")))
 }
 
 #[derive(Clone)]
@@ -208,7 +277,7 @@ fn parse_search_filters(root: &str, paths_arg: &Value, deny_paths: &[String]) ->
                     .as_str()
                     .ok_or_else(|| TineError::InvalidInput("expected string path".into()))?;
                 let norm = vc_confine_path(root, raw)?;
-                if is_git_internal_path(&norm) || vc_path_denied(deny_paths, &norm) {
+                if is_skipped_walk_path(&norm) || vc_path_denied(deny_paths, &norm) {
                     return Err(TineError::from_wot_code(
                         "acl_denied",
                         format!("access denied to `{norm}`"),
@@ -225,7 +294,7 @@ fn parse_search_filters(root: &str, paths_arg: &Value, deny_paths: &[String]) ->
 }
 
 fn encode_bytes_array(bytes: &[u8]) -> Value {
-    Value::Array(bytes.iter().map(|b| Value::Int(*b as i64)).collect())
+    Value::Array(bytes.iter().map(|b| Value::Int(i64::from(*b))).collect())
 }
 
 fn encode_vc_read_value(bytes: &[u8]) -> Value {
@@ -358,6 +427,9 @@ enum ResolvedTarget {
 struct OverlayRevision {
     rev_id: String,
     base: BaseTarget,
+    parent_rev: Option<String>,
+    base_landed_len: usize,
+    delta: BTreeMap<String, OverlayEdit>,
     entries: BTreeMap<String, OverlayEdit>,
     seq: u64,
 }
@@ -396,7 +468,20 @@ impl PlainDirVc {
         Ok(Self { base_canon })
     }
 
-    fn resolve_existing_confined(&self, norm_path: &str) -> Result<PathBuf> {
+    fn rel_path_from_base(&self, canon: &Path) -> Result<String> {
+        let rel = canon.strip_prefix(&self.base_canon).map_err(|_| {
+            TineError::PermissionDenied("path resolves outside vc root".into())
+        })?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if s.is_empty() {
+            Ok(".".to_string())
+        } else {
+            Ok(s)
+        }
+    }
+
+    fn resolve_existing_confined(&self, norm_path: &str, deny_paths: &[String]) -> Result<PathBuf> {
+        check_resolved_acl(norm_path, deny_paths)?;
         let mut cur = self.base_canon.clone();
         if norm_path != "." {
             for seg in norm_path.split('/') {
@@ -409,14 +494,16 @@ impl PlainDirVc {
                                     "dangling symlink `{norm_path}` escapes vc root"
                                 ))
                             })?;
-                            if !canon.starts_with(&self.base_canon) {
-                                return Err(TineError::PermissionDenied(format!(
-                                    "symlink `{norm_path}` escapes vc root"
-                                )));
-                            }
+                            let resolved_rel = self.rel_path_from_base(&canon)?;
+                            check_resolved_acl(&resolved_rel, deny_paths)?;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
                         return Err(TineError::from_wot_code(
                             "not_found",
                             format!("path not found: {norm_path}"),
@@ -427,28 +514,28 @@ impl PlainDirVc {
             }
         }
         let canon = fs::canonicalize(&cur).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
                 TineError::from_wot_code("not_found", format!("path not found: {norm_path}"))
             } else {
                 TineError::from(e)
             }
         })?;
-        if !canon.starts_with(&self.base_canon) {
-            return Err(TineError::PermissionDenied(format!(
-                "path `{norm_path}` escapes vc root"
-            )));
-        }
+        let resolved_rel = self.rel_path_from_base(&canon)?;
+        check_resolved_acl(&resolved_rel, deny_paths)?;
         Ok(canon)
     }
 
-    fn read_bytes(&self, norm_path: &str) -> Result<Vec<u8>> {
+    fn read_bytes(&self, norm_path: &str, deny_paths: &[String]) -> Result<Vec<u8>> {
         if norm_path == "." {
             return Err(TineError::from_wot_code(
                 "not_found",
                 "cannot read directory `.` as file",
             ));
         }
-        let canon = self.resolve_existing_confined(norm_path)?;
+        let canon = self.resolve_existing_confined(norm_path, deny_paths)?;
         let meta = fs::metadata(&canon)?;
         if !meta.is_file() {
             return Err(TineError::from_wot_code(
@@ -459,8 +546,8 @@ impl PlainDirVc {
         Ok(fs::read(canon)?)
     }
 
-    fn stat(&self, norm_path: &str) -> Result<VcMetadata> {
-        let canon = self.resolve_existing_confined(norm_path)?;
+    fn stat(&self, norm_path: &str, deny_paths: &[String]) -> Result<VcMetadata> {
+        let canon = self.resolve_existing_confined(norm_path, deny_paths)?;
         let meta = fs::metadata(&canon)?;
         if meta.is_file() {
             Ok(VcMetadata {
@@ -483,7 +570,7 @@ impl PlainDirVc {
     }
 
     fn list(&self, norm_dir: &str, deny_paths: &[String]) -> Result<BTreeMap<String, (String, u64)>> {
-        let canon = self.resolve_existing_confined(norm_dir)?;
+        let canon = self.resolve_existing_confined(norm_dir, deny_paths)?;
         let meta = fs::metadata(&canon)?;
         if !meta.is_dir() {
             return Err(TineError::from_wot_code(
@@ -512,7 +599,13 @@ impl PlainDirVc {
                 let Ok(target_canon) = fs::canonicalize(&entry_path) else {
                     continue;
                 };
-                if !target_canon.starts_with(&self.base_canon) {
+                let Ok(target_rel) = self.rel_path_from_base(&target_canon) else {
+                    continue;
+                };
+                if target_rel != "."
+                    && (is_skipped_walk_path(&target_rel)
+                        || vc_path_denied(deny_paths, &target_rel))
+                {
                     continue;
                 }
             }
@@ -534,7 +627,7 @@ impl PlainDirVc {
         deny_paths: &[String],
         out: &mut Vec<String>,
     ) -> Result<()> {
-        let start_canon = match self.resolve_existing_confined(root) {
+        let start_canon = match self.resolve_existing_confined(root, deny_paths) {
             Ok(p) => p,
             Err(TineError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
@@ -578,11 +671,17 @@ impl PlainDirVc {
             let p = entry.path();
             let ft = entry.file_type()?;
             if ft.is_symlink() {
-                // Skip directory symlinks to prevent symlink loops and reject escaping symlinks.
+                // Skip directory symlinks to prevent symlink loops and reject escaping/denied symlinks.
                 let Ok(target_canon) = fs::canonicalize(&p) else {
                     continue;
                 };
-                if !target_canon.starts_with(&self.base_canon) {
+                let Ok(target_rel) = self.rel_path_from_base(&target_canon) else {
+                    continue;
+                };
+                if target_rel != "."
+                    && (is_skipped_walk_path(&target_rel)
+                        || vc_path_denied(deny_paths, &target_rel))
+                {
                     continue;
                 }
                 let Ok(target_meta) = fs::metadata(&target_canon) else {
@@ -595,7 +694,11 @@ impl PlainDirVc {
             }
             if ft.is_dir() {
                 let child_canon = fs::canonicalize(&p)?;
-                if child_canon.starts_with(&self.base_canon) {
+                if let Ok(target_rel) = self.rel_path_from_base(&child_canon)
+                    && (target_rel == "."
+                        || (!is_skipped_walk_path(&target_rel)
+                            && !vc_path_denied(deny_paths, &target_rel)))
+                {
                     self.walk_dir(&child_canon, &format!("{rel}/"), deny_paths, out)?;
                 }
             } else if ft.is_file() {
@@ -618,7 +721,7 @@ impl PlainDirVc {
         files.sort();
         let mut hits = Vec::new();
         for fpath in files {
-            if skip_paths.contains(&fpath) {
+            if is_shadowed_by_skip(&fpath, skip_paths) {
                 continue;
             }
             if let Some(fs_list) = filters
@@ -626,7 +729,7 @@ impl PlainDirVc {
             {
                 continue;
             }
-            let canon = match self.resolve_existing_confined(&fpath) {
+            let canon = match self.resolve_existing_confined(&fpath, deny_paths) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -636,21 +739,23 @@ impl PlainDirVc {
         Ok(hits)
     }
 
-    fn blame(&self, norm_path: &str) -> Result<Vec<BlameLine>> {
-        let bytes = self.read_bytes(norm_path)?;
+    fn blame(&self, norm_path: &str, deny_paths: &[String]) -> Result<Vec<BlameLine>> {
+        let bytes = self.read_bytes(norm_path, deny_paths)?;
         let text = String::from_utf8(bytes).map_err(|_| {
             TineError::InvalidInput(format!("cannot blame non-UTF-8 file `{norm_path}`"))
         })?;
-        Ok(text
-            .lines()
-            .enumerate()
-            .map(|(i, _)| BlameLine {
-                line_no: (i + 1) as u32,
+        let mut out = Vec::with_capacity(text.lines().count());
+        for (i, _) in text.lines().enumerate() {
+            let line_no = u32::try_from(i + 1)
+                .map_err(|_| TineError::TooLarge("file exceeds u32 line count".into()))?;
+            out.push(BlameLine {
+                line_no,
                 main_seq: 1,
                 rev: "main@1".to_string(),
                 by: "local".to_string(),
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -685,19 +790,42 @@ impl GitVcBackend {
         }
 
         let inside_wt = Self::run_git_raw(&canon, &["rev-parse", "--is-inside-work-tree"])?;
-        let repo_root = if inside_wt.status.success()
+        if inside_wt.status.success()
             && String::from_utf8_lossy(&inside_wt.stdout).trim() == "true"
         {
             let toplevel = Self::run_git_raw(&canon, &["rev-parse", "--show-toplevel"])?;
-            if toplevel.status.success() {
-                let raw_top = String::from_utf8_lossy(&toplevel.stdout).trim().to_string();
-                fs::canonicalize(raw_top).unwrap_or(canon)
-            } else {
-                canon
+            if !toplevel.status.success() {
+                let stderr = String::from_utf8_lossy(&toplevel.stderr).trim().to_string();
+                return Err(TineError::InvalidInput(format!(
+                    "failed to resolve git toplevel for `{}`: {stderr}",
+                    dir.display()
+                )));
+            }
+            let raw_top = String::from_utf8_lossy(&toplevel.stdout).trim().to_string();
+            let top_canon = fs::canonicalize(&raw_top).map_err(|e| {
+                TineError::InvalidInput(format!(
+                    "failed to canonicalize git toplevel `{raw_top}`: {e}"
+                ))
+            })?;
+            if canon != top_canon {
+                return Err(TineError::InvalidInput(format!(
+                    "git mount path `{}` is not the repository top-level (`{}`)",
+                    canon.display(),
+                    top_canon.display()
+                )));
             }
         } else {
-            canon
-        };
+            let is_bare = Self::run_git_raw(&canon, &["rev-parse", "--is-bare-repository"])?;
+            if !is_bare.status.success()
+                || String::from_utf8_lossy(&is_bare.stdout).trim() != "true"
+            {
+                return Err(TineError::InvalidInput(format!(
+                    "git mount path `{}` is neither a repository top-level worktree nor a bare repository",
+                    dir.display()
+                )));
+            }
+        }
+        let repo_root = canon;
 
         let mut first_parent_shas = Vec::new();
         let mut sha_to_seq = BTreeMap::new();
@@ -968,6 +1096,33 @@ impl GitVcBackend {
         Ok(paths)
     }
 
+    fn collect_files_under(
+        &self,
+        sha: &str,
+        root: &str,
+        deny_paths: &[String],
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        let list_out = if root == "." {
+            self.run_git(&["ls-tree", "-r", "-z", "--name-only", sha])?
+        } else {
+            self.run_git(&["ls-tree", "-r", "-z", "--name-only", sha, "--", root])?
+        };
+        if !list_out.status.success() {
+            return Ok(());
+        }
+        for rec in list_out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let rec_path = String::from_utf8_lossy(rec).into_owned();
+            if vc_under_root(root, &rec_path)
+                && !is_skipped_walk_path(&rec_path)
+                && !vc_path_denied(deny_paths, &rec_path)
+            {
+                out.push(rec_path);
+            }
+        }
+        Ok(())
+    }
+
     fn search(
         &self,
         sha: &str,
@@ -993,7 +1148,7 @@ impl GitVcBackend {
             if !vc_under_root(root, &rec_path)
                 || is_skipped_walk_path(&rec_path)
                 || vc_path_denied(deny_paths, &rec_path)
-                || skip_paths.contains(&rec_path)
+                || is_shadowed_by_skip(&rec_path, skip_paths)
             {
                 continue;
             }
@@ -1178,6 +1333,12 @@ impl GitVcBackend {
     }
 
     fn blame(&self, sha: &str, norm_path: &str) -> Result<Vec<BlameLine>> {
+        let blob = self.read_bytes(sha, norm_path)?;
+        if std::str::from_utf8(&blob).is_err() {
+            return Err(TineError::InvalidInput(format!(
+                "cannot blame non-UTF-8 file `{norm_path}`"
+            )));
+        }
         let out = self.run_git(&["blame", "--porcelain", sha, "--", norm_path])?;
         if !out.status.success() {
             return Err(TineError::from_wot_code(
@@ -1196,7 +1357,12 @@ impl GitVcBackend {
             if raw_line.is_empty() && cur_sha.is_none() {
                 continue;
             }
-            if raw_line.starts_with(b"\t") {
+            if let Some(content_bytes) = raw_line.strip_prefix(b"\t") {
+                if std::str::from_utf8(content_bytes).is_err() {
+                    return Err(TineError::InvalidInput(format!(
+                        "cannot blame non-UTF-8 file `{norm_path}`"
+                    )));
+                }
                 if let Some(csha) = cur_sha.take() {
                     let by = author_by_sha
                         .get(&csha)
@@ -1271,18 +1437,46 @@ impl LocalVcBackend {
         }
     }
 
-    fn read_bytes(&self, target: &BaseTarget, norm_path: &str) -> Result<Vec<u8>> {
+    fn read_bytes(
+        &self,
+        target: &BaseTarget,
+        norm_path: &str,
+        deny_paths: &[String],
+    ) -> Result<Vec<u8>> {
         match (self, target) {
-            (Self::Plain(p), BaseTarget::PlainDisk) => p.read_bytes(norm_path),
+            (Self::Plain(p), BaseTarget::PlainDisk) => p.read_bytes(norm_path, deny_paths),
             (Self::Git(g), BaseTarget::GitCommit(sha)) => g.read_bytes(sha, norm_path),
             _ => unreachable!("mismatched VC backend target"),
         }
     }
 
-    fn stat(&self, target: &BaseTarget, norm_path: &str) -> Result<VcMetadata> {
+    fn stat(
+        &self,
+        target: &BaseTarget,
+        norm_path: &str,
+        deny_paths: &[String],
+    ) -> Result<VcMetadata> {
         match (self, target) {
-            (Self::Plain(p), BaseTarget::PlainDisk) => p.stat(norm_path),
+            (Self::Plain(p), BaseTarget::PlainDisk) => p.stat(norm_path, deny_paths),
             (Self::Git(g), BaseTarget::GitCommit(sha)) => g.stat(sha, norm_path),
+            _ => unreachable!("mismatched VC backend target"),
+        }
+    }
+
+    fn collect_files_under(
+        &self,
+        target: &BaseTarget,
+        root: &str,
+        deny_paths: &[String],
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        match (self, target) {
+            (Self::Plain(p), BaseTarget::PlainDisk) => {
+                p.collect_files_under(root, deny_paths, out)
+            }
+            (Self::Git(g), BaseTarget::GitCommit(sha)) => {
+                g.collect_files_under(sha, root, deny_paths, out)
+            }
             _ => unreachable!("mismatched VC backend target"),
         }
     }
@@ -1320,9 +1514,14 @@ impl LocalVcBackend {
         }
     }
 
-    fn blame(&self, target: &BaseTarget, norm_path: &str) -> Result<Vec<BlameLine>> {
+    fn blame(
+        &self,
+        target: &BaseTarget,
+        norm_path: &str,
+        deny_paths: &[String],
+    ) -> Result<Vec<BlameLine>> {
         match (self, target) {
-            (Self::Plain(p), BaseTarget::PlainDisk) => p.blame(norm_path),
+            (Self::Plain(p), BaseTarget::PlainDisk) => p.blame(norm_path, deny_paths),
             (Self::Git(g), BaseTarget::GitCommit(sha)) => g.blame(sha, norm_path),
             _ => unreachable!("mismatched VC backend target"),
         }
@@ -1384,8 +1583,8 @@ impl MountedVcRepo {
         {
             let base_len = self.backend.base_main_len();
             if n > base_len {
-                let idx = (n - base_len - 1) as usize;
-                if let Some(landed_rev_id) = self.landed_main_revs.get(idx)
+                if let Ok(idx) = usize::try_from(n - base_len - 1)
+                    && let Some(landed_rev_id) = self.landed_main_revs.get(idx)
                     && let Some(ov) = self.overlay_revs.get(landed_rev_id)
                 {
                     return Ok(ResolvedTarget::Overlay {
@@ -1434,7 +1633,7 @@ impl MountedVcRepo {
     }
 
     fn check_path_acl(&self, norm_path: &str) -> Result<()> {
-        if is_git_internal_path(norm_path) || vc_path_denied(&self.config.deny_paths, norm_path) {
+        if is_skipped_walk_path(norm_path) || vc_path_denied(&self.config.deny_paths, norm_path) {
             return Err(TineError::from_wot_code(
                 "acl_denied",
                 format!("access denied to `{norm_path}`"),
@@ -1443,25 +1642,64 @@ impl MountedVcRepo {
         Ok(())
     }
 
+    fn apply_edit_to_map(
+        &self,
+        map: &mut BTreeMap<String, OverlayEdit>,
+        underlying_base: &BaseTarget,
+        norm: &str,
+        edit: OverlayEdit,
+    ) {
+        let desc_prefix = format!("{norm}/");
+        map.retain(|k, _| !k.starts_with(&desc_prefix));
+        if matches!(edit, OverlayEdit::Write { .. }) {
+            let mut cur = norm;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if matches!(map.get(parent), Some(OverlayEdit::Write { .. })) {
+                    let base_had_file = self
+                        .backend
+                        .stat(underlying_base, parent, &self.config.deny_paths)
+                        .is_ok_and(|m| m.kind == "file");
+                    if base_had_file {
+                        map.insert(parent.to_string(), OverlayEdit::Delete);
+                    } else {
+                        map.remove(parent);
+                    }
+                }
+                cur = parent;
+            }
+        }
+        map.insert(norm.to_string(), edit);
+    }
+
     fn read_target_bytes_opt(&self, target: &ResolvedTarget, norm_path: &str) -> Result<Option<Vec<u8>>> {
         match target {
-            ResolvedTarget::Base(base) => match self.backend.read_bytes(base, norm_path) {
-                Ok(b) => Ok(Some(b)),
-                Err(TineError::NotFound(_)) => Ok(None),
-                Err(e) => Err(e),
-            },
+            ResolvedTarget::Base(base) => {
+                match self.backend.read_bytes(base, norm_path, &self.config.deny_paths) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(TineError::NotFound(_)) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
             ResolvedTarget::Overlay { base, entries, .. } => {
+                if has_ancestor_write(entries, norm_path) {
+                    return Ok(None);
+                }
                 if let Some(edit) = entries.get(norm_path) {
-                    match edit {
+                    return match edit {
                         OverlayEdit::Write { bytes, .. } => Ok(Some(bytes.clone())),
                         OverlayEdit::Delete => Ok(None),
-                    }
-                } else {
-                    match self.backend.read_bytes(base, norm_path) {
-                        Ok(b) => Ok(Some(b)),
-                        Err(TineError::NotFound(_)) => Ok(None),
-                        Err(e) => Err(e),
-                    }
+                    };
+                }
+                if norm_path == "."
+                    || has_descendant_write(entries, norm_path)
+                    || has_ancestor_delete(entries, norm_path)
+                {
+                    return Ok(None);
+                }
+                match self.backend.read_bytes(base, norm_path, &self.config.deny_paths) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(TineError::NotFound(_)) => Ok(None),
+                    Err(e) => Err(e),
                 }
             }
         }
@@ -1469,7 +1707,7 @@ impl MountedVcRepo {
 
     fn stat_target(&self, target: &ResolvedTarget, norm_path: &str) -> Result<VcMetadata> {
         match target {
-            ResolvedTarget::Base(base) => self.backend.stat(base, norm_path),
+            ResolvedTarget::Base(base) => self.backend.stat(base, norm_path, &self.config.deny_paths),
             ResolvedTarget::Overlay { base, entries, .. } => {
                 if norm_path == "." {
                     return Ok(VcMetadata {
@@ -1478,44 +1716,38 @@ impl MountedVcRepo {
                         executable: false,
                     });
                 }
-                if let Some(edit) = entries.get(norm_path) {
-                    return match edit {
-                        OverlayEdit::Write { bytes, executable } => Ok(VcMetadata {
-                            kind: "file".to_string(),
-                            size: bytes.len() as u64,
-                            executable: *executable,
-                        }),
-                        OverlayEdit::Delete => Err(TineError::from_wot_code(
-                            "not_found",
-                            format!("path not found: {norm_path}"),
-                        )),
-                    };
+                if has_ancestor_write(entries, norm_path) {
+                    return Err(TineError::from_wot_code(
+                        "not_found",
+                        format!("path not found: {norm_path}"),
+                    ));
                 }
-                let prefix = format!("{norm_path}/");
-                if entries
-                    .iter()
-                    .any(|(k, v)| k.starts_with(&prefix) && matches!(v, OverlayEdit::Write { .. }))
-                {
+                if let Some(OverlayEdit::Write { bytes, executable }) = entries.get(norm_path) {
+                    return Ok(VcMetadata {
+                        kind: "file".to_string(),
+                        size: bytes.len() as u64,
+                        executable: *executable,
+                    });
+                }
+                if has_descendant_write(entries, norm_path) {
                     return Ok(VcMetadata {
                         kind: "dir".to_string(),
                         size: 0,
                         executable: false,
                     });
                 }
-                let meta = self.backend.stat(base, norm_path)?;
+                if matches!(entries.get(norm_path), Some(OverlayEdit::Delete))
+                    || has_ancestor_delete(entries, norm_path)
+                {
+                    return Err(TineError::from_wot_code(
+                        "not_found",
+                        format!("path not found: {norm_path}"),
+                    ));
+                }
+                let meta = self.backend.stat(base, norm_path, &self.config.deny_paths)?;
                 if meta.kind == "dir" {
                     // Verify the directory was not completely emptied by overlay deletions.
-                    let listed = self.list_target(target, norm_path)?;
-                    if listed.is_empty()
-                        && entries
-                            .keys()
-                            .any(|k| k.starts_with(&prefix))
-                    {
-                        return Err(TineError::from_wot_code(
-                            "not_found",
-                            format!("path not found: {norm_path}"),
-                        ));
-                    }
+                    let _ = self.list_target(target, norm_path)?;
                 }
                 Ok(meta)
             }
@@ -1532,7 +1764,21 @@ impl MountedVcRepo {
                 self.backend.list(base, norm_dir, &self.config.deny_paths)
             }
             ResolvedTarget::Overlay { base, entries, .. } => {
-                let (mut merged, base_was_empty_dir) =
+                if norm_dir != "."
+                    && (has_ancestor_write(entries, norm_dir)
+                        || matches!(entries.get(norm_dir), Some(OverlayEdit::Write { .. })))
+                {
+                    return Err(TineError::from_wot_code(
+                        "not_found",
+                        format!("directory not found: {norm_dir}"),
+                    ));
+                }
+                let base_shadowed = norm_dir != "."
+                    && (matches!(entries.get(norm_dir), Some(OverlayEdit::Delete))
+                        || has_ancestor_delete(entries, norm_dir));
+                let (mut merged, base_was_empty_dir) = if base_shadowed {
+                    (BTreeMap::new(), false)
+                } else {
                     match self.backend.list(base, norm_dir, &self.config.deny_paths) {
                         Ok(m) => {
                             let empty = m.is_empty();
@@ -1540,7 +1786,8 @@ impl MountedVcRepo {
                         }
                         Err(TineError::NotFound(_)) => (BTreeMap::new(), false),
                         Err(e) => return Err(e),
-                    };
+                    }
+                };
                 let prefix = if norm_dir == "." {
                     String::new()
                 } else {
@@ -1559,9 +1806,7 @@ impl MountedVcRepo {
                     if let Some((dir_name, _)) = rest.split_once('/') {
                         match edit {
                             OverlayEdit::Write { .. } => {
-                                merged
-                                    .entry(dir_name.to_string())
-                                    .or_insert_with(|| ("dir".to_string(), 0));
+                                merged.insert(dir_name.to_string(), ("dir".to_string(), 0));
                             }
                             OverlayEdit::Delete => {
                                 deleted_subdirs.insert(dir_name.to_string());
@@ -1582,16 +1827,16 @@ impl MountedVcRepo {
                     }
                 }
                 for sub in deleted_subdirs {
-                    let sub_path = if norm_dir == "." {
-                        sub.clone()
-                    } else {
-                        format!("{norm_dir}/{sub}")
-                    };
-                    let sub_entries = self.list_target(target, &sub_path);
-                    if matches!(sub_entries, Err(TineError::NotFound(_)))
-                        || matches!(sub_entries, Ok(ref m) if m.is_empty())
-                    {
-                        merged.remove(&sub);
+                    if merged.get(&sub).is_some_and(|(k, _)| k == "dir") {
+                        let sub_path = if norm_dir == "." {
+                            sub.clone()
+                        } else {
+                            format!("{norm_dir}/{sub}")
+                        };
+                        let sub_entries = self.list_target(target, &sub_path);
+                        if matches!(sub_entries, Err(TineError::NotFound(_))) {
+                            merged.remove(&sub);
+                        }
                     }
                 }
                 if norm_dir != "." && merged.is_empty() && !base_was_empty_dir {
@@ -1677,17 +1922,41 @@ impl MountedVcRepo {
                 candidates.insert(p);
             }
         }
-        if let ResolvedTarget::Overlay { entries, .. } = target_a {
+        if let ResolvedTarget::Overlay { base, entries, .. } = target_a {
             for k in entries.keys() {
                 if vc_under_root(root, k) {
                     candidates.insert(k.clone());
+                    let mut base_under = Vec::new();
+                    let _ = self.backend.collect_files_under(
+                        base,
+                        k,
+                        &self.config.deny_paths,
+                        &mut base_under,
+                    );
+                    for p in base_under {
+                        if vc_under_root(root, &p) {
+                            candidates.insert(p);
+                        }
+                    }
                 }
             }
         }
-        if let ResolvedTarget::Overlay { entries, .. } = target_b {
+        if let ResolvedTarget::Overlay { base, entries, .. } = target_b {
             for k in entries.keys() {
                 if vc_under_root(root, k) {
                     candidates.insert(k.clone());
+                    let mut base_under = Vec::new();
+                    let _ = self.backend.collect_files_under(
+                        base,
+                        k,
+                        &self.config.deny_paths,
+                        &mut base_under,
+                    );
+                    for p in base_under {
+                        if vc_under_root(root, &p) {
+                            candidates.insert(p);
+                        }
+                    }
                 }
             }
         }
@@ -1710,9 +1979,32 @@ impl MountedVcRepo {
         Ok(out)
     }
 
+    fn collect_overlay_revs_for_target(&self, rev_id: &str) -> BTreeSet<String> {
+        let mut allowed = BTreeSet::new();
+        let mut push_chain = |start: &str| {
+            let mut cur = Some(start.to_string());
+            while let Some(id) = cur {
+                if !allowed.insert(id.clone()) {
+                    break;
+                }
+                cur = self
+                    .overlay_revs
+                    .get(&id)
+                    .and_then(|ov| ov.parent_rev.clone());
+            }
+        };
+        push_chain(rev_id);
+        if let Some(pos) = self.landed_main_revs.iter().position(|r| r == rev_id) {
+            for landed in &self.landed_main_revs[..=pos] {
+                push_chain(landed);
+            }
+        }
+        allowed
+    }
+
     fn log_target(
         &self,
-        req_rev: &str,
+        _req_rev: &str,
         target: &ResolvedTarget,
         scope_path: &str,
         limit: usize,
@@ -1720,20 +2012,19 @@ impl MountedVcRepo {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let include_overlay = match target {
-            ResolvedTarget::Overlay { .. } => true,
-            ResolvedTarget::Base(BaseTarget::PlainDisk) => req_rev == "main@tip",
-            ResolvedTarget::Base(BaseTarget::GitCommit(sha)) => {
-                req_rev == "main@tip"
-                    || matches!(&self.backend, LocalVcBackend::Git(g) if g.head_sha() == Some(sha.as_str()))
-            }
+        let allowed_overlay_revs = match target {
+            ResolvedTarget::Overlay { rev_id, .. } => Some(self.collect_overlay_revs_for_target(rev_id)),
+            ResolvedTarget::Base(_) => None,
         };
 
         let mut out = Vec::new();
-        if include_overlay {
+        if let Some(ref allowed_revs) = allowed_overlay_revs {
             for rec in &self.overlay_log {
                 if out.len() >= limit {
                     break;
+                }
+                if !allowed_revs.contains(&rec.entry.rev) {
+                    continue;
                 }
                 let matches_scope = if scope_path == "." {
                     rec.changed_paths.is_empty()
@@ -1769,8 +2060,11 @@ impl MountedVcRepo {
                 if scope_path == "." {
                     let mut files = Vec::new();
                     p.collect_files_under(".", &self.config.deny_paths, &mut files)?;
-                    found_on_disk = !files.is_empty() || p.resolve_existing_confined(".").is_ok();
-                } else if p.resolve_existing_confined(scope_path).is_ok()
+                    found_on_disk = !files.is_empty()
+                        || p.resolve_existing_confined(".", &self.config.deny_paths).is_ok();
+                } else if p
+                    .resolve_existing_confined(scope_path, &self.config.deny_paths)
+                    .is_ok()
                     && !is_skipped_walk_path(scope_path)
                     && !vc_path_denied(&self.config.deny_paths, scope_path)
                 {
@@ -1802,14 +2096,28 @@ impl MountedVcRepo {
 
     fn blame_target(&self, target: &ResolvedTarget, norm_path: &str) -> Result<Vec<BlameLine>> {
         match target {
-            ResolvedTarget::Base(base) => self.backend.blame(base, norm_path),
+            ResolvedTarget::Base(base) => self.backend.blame(base, norm_path, &self.config.deny_paths),
             ResolvedTarget::Overlay {
                 rev_id,
                 base,
                 entries,
             } => {
+                if has_ancestor_write(entries, norm_path) {
+                    return Err(TineError::from_wot_code(
+                        "not_found",
+                        format!("file not found: {norm_path}"),
+                    ));
+                }
                 let Some(edit) = entries.get(norm_path) else {
-                    return self.backend.blame(base, norm_path);
+                    if has_descendant_write(entries, norm_path)
+                        || has_ancestor_delete(entries, norm_path)
+                    {
+                        return Err(TineError::from_wot_code(
+                            "not_found",
+                            format!("file not found: {norm_path}"),
+                        ));
+                    }
+                    return self.backend.blame(base, norm_path, &self.config.deny_paths);
                 };
                 let OverlayEdit::Write { bytes, .. } = edit else {
                     return Err(TineError::from_wot_code(
@@ -1826,9 +2134,11 @@ impl MountedVcRepo {
                     .map(|ov| ov.seq)
                     .unwrap_or(self.backend.base_main_len() + 1);
 
-                let base_blame = match self.backend.blame(base, norm_path) {
+                let base_blame = match self.backend.blame(base, norm_path, &self.config.deny_paths) {
                     Ok(lines) => Some((
-                        self.backend.read_bytes(base, norm_path).ok(),
+                        self.backend
+                            .read_bytes(base, norm_path, &self.config.deny_paths)
+                            .ok(),
                         lines,
                     )),
                     Err(_) => None,
@@ -1859,7 +2169,7 @@ impl MountedVcRepo {
                                     });
                                 }
                                 old_idx += 1;
-                                new_lno += 1;
+                                new_lno = new_lno.saturating_add(1);
                             }
                             diff::DiffTag::Delete => {
                                 old_idx += 1;
@@ -1871,23 +2181,25 @@ impl MountedVcRepo {
                                     rev: rev_id.clone(),
                                     by: "operator".to_string(),
                                 });
-                                new_lno += 1;
+                                new_lno = new_lno.saturating_add(1);
                             }
                         }
                     }
                     return Ok(out);
                 }
 
-                Ok(new_text
-                    .lines()
-                    .enumerate()
-                    .map(|(i, _)| BlameLine {
-                        line_no: (i + 1) as u32,
+                let mut out = Vec::with_capacity(new_text.lines().count());
+                for (i, _) in new_text.lines().enumerate() {
+                    let line_no = u32::try_from(i + 1)
+                        .map_err(|_| TineError::TooLarge("file exceeds u32 line count".into()))?;
+                    out.push(BlameLine {
+                        line_no,
                         main_seq: seq,
                         rev: rev_id.clone(),
                         by: "operator".to_string(),
-                    })
-                    .collect())
+                    });
+                }
+                Ok(out)
             }
         }
     }
@@ -1907,7 +2219,7 @@ impl MountedVcRepo {
                     .ok_or_else(|| TineError::InvalidInput("missing vc rev".into()))?;
                 let target = self.resolve_target(rev)?;
                 let resolved_rev = self.canonical_rev_label(rev, &target);
-                let writable = repo_writable && args["writable"].as_bool().unwrap_or(true);
+                let writable = repo_writable && args["writable"].as_bool().unwrap_or(false);
                 let mut obj = BTreeMap::new();
                 obj.insert("rev".to_string(), Value::String(resolved_rev));
                 obj.insert("writable".to_string(), Value::Bool(writable));
@@ -1915,9 +2227,10 @@ impl MountedVcRepo {
             }
             "subdir" => {
                 let rev = args["rev"].as_str().unwrap_or("main@tip");
+                let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
                 let target = self.resolve_target(rev)?;
                 let p = args["path"].as_str().unwrap_or(".");
-                let norm = path::normalize(p)?;
+                let norm = vc_confine_path(&root, p)?;
                 self.check_path_acl(&norm)?;
                 let meta = self.stat_target(&target, &norm)?;
                 if meta.kind != "dir" {
@@ -1926,7 +2239,7 @@ impl MountedVcRepo {
                         format!("directory not found: {norm}"),
                     ));
                 }
-                let writable = repo_writable && args["writable"].as_bool().unwrap_or(true);
+                let writable = repo_writable && args["writable"].as_bool().unwrap_or(false);
                 let mut obj = BTreeMap::new();
                 obj.insert("root".to_string(), Value::String(norm));
                 obj.insert("writable".to_string(), Value::Bool(writable));
@@ -1956,16 +2269,14 @@ impl MountedVcRepo {
                 self.check_path_acl(&norm)?;
                 let target = self.resolve_target(rev)?;
                 let entries = self.list_target(&target, &norm)?;
-                let out = entries
-                    .into_iter()
-                    .map(|(name, (kind, size))| {
-                        let mut obj = BTreeMap::new();
-                        obj.insert("name".to_string(), Value::String(name));
-                        obj.insert("kind".to_string(), Value::String(kind));
-                        obj.insert("size".to_string(), Value::Int(size as i64));
-                        Value::Object(obj)
-                    })
-                    .collect();
+                let mut out = Vec::with_capacity(entries.len());
+                for (name, (kind, size)) in entries {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("name".to_string(), Value::String(name));
+                    obj.insert("kind".to_string(), Value::String(kind));
+                    obj.insert("size".to_string(), u64_to_json_int(size, "size")?);
+                    out.push(Value::Object(obj));
+                }
                 Ok(Value::Array(out))
             }
             "stat" => {
@@ -1980,7 +2291,7 @@ impl MountedVcRepo {
                 let meta = self.stat_target(&target, &norm)?;
                 let mut obj = BTreeMap::new();
                 obj.insert("kind".to_string(), Value::String(meta.kind));
-                obj.insert("size".to_string(), Value::Int(meta.size as i64));
+                obj.insert("size".to_string(), u64_to_json_int(meta.size, "size")?);
                 obj.insert("executable".to_string(), Value::Bool(meta.executable));
                 Ok(Value::Object(obj))
             }
@@ -1992,6 +2303,9 @@ impl MountedVcRepo {
                     .as_str()
                     .ok_or_else(|| TineError::InvalidInput("missing rev b".into()))?;
                 let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                if root != "." {
+                    self.check_path_acl(&root)?;
+                }
                 let target_a = self.resolve_target(a)?;
                 let target_b = self.resolve_target(b)?;
                 let out = self.diff_targets(&target_a, &target_b, &root)?;
@@ -2000,6 +2314,9 @@ impl MountedVcRepo {
             "search" => {
                 let rev = args["rev"].as_str().unwrap_or("main@tip");
                 let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                if root != "." {
+                    self.check_path_acl(&root)?;
+                }
                 let regex_str = args["regex"]
                     .as_str()
                     .ok_or_else(|| TineError::InvalidInput("missing regex".into()))?;
@@ -2012,7 +2329,7 @@ impl MountedVcRepo {
                         .map(|h| {
                             let mut obj = BTreeMap::new();
                             obj.insert("path".to_string(), Value::String(h.path));
-                            obj.insert("line_no".to_string(), Value::Int(h.line_no as i64));
+                            obj.insert("line_no".to_string(), Value::Int(i64::from(h.line_no)));
                             obj.insert("text".to_string(), Value::String(h.text));
                             Value::Object(obj)
                         })
@@ -2032,23 +2349,20 @@ impl MountedVcRepo {
                     }
                     root
                 };
-                let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+                let limit = usize::try_from(args["limit"].as_u64().unwrap_or(50)).unwrap_or(usize::MAX);
                 let target = self.resolve_target(rev)?;
                 let entries = self.log_target(rev, &target, &scope_path, limit)?;
-                Ok(Value::Array(
-                    entries
-                        .into_iter()
-                        .map(|e| {
-                            let mut obj = BTreeMap::new();
-                            obj.insert("seq".to_string(), Value::Int(e.seq as i64));
-                            obj.insert("rev".to_string(), Value::String(e.rev));
-                            obj.insert("by".to_string(), Value::String(e.by));
-                            obj.insert("desc".to_string(), Value::String(e.desc));
-                            obj.insert("ts".to_string(), Value::Int(e.ts as i64));
-                            Value::Object(obj)
-                        })
-                        .collect(),
-                ))
+                let mut out = Vec::with_capacity(entries.len());
+                for e in entries {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("seq".to_string(), u64_to_json_int(e.seq, "seq")?);
+                    obj.insert("rev".to_string(), Value::String(e.rev));
+                    obj.insert("by".to_string(), Value::String(e.by));
+                    obj.insert("desc".to_string(), Value::String(e.desc));
+                    obj.insert("ts".to_string(), u64_to_json_int(e.ts, "ts")?);
+                    out.push(Value::Object(obj));
+                }
+                Ok(Value::Array(out))
             }
             "blame" => {
                 let rev = args["rev"].as_str().unwrap_or("main@tip");
@@ -2060,19 +2374,16 @@ impl MountedVcRepo {
                 self.check_path_acl(&norm)?;
                 let target = self.resolve_target(rev)?;
                 let lines = self.blame_target(&target, &norm)?;
-                Ok(Value::Array(
-                    lines
-                        .into_iter()
-                        .map(|b| {
-                            let mut obj = BTreeMap::new();
-                            obj.insert("line_no".to_string(), Value::Int(b.line_no as i64));
-                            obj.insert("main_seq".to_string(), Value::Int(b.main_seq as i64));
-                            obj.insert("rev".to_string(), Value::String(b.rev));
-                            obj.insert("by".to_string(), Value::String(b.by));
-                            Value::Object(obj)
-                        })
-                        .collect(),
-                ))
+                let mut out = Vec::with_capacity(lines.len());
+                for b in lines {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("line_no".to_string(), Value::Int(i64::from(b.line_no)));
+                    obj.insert("main_seq".to_string(), u64_to_json_int(b.main_seq, "main_seq")?);
+                    obj.insert("rev".to_string(), Value::String(b.rev));
+                    obj.insert("by".to_string(), Value::String(b.by));
+                    out.push(Value::Object(obj));
+                }
+                Ok(Value::Array(out))
             }
             "findings" => {
                 let change_id = args["change_id"]
@@ -2084,17 +2395,19 @@ impl MountedVcRepo {
                     .map(|list| {
                         list.iter()
                             .filter(|d| {
-                                !is_git_internal_path(&d.path)
-                                    && !vc_path_denied(&self.config.deny_paths, &d.path)
+                                let norm_or_raw = path::normalize(&d.path)
+                                    .unwrap_or_else(|_| d.path.clone());
+                                !is_skipped_walk_path(&norm_or_raw)
+                                    && !vc_path_denied(&self.config.deny_paths, &norm_or_raw)
                             })
                             .map(|d| {
                                 let mut obj = BTreeMap::new();
                                 obj.insert("path".to_string(), Value::String(d.path.clone()));
                                 obj.insert(
                                     "start_line".to_string(),
-                                    Value::Int(d.start_line as i64),
+                                    Value::Int(i64::from(d.start_line)),
                                 );
-                                obj.insert("end_line".to_string(), Value::Int(d.end_line as i64));
+                                obj.insert("end_line".to_string(), Value::Int(i64::from(d.end_line)));
                                 obj.insert(
                                     "severity".to_string(),
                                     Value::String(d.severity.clone()),
@@ -2132,6 +2445,9 @@ impl MountedVcRepo {
                     ));
                 }
                 let root = path::normalize(args["root"].as_str().unwrap_or("."))?;
+                if root != "." {
+                    self.check_path_acl(&root)?;
+                }
                 let base_rev = args["base_rev"].as_str().unwrap_or("main@tip");
                 let change_id_in = args["change_id"].as_str().unwrap_or("");
                 let expected_change_rev = args["expected_change_rev"].as_str().unwrap_or("");
@@ -2162,12 +2478,40 @@ impl MountedVcRepo {
                 }
 
                 let target_base = self.resolve_target(base_rev)?;
-                let (underlying_base, mut entries) = match &target_base {
-                    ResolvedTarget::Base(b) => (b.clone(), BTreeMap::new()),
-                    ResolvedTarget::Overlay { base, entries, .. } => {
-                        (base.clone(), entries.clone())
-                    }
-                };
+                let (underlying_base, mut entries, parent_rev, base_landed_len, mut delta) =
+                    match &target_base {
+                        ResolvedTarget::Base(b) => (b.clone(), BTreeMap::new(), None, 0usize, BTreeMap::new()),
+                        ResolvedTarget::Overlay {
+                            rev_id,
+                            base,
+                            entries,
+                        } => {
+                            if let Some(pos) =
+                                self.landed_main_revs.iter().position(|r| r == rev_id)
+                            {
+                                (
+                                    base.clone(),
+                                    entries.clone(),
+                                    Some(rev_id.clone()),
+                                    pos + 1,
+                                    BTreeMap::new(),
+                                )
+                            } else {
+                                let (b_len, d) = self
+                                    .overlay_revs
+                                    .get(rev_id)
+                                    .map(|ov| (ov.base_landed_len, ov.delta.clone()))
+                                    .unwrap_or((0, BTreeMap::new()));
+                                (
+                                    base.clone(),
+                                    entries.clone(),
+                                    Some(rev_id.clone()),
+                                    b_len,
+                                    d,
+                                )
+                            }
+                        }
+                    };
 
                 let edits = args["edits"]
                     .as_array()
@@ -2184,7 +2528,7 @@ impl MountedVcRepo {
                         ));
                     }
                     if path::is_protected_vc_path_with(&norm, &self.config.protected_paths)
-                        || is_git_internal_path(&norm)
+                        || is_skipped_walk_path(&norm)
                         || vc_path_denied(&self.config.deny_paths, &norm)
                     {
                         return Err(TineError::from_wot_code(
@@ -2193,18 +2537,28 @@ impl MountedVcRepo {
                         ));
                     }
                     let content = decode_edit_content(&edit["content"])?;
-                    match content {
-                        None => {
-                            entries.insert(norm.clone(), OverlayEdit::Delete);
-                        }
+                    let overlay_edit = match content {
+                        None => OverlayEdit::Delete,
                         Some(bytes) => {
                             let executable = self
                                 .stat_target(&target_base, &norm)
                                 .map(|m| m.kind == "file" && m.executable)
                                 .unwrap_or(false);
-                            entries.insert(norm.clone(), OverlayEdit::Write { bytes, executable });
+                            OverlayEdit::Write { bytes, executable }
                         }
-                    }
+                    };
+                    self.apply_edit_to_map(
+                        &mut entries,
+                        &underlying_base,
+                        &norm,
+                        overlay_edit.clone(),
+                    );
+                    self.apply_edit_to_map(
+                        &mut delta,
+                        &underlying_base,
+                        &norm,
+                        overlay_edit,
+                    );
                     changed_set.insert(norm);
                 }
 
@@ -2226,6 +2580,9 @@ impl MountedVcRepo {
                     OverlayRevision {
                         rev_id: new_rev_id.clone(),
                         base: underlying_base,
+                        parent_rev,
+                        base_landed_len,
+                        delta,
                         entries,
                         seq,
                     },
@@ -2311,6 +2668,12 @@ impl MountedVcRepo {
                     ));
                 }
                 let rev_id = status.rev_id.clone();
+                let already_landed = status.status == "landed";
+                if already_landed {
+                    return Err(TineError::Conflict(format!(
+                        "change `{change_id}` is already landed"
+                    )));
+                }
                 let sub = if let Some(s) = self.submits.get(change_id) {
                     s.clone()
                 } else {
@@ -2322,6 +2685,81 @@ impl MountedVcRepo {
                     }
                 };
                 if sub.state == "landed" {
+                    let (base_landed_len, ov_base, ov_delta) = self
+                        .overlay_revs
+                        .get(&rev_id)
+                        .map(|ov| (ov.base_landed_len, ov.base.clone(), ov.delta.clone()))
+                        .ok_or_else(|| {
+                            TineError::from_wot_code(
+                                "not_found",
+                                format!("revision `{rev_id}` not found"),
+                            )
+                        })?;
+
+                    let mut concurrent_paths = BTreeSet::new();
+                    for landed_rev in self.landed_main_revs.iter().skip(base_landed_len) {
+                        if let Some(landed_ov) = self.overlay_revs.get(landed_rev) {
+                            for p in landed_ov.delta.keys() {
+                                concurrent_paths.insert(p.clone());
+                            }
+                        }
+                    }
+                    if let (LocalVcBackend::Git(g), BaseTarget::GitCommit(base_sha)) =
+                        (&self.backend, &ov_base)
+                        && let Some(head_sha) = g.head_sha()
+                        && head_sha != base_sha.as_str()
+                    {
+                        for p in g.diff_changed_paths(base_sha, head_sha, ".")? {
+                            concurrent_paths.insert(p);
+                        }
+                    }
+
+                    let mut conflicts = Vec::new();
+                    for p in ov_delta.keys() {
+                        if concurrent_paths.iter().any(|cp| paths_conflict(p, cp)) {
+                            conflicts.push(p.clone());
+                        }
+                    }
+                    if !conflicts.is_empty() {
+                        if let Some(st) = self.statuses.get_mut(change_id) {
+                            st.conflicts = conflicts.clone();
+                        }
+                        return Err(TineError::Conflict(format!(
+                            "concurrent landed change conflicts on: {}",
+                            conflicts.join(", ")
+                        )));
+                    }
+
+                    // Rebase non-conflicting delta onto the current main tip if main has advanced.
+                    let needs_rebase = self.landed_main_revs.len() > base_landed_len
+                        || matches!(
+                            (&self.backend, &ov_base),
+                            (LocalVcBackend::Git(g), BaseTarget::GitCommit(sha))
+                                if g.head_sha() != Some(sha.as_str())
+                        );
+                    if needs_rebase {
+                        let (new_base, mut rebased_entries) =
+                            if let Some(tip_rev) = self.landed_main_revs.last() {
+                                let tip_ov = self
+                                    .overlay_revs
+                                    .get(tip_rev)
+                                    .ok_or_else(|| TineError::Host("missing landed tip".into()))?;
+                                (tip_ov.base.clone(), tip_ov.entries.clone())
+                            } else {
+                                let tip_base = self.backend.resolve_base_target("main@tip")?;
+                                (tip_base, BTreeMap::new())
+                            };
+                        for (p, edit) in &ov_delta {
+                            self.apply_edit_to_map(&mut rebased_entries, &new_base, p, edit.clone());
+                        }
+                        let new_landed_len = self.landed_main_revs.len();
+                        if let Some(ov) = self.overlay_revs.get_mut(&rev_id) {
+                            ov.base = new_base;
+                            ov.entries = rebased_entries;
+                            ov.base_landed_len = new_landed_len;
+                        }
+                    }
+
                     self.landed_main_revs.push(rev_id.clone());
                     if let Some(seq) = sub.main_seq {
                         if let Some(ov) = self.overlay_revs.get_mut(&rev_id) {
@@ -2335,12 +2773,13 @@ impl MountedVcRepo {
                     }
                     if let Some(st) = self.statuses.get_mut(change_id) {
                         st.status = "landed".to_string();
+                        st.conflicts.clear();
                     }
                 }
                 let mut obj = BTreeMap::new();
                 obj.insert("state".to_string(), Value::String(sub.state));
                 if let Some(seq) = sub.main_seq {
-                    obj.insert("main_seq".to_string(), Value::Int(seq as i64));
+                    obj.insert("main_seq".to_string(), u64_to_json_int(seq, "main_seq")?);
                 } else {
                     obj.insert("main_seq".to_string(), Value::Null);
                 }

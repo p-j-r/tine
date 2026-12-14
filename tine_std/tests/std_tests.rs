@@ -1,6 +1,9 @@
+#[cfg(feature = "sim")]
 use std::sync::Arc;
+#[cfg(feature = "sim")]
 use tempfile::TempDir;
 use tine_std::collections::{FixedHasher, HASHER_ID, HashMap, HashSet};
+#[cfg(feature = "sim")]
 use tine_std::host::{
     AgentReplyRule, ExecReplyRule, JudgeReplyRule, ReplayHost, SimFixture, SimHost, block_on,
 };
@@ -78,6 +81,7 @@ fn stdlib_modules_work_deterministically() {
     assert_eq!(tine_std::hash::blake3_str("tine").len(), 64);
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn section_3_1_program_runs_on_sim_and_replays() {
     let repo = TempDir::new().unwrap();
@@ -141,6 +145,7 @@ fn section_3_1_program_runs_on_sim_and_replays() {
     assert!(replay.is_exhausted());
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_host_covers_all_capabilities_and_confinement() {
     let repo = TempDir::new().unwrap();
@@ -574,4 +579,420 @@ fn sim_host_snapshot_export_restore_preserves_state_and_detects_git_drift() {
         Err(e) => e,
     };
     assert!(err.to_string().contains("HEAD drifted"), "err: {err}");
+}
+
+#[test]
+fn tine_json_new_scalar_types_and_bounds() {
+    // B7: i8, i16, u16, isize, i128, u128, f32, char
+    assert_eq!(to_json(&(-128i8)), JsonValue::Int(-128));
+    assert_eq!(from_json::<i8>(&to_json(&i8::MAX)).unwrap(), i8::MAX);
+    assert!(from_json::<i8>(&JsonValue::Int(128)).is_err());
+
+    assert_eq!(to_json(&i16::MIN), JsonValue::Int(i16::MIN as i64));
+    assert_eq!(from_json::<i16>(&to_json(&i16::MAX)).unwrap(), i16::MAX);
+    assert!(from_json::<i16>(&JsonValue::Int(i16::MAX as i64 + 1)).is_err());
+
+    assert_eq!(to_json(&u16::MAX), JsonValue::Int(u16::MAX as i64));
+    assert_eq!(from_json::<u16>(&to_json(&u16::MAX)).unwrap(), u16::MAX);
+    assert!(from_json::<u16>(&JsonValue::Int(u16::MAX as i64 + 1)).is_err());
+
+    assert_eq!(from_json::<isize>(&to_json(&(-42isize))).unwrap(), -42);
+
+    // i128: Int when fitting in i64, String otherwise
+    assert_eq!(to_json(&123i128), JsonValue::Int(123));
+    assert_eq!(to_json(&i128::MAX), JsonValue::String(i128::MAX.to_string()));
+    assert_eq!(to_json(&i128::MIN), JsonValue::String(i128::MIN.to_string()));
+    assert_eq!(from_json::<i128>(&to_json(&i128::MAX)).unwrap(), i128::MAX);
+    assert_eq!(from_json::<i128>(&to_json(&i128::MIN)).unwrap(), i128::MIN);
+    assert_eq!(from_json::<i128>(&JsonValue::Int(-99)).unwrap(), -99);
+
+    // u128: Int when fitting in i64, String otherwise
+    assert_eq!(to_json(&123u128), JsonValue::Int(123));
+    assert_eq!(
+        to_json(&(i64::MAX as u128 + 1)),
+        JsonValue::String((i64::MAX as u128 + 1).to_string())
+    );
+    assert_eq!(to_json(&u128::MAX), JsonValue::String(u128::MAX.to_string()));
+    assert_eq!(from_json::<u128>(&to_json(&u128::MAX)).unwrap(), u128::MAX);
+    assert_eq!(from_json::<u128>(&JsonValue::Int(42)).unwrap(), 42);
+
+    // f32
+    let f = 3.25f32;
+    assert_eq!(to_json(&f), JsonValue::Float(f as f64));
+    assert_eq!(from_json::<f32>(&to_json(&f)).unwrap(), f);
+
+    // char
+    assert_eq!(to_json(&'λ'), JsonValue::String("λ".to_string()));
+    assert_eq!(from_json::<char>(&JsonValue::String("λ".to_string())).unwrap(), 'λ');
+    assert!(from_json::<char>(&JsonValue::String(String::new())).is_err());
+    assert!(from_json::<char>(&JsonValue::String("ab".to_string())).is_err());
+
+    // C1: Float bounds for as_i64 / as_u64 (no 2^63 or 2^64 saturation!)
+    assert_eq!(JsonValue::Float(9_223_372_036_854_775_808.0).as_i64(), None);
+    assert_eq!(
+        JsonValue::Float(9_223_372_036_854_774_784.0).as_i64(),
+        Some(9_223_372_036_854_774_784)
+    );
+    assert_eq!(
+        JsonValue::Float(-9_223_372_036_854_775_808.0).as_i64(),
+        Some(i64::MIN)
+    );
+    assert_eq!(JsonValue::Float(-9_223_372_036_854_777_856.0).as_i64(), None);
+    assert_eq!(JsonValue::Float(18_446_744_073_709_551_616.0).as_u64(), None);
+    assert_eq!(
+        JsonValue::Float(18_446_744_073_709_549_568.0).as_u64(),
+        Some(18_446_744_073_709_549_568)
+    );
+    assert_eq!(JsonValue::Float(f64::NAN).as_i64(), None);
+    assert_eq!(JsonValue::Float(f64::INFINITY).as_u64(), None);
+    assert!(from_json::<u64>(&JsonValue::Float(18_446_744_073_709_551_616.0)).is_err());
+    assert!(from_json::<u64>(&to_json(&u64::MAX)).is_err());
+}
+
+#[test]
+fn tine_error_from_parse_errors_and_infallible() {
+    let bool_err: TineError = "not_a_bool".parse::<bool>().unwrap_err().into();
+    assert!(matches!(bool_err, TineError::InvalidInput(_)));
+
+    let char_err: TineError = "two".parse::<char>().unwrap_err().into();
+    assert!(matches!(char_err, TineError::InvalidInput(_)));
+
+    fn convert_infallible(
+        res: std::result::Result<i32, std::convert::Infallible>,
+    ) -> tine_std::Result<i32> {
+        Ok(res?)
+    }
+    assert_eq!(convert_infallible(Ok(7)).unwrap(), 7);
+}
+
+#[test]
+fn collections_or_default_and_iterator_traits() {
+    use std::iter::FusedIterator;
+
+    let mut map: HashMap<String, Vec<i32>> = HashMap::new();
+    map.entry("a".to_string()).or_default().push(1);
+    map.entry("a".to_string()).or_default().push(2);
+    assert_eq!(map.get("a"), Some(&vec![1, 2]));
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct NonCloneKey(i32);
+
+    let mut nc_map = HashMap::new();
+    nc_map.insert(NonCloneKey(1), "one");
+    nc_map.insert(NonCloneKey(2), "two");
+    let mut map_iter = (&nc_map).into_iter();
+    assert_eq!(map_iter.len(), 2);
+    assert_eq!(map_iter.size_hint(), (2, Some(2)));
+    let map_iter_clone = map_iter.clone();
+    assert_eq!(map_iter_clone.len(), 2);
+    fn assert_exact_fused<I: ExactSizeIterator + FusedIterator>(_it: &I) {}
+    assert_exact_fused(&map_iter);
+    let _dbg = format!("{map_iter:?}");
+    assert!(map_iter.next().is_some());
+    assert!(map_iter.next().is_some());
+    assert!(map_iter.next().is_none());
+    assert!(map_iter.next().is_none());
+
+    let mut map_into = nc_map.into_iter();
+    assert_exact_fused(&map_into);
+    assert_eq!(map_into.len(), 2);
+    assert!(map_into.next().is_some());
+    assert_eq!(map_into.len(), 1);
+
+    let set: HashSet<i32> = [10, 20, 30, 20].into_iter().collect();
+    assert_eq!(set.len(), 3);
+    let mut set_iter = (&set).into_iter();
+    assert_exact_fused(&set_iter);
+    let set_iter_clone = set_iter.clone();
+    assert_eq!(set_iter_clone.len(), 3);
+    let _dbg_s = format!("{set_iter:?}");
+    assert_eq!(set_iter.len(), 3);
+    assert_eq!(set_iter.next(), Some(&10));
+    assert_eq!(set_iter.len(), 2);
+
+    let mut set_into = set.into_iter();
+    assert_exact_fused(&set_into);
+    assert_eq!(set_into.len(), 3);
+    assert_eq!(set_into.next(), Some(10));
+    assert_eq!(set_into.len(), 2);
+}
+
+#[test]
+fn diff_apply_patch_trailing_newline_empty_and_checked_cursor() {
+    use tine_std::diff::{apply_patch, unified_diff};
+
+    // Removing trailing newline
+    let p_drop_nl = unified_diff("a\n", "a", "a.txt", "a.txt");
+    assert_eq!(apply_patch("a\n", &p_drop_nl).unwrap(), "a");
+
+    // Adding trailing newline
+    let p_add_nl = unified_diff("a", "a\n", "a.txt", "a.txt");
+    assert_eq!(apply_patch("a", &p_add_nl).unwrap(), "a\n");
+
+    // Deleting unterminated last line
+    let p_del_last = unified_diff("a\nb", "a\n", "a.txt", "a.txt");
+    assert_eq!(apply_patch("a\nb", &p_del_last).unwrap(), "a\n");
+
+    // Replacing earlier line while preserving no trailing newline
+    let p_rep = unified_diff("a\nb", "x\nb", "a.txt", "a.txt");
+    assert_eq!(apply_patch("a\nb", &p_rep).unwrap(), "x\nb");
+
+    // Adding to empty without trailing newline vs with trailing newline
+    let p_empty_no_nl = unified_diff("", "hello", "a.txt", "a.txt");
+    assert_eq!(apply_patch("", &p_empty_no_nl).unwrap(), "hello");
+    let p_empty_nl = unified_diff("", "hello\n", "a.txt", "a.txt");
+    assert_eq!(apply_patch("", &p_empty_nl).unwrap(), "hello\n");
+
+    // Emptying a file with trailing newline must return "" (not "\n")
+    let p_clear = unified_diff("hello\n", "", "a.txt", "a.txt");
+    assert_eq!(apply_patch("hello\n", &p_clear).unwrap(), "");
+
+    // Checked cursor arithmetic rejects out-of-range / isize-wrapping hunk start
+    let huge_patch = "@@ -18446744073709551615,1 +1,1 @@\n-a\n+b\n";
+    assert!(matches!(apply_patch("a\n", huge_patch), Err(TineError::Patch(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fs_confinement_rejects_dangling_escaping_and_prefix_traps() {
+    let tmp = std::env::temp_dir().join(format!("tine_fs_conf_{}", std::process::id()));
+    let root = tmp.join("root");
+    let evil = tmp.join("root_evil");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(root.join("sub/ok.txt"), "ok").unwrap();
+    std::fs::write(evil.join("secret.txt"), "secret").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(evil.join("secret.txt"), root.join("prefix_trap")).unwrap();
+        std::os::unix::fs::symlink(evil.join("missing.txt"), root.join("dangling_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub/ok.txt"), root.join("confined_link")).unwrap();
+    }
+
+    assert!(tine_std::path::fs_confinement::resolve_confined_fs(&root, "sub/ok.txt", true).is_ok());
+    assert!(matches!(
+        tine_std::path::fs_confinement::resolve_confined_fs(&root, "missing.txt", true),
+        Err(TineError::NotFound(_))
+    ));
+    assert!(tine_std::path::fs_confinement::resolve_confined_fs(&root, "missing.txt", false).is_ok());
+    assert!(matches!(
+        tine_std::path::fs_confinement::verify_path_chain(&root, &evil.join("secret.txt")),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            tine_std::path::fs_confinement::resolve_confined_fs(&root, "prefix_trap", false),
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            tine_std::path::fs_confinement::resolve_confined_fs(&root, "dangling_link", false),
+            Err(TineError::PermissionDenied(_))
+        ));
+        assert!(
+            tine_std::path::fs_confinement::resolve_confined_fs(&root, "confined_link", true)
+                .is_ok()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn sim_host_c1_c2_c7_hardening_and_work_snapshot() {
+    use tine_std::host::{HostBackend, HostRequest, SimHostSnapshot};
+
+    let repo = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    std::fs::create_dir_all(repo.path().join("real_sub")).unwrap();
+    std::fs::write(repo.path().join("real_sub/ok.txt"), "inside").unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "outside").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            repo.path().join("escape.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.txt"),
+            repo.path().join("dangling.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(
+            repo.path().join("real_sub/ok.txt"),
+            repo.path().join("confined_link.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(repo.path().join("real_sub"), repo.path().join("loop_dir"))
+            .unwrap();
+    }
+
+    // C7: plain-text transcript_initial wraps cleanly as 1-element TranscriptTurn array
+    let fx = SimFixture {
+        transcript_initial: "plain text prompt".to_string(),
+        agents: vec![AgentReplyRule {
+            prompt_contains: String::new(),
+            found: false,
+            summary: "ok".to_string(),
+            text: "ok".to_string(),
+            status: "ok".to_string(),
+            ok: true,
+            data: JsonValue::Null,
+        }],
+        exec: vec![ExecReplyRule {
+            cmd_contains: String::new(),
+            exit_code: 0,
+            stdout: "done\n".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let sim = Arc::new(SimHost::new(repo.path(), fx).unwrap());
+    let cx = Cx::from_backend(sim.clone());
+
+    block_on(async {
+        let turns = cx.transcript.read().await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, "t0");
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(
+            turns[0].parts,
+            vec![JsonValue::String("plain text prompt".to_string())]
+        );
+        let st = cx.transcript.stats().await.unwrap();
+        assert_eq!(st.stats.get("turns").and_then(|v| v.as_u64()), Some(1));
+
+        // C1: large u64 wire args do not wrap to negative i64
+        let _h = cx
+            .agents
+            .spawn(Task::new("big-budget").budget_microusd(u64::MAX))
+            .await
+            .unwrap();
+        let _er = cx
+            .exec
+            .run("echo", Some(ExecOpts::new().timeout_ms(u64::MAX)))
+            .await
+            .unwrap();
+
+        // C2: symlink & dangling symlink & read_dir / glob handling
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                cx.repo.exists("dangling.txt").await,
+                Err(TineError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                cx.repo.read_to_string("escape.txt").await,
+                Err(TineError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                cx.repo.subdir("escape_dir").await,
+                Err(TineError::PermissionDenied(_))
+            ));
+            assert_eq!(
+                cx.repo.read_to_string("confined_link.txt").await.unwrap(),
+                "inside"
+            );
+            let dir_entries = cx.repo.read_dir(".").await.unwrap();
+            let names: Vec<&str> = dir_entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(!names.contains(&"escape.txt"));
+            assert!(!names.contains(&"dangling.txt"));
+            assert!(!names.contains(&"escape_dir"));
+            assert!(names.contains(&"confined_link.txt"));
+            let cl_entry = dir_entries
+                .iter()
+                .find(|e| e.name == "confined_link.txt")
+                .unwrap();
+            assert!(cl_entry.is_file);
+
+            let globbed = cx.repo.glob("**/*.txt").await.unwrap();
+            assert!(globbed.contains(&"confined_link.txt".to_string()));
+            assert!(globbed.contains(&"real_sub/ok.txt".to_string()));
+        }
+
+        // C7: cx.work files & empty directories persist across SimHostSnapshot export/restore
+        cx.work.create_dir_all("empty_dir").await.unwrap();
+        cx.work.write("notes/a.txt", "work-data").await.unwrap();
+        cx.work
+            .write_bytes("bin/data.bin", &[0x00, 0xff, 0x10])
+            .await
+            .unwrap();
+    });
+
+    // Check C1 wire serialization in call log
+    let log = sim.take_log();
+    let spawn_rec = log
+        .records
+        .iter()
+        .find(|r| r.capability == "agents" && r.method == "spawn")
+        .unwrap();
+    assert_eq!(
+        spawn_rec.args["budget_microusd"].as_str(),
+        Some("18446744073709551615")
+    );
+    let exec_rec = log
+        .records
+        .iter()
+        .find(|r| r.capability == "exec" && r.method == "run")
+        .unwrap();
+    assert_eq!(
+        exec_rec.args["opts"]["timeout_ms"].as_str(),
+        Some("18446744073709551615")
+    );
+
+    // Check C1 reply overflow guard (duration_ms > i64::MAX errors cleanly instead of wrapping)
+    let bad_fx = SimFixture {
+        exec: vec![ExecReplyRule {
+            cmd_contains: String::new(),
+            duration_ms: Some(u64::MAX),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bad_sim = SimHost::new_unmounted(bad_fx, Default::default()).unwrap();
+    let bad_res = bad_sim.call(HostRequest {
+        capability: "exec".into(),
+        method: "run".into(),
+        args: {
+            let mut m = tine_std::collections::BTreeMap::new();
+            m.insert("command".into(), JsonValue::String("echo".into()));
+            JsonValue::Object(m)
+        },
+    });
+    assert!(matches!(bad_res, Err(TineError::InvalidInput(_))));
+
+    // Export snapshot & restore -> cx.work files + empty_dir survive
+    let snap = sim.export_snapshot().unwrap();
+    let snap_val = serde_json::to_value(&snap).unwrap();
+    let restored = SimHost::from_snapshot(snap).unwrap();
+    let cx_r = Cx::from_backend(Arc::new(restored));
+    block_on(async {
+        assert_eq!(
+            cx_r.work.read_to_string("notes/a.txt").await.unwrap(),
+            "work-data"
+        );
+        assert_eq!(
+            cx_r.work.read("bin/data.bin").await.unwrap(),
+            vec![0x00, 0xff, 0x10]
+        );
+        assert!(cx_r.work.metadata("empty_dir").await.unwrap().is_dir);
+    });
+
+    // Backwards compatibility: snapshot JSON without work_files / work_dirs deserializes cleanly
+    let mut legacy_obj = snap_val.as_object().unwrap().clone();
+    legacy_obj.remove("work_files");
+    legacy_obj.remove("work_dirs");
+    let legacy_snap: SimHostSnapshot =
+        serde_json::from_value(serde_json::Value::Object(legacy_obj)).unwrap();
+    assert!(legacy_snap.work_files.is_empty());
+    assert!(legacy_snap.work_dirs.is_empty());
+    assert!(SimHost::from_snapshot(legacy_snap).is_ok());
 }

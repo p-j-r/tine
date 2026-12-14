@@ -30,6 +30,7 @@ pub enum CodecError {
     LengthOverflow,
     MismatchedSpanCount { code_len: usize, spans_len: usize },
     TrailingBytes(usize),
+    DepthLimitExceeded(&'static str),
 }
 
 impl fmt::Display for CodecError {
@@ -50,6 +51,7 @@ impl fmt::Display for CodecError {
                 "opcode/span count mismatch: {code_len} opcodes vs {spans_len} spans"
             ),
             Self::TrailingBytes(n) => write!(f, "{n} unexpected trailing byte(s)"),
+            Self::DepthLimitExceeded(kind) => write!(f, "{kind} nesting depth limit exceeded"),
         }
     }
 }
@@ -970,116 +972,370 @@ fn encode_checked_ty(e: &mut Encoder, ty: &CheckedTy) {
     }
 }
 
+const MAX_TY_DEPTH: usize = 256;
+
 fn decode_checked_ty(d: &mut Decoder<'_>) -> Result<CheckedTy, CodecError> {
-    match d.u8()? {
-        0 => Ok(CheckedTy::Bool),
-        1 => Ok(CheckedTy::Char),
-        2 => Ok(CheckedTy::I32),
-        3 => Ok(CheckedTy::I64),
-        4 => Ok(CheckedTy::U8),
-        5 => Ok(CheckedTy::U32),
-        6 => Ok(CheckedTy::U64),
-        7 => Ok(CheckedTy::Usize),
-        8 => Ok(CheckedTy::F64),
-        9 => Ok(CheckedTy::Unit),
-        10 => Ok(CheckedTy::Never),
-        11 => Ok(CheckedTy::Str),
-        12 => Ok(CheckedTy::String),
-        13 => Ok(CheckedTy::Slice(Box::new(decode_checked_ty(d)?))),
-        14 => Ok(CheckedTy::Array {
-            elem: Box::new(decode_checked_ty(d)?),
-            len: d.usize_u64()?,
-        }),
-        15 => Ok(CheckedTy::Ref {
-            is_mut: d.bool()?,
-            inner: Box::new(decode_checked_ty(d)?),
-        }),
-        16 => Ok(CheckedTy::Tuple(d.vec(decode_checked_ty)?)),
-        17 => Ok(CheckedTy::Vec(Box::new(decode_checked_ty(d)?))),
-        18 => Ok(CheckedTy::Option(Box::new(decode_checked_ty(d)?))),
-        19 => Ok(CheckedTy::Result {
-            ok: Box::new(decode_checked_ty(d)?),
-            err: Box::new(decode_checked_ty(d)?),
-        }),
-        20 => Ok(CheckedTy::Box(Box::new(decode_checked_ty(d)?))),
-        21 => Ok(CheckedTy::BTreeMap {
-            key: Box::new(decode_checked_ty(d)?),
-            val: Box::new(decode_checked_ty(d)?),
-        }),
-        22 => Ok(CheckedTy::BTreeSet(Box::new(decode_checked_ty(d)?))),
-        23 => Ok(CheckedTy::HashMap {
-            key: Box::new(decode_checked_ty(d)?),
-            val: Box::new(decode_checked_ty(d)?),
-        }),
-        24 => Ok(CheckedTy::HashSet(Box::new(decode_checked_ty(d)?))),
-        25 => Ok(CheckedTy::MapEntry {
-            key: Box::new(decode_checked_ty(d)?),
-            val: Box::new(decode_checked_ty(d)?),
-            is_btree: d.bool()?,
-        }),
-        26 => Ok(CheckedTy::Range(Box::new(decode_checked_ty(d)?))),
-        27 => Ok(CheckedTy::RangeInclusive(Box::new(decode_checked_ty(d)?))),
-        28 => Ok(CheckedTy::Ordering),
-        29 => Ok(CheckedTy::Cap(decode_cap_ty_kind(d)?)),
-        30 => Ok(CheckedTy::TineError),
-        31 => Ok(CheckedTy::JsonValue),
-        32 => Ok(CheckedTy::Regex),
-        33 => Ok(CheckedTy::RegexMatch),
-        34 => Ok(CheckedTy::Captures),
-        35 => Ok(CheckedTy::DiffLine),
-        36 => Ok(CheckedTy::DiffTag),
-        37 => Ok(CheckedTy::Struct(StructId(d.usize_u64()?))),
-        38 => Ok(CheckedTy::Enum(EnumId(d.usize_u64()?))),
-        39 => Ok(CheckedTy::DynTrait(TraitId(d.usize_u64()?))),
-        40 => Ok(CheckedTy::FnPtr {
-            params: d.vec(decode_checked_ty)?,
-            ret: Box::new(decode_checked_ty(d)?),
-        }),
-        41 => Ok(CheckedTy::Closure {
-            id: ClosureId(d.usize_u64()?),
-            params: d.vec(decode_checked_ty)?,
-            ret: Box::new(decode_checked_ty(d)?),
-        }),
-        42 => Ok(CheckedTy::Iterator {
-            item: Box::new(decode_checked_ty(d)?),
-            kind: decode_iter_kind(d)?,
-        }),
-        43 => Ok(CheckedTy::Future(Box::new(decode_checked_ty(d)?))),
-        44 => Ok(CheckedTy::OpaqueParam {
-            name: d.string()?,
-            is_copy: d.bool()?,
-        }),
-        45 => Ok(CheckedTy::I8),
-        46 => Ok(CheckedTy::I16),
-        47 => Ok(CheckedTy::I128),
-        48 => Ok(CheckedTy::Isize),
-        49 => Ok(CheckedTy::U16),
-        50 => Ok(CheckedTy::U128),
-        51 => Ok(CheckedTy::F32),
-        52 => Ok(CheckedTy::FmtFormatter),
-        53 => Ok(CheckedTy::FmtError),
-        54 => Ok(CheckedTy::FmtAlignment),
-        55 => Ok(CheckedTy::FmtDebugStruct),
-        56 => Ok(CheckedTy::FmtDebugTuple),
-        57 => Ok(CheckedTy::FmtDebugList),
-        58 => Ok(CheckedTy::FmtDebugSet),
-        59 => Ok(CheckedTy::FmtDebugMap),
-        60 => Ok(CheckedTy::DynError),
-        61 => Ok(CheckedTy::Rc(Box::new(decode_checked_ty(d)?))),
-        62 => Ok(CheckedTy::Weak(Box::new(decode_checked_ty(d)?))),
-        63 => Ok(CheckedTy::RefCell(Box::new(decode_checked_ty(d)?))),
-        64 => Ok(CheckedTy::Cell(Box::new(decode_checked_ty(d)?))),
-        65 => Ok(CheckedTy::RefGuard {
-            mut_borrow: d.bool()?,
-            inner: Box::new(decode_checked_ty(d)?),
-        }),
-        66 => Ok(CheckedTy::BorrowError),
-        67 => Ok(CheckedTy::BorrowMutError),
-        tag => Err(CodecError::InvalidTag {
-            kind: "CheckedTy",
-            tag,
-        }),
+    enum TyTask {
+        Decode { depth: usize },
+        BuildSlice,
+        FinishArray,
+        BuildRef { is_mut: bool },
+        BuildTuple { len: usize },
+        BuildVec,
+        BuildOption,
+        BuildResult,
+        BuildBox,
+        BuildBTreeMap,
+        BuildBTreeSet,
+        BuildHashMap,
+        BuildHashSet,
+        FinishMapEntry,
+        BuildRange,
+        BuildRangeInclusive,
+        BuildFnPtr { param_len: usize },
+        BuildClosure { id: ClosureId, param_len: usize },
+        FinishIterator,
+        BuildFuture,
+        BuildRc,
+        BuildWeak,
+        BuildRefCell,
+        BuildCell,
+        BuildRefGuard { mut_borrow: bool },
     }
+
+    let mut stack = vec![TyTask::Decode { depth: 0 }];
+    let mut values: Vec<CheckedTy> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            TyTask::Decode { depth } => {
+                if depth > MAX_TY_DEPTH {
+                    return Err(CodecError::DepthLimitExceeded("CheckedTy"));
+                }
+                let next_depth = depth + 1;
+                match d.u8()? {
+                    0 => values.push(CheckedTy::Bool),
+                    1 => values.push(CheckedTy::Char),
+                    2 => values.push(CheckedTy::I32),
+                    3 => values.push(CheckedTy::I64),
+                    4 => values.push(CheckedTy::U8),
+                    5 => values.push(CheckedTy::U32),
+                    6 => values.push(CheckedTy::U64),
+                    7 => values.push(CheckedTy::Usize),
+                    8 => values.push(CheckedTy::F64),
+                    9 => values.push(CheckedTy::Unit),
+                    10 => values.push(CheckedTy::Never),
+                    11 => values.push(CheckedTy::Str),
+                    12 => values.push(CheckedTy::String),
+                    13 => {
+                        stack.push(TyTask::BuildSlice);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    14 => {
+                        stack.push(TyTask::FinishArray);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    15 => {
+                        let is_mut = d.bool()?;
+                        stack.push(TyTask::BuildRef { is_mut });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    16 => {
+                        let len = d.u32()? as usize;
+                        if len > d.remaining() {
+                            return Err(CodecError::UnexpectedEof);
+                        }
+                        stack.push(TyTask::BuildTuple { len });
+                        for _ in 0..len {
+                            stack.push(TyTask::Decode { depth: next_depth });
+                        }
+                    }
+                    17 => {
+                        stack.push(TyTask::BuildVec);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    18 => {
+                        stack.push(TyTask::BuildOption);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    19 => {
+                        stack.push(TyTask::BuildResult);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    20 => {
+                        stack.push(TyTask::BuildBox);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    21 => {
+                        stack.push(TyTask::BuildBTreeMap);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    22 => {
+                        stack.push(TyTask::BuildBTreeSet);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    23 => {
+                        stack.push(TyTask::BuildHashMap);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    24 => {
+                        stack.push(TyTask::BuildHashSet);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    25 => {
+                        stack.push(TyTask::FinishMapEntry);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    26 => {
+                        stack.push(TyTask::BuildRange);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    27 => {
+                        stack.push(TyTask::BuildRangeInclusive);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    28 => values.push(CheckedTy::Ordering),
+                    29 => values.push(CheckedTy::Cap(decode_cap_ty_kind(d)?)),
+                    30 => values.push(CheckedTy::TineError),
+                    31 => values.push(CheckedTy::JsonValue),
+                    32 => values.push(CheckedTy::Regex),
+                    33 => values.push(CheckedTy::RegexMatch),
+                    34 => values.push(CheckedTy::Captures),
+                    35 => values.push(CheckedTy::DiffLine),
+                    36 => values.push(CheckedTy::DiffTag),
+                    37 => values.push(CheckedTy::Struct(StructId(d.usize_u64()?))),
+                    38 => values.push(CheckedTy::Enum(EnumId(d.usize_u64()?))),
+                    39 => values.push(CheckedTy::DynTrait(TraitId(d.usize_u64()?))),
+                    40 => {
+                        let param_len = d.u32()? as usize;
+                        if param_len > d.remaining() {
+                            return Err(CodecError::UnexpectedEof);
+                        }
+                        stack.push(TyTask::BuildFnPtr { param_len });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        for _ in 0..param_len {
+                            stack.push(TyTask::Decode { depth: next_depth });
+                        }
+                    }
+                    41 => {
+                        let id = ClosureId(d.usize_u64()?);
+                        let param_len = d.u32()? as usize;
+                        if param_len > d.remaining() {
+                            return Err(CodecError::UnexpectedEof);
+                        }
+                        stack.push(TyTask::BuildClosure { id, param_len });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                        for _ in 0..param_len {
+                            stack.push(TyTask::Decode { depth: next_depth });
+                        }
+                    }
+                    42 => {
+                        stack.push(TyTask::FinishIterator);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    43 => {
+                        stack.push(TyTask::BuildFuture);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    44 => values.push(CheckedTy::OpaqueParam {
+                        name: d.string()?,
+                        is_copy: d.bool()?,
+                    }),
+                    45 => values.push(CheckedTy::I8),
+                    46 => values.push(CheckedTy::I16),
+                    47 => values.push(CheckedTy::I128),
+                    48 => values.push(CheckedTy::Isize),
+                    49 => values.push(CheckedTy::U16),
+                    50 => values.push(CheckedTy::U128),
+                    51 => values.push(CheckedTy::F32),
+                    52 => values.push(CheckedTy::FmtFormatter),
+                    53 => values.push(CheckedTy::FmtError),
+                    54 => values.push(CheckedTy::FmtAlignment),
+                    55 => values.push(CheckedTy::FmtDebugStruct),
+                    56 => values.push(CheckedTy::FmtDebugTuple),
+                    57 => values.push(CheckedTy::FmtDebugList),
+                    58 => values.push(CheckedTy::FmtDebugSet),
+                    59 => values.push(CheckedTy::FmtDebugMap),
+                    60 => values.push(CheckedTy::DynError),
+                    61 => {
+                        stack.push(TyTask::BuildRc);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    62 => {
+                        stack.push(TyTask::BuildWeak);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    63 => {
+                        stack.push(TyTask::BuildRefCell);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    64 => {
+                        stack.push(TyTask::BuildCell);
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    65 => {
+                        let mut_borrow = d.bool()?;
+                        stack.push(TyTask::BuildRefGuard { mut_borrow });
+                        stack.push(TyTask::Decode { depth: next_depth });
+                    }
+                    66 => values.push(CheckedTy::BorrowError),
+                    67 => values.push(CheckedTy::BorrowMutError),
+                    tag => {
+                        return Err(CodecError::InvalidTag {
+                            kind: "CheckedTy",
+                            tag,
+                        });
+                    }
+                }
+            }
+            TyTask::BuildSlice => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Slice(Box::new(inner)));
+            }
+            TyTask::FinishArray => {
+                let elem = values.pop().unwrap();
+                let len = d.usize_u64()?;
+                values.push(CheckedTy::Array {
+                    elem: Box::new(elem),
+                    len,
+                });
+            }
+            TyTask::BuildRef { is_mut } => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Ref {
+                    is_mut,
+                    inner: Box::new(inner),
+                });
+            }
+            TyTask::BuildTuple { len } => {
+                let start = values.len() - len;
+                let elems = values.drain(start..).collect();
+                values.push(CheckedTy::Tuple(elems));
+            }
+            TyTask::BuildVec => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Vec(Box::new(inner)));
+            }
+            TyTask::BuildOption => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Option(Box::new(inner)));
+            }
+            TyTask::BuildResult => {
+                let err = values.pop().unwrap();
+                let ok = values.pop().unwrap();
+                values.push(CheckedTy::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(err),
+                });
+            }
+            TyTask::BuildBox => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Box(Box::new(inner)));
+            }
+            TyTask::BuildBTreeMap => {
+                let val = values.pop().unwrap();
+                let key = values.pop().unwrap();
+                values.push(CheckedTy::BTreeMap {
+                    key: Box::new(key),
+                    val: Box::new(val),
+                });
+            }
+            TyTask::BuildBTreeSet => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::BTreeSet(Box::new(inner)));
+            }
+            TyTask::BuildHashMap => {
+                let val = values.pop().unwrap();
+                let key = values.pop().unwrap();
+                values.push(CheckedTy::HashMap {
+                    key: Box::new(key),
+                    val: Box::new(val),
+                });
+            }
+            TyTask::BuildHashSet => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::HashSet(Box::new(inner)));
+            }
+            TyTask::FinishMapEntry => {
+                let val = values.pop().unwrap();
+                let key = values.pop().unwrap();
+                let is_btree = d.bool()?;
+                values.push(CheckedTy::MapEntry {
+                    key: Box::new(key),
+                    val: Box::new(val),
+                    is_btree,
+                });
+            }
+            TyTask::BuildRange => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Range(Box::new(inner)));
+            }
+            TyTask::BuildRangeInclusive => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::RangeInclusive(Box::new(inner)));
+            }
+            TyTask::BuildFnPtr { param_len } => {
+                let ret = values.pop().unwrap();
+                let start = values.len() - param_len;
+                let params = values.drain(start..).collect();
+                values.push(CheckedTy::FnPtr {
+                    params,
+                    ret: Box::new(ret),
+                });
+            }
+            TyTask::BuildClosure { id, param_len } => {
+                let ret = values.pop().unwrap();
+                let start = values.len() - param_len;
+                let params = values.drain(start..).collect();
+                values.push(CheckedTy::Closure {
+                    id,
+                    params,
+                    ret: Box::new(ret),
+                });
+            }
+            TyTask::FinishIterator => {
+                let item = values.pop().unwrap();
+                let kind = decode_iter_kind(d)?;
+                values.push(CheckedTy::Iterator {
+                    item: Box::new(item),
+                    kind,
+                });
+            }
+            TyTask::BuildFuture => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Future(Box::new(inner)));
+            }
+            TyTask::BuildRc => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Rc(Box::new(inner)));
+            }
+            TyTask::BuildWeak => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Weak(Box::new(inner)));
+            }
+            TyTask::BuildRefCell => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::RefCell(Box::new(inner)));
+            }
+            TyTask::BuildCell => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::Cell(Box::new(inner)));
+            }
+            TyTask::BuildRefGuard { mut_borrow } => {
+                let inner = values.pop().unwrap();
+                values.push(CheckedTy::RefGuard {
+                    mut_borrow,
+                    inner: Box::new(inner),
+                });
+            }
+        }
+    }
+
+    Ok(values.pop().expect("TyTask loop produces one CheckedTy"))
 }
 
 fn encode_scalar_ty(e: &mut Encoder, ty: ScalarTy) {

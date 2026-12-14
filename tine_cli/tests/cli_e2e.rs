@@ -1891,8 +1891,31 @@ fn cli_help_profiles_matrix_and_compiled_feature_truth() {
     #[cfg(not(feature = "sim"))]
     {
         assert!(run_help.contains("sim=disabled"));
+        assert!(run_help.contains("tine resume"));
         assert!(!run_help.contains("--vc <NAME=SPEC>"));
     }
+    for key in ["paused", "snapshot_path", "paused_at", "error.limit_kind", "error.hint"] {
+        assert!(
+            run_help.contains(key),
+            "missing `{key}` in `tine run --help`:\n{run_help}"
+        );
+    }
+    let resume_help = stdout_str(&run_tine(&["resume", "--help"]));
+    for key in ["paused", "snapshot_path", "paused_at", "error.limit_kind", "error.hint"] {
+        assert!(
+            resume_help.contains(key),
+            "missing `{key}` in `tine resume --help`:\n{resume_help}"
+        );
+    }
+    let serve_help = stdout_str(&run_tine(&["serve", "--help"]));
+    assert!(
+        serve_help.contains("4194304") || serve_help.contains("4 MiB"),
+        "expected default frame limit in `tine serve --help`:\n{serve_help}"
+    );
+    let replay_help = stdout_str(&run_tine(&["replay", "--help"]));
+    assert!(replay_help.contains("--fuel-limit"), "replay help:\n{replay_help}");
+    assert!(replay_help.contains("--mem-bytes"), "replay help:\n{replay_help}");
+    assert!(replay_help.contains("--json"), "replay help:\n{replay_help}");
     assert!(!run_help.contains("wasm-fastpath"));
     assert!(!run_help.contains("--fast-path"));
 
@@ -2837,4 +2860,439 @@ pub async fn run(cx: Cx) -> Result<()> {
     let resume_out = run_tine(&["resume", prog.to_str().unwrap(), snap.to_str().unwrap()]);
     assert_eq!(resume_out.status.code(), Some(1));
     assert!(stderr_str(&resume_out).contains("sim"));
+}
+
+#[test]
+fn cli_serve_config_preserves_max_frame_bytes_unless_overridden() {
+    let tmp = TestDir::new("serve_cfg_frame_limit");
+    let cfg_path = tmp.path().join("server.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+  "frame_limits": {
+    "max_frame_bytes": 128
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. `--config` alone preserves `frame_limits.max_frame_bytes = 128`
+    let mut child = Command::new(tine_bin())
+        .args(["serve", "--config", cfg_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tine serve --config");
+
+    {
+        let child_stdin = child.stdin.take().unwrap();
+        let child_stdout = child.stdout.take().unwrap();
+        let mut writer = BufWriter::new(child_stdin);
+        let mut reader = BufReader::new(child_stdout);
+        let codec = FrameCodec::default();
+
+        codec.client_handshake(&mut reader, &mut writer).unwrap();
+        codec
+            .write_frame(
+                &mut writer,
+                &json!({"op": "check", "source": "a".repeat(256)}),
+                &[],
+            )
+            .unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "expected config 128-byte limit to reject 256+ byte frame");
+
+    // 2. Explicit `--max-frame-bytes` overrides `frame_limits.max_frame_bytes` from `--config`
+    let mut child_override = Command::new(tine_bin())
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--max-frame-bytes",
+            "65536",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tine serve --config --max-frame-bytes");
+
+    {
+        let child_stdin = child_override.stdin.take().unwrap();
+        let child_stdout = child_override.stdout.take().unwrap();
+        let mut writer = BufWriter::new(child_stdin);
+        let mut reader = BufReader::new(child_stdout);
+        let codec = FrameCodec::default();
+
+        codec.client_handshake(&mut reader, &mut writer).unwrap();
+        let valid_src = format!(
+            "use tine_std::prelude::*;\n// {}\npub async fn run(_cx: Cx) -> Result<()> {{ Ok(()) }}\n",
+            "pad_".repeat(64)
+        );
+        codec
+            .write_frame(&mut writer, &json!({"op": "check", "source": valid_src}), &[])
+            .unwrap();
+        let reply = codec.read_frame(&mut reader).unwrap();
+        assert_eq!(reply.header["ok"], true, "reply: {}", reply.header);
+    }
+    let override_status = child_override.wait().unwrap();
+    assert!(
+        override_status.success(),
+        "expected serve with --max-frame-bytes override to exit 0, got {override_status}"
+    );
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn cli_run_overlay_store_rel_pause_and_resume_from_different_cwd() {
+    let tmp = TestDir::new("overlay_rel_cwd");
+    let run_dir = tmp.path().join("run_cwd");
+    let other_cwd = tmp.path().join("other_cwd");
+    fs::create_dir_all(run_dir.join("repo")).unwrap();
+    fs::create_dir_all(&other_cwd).unwrap();
+    fs::write(run_dir.join("repo/base.txt"), "base-v1").unwrap();
+
+    let prog_abs = run_dir.join("ov_rel.rs");
+    fs::write(
+        &prog_abs,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let b = cx.work.read_to_string("base.txt").await?;
+    cx.work.write("base.txt", &format!("{b}+pre")).await?;
+    let t = cx.clock.now().await?;
+    cx.work.write("after.txt", &format!("t={t}")).await?;
+    println!("ov:{b}:{t}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    // Pause in `run_dir` using relative `--overlay-store rel_store` and relative `--snapshot-out snaps/mid.snap`
+    let pause_out = Command::new(tine_bin())
+        .current_dir(&run_dir)
+        .args([
+            "run",
+            "ov_rel.rs",
+            "--repo",
+            "repo",
+            "--overlay",
+            "--overlay-store",
+            "rel_store",
+            "--pause-at",
+            "clock.now:1",
+            "--snapshot-out",
+            "snaps/mid.snap",
+        ])
+        .output()
+        .expect("spawn tine run");
+    assert_eq!(
+        pause_out.status.code(),
+        Some(3),
+        "expected pause exit 3, stderr: {}",
+        stderr_str(&pause_out)
+    );
+
+    let snap_abs = run_dir.join("snaps/mid.snap");
+    let sidecar_abs = run_dir.join("snaps/mid.snap.host.json");
+    let sidecar_json: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&sidecar_abs).unwrap()).unwrap();
+    let persisted_store = PathBuf::from(sidecar_json["overlay_store_dir"].as_str().unwrap());
+    assert!(
+        persisted_store.is_absolute(),
+        "expected absolute overlay_store_dir in sidecar, got {:?}",
+        persisted_store
+    );
+    assert_eq!(
+        fs::canonicalize(&persisted_store).unwrap(),
+        fs::canonicalize(run_dir.join("rel_store")).unwrap()
+    );
+
+    // Resume from `other_cwd` (different working directory)
+    let work_out = tmp.path().join("work_out");
+    let resume_out = Command::new(tine_bin())
+        .current_dir(&other_cwd)
+        .args([
+            "resume",
+            prog_abs.to_str().unwrap(),
+            snap_abs.to_str().unwrap(),
+            "--work",
+            work_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn tine resume from other_cwd");
+    assert!(
+        resume_out.status.success(),
+        "resume from different cwd failed:\n{}",
+        stderr_str(&resume_out)
+    );
+    assert_eq!(stdout_str(&resume_out), "ov:base-v1:1700000000000\n");
+    assert_eq!(
+        fs::read_to_string(work_out.join("base.txt")).unwrap(),
+        "base-v1+pre"
+    );
+    assert_eq!(
+        fs::read_to_string(work_out.join("after.txt")).unwrap(),
+        "t=1700000000000"
+    );
+
+    // Also verify sidecar-relative fallback if `.host.json` stores a relative `overlay_store_dir`
+    let mut rel_sidecar = sidecar_json;
+    rel_sidecar["overlay_store_dir"] = JsonValue::String("../rel_store".to_string());
+    fs::write(
+        &sidecar_abs,
+        serde_json::to_string_pretty(&rel_sidecar).unwrap(),
+    )
+    .unwrap();
+    let work_out_rel = tmp.path().join("work_out_rel");
+    let resume_rel_out = Command::new(tine_bin())
+        .current_dir(&other_cwd)
+        .args([
+            "resume",
+            prog_abs.to_str().unwrap(),
+            snap_abs.to_str().unwrap(),
+            "--work",
+            work_out_rel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn tine resume with sidecar-relative store");
+    assert!(
+        resume_rel_out.status.success(),
+        "resume with sidecar-relative store failed:\n{}",
+        stderr_str(&resume_rel_out)
+    );
+    assert_eq!(stdout_str(&resume_rel_out), "ov:base-v1:1700000000000\n");
+    assert_eq!(
+        fs::read_to_string(work_out_rel.join("base.txt")).unwrap(),
+        "base-v1+pre"
+    );
+}
+
+#[test]
+fn cli_check_json_precheck_errors_and_replay_json_flags() {
+    let tmp = TestDir::new("json_precheck_and_replay");
+
+    // 1. `tine check --json` on missing file -> JSON on stdout, empty stderr, exit 1
+    let missing_file = tmp.path().join("does_not_exist.rs");
+    let check_missing = run_tine(&["check", missing_file.to_str().unwrap(), "--json"]);
+    assert_eq!(check_missing.status.code(), Some(1));
+    assert_eq!(stderr_str(&check_missing), "");
+    let missing_json: JsonValue = serde_json::from_str(&stdout_str(&check_missing)).unwrap();
+    assert_eq!(missing_json["ok"], false);
+    assert!(missing_json["error"].as_str().unwrap().contains("failed to read"));
+    assert_eq!(missing_json["diagnostics"].as_array().unwrap().len(), 0);
+    assert!(missing_json["bytecode_hash"].is_null());
+
+    // 2. `tine check --json` on invalid `--profile` -> JSON on stdout, empty stderr, exit 1
+    let prog = tmp.path().join("ok.rs");
+    fs::write(
+        &prog,
+        r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let t = cx.clock.now().await?;
+    println!("t={t}");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let check_bad_prof = run_tine(&[
+        "check",
+        prog.to_str().unwrap(),
+        "--profile",
+        "not-a-profile",
+        "--json",
+    ]);
+    assert_eq!(check_bad_prof.status.code(), Some(1));
+    assert_eq!(stderr_str(&check_bad_prof), "");
+    let prof_json: JsonValue = serde_json::from_str(&stdout_str(&check_bad_prof)).unwrap();
+    assert_eq!(prof_json["ok"], false);
+    assert!(prof_json["error"].as_str().unwrap().contains("wot-ro"));
+    assert_eq!(prof_json["diagnostics"].as_array().unwrap().len(), 0);
+    assert!(prof_json["bytecode_hash"].is_null());
+
+    // 3. `tine check --json` on missing `--lib-dir` -> JSON on stdout, empty stderr, exit 1
+    let check_bad_lib = run_tine(&[
+        "check",
+        prog.to_str().unwrap(),
+        "--lib-dir",
+        tmp.path().join("no_libs").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(check_bad_lib.status.code(), Some(1));
+    assert_eq!(stderr_str(&check_bad_lib), "");
+    let lib_json: JsonValue = serde_json::from_str(&stdout_str(&check_bad_lib)).unwrap();
+    assert_eq!(lib_json["ok"], false);
+    assert!(!lib_json["error"].as_str().unwrap().is_empty());
+    assert_eq!(lib_json["diagnostics"].as_array().unwrap().len(), 0);
+
+    // 4. `tine replay --json` with canonical `--fuel-limit` / `--mem-bytes` and aliases `--fuel` / `--mem`
+    let log_path = tmp.path().join("run.jsonl");
+    let rec = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--profile",
+        "pure",
+        "--record",
+        log_path.to_str().unwrap(),
+    ]);
+    assert!(rec.status.success(), "stderr: {}", stderr_str(&rec));
+
+    let rep_canon = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+        "--fuel-limit",
+        "100000",
+        "--mem-bytes",
+        "1048576",
+        "--json",
+    ]);
+    assert!(
+        rep_canon.status.success(),
+        "replay --json failed: {}",
+        stderr_str(&rep_canon)
+    );
+    assert_eq!(stderr_str(&rep_canon), "");
+    let rep_json: JsonValue = serde_json::from_str(&stdout_str(&rep_canon)).unwrap();
+    assert_eq!(rep_json["ok"], true);
+    assert_eq!(rep_json["stdout"], "t=1700000000000\n");
+    assert_eq!(rep_json["stderr"], "");
+    assert_eq!(rep_json["fuel_limit"], 100000);
+    assert!(rep_json["fuel_used"].as_u64().unwrap() > 0);
+    assert!(rep_json["peak_memory_bytes"].is_u64());
+    assert!(rep_json["bytecode_hash"].as_str().unwrap().starts_with("blake3:"));
+    assert!(rep_json.get("error").is_none());
+
+    // Backward-compatible `--fuel` / `--mem` aliases
+    let rep_alias = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+        "--fuel",
+        "100000",
+        "--mem",
+        "1048576",
+        "--json",
+    ]);
+    assert!(rep_alias.status.success());
+    let rep_alias_json: JsonValue = serde_json::from_str(&stdout_str(&rep_alias)).unwrap();
+    assert_eq!(rep_alias_json["ok"], true);
+    assert_eq!(rep_alias_json["fuel_limit"], 100000);
+
+    // Fuel exhaustion during `tine replay --json`
+    let rep_low_fuel = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+        "--fuel-limit",
+        "5",
+        "--json",
+    ]);
+    assert_eq!(rep_low_fuel.status.code(), Some(1));
+    assert_eq!(stderr_str(&rep_low_fuel), "");
+    let low_json: JsonValue = serde_json::from_str(&stdout_str(&rep_low_fuel)).unwrap();
+    assert_eq!(low_json["ok"], false);
+    assert_eq!(low_json["error"]["kind"], "fuel_exhausted");
+    assert_eq!(low_json["error"]["limit_kind"], "fuel_exhausted");
+    assert_eq!(low_json["fuel_limit"], 5);
+
+    // Pre-execution replay errors with `--json` emit clean JSON on stdout
+    let rep_missing = run_tine(&[
+        "replay",
+        missing_file.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rep_missing.status.code(), Some(1));
+    assert_eq!(stderr_str(&rep_missing), "");
+    let rep_missing_json: JsonValue = serde_json::from_str(&stdout_str(&rep_missing)).unwrap();
+    assert_eq!(rep_missing_json["ok"], false);
+    assert_eq!(rep_missing_json["error"]["kind"], "cli");
+    assert!(!rep_missing_json["error"]["message"].as_str().unwrap().is_empty());
+
+    let rep_strict_err = run_tine(&[
+        "replay",
+        prog.to_str().unwrap(),
+        "--log",
+        log_path.to_str().unwrap(),
+        "--profile",
+        "local",
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(rep_strict_err.status.code(), Some(1));
+    assert_eq!(stderr_str(&rep_strict_err), "");
+    let strict_json: JsonValue = serde_json::from_str(&stdout_str(&rep_strict_err)).unwrap();
+    assert_eq!(strict_json["ok"], false);
+    assert_eq!(strict_json["error"]["kind"], "cli");
+    assert!(strict_json["error"]["message"].as_str().unwrap().contains("profile"));
+}
+
+#[test]
+fn cli_timeout_ms_overflow_rejected_cleanly_without_panic() {
+    let tmp = TestDir::new("timeout_overflow");
+    let prog = tmp.path().join("ok.rs");
+    fs::write(
+        &prog,
+        "use tine_std::prelude::*;\npub async fn run(_cx: Cx) -> Result<()> { Ok(()) }\n",
+    )
+    .unwrap();
+
+    let human = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--timeout-ms",
+        "18446744073709551615",
+    ]);
+    assert_eq!(human.status.code(), Some(1));
+    let err = stderr_str(&human);
+    assert!(err.contains("timeout"), "stderr: {err}");
+    assert!(!err.contains("panicked"), "stderr: {err}");
+
+    let json_out = run_tine(&[
+        "run",
+        prog.to_str().unwrap(),
+        "--timeout-ms",
+        "18446744073709551615",
+        "--json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(1));
+    assert_eq!(stderr_str(&json_out), "");
+    let parsed: JsonValue = serde_json::from_str(&stdout_str(&json_out)).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["kind"], "cli");
+    assert!(parsed["error"]["message"].as_str().unwrap().contains("timeout"));
+
+    #[cfg(feature = "sim")]
+    {
+        let dummy_snap = tmp.path().join("unused.snap");
+        let res_json_out = run_tine(&[
+            "resume",
+            prog.to_str().unwrap(),
+            dummy_snap.to_str().unwrap(),
+            "--timeout-ms",
+            "18446744073709551615",
+            "--json",
+        ]);
+        assert_eq!(res_json_out.status.code(), Some(1));
+        assert_eq!(stderr_str(&res_json_out), "");
+        let res_parsed: JsonValue = serde_json::from_str(&stdout_str(&res_json_out)).unwrap();
+        assert_eq!(res_parsed["ok"], false);
+        assert_eq!(res_parsed["error"]["kind"], "cli");
+        assert!(
+            res_parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timeout")
+        );
+    }
 }

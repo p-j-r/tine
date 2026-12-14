@@ -379,6 +379,10 @@ impl CheckedTy {
             | CheckedTy::Vec(inner)
             | CheckedTy::Option(inner)
             | CheckedTy::Box(inner)
+            | CheckedTy::Rc(inner)
+            | CheckedTy::Weak(inner)
+            | CheckedTy::RefCell(inner)
+            | CheckedTy::Cell(inner)
             | CheckedTy::BTreeSet(inner)
             | CheckedTy::HashSet(inner)
             | CheckedTy::Range(inner)
@@ -899,6 +903,7 @@ pub enum CheckedExprKind {
     CallClosure {
         callee: Box<CheckedExpr>,
         args: Vec<CheckedExpr>,
+        kind: ClosureKind,
     },
     Closure(ClosureId),
     AsyncBlock(ClosureId),

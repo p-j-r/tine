@@ -3213,3 +3213,865 @@ pub async fn run(cx: Cx) -> Result<()> {
         Err(VmError::AlreadyFinished)
     ));
 }
+
+#[test]
+fn wave3_a5_drop_hygiene_closures_siblings_match_and_collect() {
+    let src = r#"
+        use tine_std::prelude::*;
+        use std::rc::Rc;
+        use std::cell::RefCell;
+
+        struct Pair {
+            a: Rc<RefCell<i32>>,
+            b: Rc<RefCell<i32>>,
+        }
+
+        enum Hold {
+            A(Rc<RefCell<i32>>),
+            B(Rc<RefCell<i32>>),
+            NoneVal,
+        }
+
+        #[derive(Debug)]
+        struct MyErr {
+            tag: Rc<RefCell<i32>>,
+        }
+        impl std::fmt::Display for MyErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("myerr")
+            }
+        }
+        impl std::error::Error for MyErr {}
+
+        fn call_once_generic<F: FnOnce() -> i64>(f: F) -> i64 {
+            f()
+        }
+
+        fn fail_if(should_fail: bool, v: i32) -> Result<i32> {
+            if should_fail {
+                Err(TineError::Other("boom".to_string()))
+            } else {
+                Ok(v)
+            }
+        }
+
+        fn make_tuple_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<(Rc<RefCell<i32>>, i32)> {
+            Ok((r, fail_if(should_fail, 1)?))
+        }
+
+        fn make_vec_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<Vec<Rc<RefCell<i32>>>> {
+            let v = vec![r, Rc::new(RefCell::new(fail_if(should_fail, 2)?))];
+            Ok(v)
+        }
+
+        fn make_struct_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<Pair> {
+            Ok(Pair {
+                a: r,
+                b: Rc::new(RefCell::new(fail_if(should_fail, 3)?)),
+            })
+        }
+
+        fn make_enum_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<Hold> {
+            let _ = fail_if(should_fail, 4)?;
+            Ok(Hold::A(r))
+        }
+
+        fn pair_fn_take(_x: Rc<RefCell<i32>>, y: i32) -> i32 {
+            y
+        }
+
+        fn call_fn_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<i32> {
+            Ok(pair_fn_take(r, fail_if(should_fail, 5)?))
+        }
+
+        struct Sink {
+            keep: Rc<RefCell<i32>>,
+        }
+        impl Sink {
+            fn take_self(self, _v: i32) -> i32 {
+                1
+            }
+        }
+
+        fn call_method_with_try(r: Rc<RefCell<i32>>, should_fail: bool) -> Result<i32> {
+            let s = Sink { keep: r };
+            Ok(s.take_self(fail_if(should_fail, 6)?))
+        }
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let master = Rc::new(RefCell::new(0i32));
+
+            // 1. Owned FnOnce concrete closure (not consuming captured Rc inside body) drops on call
+            let c_cap = Rc::clone(&master);
+            let f_once = move || {
+                let _ = &c_cap;
+                42i64
+            };
+            assert_eq!(Rc::strong_count(&master), 2);
+            let _ = call_once_generic(f_once);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            let c_cap2 = Rc::clone(&master);
+            let direct_once = move || {
+                if false { drop(c_cap2); }
+                99i64
+            };
+            assert_eq!(Rc::strong_count(&master), 2);
+            let _ = direct_once();
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 2. CheckedTy::DynError and unused CheckedTy::Iterator drop cleanly
+            {
+                let e: Box<dyn std::error::Error> = Box::new(MyErr { tag: Rc::clone(&master) });
+                assert_eq!(Rc::strong_count(&master), 2);
+                let _ = &e;
+            }
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            {
+                let items = vec![Rc::clone(&master), Rc::clone(&master)];
+                let _unused_iter = items.into_iter().map(|x| x);
+                assert_eq!(Rc::strong_count(&master), 3);
+            }
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 3. Sibling '?' temp drops across Tuple, Vec, Struct, Enum, CallFn, CallMethod
+            assert!(make_tuple_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+            assert!(make_vec_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+            assert!(make_struct_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+            assert!(make_enum_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+            assert!(call_fn_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+            assert!(call_method_with_try(Rc::clone(&master), true).is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 4. Iterator::collect::<Result<Vec<Rc<_>>>> Err drops already-collected Rc elements
+            let collected: Result<Vec<Rc<RefCell<i32>>>> = vec![0i32, 1, 2]
+                .into_iter()
+                .map(|idx| {
+                    if idx == 2 {
+                        Err(TineError::Other("stop".to_string()))
+                    } else {
+                        Ok(Rc::clone(&master))
+                    }
+                })
+                .collect();
+            assert!(collected.is_err());
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 5. Partial move from (*boxed).field does NOT clear the entire Box
+            let boxed = Box::new((Rc::clone(&master), Rc::clone(&master)));
+            assert_eq!(Rc::strong_count(&master), 3);
+            let first = (*boxed).0;
+            assert_eq!(Rc::strong_count(&master), 3);
+            drop(first);
+            assert_eq!(Rc::strong_count(&master), 2);
+            drop(boxed);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 6. Match with ref+guard arm + value-moving arm does NOT double-drop owned scrutinee
+            let opt = Some(Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 2);
+            let picked = match opt {
+                Some(ref r) if *r.borrow() > 100 => -1,
+                Some(moved) => {
+                    assert_eq!(Rc::strong_count(&master), 2);
+                    drop(moved);
+                    1
+                }
+                None => 0,
+            };
+            assert_eq!(picked, 1);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // 7. Or-pattern inside tuple: failing sibling field does NOT prematurely clear first alt
+            let scrut = (Hold::A(Rc::clone(&master)), false);
+            assert_eq!(Rc::strong_count(&master), 2);
+            let out_or = match scrut {
+                (Hold::A(v) | Hold::B(v), true) => {
+                    drop(v);
+                    10
+                }
+                (Hold::A(v) | Hold::B(v), false) => {
+                    drop(v);
+                    20
+                }
+                _ => 30,
+            };
+            assert_eq!(out_or, 20);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+}
+
+#[test]
+fn wave3_a1_gc_rooting_across_iter_fmt_join_and_post_gc_recheck() {
+    // 1. Verify post-GC over-budget returns LimitKind::Memory cleanly
+    let oom_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut keep: Vec<String> = Vec::new();
+            for i in 0..40 {
+                keep.push(format!("keep_item_{i:04}_payload_padding_bytes"));
+            }
+            println!("{}", keep.len());
+            Ok(())
+        }
+    "#;
+    let (oom_out, _oom_vm) = run_entry(
+        oom_src,
+        VmLimits {
+            max_memory_bytes: 1024,
+            ..VmLimits::default()
+        },
+        false,
+    );
+    assert_eq!(oom_out, VmOutcome::LimitExceeded(LimitKind::Memory));
+
+    // 2. Drive active_iter (Enumerate + Zip + MapIter + closure) and active_fmt (nested Debug)
+    // under frequent GC pressure so GC collects mid-step while active_iter/active_fmt/active_join exist.
+    let gc_src = r#"
+        use tine_std::prelude::*;
+
+        async fn leaf(tag: String, cx: &Cx) -> Result<String> {
+            let tick = cx.clock.now().await?;
+            Ok(format!("{tag}:{tick}"))
+        }
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            let mut acc = 0usize;
+            for step in 0..15 {
+                let garbage = format!("discard_me_{step}_{}", "x".repeat(48));
+                let _ = garbage.len();
+
+                let mut map = BTreeMap::new();
+                map.insert("a".to_string(), format!("val_a_{step}"));
+                map.insert("b".to_string(), format!("val_b_{step}"));
+                let left: Vec<String> = vec![format!("L{step}"), format!("R{step}")];
+                for (i, ((k, v), l)) in map.iter().zip(left.iter()).enumerate() {
+                    let msg = format!("{i}:{k}={v}:{l:?}");
+                    acc += msg.len();
+                }
+            }
+            let r_all = join_all(vec![leaf("x".to_string(), &cx), leaf("y".to_string(), &cx)]).await;
+            let (win_idx, win_res, rem) = join_any(vec![leaf("w".to_string(), &cx), leaf("z".to_string(), &cx)]).await?;
+            let _ = rem;
+            println!("{}:{}:{}:{}", acc, r_all.len(), win_idx, win_res?);
+            Ok(())
+        }
+    "#;
+    let module = Arc::new(compile(gc_src));
+    // Run baseline with large heap first, then tight heap forcing repeated GCs
+    let mut base_vm = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut tick = 10i64;
+    let mut base_out = base_vm.run();
+    while let VmOutcome::HostCall(_) = base_out {
+        tick += 1;
+        base_out = base_vm.resume(Ok(JsonValue::Int(tick)));
+    }
+    assert_ok_unit(&base_vm, base_out);
+
+    let mut tight_vm = Vm::new(
+        Arc::clone(&module),
+        false,
+        VmLimits {
+            max_memory_bytes: 8192,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    let mut tick2 = 10i64;
+    let mut tight_out = tight_vm.run();
+    while let VmOutcome::HostCall(_) = tight_out {
+        tick2 += 1;
+        tight_out = tight_vm.resume(Ok(JsonValue::Int(tick2)));
+    }
+    assert_ok_unit(&tight_vm, tight_out);
+    assert!(tight_vm.gc_stats().0 > 0, "expected GC cycles under tight 8 KiB budget");
+    assert_eq!(tight_vm.stdout, base_vm.stdout);
+}
+
+#[test]
+fn wave3_a2_replayable_resume_after_limit_all_mutating_builtins() {
+    let src = r#"
+        use tine_std::prelude::*;
+        use std::rc::{Rc, Weak};
+        use std::cell::RefCell;
+
+        async fn helper(n: i64) -> i64 {
+            n + 1
+        }
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            // Vec pop / append
+            let mut v = vec![10i64, 20, 30];
+            let p1 = v.pop();
+            let mut v2 = vec![40i64, 50];
+            v.append(&mut v2);
+            assert_eq!(p1, Some(30));
+            assert_eq!(v, vec![10, 20, 40, 50]);
+            assert!(v2.is_empty());
+
+            // Option take / replace
+            let mut opt = Some("hello".to_string());
+            let old1 = opt.replace("world".to_string());
+            let old2 = opt.take();
+            assert_eq!(old1, Some("hello".to_string()));
+            assert_eq!(old2, Some("world".to_string()));
+            assert_eq!(opt, None);
+
+            // Map insert / remove / entry or_default
+            let mut bm: BTreeMap<String, i64> = BTreeMap::new();
+            assert_eq!(bm.insert("k1".to_string(), 1), None);
+            assert_eq!(bm.insert("k1".to_string(), 2), Some(1));
+            assert_eq!(bm.remove("k1"), Some(2));
+            *bm.entry("k2".to_string()).or_default() += 7;
+            assert_eq!(bm.get("k2"), Some(&7));
+
+            // Weak::upgrade + RefCell borrows
+            let rc = Rc::new(RefCell::new(100i64));
+            let w = Rc::downgrade(&rc);
+            {
+                let u = w.upgrade().unwrap();
+                let _g1 = u.borrow();
+                assert!(u.try_borrow_mut().is_err());
+                assert!(u.try_borrow().is_ok());
+            }
+            {
+                let mut g = rc.borrow_mut();
+                *g += 5;
+            }
+            assert_eq!(*rc.borrow(), 105);
+
+            // into_iter on Vec / Map / Set
+            let sum_v: i64 = vec![1i64, 2, 3].into_iter().sum();
+            let sum_m: i64 = bm.into_iter().map(|(_, v)| v).sum();
+            let mut bs = BTreeSet::new();
+            bs.insert(4i64);
+            let sum_s: i64 = bs.into_iter().sum();
+
+            // format! / Debug formatting
+            let dbg = format!("{v:?}:{sum_v}:{sum_m}:{sum_s}");
+
+            // AwaitFuture / join_all / join_any
+            let f = helper(11);
+            let fv = f.await;
+            let joined = join_all(vec![helper(1), helper(2)]).await;
+            let (idx, win, _) = join_any(vec![helper(9), helper(10)]).await?;
+
+            // sort_by_key + rand.shuffle
+            let mut ks = vec![30i64, 10, 20];
+            ks.sort_by_key(|x| *x);
+            cx.rand.shuffle(&mut ks).await?;
+
+            println!("{dbg}:{fv}:{}:{idx}:{win}:{}", joined.len(), ks.len());
+            Ok(())
+        }
+    "#;
+
+    let module = Arc::new(compile(src));
+
+    // Uninterrupted baseline
+    let mut base_vm = Vm::new(Arc::clone(&module), false, VmLimits::default()).unwrap();
+    let mut base_out = base_vm.run();
+    while let VmOutcome::HostCall(_) = base_out {
+        base_out = base_vm.resume(Ok(JsonValue::Int(0)));
+    }
+    assert_ok_unit(&base_vm, base_out);
+    let expected_stdout = base_vm.stdout.clone();
+
+    // Replay on EVERY single 3-fuel boundary (hitting Fuel limit mid-CallMethod, AwaitFuture, SortKey, RandShuffle, etc.)
+    let mut vm = Vm::new(
+        Arc::clone(&module),
+        false,
+        VmLimits {
+            max_fuel: 3,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    let mut hops = 0usize;
+    let mut prev_fuel = 0u64;
+    let mut fuel_step = 3u64;
+    let mut next_budget = |cur_fuel: u64| {
+        if cur_fuel == prev_fuel {
+            fuel_step = fuel_step.saturating_mul(2);
+        } else {
+            prev_fuel = cur_fuel;
+            fuel_step = 3;
+        }
+        cur_fuel.saturating_add(fuel_step)
+    };
+    let mut finished_ok = false;
+    loop {
+        if finished_ok {
+            break;
+        }
+        match vm.run() {
+            VmOutcome::Finished(v) => {
+                assert_ok_unit(&vm, VmOutcome::Finished(v));
+                break;
+            }
+            VmOutcome::HostCall(_) => {
+                let res = vm.resume(Ok(JsonValue::Int(0)));
+                match res {
+                    VmOutcome::Finished(v) => {
+                        assert_ok_unit(&vm, VmOutcome::Finished(v));
+                        break;
+                    }
+                    VmOutcome::LimitExceeded(LimitKind::Fuel | LimitKind::Memory) => {
+                        hops += 1;
+                        assert!(hops < 5000);
+                        let new_max = next_budget(vm.fuel_used);
+                        let snap = VmSnapshotData::from_vm(&vm);
+                        let mut restored = snap.into_vm(Arc::clone(&module)).unwrap();
+                        restored
+                            .resume_after_limit(VmLimits {
+                                max_fuel: new_max,
+                                ..VmLimits::default()
+                            })
+                            .unwrap();
+                        vm = restored;
+                        // Re-deliver pending host reply after limit on resume_inner
+                        while vm.pending_host_call.is_some() {
+                            match vm.resume(Ok(JsonValue::Int(0))) {
+                                VmOutcome::Finished(v) => {
+                                    assert_ok_unit(&vm, VmOutcome::Finished(v));
+                                    finished_ok = true;
+                                    break;
+                                }
+                                VmOutcome::LimitExceeded(LimitKind::Fuel | LimitKind::Memory) => {
+                                    hops += 1;
+                                    assert!(hops < 5000);
+                                    let retry_max = next_budget(vm.fuel_used);
+                                    let snap2 = VmSnapshotData::from_vm(&vm);
+                                    let mut restored2 = snap2.into_vm(Arc::clone(&module)).unwrap();
+                                    restored2
+                                        .resume_after_limit(VmLimits {
+                                            max_fuel: retry_max,
+                                            ..VmLimits::default()
+                                        })
+                                        .unwrap();
+                                    vm = restored2;
+                                }
+                                VmOutcome::HostCall(_) => break,
+                                other => panic!("unexpected after host resume: {other:?}"),
+                            }
+                        }
+                    }
+                    VmOutcome::HostCall(_) => continue,
+                    other => panic!("unexpected resume outcome: {other:?}"),
+                }
+            }
+            VmOutcome::LimitExceeded(LimitKind::Fuel | LimitKind::Memory) => {
+                hops += 1;
+                assert!(hops < 5000);
+                let new_max = next_budget(vm.fuel_used);
+                let snap = VmSnapshotData::from_vm(&vm);
+                let mut restored = snap.into_vm(Arc::clone(&module)).unwrap();
+                restored
+                    .resume_after_limit(VmLimits {
+                        max_fuel: new_max,
+                        ..VmLimits::default()
+                    })
+                    .unwrap();
+                vm = restored;
+            }
+            other => panic!("unexpected run outcome: {other:?}"),
+        }
+    }
+    assert!(hops > 20, "expected many tiny fuel hops, got {hops}");
+    assert_eq!(vm.stdout, expected_stdout);
+
+    // Direct memory-limit replay check on mutating builtins (`Vec::pop`, `Vec::append`, `RefCell::borrow`)
+    let mem_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let mut v1 = vec![1i64, 2, 3];
+            let mut v2 = vec![4i64, 5];
+            v1.append(&mut v2);
+            let popped = v1.pop();
+            println!("{}:{:?}:{}", v1.len(), popped, v2.len());
+            Ok(())
+        }
+    "#;
+    let mem_mod = Arc::new(compile(mem_src));
+    let mut full_vm = Vm::new(Arc::clone(&mem_mod), false, VmLimits::default()).unwrap();
+    let fout = full_vm.run();
+    assert_ok_unit(&full_vm, fout);
+
+    // Trigger Limit::Memory just below peak, then raise limit and resume — result must match 1:1
+    let tight = full_vm.heap.peak_bytes.saturating_sub(16).max(64);
+    let mut mvm = Vm::new(
+        Arc::clone(&mem_mod),
+        false,
+        VmLimits {
+            max_memory_bytes: tight,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(mvm.run(), VmOutcome::LimitExceeded(LimitKind::Memory));
+    let snap = VmSnapshotData::from_vm(&mvm);
+    let mut rvm = snap.into_vm(Arc::clone(&mem_mod)).unwrap();
+    rvm.resume_after_limit(VmLimits {
+        max_memory_bytes: full_vm.heap.peak_bytes.saturating_mul(2),
+        ..VmLimits::default()
+    })
+    .unwrap();
+    let rout = rvm.run();
+    assert_ok_unit(&rvm, rout);
+    assert_eq!(rvm.stdout, full_vm.stdout);
+}
+
+#[test]
+fn wave3_a4_a6_a7_a8_heap_iter_and_fuel_hardening() {
+    // A4: deep_clone_value_gc handles RcBox, Weak, RefGuard, Closure, DynError, Iter and rejects non-Clone
+    let mut heap = MeteredHeap::new(1024 * 1024);
+    let inner_rc = heap
+        .alloc(HeapObj::RcBox {
+            val: Some(Value::I64(77)),
+            strong: 1,
+            weak: 0,
+        })
+        .unwrap();
+    let cloned_rc = heap.deep_clone_value(&Value::Rc(inner_rc)).unwrap();
+    assert_eq!(cloned_rc, Value::Rc(inner_rc));
+    assert!(matches!(
+        heap.get(inner_rc).unwrap(),
+        HeapObj::RcBox { strong: 2, .. }
+    ));
+
+    let closure_hid = heap
+        .alloc(HeapObj::Closure {
+            fn_idx: 0,
+            captures: vec![tine_vm::heap::ClosureCapture::Owned(Value::Rc(inner_rc))],
+        })
+        .unwrap();
+    let cloned_closure = heap.deep_clone_value(&Value::Heap(closure_hid)).unwrap();
+    let Value::Heap(cloned_chid) = cloned_closure else {
+        panic!("expected cloned Heap closure");
+    };
+    assert_ne!(cloned_chid, closure_hid);
+    assert!(matches!(
+        heap.get(inner_rc).unwrap(),
+        HeapObj::RcBox { strong: 3, .. }
+    ));
+    heap.drop_value(cloned_closure).unwrap();
+    assert!(matches!(
+        heap.get(inner_rc).unwrap(),
+        HeapObj::RcBox { strong: 2, .. }
+    ));
+
+    let cell_hid = heap
+        .alloc(HeapObj::RefCell {
+            val: Value::I64(1),
+            borrow_state: 1,
+        })
+        .unwrap();
+    let shared_guard = heap
+        .alloc(HeapObj::RefGuard {
+            cell_hid,
+            is_mut: false,
+            active: true,
+        })
+        .unwrap();
+    let cloned_guard = heap.deep_clone_value(&Value::RefGuard(shared_guard)).unwrap();
+    assert!(matches!(cloned_guard, Value::RefGuard(id) if id != shared_guard));
+    assert!(matches!(
+        heap.get(cell_hid).unwrap(),
+        HeapObj::RefCell { borrow_state: 2, .. }
+    ));
+    heap.drop_value(cloned_guard).unwrap();
+    assert!(matches!(
+        heap.get(cell_hid).unwrap(),
+        HeapObj::RefCell { borrow_state: 1, .. }
+    ));
+
+    let mut_guard = heap
+        .alloc(HeapObj::RefGuard {
+            cell_hid,
+            is_mut: true,
+            active: true,
+        })
+        .unwrap();
+    assert!(matches!(
+        heap.deep_clone_value(&Value::RefGuard(mut_guard)),
+        Err(VmError::InvalidBytecode(_))
+    ));
+
+    let fmt_hid = heap
+        .alloc(HeapObj::Formatter(tine_vm::heap::FmtState {
+            buf: String::new(),
+            width: None,
+            precision: None,
+            fill: ' ',
+            align: None,
+            sign_plus: false,
+            alternate: false,
+            sign_zero: false,
+        }))
+        .unwrap();
+    assert!(matches!(
+        heap.deep_clone_value(&Value::Heap(fmt_hid)),
+        Err(VmError::InvalidBytecode(_))
+    ));
+
+    // A7: sync_slot_cost does NOT erase reserved with_capacity headroom
+    let v_cap_hid = heap
+        .alloc_with_cost(HeapObj::Vec(vec![Value::I64(1)]), 24 + 100 * 24)
+        .unwrap();
+    let before_used = heap.used_bytes;
+    heap.sync_slot_cost(v_cap_hid).unwrap();
+    assert_eq!(heap.used_bytes, before_used);
+    assert_eq!(heap.slots[v_cap_hid.0 as usize].byte_cost, 24 + 100 * 24);
+    heap.shrink_slot_cost(v_cap_hid).unwrap();
+    assert!(heap.used_bytes < before_used);
+
+    // A6: reverse iteration on Take / Skip / Enumerate / Zip rejects with InvalidBytecode
+    let test_rev_invalid = |kind_fn: &dyn Fn(tine_vm::HeapId) -> IterNode| {
+        let f = make_test_bc_fn(
+            0,
+            "run",
+            vec![],
+            CheckedTy::Unit,
+            2,
+            vec![
+                Op::LoadUnit { dst: 0 },
+                Op::IterMake {
+                    dst: 0,
+                    src: 0,
+                    kind: IterKind::Empty,
+                    extra: None,
+                },
+                Op::IterNext { dst_opt: 1, iter: 0 },
+                Op::Return(1),
+            ],
+        );
+        let m = Arc::new(make_test_module(vec![f], Vec::new()));
+        let mut vm = Vm::new(m, false, VmLimits::default()).unwrap();
+        let src_iter = vm.heap.alloc(HeapObj::Iter(IterNode::Empty)).unwrap();
+        let ad_iter = vm.heap.alloc(HeapObj::Iter(kind_fn(src_iter))).unwrap();
+        let rev_iter = vm.heap.alloc(HeapObj::Iter(IterNode::Rev { inner: ad_iter })).unwrap();
+        // Replace op[1..3] via direct step on active_iter with rev_iter
+        vm.frames.push(tine_vm::vm::CallFrame {
+            fn_idx: 0,
+            pc: 1,
+            regs: vec![Value::Unit, Value::Unit],
+            capture_aliases: Vec::new(),
+            return_target: tine_vm::vm::ReturnTarget::TopLevel,
+            fn_fuel: 0,
+            active_iter: Some(tine_vm::iter::IterEvalState::for_next(rev_iter, 0)),
+            active_fmt: None,
+            active_sort_by: None,
+            active_sort_key: None,
+            active_join: None,
+        });
+        // Run from active frame
+        vm.frames.remove(0);
+        let out = vm.run();
+        assert!(
+            matches!(out, VmOutcome::Error(VmError::InvalidBytecode(_))),
+            "expected InvalidBytecode on reverse adapter, got {out:?}"
+        );
+    };
+    test_rev_invalid(&|inner| IterNode::Take { inner, remaining: 2 });
+    test_rev_invalid(&|inner| IterNode::Skip { inner, remaining: 1 });
+    test_rev_invalid(&|inner| IterNode::Enumerate { inner, count: 0 });
+    test_rev_invalid(&|inner| IterNode::Zip {
+        left: inner,
+        right: inner,
+    });
+
+    // A7: HashMap::into_keys drops ALL unconsumed Rc values cleanly, AND MapIntoIter drop with advanced `back` drops `idx >= back`!
+    let rev_map_src = r#"
+        use tine_std::prelude::*;
+        use std::rc::Rc;
+        use std::cell::RefCell;
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let master = Rc::new(RefCell::new(0i32));
+            let mut hm: HashMap<String, Rc<RefCell<i32>>> = HashMap::new();
+            hm.insert("a".to_string(), Rc::clone(&master));
+            hm.insert("b".to_string(), Rc::clone(&master));
+            hm.insert("c".to_string(), Rc::clone(&master));
+            assert_eq!(Rc::strong_count(&master), 4);
+            let mut it = hm.into_keys();
+            let k1 = it.next().unwrap();
+            assert!(!k1.is_empty());
+            assert_eq!(Rc::strong_count(&master), 3);
+            drop(it);
+            assert_eq!(Rc::strong_count(&master), 1);
+
+            // A8: Default::default charges fuel & Slice::sort prechecks clone memory
+            let _v: Vec<i64> = Default::default();
+            let mut nums = vec![5i64, 2, 9, 1];
+            nums.sort();
+            assert_eq!(nums, vec![1, 2, 5, 9]);
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(rev_map_src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+
+    // Direct heap test: MapIntoIter with both `front` and `back` advanced (entries outside `front..back`) drops unused `idx >= back` halves cleanly!
+    let mut mheap = MeteredHeap::new(1024 * 1024);
+    let mrc = mheap
+        .alloc(HeapObj::RcBox {
+            val: Some(Value::I64(1)),
+            strong: 5,
+            weak: 0,
+        })
+        .unwrap();
+    let miter = mheap
+        .alloc(HeapObj::Iter(IterNode::MapIntoIter {
+            entries: vec![
+                (Value::Rc(mrc), Value::I64(10)), // idx < front: key dropped, val already consumed
+                (Value::Rc(mrc), Value::I64(20)), // in front..back: both dropped
+                (Value::Rc(mrc), Value::I64(30)), // in front..back: both dropped
+                (Value::Rc(mrc), Value::I64(40)), // idx >= back: unused half STILL dropped!
+            ],
+            front: 1,
+            back: 3,
+            kind: tine_vm::iter::MapIntoKind::Values,
+        }))
+        .unwrap();
+    mheap.drop_value(Value::Heap(miter)).unwrap();
+    assert!(matches!(
+        mheap.get(mrc).unwrap(),
+        HeapObj::RcBox { strong: 1, .. }
+    ));
+
+    // Verify Default::default charges fuel
+    let def_mod = compile(
+        r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let _v: Vec<i64> = Default::default();
+            Ok(())
+        }
+    "#,
+    );
+    let mut def_vm = Vm::new(Arc::new(def_mod), false, VmLimits::default()).unwrap();
+    let d_out = def_vm.run();
+    assert_ok_unit(&def_vm, d_out);
+    assert!(def_vm.fuel_used >= 6);
+}
+
+#[test]
+fn wave3_b8_c1_c5_runtime_parity() {
+    let src = r#"
+        use tine_std::prelude::*;
+        use tine_std::{diff, json};
+
+        #[derive(Default)]
+        struct EntryItem {
+            count: i64,
+            tag: String,
+        }
+
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+
+            // B8: unified_diff_file & unified_diff_bytes parity
+            let df_mod = diff::unified_diff_file(Some("a\nb\n"), Some("a\nc\n"), "f.txt");
+            let df_create = diff::unified_diff_file(None, Some("new\n"), "add.txt");
+            let df_del = diff::unified_diff_file(Some("old\n"), None, "del.txt");
+            let db = diff::unified_diff_bytes(Some(b"hi\n"), Some(b"yo\n"), "b.bin");
+
+            // C1: JsonValue::as_i64 / as_u64 parity on integral floats + boundary exclusion
+            let j_int_flt = json::parse("42.0")?;
+            let j_neg_flt = json::parse("-5.0")?;
+            let j_frac = json::parse("3.5")?;
+            let j_huge = json::parse("1e30")?;
+            assert_eq!(j_int_flt.as_i64(), Some(42));
+            assert_eq!(j_int_flt.as_u64(), Some(42));
+            assert_eq!(j_neg_flt.as_i64(), Some(-5));
+            assert_eq!(j_neg_flt.as_u64(), None);
+            assert_eq!(j_frac.as_i64(), None);
+            assert_eq!(j_frac.as_u64(), None);
+            assert_eq!(j_huge.as_i64(), None);
+            assert_eq!(j_huge.as_u64(), None);
+
+            // C1: TineJson roundtrip across integer/char/float widths (matching tine_std: u64 > i64::MAX encodes via f64)
+            let nw: ((i8, u16, i128), (u128, u64, char), f32) = (
+                (
+                    -12i8,
+                    65000u16,
+                    -170_141_183_460_469_231_731_687_303_715_884_105_727i128,
+                ),
+                (
+                    340_282_366_920_938_463_463_374_607_431_768_211_455u128,
+                    (1u64 << 63) + 2048,
+                    'λ',
+                ),
+                2.5f32,
+            );
+            let enc = json::to_json_string(&nw);
+            let dec: ((i8, u16, i128), (u128, u64, char), f32) = json::from_json_str(&enc)?;
+            assert_eq!(dec, nw);
+            let huge_u64 = (i64::MAX as u64) + 123;
+            let huge_dec: u64 = json::from_json_str(&json::to_json_string(&huge_u64))?;
+            assert_eq!(huge_dec, (huge_u64 as f64) as u64);
+
+            // C5: MapEntry::or_default on BTreeMap & HashMap (vacant + occupied + #[derive(Default)])
+            let mut bm: BTreeMap<String, EntryItem> = BTreeMap::new();
+            bm.entry("a".to_string()).or_default().count += 5;
+            bm.entry("a".to_string()).or_default().tag.push_str("ok");
+            assert_eq!(bm.get("a").unwrap().count, 5);
+            assert_eq!(bm.get("a").unwrap().tag, "ok");
+
+            let mut hm: HashMap<String, Vec<i64>> = HashMap::new();
+            hm.entry("k".to_string()).or_default().push(11);
+            hm.entry("k".to_string()).or_default().push(22);
+            assert_eq!(hm.get("k").unwrap(), &vec![11, 22]);
+
+            print!("{df_mod}||{df_create}||{df_del}||{db}");
+            Ok(())
+        }
+    "#;
+    let (out, vm) = run_entry(src, VmLimits::default(), false);
+    assert_ok_unit(&vm, out);
+
+    let exp = format!(
+        "{}||{}||{}||{}",
+        tine_std::diff::unified_diff_file(Some("a\nb\n"), Some("a\nc\n"), "f.txt"),
+        tine_std::diff::unified_diff_file(None, Some("new\n"), "add.txt"),
+        tine_std::diff::unified_diff_file(Some("old\n"), None, "del.txt"),
+        tine_std::diff::unified_diff_bytes(Some(b"hi\n"), Some(b"yo\n"), "b.bin"),
+    );
+    assert_eq!(vm.stdout, exp);
+
+    // C1: Task::budget_microusd > i64::MAX wire JSON check (no negative i64 wrap)
+    let wire_src = r#"
+        use tine_std::prelude::*;
+        pub async fn run(cx: Cx) -> Result<()> {
+            let t = Task::new("work").budget_microusd((i64::MAX as u64) + 99);
+            let _ = cx.agents.spawn(t).await?;
+            Ok(())
+        }
+    "#;
+    let mut wvm = Vm::new(Arc::new(compile(wire_src)), false, VmLimits::default()).unwrap();
+    let wout = wvm.run();
+    match wout {
+        VmOutcome::HostCall(req) => {
+            let expected = ((i64::MAX as u64) + 99).to_string();
+            let got = &req.args["budget_microusd"];
+            assert_eq!(got, &JsonValue::String(expected));
+        }
+        other => panic!("expected HostCall, got {other:?}"),
+    }
+}

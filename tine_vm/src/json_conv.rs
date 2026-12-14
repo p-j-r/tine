@@ -6,8 +6,63 @@ use tine_std::collections::HashMap as DetHashMap;
 use tine_std::json::Value as JsonValue;
 
 use crate::error::{LimitKind, VmError};
-use crate::heap::{GcHeapMut, GrantVal, HeapObj, JsonRepr, MeteredHeap};
+use crate::heap::{BASE_OBJ_BYTES, GcHeapMut, GrantVal, HeapObj, JsonRepr, MeteredHeap};
 use crate::value::{DiffTagVal, OrderingVal, Value, ValueKey};
+
+#[inline]
+pub(crate) fn u64_to_wire_json(v: u64) -> JsonValue {
+    if let Ok(i) = i64::try_from(v) {
+        JsonValue::Int(i)
+    } else {
+        JsonValue::String(v.to_string())
+    }
+}
+
+pub(crate) fn estimate_std_json_bytes(val: &JsonValue, depth: usize) -> Result<u64, VmError> {
+    if depth > 256 {
+        return Err(VmError::Limit(LimitKind::RecursionDepth));
+    }
+    match val {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => {
+            Ok(BASE_OBJ_BYTES)
+        }
+        JsonValue::String(s) => Ok(BASE_OBJ_BYTES
+            .saturating_mul(2)
+            .saturating_add(s.len() as u64)),
+        JsonValue::Array(arr) => {
+            let mut total = BASE_OBJ_BYTES
+                .saturating_mul(2)
+                .saturating_add((arr.len() as u64).saturating_mul(32));
+            for item in arr {
+                total = total.saturating_add(estimate_std_json_bytes(item, depth + 1)?);
+            }
+            Ok(total)
+        }
+        JsonValue::Object(obj) => {
+            let mut total = BASE_OBJ_BYTES
+                .saturating_mul(2)
+                .saturating_add(32)
+                .saturating_add((obj.len() as u64).saturating_mul(64));
+            for (k, v) in obj {
+                total = total.saturating_add(BASE_OBJ_BYTES.saturating_add(k.len() as u64));
+                total = total.saturating_add(estimate_std_json_bytes(v, depth + 1)?);
+            }
+            Ok(total)
+        }
+    }
+}
+
+pub(crate) fn estimate_std_json_map_bytes(
+    map: &BTreeMap<String, JsonValue>,
+) -> Result<u64, VmError> {
+    let mut total = 32u64
+        .saturating_add((map.len() as u64).saturating_mul(64));
+    for (k, v) in map {
+        total = total.saturating_add(BASE_OBJ_BYTES.saturating_add(k.len() as u64));
+        total = total.saturating_add(estimate_std_json_bytes(v, 0)?);
+    }
+    Ok(total)
+}
 
 /// Converts a VM [`Value`] to a [`tine_std::json::Value`] according to `ty` (or structurally if `ty` is `None`).
 pub fn value_to_json(
@@ -276,8 +331,8 @@ pub fn value_to_json(
                     _ => String::new(),
                 };
                 let mut m = BTreeMap::new();
-                m.insert("start".to_string(), JsonValue::Int(*start as i64));
-                m.insert("end".to_string(), JsonValue::Int(*end as i64));
+                m.insert("start".to_string(), u64_to_wire_json(*start));
+                m.insert("end".to_string(), u64_to_wire_json(*end));
                 m.insert("text".to_string(), JsonValue::String(txt));
                 Ok(JsonValue::Object(m))
             }

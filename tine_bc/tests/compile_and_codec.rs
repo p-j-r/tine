@@ -1139,3 +1139,95 @@ fn compile_integer_range_loops_without_iter_make_or_iter_next() {
     );
     verify_codec_roundtrip_and_hash(&iter_mod);
 }
+
+#[test]
+fn decode_checked_ty_enforces_depth_limit() {
+    let build_nested_vec_module = |depth: usize| -> Vec<u8> {
+        let mut buf = b"TBC1\x00\x01\x00".to_vec();
+        for _ in 0..7 {
+            buf.extend_from_slice(&0u32.to_be_bytes()); // strings..consts empty
+        }
+        buf.extend_from_slice(&1u32.to_be_bytes()); // 1 function
+        buf.extend_from_slice(&0u32.to_be_bytes()); // id
+        buf.extend_from_slice(&1u32.to_be_bytes()); // name len
+        buf.push(b'f');
+        buf.push(0); // is_closure
+        buf.push(0); // is_async
+        buf.extend_from_slice(&0u16.to_be_bytes()); // param_count
+        buf.extend_from_slice(&0u16.to_be_bytes()); // capture_count
+        buf.extend_from_slice(&1u16.to_be_bytes()); // reg_count
+        buf.extend_from_slice(&0u32.to_be_bytes()); // param_tys empty
+        // Deeply nested CheckedTy::Vec(CheckedTy::Vec(... CheckedTy::Unit))
+        buf.extend(std::iter::repeat_n(17u8, depth)); // CheckedTy::Vec tag
+        buf.push(9); // CheckedTy::Unit
+        buf.extend_from_slice(&0u32.to_be_bytes()); // callees empty
+        buf.extend_from_slice(&0u32.to_be_bytes()); // span start
+        buf.extend_from_slice(&0u32.to_be_bytes()); // span end
+        buf.extend_from_slice(&0u32.to_be_bytes()); // code empty
+        buf.extend_from_slice(&0u32.to_be_bytes()); // spans empty
+        buf
+    };
+
+    let shallow = build_nested_vec_module(256);
+    assert!(BcModule::decode(&shallow).is_ok());
+
+    let too_deep = build_nested_vec_module(257);
+    assert_eq!(
+        BcModule::decode(&too_deep),
+        Err(CodecError::DepthLimitExceeded("CheckedTy"))
+    );
+}
+
+#[test]
+fn compile_wave3_fnonce_closure_field_and_result_collect_hygiene() {
+    let src = r#"
+        use tine_std::prelude::*;
+        use std::rc::Rc;
+        use std::cell::RefCell;
+
+        fn consume_closure<F: FnOnce() -> i64>(f: F) -> i64 {
+            f()
+        }
+        pub async fn run(cx: Cx) -> Result<()> {
+            let _ = cx;
+            let s = Rc::new(RefCell::new(1i32));
+            let c = move || {
+                let _ = &s;
+                7i64
+            };
+            let _x = c();
+            let b = Box::new((Rc::new(RefCell::new(1i32)), Rc::new(RefCell::new(2i32))));
+            let moved = (*b).0;
+            println!("{} {} {}", moved.borrow(), (*b).1.borrow(), consume_closure(|| 1));
+            let res: Result<Vec<Rc<RefCell<i32>>>> = vec![
+                Ok(Rc::new(RefCell::new(3i32))),
+                Err(TineError::Other("e".to_string())),
+            ]
+                .into_iter()
+                .collect();
+            println!("{}", res.is_err());
+            Ok(())
+        }
+    "#;
+    let module = check_and_compile(src, true);
+    let run_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .expect("run fn");
+    assert!(
+        run_fn
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::ClearMoved { .. })),
+        "expected ClearMoved for (*b).0 and partial moves"
+    );
+    assert!(
+        run_fn
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::DropVal { .. })),
+        "expected DropVal cleanup for FnOnce closure / collect Result Err"
+    );
+    verify_codec_roundtrip_and_hash(&module);
+}

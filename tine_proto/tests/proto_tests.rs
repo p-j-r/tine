@@ -224,6 +224,21 @@ fn wot_path_normalization_protected_paths_and_error_mapping() {
     assert!(normalize_relative_path("/etc/passwd").is_err());
     assert!(normalize_relative_path("../escape").is_err());
     assert!(normalize_relative_path("a/../../escape").is_err());
+    for drive in [
+        "C:foo",
+        "C:/foo",
+        r"C:\foo",
+        "c:bar",
+        "./C:foo",
+        "a/../C:foo",
+        "C:foo/../bar",
+    ] {
+        assert!(
+            normalize_relative_path(drive).is_err(),
+            "must reject drive prefix `{drive}`"
+        );
+    }
+    assert_eq!(normalize_relative_path("src/foo:bar").unwrap(), "src/foo:bar");
     let nul_err = normalize_relative_path("foo\0bar").unwrap_err();
     assert!(nul_err.contains("NUL"));
 
@@ -250,6 +265,33 @@ fn wot_path_normalization_protected_paths_and_error_mapping() {
     assert!(!is_protected_vc_path_with(".", &git_protected));
     assert!(!is_protected_vc_path_with("./", &git_protected));
     assert!(!is_protected_vc_path_with("src/lib.rs", &[]));
+
+    // Unnormalized protected_paths entries still match normalized paths cleanly
+    let unnormalized_protected = vec![
+        "./.github//workflows".to_string(),
+        r".gitlab\ci".to_string(),
+        "./.git/".to_string(),
+    ];
+    assert!(is_protected_vc_path_with(
+        ".github/workflows/ci.yml",
+        &unnormalized_protected
+    ));
+    assert!(is_protected_vc_path_with(
+        ".github/workflows",
+        &unnormalized_protected
+    ));
+    assert!(!is_protected_vc_path_with(
+        ".github/workflows2/ci.yml",
+        &unnormalized_protected
+    ));
+    assert!(is_protected_vc_path_with(
+        ".gitlab/ci/build.yml",
+        &unnormalized_protected
+    ));
+    assert!(is_protected_vc_path_with(
+        "sub/.git/config",
+        &unnormalized_protected
+    ));
 
     // Wot error code mapping
     assert_eq!(map_wot_error_code("not_found"), WotErrorKind::NotFound);
@@ -835,7 +877,7 @@ fn vc_grant_config_custom_protected_paths_attenuation_and_authorize() {
         git_grant
             .authorize(
                 "commit",
-                &json!({"edits": [{"path": ".git/config"}]})
+                &json!({"repo": "repo1", "edits": [{"path": ".git/config"}]})
             )
             .is_err()
     );
@@ -843,7 +885,7 @@ fn vc_grant_config_custom_protected_paths_attenuation_and_authorize() {
         git_grant
             .authorize(
                 "commit",
-                &json!({"edits": [{"path": "sub/.git/hooks/pre-commit"}]})
+                &json!({"repo": "repo1", "edits": [{"path": "sub/.git/hooks/pre-commit"}]})
             )
             .is_err()
     );
@@ -851,7 +893,7 @@ fn vc_grant_config_custom_protected_paths_attenuation_and_authorize() {
         git_grant
             .authorize(
                 "commit",
-                &json!({"edits": [{"path": ".wot/notes.md"}]})
+                &json!({"repo": "repo1", "edits": [{"path": ".wot/notes.md"}]})
             )
             .is_ok()
     );
@@ -869,27 +911,43 @@ fn vc_grant_config_custom_protected_paths_attenuation_and_authorize() {
     assert_eq!(child_ok.protected_paths, vec![".git", "OWNERS"]);
     assert!(
         child_ok
-            .authorize("commit", &json!({"edits": [{"path": "src/fix/.git/x"}]}))
+            .authorize("commit", &json!({"repo": "repo1", "edits": [{"path": "src/fix/.git/x"}]}))
             .is_err()
     );
     assert!(
         child_ok
-            .authorize("commit", &json!({"edits": [{"path": "src/fix/OWNERS"}]}))
+            .authorize("commit", &json!({"repo": "repo1", "edits": [{"path": "src/fix/OWNERS"}]}))
             .is_err()
     );
 
     // Other VcGrantConfig::authorize branches
     assert!(git_grant.authorize("repo", &json!({"repo": "repo1"})).is_ok());
     assert!(git_grant.authorize("repo", &json!({"repo": "other"})).is_err());
-    assert!(git_grant.authorize("at", &json!({})).is_ok());
-    assert!(git_grant.authorize("read", &json!({"path": "src/lib.rs"})).is_ok());
-    assert!(git_grant.authorize("log", &json!({"root": "."})).is_ok());
-    assert!(git_grant.authorize("search", &json!({"paths": ["src/a.rs"]})).is_ok());
-    assert!(git_grant.authorize("diff", &json!({"root": "src"})).is_ok());
-    assert!(git_grant.authorize("status", &json!({"root": "."})).is_ok());
-    assert!(git_grant.authorize("submit", &json!({"root": "src"})).is_ok());
-    assert!(git_grant.authorize("submit", &json!({"root": ".", "writable": false})).is_err());
-    assert!(git_grant.authorize("bogus", &json!({})).is_err());
+    assert!(git_grant.authorize("at", &json!({"repo": "repo1"})).is_ok());
+    assert!(git_grant.authorize("read", &json!({"repo": "repo1", "path": "src/lib.rs"})).is_ok());
+    assert!(git_grant.authorize("log", &json!({"repo": "repo1", "root": "."})).is_ok());
+    assert!(git_grant.authorize("search", &json!({"repo": "repo1", "paths": ["src/a.rs"]})).is_ok());
+    assert!(git_grant.authorize("diff", &json!({"repo": "repo1", "root": "src"})).is_ok());
+    assert!(git_grant.authorize("status", &json!({"repo": "repo1", "root": "."})).is_ok());
+    assert!(git_grant.authorize("submit", &json!({"repo": "repo1", "root": "src"})).is_ok());
+    assert!(git_grant.authorize("submit", &json!({"repo": "repo1", "root": ".", "writable": false})).is_err());
+    assert!(git_grant.authorize("bogus", &json!({"repo": "repo1"})).is_err());
+
+    // Missing or non-string `repo` is rejected when grant `repos` is non-empty
+    assert!(git_grant.authorize("read", &json!({"path": "src/lib.rs"})).is_err());
+    assert!(git_grant.authorize("read", &json!({"repo": null, "path": "src/lib.rs"})).is_err());
+    assert!(git_grant.authorize("read", &json!({"repo": 123, "path": "src/lib.rs"})).is_err());
+    assert!(git_grant.authorize("at", &json!({})).is_err());
+
+    // Empty `repos` allows omitting `repo`
+    let any_repo_grant = VcGrantConfig {
+        repos: vec![],
+        ro: vec!["src".into()],
+        rw: vec![],
+        deny: vec![],
+        protected_paths: default_protected_vc_paths(),
+    };
+    assert!(any_repo_grant.authorize("read", &json!({"path": "src/lib.rs"})).is_ok());
 
     // Child cannot grant write access to parent's protected path or its own protected path
     assert!(
@@ -1353,17 +1411,22 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     };
     assert!(bad_glob.validate().is_err());
 
-    // 2. CompiledFsGrant ro / rw / deny semantics
+    // 2. CompiledFsGrant ro / rw / deny semantics (with strict literal_separator(true))
     let grant = FsGrantConfig {
         ro: vec!["./docs/".into(), "src/*.rs".into()],
         rw: vec!["work/out".into()],
-        deny: vec!["docs/private".into(), "*.secret".into(), "work/out/locked/**".into()],
+        deny: vec![
+            "docs/private".into(),
+            "**/*.secret".into(),
+            "work/out/locked/**".into(),
+        ],
     };
     let compiled = grant.compile().unwrap();
     assert!(!compiled.is_unrestricted());
     assert!(compiled.allows_read("docs/guide.md"));
     assert!(!compiled.allows_write("docs/guide.md"));
     assert!(compiled.allows_read("src/main.rs"));
+    assert!(!compiled.allows_read("src/nested/main.rs"));
     assert!(!compiled.allows_read("src/readme.txt"));
     assert!(compiled.allows_read("work/out/res.txt"));
     assert!(compiled.allows_write("work/out/res.txt"));
@@ -1376,10 +1439,11 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     assert!(!compiled.allows_write("work/out/a.secret"));
     assert!(!compiled.allows_read("work/out/locked/x.txt"));
     assert!(!compiled.allows_write("work/out/locked/x.txt"));
-    // `subdir` rules: ancestors of allowed rules permitted; denied subtrees blocked
+    // `subdir` rules: `src/*.rs` allows `src` and rejects `src/nested`; denied subtrees blocked
     assert!(compiled.allows_subdir(""));
     assert!(compiled.allows_subdir("docs"));
     assert!(compiled.allows_subdir("src"));
+    assert!(!compiled.allows_subdir("src/nested"));
     assert!(!compiled.allows_subdir("other"));
     assert!(!compiled.allows_subdir("docs/private"));
     assert!(!compiled.allows_subdir("work/out/locked"));
@@ -1392,7 +1456,7 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     let deny_only = FsGrantConfig {
         ro: vec![],
         rw: vec![],
-        deny: vec!["secrets".into(), "*.key".into()],
+        deny: vec!["secrets".into(), "**/*.key".into()],
     }
     .compile()
     .unwrap();
@@ -1401,12 +1465,13 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     assert!(deny_only.allows_write("any/file.txt"));
     assert!(!deny_only.allows_read("secrets/a.txt"));
     assert!(!deny_only.allows_write("sub/tls.key"));
+    assert!(!deny_only.allows_write("tls.key"));
 
     // 3. Monotonic attenuation
     let parent = FsGrantConfig {
         ro: vec!["docs".into(), "src/**".into()],
         rw: vec!["work/out".into(), "src/fixes".into()],
-        deny: vec!["docs/private".into(), "*.secret".into()],
+        deny: vec!["docs/private".into(), "**/*.secret".into()],
     };
 
     // Valid narrowing: child ro covered by parent ro/rw, child rw covered by parent rw, deny unioned
@@ -1424,7 +1489,7 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     assert_eq!(narrowed.rw, vec!["work/out/sub"]);
     assert_eq!(
         narrowed.deny,
-        vec!["docs/private", "*.secret", "src/fixes/keepout"]
+        vec!["docs/private", "**/*.secret", "src/fixes/keepout"]
     );
 
     // Adding only deny preserves parent's ro/rw (never widens to empty=unrestricted!)
@@ -1438,7 +1503,7 @@ fn fs_grant_config_normalization_matching_and_attenuation() {
     assert_eq!(deny_added.rw, vec!["work/out", "src/fixes"]);
     assert_eq!(
         deny_added.deny,
-        vec!["docs/private", "*.secret", "docs/internal"]
+        vec!["docs/private", "**/*.secret", "docs/internal"]
     );
 
     // Deny-only parent allows child to narrow into specific ro/rw (excluding denied paths)
@@ -1652,4 +1717,501 @@ fn check_diagnostic_span_and_defaults_round_trip() {
     assert_eq!(encoded["span"]["end_line"], 2);
     assert_eq!(encoded["span"]["end_col"], 19);
     assert_eq!(encoded["suggestion"], "use tine_std::json");
+}
+
+#[test]
+fn grant_config_attenuate_work_overlay_and_vc_monotonicity() {
+    // 1. work_overlay: parent None cannot adopt child Some(work_overlay)
+    let parent_no_overlay = GrantConfig::default();
+    let child_with_overlay = GrantConfig {
+        work_overlay: Some(OverlayGrantConfig {
+            base_dir: Some(PathBuf::from("/etc")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(parent_no_overlay.attenuate(&child_with_overlay).is_err());
+
+    let child_default_overlay = GrantConfig {
+        work_overlay: Some(OverlayGrantConfig::default()),
+        ..Default::default()
+    };
+    assert!(parent_no_overlay.attenuate(&child_default_overlay).is_err());
+
+    // 2. work_overlay: Some -> None preserves parent's overlay; Some -> Some narrows monotonically
+    let parent_with_overlay = GrantConfig {
+        work_dir: Some(PathBuf::from("/work")),
+        work_overlay: Some(OverlayGrantConfig {
+            base_dir: Some(PathBuf::from("/base")),
+            max_bytes: 10_000,
+            max_entries: 100,
+            verify_base_hash: true,
+        }),
+        ..Default::default()
+    };
+    let inherited = parent_with_overlay.attenuate(&GrantConfig::default()).unwrap();
+    assert_eq!(inherited.work_overlay, parent_with_overlay.work_overlay);
+
+    let narrowed_ov = parent_with_overlay
+        .attenuate(&GrantConfig {
+            work_overlay: Some(OverlayGrantConfig {
+                base_dir: None,
+                max_bytes: 4_096,
+                max_entries: 50,
+                verify_base_hash: true,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let ov = narrowed_ov.work_overlay.unwrap();
+    assert_eq!(ov.base_dir, Some(PathBuf::from("/base")));
+    assert_eq!(ov.max_bytes, 4_096);
+    assert_eq!(ov.max_entries, 50);
+    assert!(ov.verify_base_hash);
+
+    // Widening / redirecting / disabling verify_base_hash fails
+    assert!(
+        parent_with_overlay
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    max_bytes: 20_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent_with_overlay
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    max_entries: 200,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent_with_overlay
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    verify_base_hash: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        parent_with_overlay
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    base_dir: Some(PathBuf::from("/other")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // 3. vc: parent None -> child Some normalizes paths, unions default_protected_vc_paths, rejects invalid paths
+    let child_vc = GrantConfig {
+        vc: Some(VcGrantConfig {
+            repos: vec!["repo1".into()],
+            ro: vec!["./src//a/".into()],
+            rw: vec!["src/../src/fix/".into()],
+            deny: vec!["./src/fix/secret/".into()],
+            protected_paths: vec![".git".into()],
+        }),
+        ..Default::default()
+    };
+    let attenuated_vc = parent_no_overlay.attenuate(&child_vc).unwrap();
+    let vc = attenuated_vc.vc.unwrap();
+    assert_eq!(vc.ro, vec!["src/a"]);
+    assert_eq!(vc.rw, vec!["src/fix"]);
+    assert_eq!(vc.deny, vec!["src/fix/secret"]);
+    for def_p in default_protected_vc_paths() {
+        assert!(vc.protected_paths.contains(&def_p), "missing {def_p}");
+    }
+    assert!(vc.protected_paths.contains(&".git".to_string()));
+
+    // Child cannot omit `.wot` protection to grant `.wot` writes when parent.vc is None
+    assert!(
+        parent_no_overlay
+            .attenuate(&GrantConfig {
+                vc: Some(VcGrantConfig {
+                    rw: vec![".wot/config".into()],
+                    protected_paths: vec![],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Invalid relative paths in child.vc are rejected when parent.vc is None
+    for bad in ["../escape", "/etc/passwd", "C:foo"] {
+        assert!(
+            parent_no_overlay
+                .attenuate(&GrantConfig {
+                    vc: Some(VcGrantConfig {
+                        ro: vec![bad.into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err(),
+            "must reject `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn fs_grant_glob_literal_separator_braces_dir_dp_and_deny_checks() {
+    // 1. literal_separator(true): `*`, `?`, `[...]` never match `/`
+    let single_seg = FsGrantConfig {
+        ro: vec!["src/*.rs".into(), "docs/?/[ab].md".into(), "*.toml".into()],
+        rw: vec![],
+        deny: vec![],
+    }
+    .compile()
+    .unwrap();
+    assert!(single_seg.allows_read("Cargo.toml"));
+    assert!(!single_seg.allows_read("sub/Cargo.toml"));
+    assert!(single_seg.allows_read("src/main.rs"));
+    assert!(!single_seg.allows_read("src/nested/main.rs"));
+    assert!(single_seg.allows_read("docs/x/a.md"));
+    assert!(!single_seg.allows_read("docs/x/y/a.md"));
+
+    // can_dir_match: `src/*.rs` allows `src` and rejects `src/nested`; `src/**/*.rs` allows `src/nested`
+    assert!(single_seg.allows_subdir("src"));
+    assert!(!single_seg.allows_subdir("src/nested"));
+    assert!(single_seg.allows_subdir("docs"));
+    assert!(single_seg.allows_subdir("docs/x"));
+    assert!(!single_seg.allows_subdir("docs/x/y"));
+
+    let recursive_glob = FsGrantConfig {
+        ro: vec!["src/**/*.rs".into()],
+        rw: vec![],
+        deny: vec![],
+    }
+    .compile()
+    .unwrap();
+    assert!(recursive_glob.allows_read("src/main.rs"));
+    assert!(recursive_glob.allows_read("src/nested/mod.rs"));
+    assert!(recursive_glob.allows_read("src/a/b/c.rs"));
+    assert!(recursive_glob.allows_subdir("src"));
+    assert!(recursive_glob.allows_subdir("src/nested"));
+    assert!(recursive_glob.allows_subdir("src/a/b"));
+    assert!(!recursive_glob.allows_subdir("other"));
+
+    // 2. Brace alternations `{a/b,c}` expand at compile time into normalized sub-rules
+    let braced = FsGrantConfig {
+        ro: vec!["src/{a/b,c}/*.rs".into(), "{docs,./assets/}".into()],
+        rw: vec![],
+        deny: vec![],
+    }
+    .compile()
+    .unwrap();
+    assert_eq!(
+        braced.config().ro,
+        vec!["src/a/b/*.rs", "src/c/*.rs", "docs", "assets"]
+    );
+    assert!(braced.allows_read("src/a/b/mod.rs"));
+    assert!(braced.allows_read("src/c/lib.rs"));
+    assert!(!braced.allows_read("src/a/lib.rs"));
+    assert!(braced.allows_subdir("src/a"));
+    assert!(braced.allows_subdir("src/a/b"));
+    assert!(braced.allows_subdir("src/c"));
+    assert!(!braced.allows_subdir("src/c/deep"));
+    assert!(braced.allows_read("docs/readme.md"));
+    assert!(braced.allows_read("assets/logo.png"));
+
+    // Brace cap <= 64 enforced; invalid paths inside braces rejected
+    let exact_64 = FsGrantConfig {
+        ro: vec!["{a,b}/{c,d}/{e,f}/{g,h}/{i,j}/{k,l}".into()],
+        ..Default::default()
+    };
+    assert_eq!(exact_64.compile().unwrap().config().ro.len(), 64);
+
+    let over_64 = FsGrantConfig {
+        ro: vec!["{a,b}/{c,d}/{e,f}/{g,h}/{i,j}/{k,l}/{m,n}".into()],
+        ..Default::default()
+    };
+    assert!(over_64.compile().is_err());
+
+    let flat_65 = FsGrantConfig {
+        ro: vec![format!("{{{}}}", (0..65).map(|i| format!("p{i}")).collect::<Vec<_>>().join(","))],
+        ..Default::default()
+    };
+    assert!(flat_65.compile().is_err());
+
+    for bad in ["{../secret,ok}", "{/etc/passwd,ok}", "{C:foo,ok}", "{a,b", "a,b}"] {
+        let cfg = FsGrantConfig {
+            ro: vec![bad.into()],
+            ..Default::default()
+        };
+        assert!(cfg.compile().is_err(), "must reject invalid brace `{bad}`");
+    }
+
+    // 3. dir/**/* and glob -> literal narrowing and root `*` vs `**` / `**/*`
+    let dir_globstar_star = FsGrantConfig {
+        ro: vec!["dir/**/*".into(), "src/**/*.rs".into(), "flat/*.txt".into()],
+        rw: vec![],
+        deny: vec![],
+    };
+    assert!(
+        dir_globstar_star
+            .attenuate(&FsGrantConfig {
+                ro: vec!["dir/sub".into(), "dir/sub/file.txt".into()],
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        dir_globstar_star
+            .attenuate(&FsGrantConfig {
+                ro: vec!["src/main.rs".into(), "src/a/b/mod.rs".into(), "flat/a.txt".into()],
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        dir_globstar_star
+            .attenuate(&FsGrantConfig {
+                ro: vec!["flat/nested/a.txt".into()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        FsGrantConfig {
+            ro: vec!["dir/*".into()],
+            ..Default::default()
+        }
+        .attenuate(&FsGrantConfig {
+            ro: vec!["dir/sub".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    let root_star = FsGrantConfig {
+        ro: vec!["*".into()],
+        ..Default::default()
+    };
+    assert!(
+        root_star
+            .attenuate(&FsGrantConfig {
+                ro: vec!["top.txt".into(), "*.rs".into()],
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    for multi in ["src/a.txt", "src/*.rs", "**", "**/*"] {
+        assert!(
+            root_star
+                .attenuate(&FsGrantConfig {
+                    ro: vec![multi.into()],
+                    ..Default::default()
+                })
+                .is_err(),
+            "root `*` must not cover `{multi}`"
+        );
+    }
+
+    let root_globstar = FsGrantConfig {
+        ro: vec!["**/*".into()],
+        ..Default::default()
+    };
+    assert!(
+        root_globstar
+            .attenuate(&FsGrantConfig {
+                ro: vec!["src/a/b.rs".into(), "docs".into()],
+                ..Default::default()
+            })
+            .is_ok()
+    );
+
+    // 4. has_deny_inside_dir conservative & nested glob handling
+    let nested_deny = FsGrantConfig {
+        ro: vec![],
+        rw: vec!["out".into()],
+        deny: vec!["out/**/*.key".into(), "docs/secret/*.pem".into()],
+    }
+    .compile()
+    .unwrap();
+    assert!(nested_deny.has_deny_inside_dir("out"));
+    assert!(nested_deny.has_deny_inside_dir("out/sub"));
+    assert!(nested_deny.has_deny_inside_dir("out/sub/deep"));
+    assert!(nested_deny.has_deny_inside_dir("docs"));
+    assert!(nested_deny.has_deny_inside_dir("docs/secret"));
+    assert!(!nested_deny.has_deny_inside_dir("docs/public"));
+    assert!(!nested_deny.has_deny_inside_dir("other"));
+
+    let leading_wc_deny = FsGrantConfig {
+        ro: vec![],
+        rw: vec![],
+        deny: vec!["*/locked".into()],
+    }
+    .compile()
+    .unwrap();
+    assert!(leading_wc_deny.has_deny_inside_dir("out"));
+    assert!(leading_wc_deny.has_deny_inside_dir("out/sub"));
+}
+
+#[test]
+fn cbor_best_effort_id_extraction_and_postel_decode_tolerance() {
+    let limits = FrameLimits {
+        max_frame_bytes: 8192,
+        max_chunk_bytes: 1024,
+        max_json_depth: 4,
+    };
+    let codec = FrameCodec::with_encoding(limits, WireEncoding::Cbor);
+
+    // 1. Non-string "session_id" followed by scalar "id" inside depth-exceeded CBOR map
+    let mut hdr_non_str_sid = vec![
+        0xa3, // map(3)
+        0x6a, b's', b'e', b's', b's', b'i', b'o', b'n', b'_', b'i', b'd', // "session_id"
+        0x18, 99, // integer 99 (non-string!)
+        0x62, b'i', b'd', // "id"
+        0x65, b'r', b'e', b'q', b'-', b'1', // "req-1"
+        0x64, b'b', b'o', b'm', b'b', // "bomb"
+    ];
+    hdr_non_str_sid.extend_from_slice(&[0x81, 0x81, 0x81, 0x81, 0x81, 0x01]);
+    let wire1 = raw_packet_frame(&hdr_non_str_sid, &[]);
+    match codec.read_frame_partitioned(&mut Cursor::new(wire1)).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::JsonNestingExceeded { .. }));
+            assert_eq!(rec.session_id, None);
+            assert_eq!(rec.id, Some(json!("req-1")));
+        }
+        other => panic!("expected RecoverableError, got {other:?}"),
+    }
+
+    // 2. Non-finite float "id" followed by string "session_id" (both on InvalidCbor and on depth-exceeded CBOR)
+    let hdr_nan_id = vec![
+        0xa2, // map(2)
+        0x62, b'i', b'd', // "id"
+        0xfb, 0x7f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // f64 NaN
+        0x6a, b's', b'e', b's', b's', b'i', b'o', b'n', b'_', b'i', b'd', // "session_id"
+        0x64, b's', b'-', b'4', b'2', // "s-42"
+    ];
+    let wire2 = raw_packet_frame(&hdr_nan_id, &[]);
+    match codec.read_frame_partitioned(&mut Cursor::new(wire2)).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::InvalidCbor(_)));
+            assert_eq!(rec.id, None);
+            assert_eq!(rec.session_id.as_deref(), Some("s-42"));
+        }
+        other => panic!("expected RecoverableError, got {other:?}"),
+    }
+
+    let mut hdr_nan_id_depth = vec![
+        0xa3, // map(3)
+        0x62, b'i', b'd', // "id"
+        0xf9, 0x7e, 0x00, // f16 NaN
+        0x6a, b's', b'e', b's', b's', b'i', b'o', b'n', b'_', b'i', b'd', // "session_id"
+        0x64, b's', b'-', b'4', b'3', // "s-43"
+        0x64, b'b', b'o', b'm', b'b', // "bomb"
+    ];
+    hdr_nan_id_depth.extend_from_slice(&[0x81, 0x81, 0x81, 0x81, 0x81, 0x01]);
+    let wire2b = raw_packet_frame(&hdr_nan_id_depth, &[]);
+    match codec.read_frame_partitioned(&mut Cursor::new(wire2b)).unwrap() {
+        ReadFrameOutcome::RecoverableError(rec) => {
+            assert!(matches!(rec.error, FrameError::JsonNestingExceeded { .. }));
+            assert_eq!(rec.id, None);
+            assert_eq!(rec.session_id.as_deref(), Some("s-43"));
+        }
+        other => panic!("expected RecoverableError, got {other:?}"),
+    }
+
+    // 3. decode_cbor remains Postel-tolerant regarding out-of-order keys and wider finite floats
+    let non_sorted_wider_float = [
+        0xa2, // map(2)
+        0x62, b'b', b'b', 0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // "bb": 1.0 as f64
+        0x61, b'a', 0x01, // "a": 1 (shorter key after longer key)
+    ];
+    assert_eq!(
+        decode_cbor(&non_sorted_wider_float, 16).unwrap(),
+        json!({"bb": 1.0, "a": 1})
+    );
+}
+
+#[test]
+fn frame_codec_eintr_retry_and_mismatched_handshake_rejection() {
+    struct EintrReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupt_on_reads: usize,
+    }
+
+    impl Read for EintrReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt_on_reads > 0 {
+                self.interrupt_on_reads -= 1;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            // Deliver 1 byte at a time to exercise multi-read framing too
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    // 1. read_raw_frame_body retries Interrupted before byte 0 (and mid-frame)
+    let codec = FrameCodec::default();
+    let frame_bytes = codec
+        .encode_frame(&json!({"op": "ping", "id": 7}), b"ok")
+        .unwrap();
+    let mut reader = EintrReader {
+        data: frame_bytes,
+        pos: 0,
+        interrupt_on_reads: 3,
+    };
+    let read_back = codec.read_frame(&mut reader).unwrap();
+    assert_eq!(read_back.op(), Some("ping"));
+    assert_eq!(read_back.header["id"], 7);
+    assert_eq!(read_back.payload, b"ok");
+    // Clean EOF after EINTR at next frame boundary
+    reader.interrupt_on_reads = 2;
+    assert_eq!(codec.read_frame_opt(&mut reader).unwrap(), None);
+
+    // 2. server_handshake_negotiate rejects explicit vsn/encoding mismatches
+    let json_codec = FrameCodec::default();
+    let cbor_codec = FrameCodec::with_encoding(FrameLimits::default(), WireEncoding::Cbor);
+    let mismatched = [
+        json_codec
+            .encode_frame(&json!({"op": "hello", "vsn": 1, "encoding": "cbor"}), &[])
+            .unwrap(),
+        json_codec
+            .encode_frame(&json!({"op": "hello", "vsn": 2, "encoding": "json"}), &[])
+            .unwrap(),
+        cbor_codec
+            .encode_frame(&json!({"op": "hello", "vsn": 1, "encoding": "cbor"}), &[])
+            .unwrap(),
+        cbor_codec
+            .encode_frame(&json!({"op": "hello", "vsn": 2, "encoding": "json"}), &[])
+            .unwrap(),
+        json_codec
+            .encode_frame(&json!({"op": "ping", "vsn": 1, "encoding": "cbor"}), &[])
+            .unwrap(),
+        cbor_codec
+            .encode_frame(&json!({"op": "ping", "vsn": 2, "encoding": "json"}), &[])
+            .unwrap(),
+    ];
+    for wire in mismatched {
+        let mut srv = FrameCodec::default();
+        let mut r = Cursor::new(wire);
+        let mut w = Vec::new();
+        let err = srv.server_handshake_negotiate(&mut r, &mut w).unwrap_err();
+        assert!(matches!(err, FrameError::HandshakeFailed(_)), "got {err:?}");
+    }
 }

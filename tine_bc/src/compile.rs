@@ -5,10 +5,9 @@ use tine_check::hir::{
     BuiltinVariantKind, CaptureMode, CheckedBlock, CheckedConst, CheckedEnum, CheckedExpr,
     CheckedExprKind, CheckedFn, CheckedFormatArg, CheckedFormatTemplate, CheckedLetStmt,
     CheckedLit, CheckedMatchArm, CheckedParam, CheckedPat, CheckedPatKind, CheckedProgram,
-    CheckedStmt, CheckedStruct, CheckedStructKind, CheckedTy, ClosureId, FormatMacroKind,
-    FormatMode, FormatSegment, FormatSpec, IndexKind, IterKind, MethodReceiverKind, MethodTarget,
-    PanicKind, StructId,
-    TryKind, UnsizeKind, VarId,
+    CheckedStmt, CheckedStruct, CheckedStructKind, CheckedTy, ClosureId, ClosureKind,
+    FormatMacroKind, FormatMode, FormatSegment, FormatSpec, IndexKind, IterKind,
+    MethodReceiverKind, MethodTarget, PanicKind, StructId, TryKind, UnsizeKind, VarId,
 };
 use tine_syntax::Span;
 use tine_syntax::ast::{BinOp, UnaryOp};
@@ -616,6 +615,8 @@ enum Scrutinee<'t> {
         reg: Reg,
         is_mut: bool,
         inner_ty: &'t CheckedTy,
+        owned: bool,
+        origin: Option<MoveOrigin>,
     },
 }
 
@@ -1137,11 +1138,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             return Ok((self.compile_borrow_expr(expr)?, None, None));
         }
         if let Some(req_mut) = pat_needs_outer_ref(pat) {
-            return Ok((
-                self.compile_place_ref(expr, req_mut, expr.span)?,
-                Some(req_mut),
-                None,
-            ));
+            let (r, orig) = self.compile_owned_place_ref(expr, req_mut, expr.span)?;
+            return Ok((r, Some(req_mut), orig));
         }
         if let CheckedExprKind::Var(vid) = &expr.kind {
             let var_reg = self.ensure_var_reg(*vid)?;
@@ -1150,6 +1148,112 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         } else {
             let reg = self.compile_expr(expr)?;
             Ok((reg, None, Some(MoveOrigin::RootTemp(reg))))
+        }
+    }
+
+    fn compile_owned_place_ref(
+        &mut self,
+        expr: &CheckedExpr,
+        is_mut: bool,
+        span: Span,
+    ) -> Result<(Reg, Option<MoveOrigin>), CompileError> {
+        match &expr.kind {
+            CheckedExprKind::Var(vid) => {
+                let src = self.ensure_var_reg(*vid)?;
+                let dst = self.alloc_reg()?;
+                self.emit(Op::RefLocal { dst, src, is_mut }, span);
+                Ok((dst, Some(MoveOrigin::RootVar(src))))
+            }
+            CheckedExprKind::Field {
+                base,
+                field_name,
+                field_idx,
+            } => {
+                let base_reg = self.compile_lvalue_base(base, is_mut, span)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::RefField {
+                        dst,
+                        base: base_reg,
+                        field_idx: *field_idx,
+                        field_name: field_name.clone(),
+                        is_mut,
+                    },
+                    span,
+                );
+                let origin = if !expr_is_behind_ref(base)
+                    && matches!(
+                        &base.ty,
+                        CheckedTy::Struct(_) | CheckedTy::Tuple(_) | CheckedTy::Box(_)
+                    )
+                    && let Some(fidx) = *field_idx
+                {
+                    let clear_base = if matches!(&base.kind, CheckedExprKind::Var(_)) {
+                        base_reg
+                    } else {
+                        let tmp = self.alloc_reg()?;
+                        self.emit(
+                            Op::DerefRead {
+                                dst: tmp,
+                                ptr_reg: base_reg,
+                            },
+                            span,
+                        );
+                        tmp
+                    };
+                    Some(MoveOrigin::ContainerSlot {
+                        base: clear_base,
+                        field_idx: fidx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
+                Ok((dst, origin))
+            }
+            CheckedExprKind::Index { .. } | CheckedExprKind::Unsize { .. } => {
+                Ok((self.compile_place_ref(expr, is_mut, span)?, None))
+            }
+            CheckedExprKind::AutoDeref(inner)
+            | CheckedExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: inner,
+            } => {
+                let ptr_reg = self.compile_borrow_read(inner)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::RefDeref {
+                        dst,
+                        ptr_reg,
+                        is_mut,
+                    },
+                    span,
+                );
+                let origin = if !expr_is_behind_ref(inner) && matches!(inner.ty, CheckedTy::Box(_))
+                {
+                    Some(MoveOrigin::ContainerSlot {
+                        base: ptr_reg,
+                        field_idx: 0,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
+                Ok((dst, origin))
+            }
+            _ => {
+                let val_reg = self.compile_expr(expr)?;
+                let dst = self.alloc_reg()?;
+                self.emit(
+                    Op::RefLocal {
+                        dst,
+                        src: val_reg,
+                        is_mut,
+                    },
+                    span,
+                );
+                Ok((dst, Some(MoveOrigin::RootTemp(val_reg))))
+            }
         }
     }
 
@@ -1234,8 +1338,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
                     let r = self.compile_expr(e)?;
-                    self.unmark_temp_drop(r);
                     regs.push(r);
+                }
+                for &r in &regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeTuple { dst, elems: regs }, span);
@@ -1245,8 +1351,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
                     let r = self.compile_expr(e)?;
-                    self.unmark_temp_drop(r);
                     regs.push(r);
+                }
+                for &r in &regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeArray { dst, elems: regs }, span);
@@ -1272,8 +1380,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut regs = Vec::with_capacity(elems.len());
                 for e in elems {
                     let r = self.compile_expr(e)?;
-                    self.unmark_temp_drop(r);
                     regs.push(r);
+                }
+                for &r in &regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeVec { dst, elems: regs }, span);
@@ -1307,8 +1417,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut fregs = Vec::with_capacity(fields.len());
                 for (name, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
-                    self.unmark_temp_drop(r);
                     fregs.push((name.clone(), r));
+                }
+                for &(_, r) in &fregs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(Op::MakeCapStruct { dst, kind, fields: fregs }, span);
@@ -1334,7 +1446,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut ordered: Vec<Option<Reg>> = vec![None; total_fields];
                 for (idx, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
-                    self.unmark_temp_drop(r);
                     if *idx < ordered.len() {
                         ordered[*idx] = Some(r);
                     }
@@ -1345,6 +1456,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         CompileError::new("missing enum variant field during compilation", span)
                     })?;
                     fregs.push(reg);
+                }
+                for &r in &fregs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -1362,8 +1476,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut fregs = Vec::with_capacity(fields.len());
                 for (name, val_expr) in fields {
                     let r = self.compile_expr(val_expr)?;
-                    self.unmark_temp_drop(r);
                     fregs.push((name.clone(), r));
+                }
+                for &(_, r) in &fregs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -1401,7 +1517,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 {
                     let clear_base = if matches!(
                         &base.kind,
-                        CheckedExprKind::AutoDeref(inner) if matches!(inner.ty, CheckedTy::Box(_))
+                        CheckedExprKind::AutoDeref(inner)
+                            | CheckedExprKind::Unary {
+                                op: UnaryOp::Deref,
+                                expr: inner,
+                            } if matches!(inner.ty, CheckedTy::Box(_))
                     ) {
                         let tmp = self.alloc_reg()?;
                         self.emit(
@@ -1487,6 +1607,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let ptr_reg = self.compile_deref_read_ptr(inner, &expr.ty)?;
                 let dst = self.alloc_reg()?;
                 self.emit(Op::DerefRead { dst, ptr_reg }, span);
+                if self.ty_needs_drop(&expr.ty) && matches!(&inner.ty, CheckedTy::Box(_)) {
+                    self.emit(
+                        Op::ClearMoved {
+                            base: ptr_reg,
+                            field_idx: 0,
+                            dyn_idx: None,
+                        },
+                        span,
+                    );
+                }
                 Ok(dst)
             }
             CheckedExprKind::Unsize { expr: inner, kind } => match kind {
@@ -1558,6 +1688,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 UnsizeKind::ToDynError => {
                     let src = self.compile_expr(inner)?;
+                    if matches!(expr.ty, CheckedTy::Box(_)) {
+                        self.unmark_temp_drop(src);
+                    }
                     let dst = self.alloc_reg()?;
                     self.emit(
                         Op::CallBuiltin {
@@ -1585,8 +1718,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 if self.prog.checked.functions[fn_id.0].is_async {
@@ -1622,13 +1757,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 target,
                 args,
             } => self.compile_call_method(receiver, *receiver_kind, target, args, &expr.ty, span),
-            CheckedExprKind::CallClosure { callee, args } => {
-                let closure = self.compile_borrow_expr(callee)?;
+            CheckedExprKind::CallClosure { callee, args, kind } => {
+                let is_owned_fnonce = *kind == ClosureKind::FnOnce
+                    && matches!(callee.ty, CheckedTy::Closure { .. });
+                let closure = if is_owned_fnonce {
+                    self.compile_expr(callee)?
+                } else if matches!(callee.kind, CheckedExprKind::Var(_)) {
+                    self.compile_borrow_expr(callee)?
+                } else {
+                    self.compile_borrow_read(callee)?
+                };
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                if is_owned_fnonce {
+                    self.unmark_temp_drop(closure);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -1639,6 +1787,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                if is_owned_fnonce && self.ty_needs_drop(&callee.ty) {
+                    self.emit(Op::DropVal { src: closure }, span);
+                }
                 Ok(dst)
             }
             CheckedExprKind::Closure(cid) => {
@@ -1973,9 +2124,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             })
             .unwrap_or(fields.len());
         let mut ordered: Vec<Option<Reg>> = vec![None; total_fields];
+        let mut explicit_regs = Vec::with_capacity(fields.len());
         for (idx, val_expr) in fields {
             let r = self.compile_expr(val_expr)?;
-            self.unmark_temp_drop(r);
+            explicit_regs.push(r);
             if *idx < ordered.len() {
                 ordered[*idx] = Some(r);
             }
@@ -2028,6 +2180,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 CompileError::new("missing struct field during compilation", span)
             })?;
             fregs.push(reg);
+        }
+        for r in explicit_regs {
+            self.unmark_temp_drop(r);
         }
         let dst = self.alloc_reg()?;
         self.emit(
@@ -2119,7 +2274,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             CheckedExprKind::Var(_)
             | CheckedExprKind::Field { .. }
             | CheckedExprKind::Index { .. } => self.compile_borrow_read(base),
-            CheckedExprKind::AutoDeref(inner) => {
+            CheckedExprKind::AutoDeref(inner)
+            | CheckedExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: inner,
+            } => {
                 // `ReadField` / `ReadIndex` in the VM reads through one level of Ref/Box/Rc/RefGuard;
                 // unwrap any outer layers cleanly without moving or marking local variables for drop.
                 self.compile_borrow_read(inner)
@@ -2762,8 +2921,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -2783,17 +2944,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 args,
             } if self.prog.checked.functions[fn_id.0].is_async => {
                 let recv = self.compile_expr(receiver)?;
-                if *receiver_kind == MethodReceiverKind::Value {
-                    self.unmark_temp_drop(recv);
-                }
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 if *receiver_kind != MethodReceiverKind::None {
                     call_args.push(recv);
                 }
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     call_args.push(r);
+                }
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let arg_slice = if *receiver_kind != MethodReceiverKind::None {
+                    &call_args[1..]
+                } else {
+                    &call_args[..]
+                };
+                for &r in arg_slice {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -2819,14 +2987,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 args,
             } => {
                 let recv = self.compile_expr(receiver)?;
-                if *receiver_kind == MethodReceiverKind::Value {
-                    self.unmark_temp_drop(recv);
-                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                if *receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -2902,8 +3072,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         for a in args {
             arg_tys.push(a.ty.clone());
             let r = self.compile_expr(a)?;
-            self.unmark_temp_drop(r);
             arg_regs.push(r);
+        }
+        for &r in &arg_regs {
+            self.unmark_temp_drop(r);
         }
         let dst = self.alloc_reg()?;
         self.compile_builtin_call_regs(dst, path, type_args, &arg_regs, &arg_tys, ret_ty, span)?;
@@ -3353,17 +3525,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         match target {
             MethodTarget::Fn(fn_id) => {
                 let recv = self.compile_expr(receiver)?;
-                if receiver_kind == MethodReceiverKind::Value {
-                    self.unmark_temp_drop(recv);
-                }
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 if receiver_kind != MethodReceiverKind::None {
                     call_args.push(recv);
                 }
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     call_args.push(r);
+                }
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                let arg_slice = if receiver_kind != MethodReceiverKind::None {
+                    &call_args[1..]
+                } else {
+                    &call_args[..]
+                };
+                for &r in arg_slice {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 if self.prog.checked.functions[fn_id.0].is_async {
@@ -3390,14 +3569,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             MethodTarget::TraitDyn { method_idx, .. } => {
                 let dyn_obj = self.compile_expr(receiver)?;
-                if receiver_kind == MethodReceiverKind::Value {
-                    self.unmark_temp_drop(dyn_obj);
-                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(dyn_obj);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 self.emit(
@@ -3418,14 +3599,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 host_method,
             } => {
                 let recv = self.compile_expr(receiver)?;
-                if receiver_kind == MethodReceiverKind::Value {
-                    self.unmark_temp_drop(recv);
-                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let r = self.compile_expr(a)?;
-                    self.unmark_temp_drop(r);
                     arg_regs.push(r);
+                }
+                if receiver_kind == MethodReceiverKind::Value {
+                    self.unmark_temp_drop(recv);
+                }
+                for &r in &arg_regs {
+                    self.unmark_temp_drop(r);
                 }
                 let dst = self.alloc_reg()?;
                 if *is_async {
@@ -3662,8 +3845,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     CheckedTy::Ref { inner, .. } => (**inner).clone(),
                     other => other.clone(),
                 };
-                let def_reg = self.alloc_reg()?;
-                self.compile_default_value(&val_ty, def_reg, span)?;
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::CallMethod {
@@ -3671,9 +3852,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         receiver: recv,
                         receiver_kind: MethodReceiverKind::Value,
                         owner: "MapEntry".to_owned(),
-                        method: "or_insert".to_owned(),
-                        type_args: Vec::new(),
-                        args: vec![def_reg],
+                        method: "or_default".to_owned(),
+                        type_args: vec![val_ty],
+                        args: Vec::new(),
                     },
                     span,
                 );
@@ -3703,14 +3884,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
 
         let recv = self.compile_expr(receiver)?;
-        if receiver_kind == MethodReceiverKind::Value {
-            self.unmark_temp_drop(recv);
-        }
         let mut arg_regs = Vec::with_capacity(args.len());
         for a in args {
             let r = self.compile_expr(a)?;
-            self.unmark_temp_drop(r);
             arg_regs.push(r);
+        }
+        if receiver_kind == MethodReceiverKind::Value {
+            self.unmark_temp_drop(recv);
+        }
+        for &r in &arg_regs {
+            self.unmark_temp_drop(r);
         }
         let dst = self.alloc_reg()?;
         self.emit(
@@ -4673,6 +4856,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
             let err_pc = self.current_pc();
             self.patch_jump(err_jmp, err_pc);
+            self.emit(Op::DropVal { src: col_reg }, span);
             let dst = self.alloc_reg()?;
             let err_val = self.alloc_reg()?;
             self.emit(
@@ -6188,11 +6372,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 (self.compile_borrow_expr(scrutinee)?, None, None)
             }
         } else if let Some(req_mut) = need_outer_ref {
-            (
-                self.compile_place_ref(scrutinee, req_mut, scrutinee.span)?,
-                Some(req_mut),
-                None,
-            )
+            let (r, orig) = self.compile_owned_place_ref(scrutinee, req_mut, scrutinee.span)?;
+            (r, Some(req_mut), orig)
         } else if let CheckedExprKind::Var(vid) = &scrutinee.kind {
             let var_reg = self.ensure_var_reg(*vid)?;
             (
@@ -7099,7 +7280,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 if !self.is_copy(&bind_ty)
                     && let Some(origin) = b.origin
                 {
-                    self.emit_clear_move_origins(&[origin], span);
+                    if let Some(flag_reg) = b.guard_flag {
+                        let skip_jmp = self.emit_jump_if_false_placeholder(flag_reg, span);
+                        self.emit_clear_move_origins(&[origin], span);
+                        let next_pc = self.current_pc();
+                        self.patch_jump(skip_jmp, next_pc);
+                    } else {
+                        self.emit_clear_move_origins(&[origin], span);
+                    }
                 }
             }
         }
@@ -7214,7 +7402,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             );
                         }
                     }
-                    (None, Scrutinee::PeeledPlace { reg, .. }) => {
+                    (None, Scrutinee::PeeledPlace { reg, origin, .. }) => {
                         self.emit(
                             Op::DerefRead {
                                 dst: bound_reg,
@@ -7222,6 +7410,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             },
                             span,
                         );
+                        move_origin = *origin;
                     }
                     (None, Scrutinee::Direct { reg, ty, origin }) => {
                         if defer_clears || subpat.is_some() || self.is_copy(ty) {
@@ -7312,6 +7501,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                     reg: *reg,
                                     is_mut: *is_mut,
                                     inner_ty,
+                                    owned: false,
+                                    origin: None,
                                 };
                                 self.compile_pat_inner(
                                     inner,
@@ -7364,6 +7555,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         reg,
                         is_mut,
                         inner_ty,
+                        owned,
+                        origin,
                     } => {
                         if matches!(inner_ty, CheckedTy::Ref { .. }) {
                             let next_reg = self.alloc_reg()?;
@@ -7384,6 +7577,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                         reg: next_reg,
                                         is_mut: *next_mut,
                                         inner_ty: next_inner,
+                                        owned: false,
+                                        origin: None,
                                     };
                                     return self.compile_pat_inner(
                                         inner,
@@ -7422,6 +7617,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                                 reg: *reg,
                                 is_mut: *is_mut,
                                 inner_ty,
+                                owned: *owned,
+                                origin: *origin,
                             };
                             self.compile_pat_inner(
                                 inner,
@@ -7443,7 +7640,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             let next_scrut = Scrutinee::Direct {
                                 reg: deref_reg,
                                 ty: inner_ty,
-                                origin: None,
+                                origin: *origin,
                             };
                             self.compile_pat_inner(
                                 inner,
@@ -7841,19 +8038,17 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let mut merged_canonical = canonical.clone();
                 collect_pat_bindings_canonical(&alts[0], &mut merged_canonical);
 
-                let mut alt_flags = Vec::new();
-                if defer_clears {
-                    for alt in alts {
-                        let flag_r = self.alloc_reg()?;
-                        self.emit(
-                            Op::LoadBool {
-                                dst: flag_r,
-                                val: false,
-                            },
-                            alt.span,
-                        );
-                        alt_flags.push(flag_r);
-                    }
+                let mut alt_flags = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    let flag_r = self.alloc_reg()?;
+                    self.emit(
+                        Op::LoadBool {
+                            dst: flag_r,
+                            val: false,
+                        },
+                        alt.span,
+                    );
+                    alt_flags.push(flag_r);
                 }
 
                 let mut matched_jumps = Vec::new();
@@ -7871,26 +8066,39 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             &mut alt_fails
                         },
                         &mut alt_bindings,
-                        defer_clears,
+                        true,
                     )?;
-                    if defer_clears {
-                        let flag_r = alt_flags[i];
-                        self.emit(
-                            Op::LoadBool {
-                                dst: flag_r,
-                                val: true,
-                            },
-                            alt.span,
-                        );
-                        self.commit_bindings(&alt_bindings, alt.span, false)?;
-                        for mut b in alt_bindings {
-                            b.guard_flag = Some(flag_r);
-                            bindings.push(b);
-                        }
-                    } else {
-                        // Commit bindings only when this alternative fully succeeds!
-                        self.commit_bindings(&alt_bindings, alt.span, true)?;
+                    let flag_r = alt_flags[i];
+                    self.emit(
+                        Op::LoadBool {
+                            dst: flag_r,
+                            val: true,
+                        },
+                        alt.span,
+                    );
+                    self.commit_bindings(&alt_bindings, alt.span, false)?;
+                    for mut b in alt_bindings {
+                        b.guard_flag = match b.guard_flag {
+                            Some(prev_flag) => {
+                                let both = self.alloc_reg()?;
+                                self.emit(Op::LoadBool { dst: both, val: false }, alt.span);
+                                let skip = self.emit_jump_if_false_placeholder(flag_r, alt.span);
+                                self.emit(
+                                    Op::Copy {
+                                        dst: both,
+                                        src: prev_flag,
+                                    },
+                                    alt.span,
+                                );
+                                let done = self.current_pc();
+                                self.patch_jump(skip, done);
+                                Some(both)
+                            }
+                            None => Some(flag_r),
+                        };
+                        bindings.push(b);
                     }
+                    let _ = defer_clears;
                     if !is_last {
                         matched_jumps.push(self.emit_jump_placeholder(alt.span));
                         let next_alt_pc = self.current_pc();
@@ -7988,6 +8196,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         reg: cur_reg,
                         is_mut: cur_mut,
                         inner_ty: cur_inner,
+                        owned: false,
+                        origin: None,
                     })
                 } else {
                     Ok(Scrutinee::Direct {
@@ -8001,10 +8211,14 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 reg,
                 is_mut,
                 inner_ty,
+                owned,
+                origin,
             } => {
                 let mut cur_reg = *reg;
                 let mut cur_mut = *is_mut;
                 let mut cur_inner = *inner_ty;
+                let mut cur_owned = *owned;
+                let mut cur_origin = *origin;
                 while let CheckedTy::Ref { is_mut: m, inner } = cur_inner {
                     let next = self.alloc_reg()?;
                     self.emit(
@@ -8017,11 +8231,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     cur_reg = next;
                     cur_mut = *m;
                     cur_inner = inner;
+                    cur_owned = false;
+                    cur_origin = None;
                 }
                 Ok(Scrutinee::PeeledPlace {
                     reg: cur_reg,
                     is_mut: cur_mut,
                     inner_ty: cur_inner,
+                    owned: cur_owned,
+                    origin: cur_origin,
                 })
             }
         }
@@ -8037,7 +8255,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = subpat.span;
         let dst = self.alloc_reg()?;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 self.emit(
                     Op::RefField {
                         dst,
@@ -8048,17 +8271,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: idx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: elem_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: idx as u32,
+                            dyn_idx: None,
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 self.emit(
                     Op::GetTupleField {
                         dst,
-                        src: *reg,
+                        src: src_reg,
                         idx,
                     },
                     span,
@@ -8066,7 +8328,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8102,7 +8364,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = subpat.span;
         let dst = self.alloc_reg()?;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 self.emit(
                     Op::RefField {
                         dst,
@@ -8113,17 +8380,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: field_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: field_idx as u32,
+                            dyn_idx: None,
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 self.emit(
                     Op::GetStructField {
                         dst,
-                        src: *reg,
+                        src: src_reg,
                         field_idx,
                     },
                     span,
@@ -8131,7 +8437,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8184,6 +8490,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty,
+                    owned: false,
+                    origin: None,
                 })
             }
             Scrutinee::PeeledPlace { reg, .. } | Scrutinee::Direct { reg, .. } => {
@@ -8214,7 +8522,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = subpat.span;
         let dst = self.alloc_reg()?;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 self.emit(
                     Op::RefVariantField {
                         dst,
@@ -8224,17 +8537,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: field_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: field_idx as u32,
+                            dyn_idx: None,
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 self.emit(
                     Op::GetVariantField {
                         dst,
-                        src: *reg,
+                        src: src_reg,
                         field_idx,
                     },
                     span,
@@ -8242,7 +8594,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8278,7 +8630,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = subpat.span;
         let dst = self.alloc_reg()?;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 self.emit(
                     Op::RefBuiltinField {
                         dst,
@@ -8289,17 +8646,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: field_idx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: field_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: field_idx as u32,
+                            dyn_idx: None,
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 self.emit(
                     Op::GetBuiltinField {
                         dst,
-                        src: *reg,
+                        src: src_reg,
                         field_idx,
                         field_name: field_name.map(str::to_owned),
                     },
@@ -8308,7 +8704,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: field_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8343,7 +8739,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     ) -> Result<Scrutinee<'t>, CompileError> {
         let span = subpat.span;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 let idx_r = self.alloc_reg()?;
                 self.emit(
                     Op::LoadInt {
@@ -8364,18 +8765,57 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: idx as u32,
+                        dyn_idx: None,
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: elem_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: idx as u32,
+                            dyn_idx: None,
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 let dst = self.alloc_reg()?;
                 self.emit(
                     Op::SliceGet {
                         dst,
-                        src: *reg,
+                        src: src_reg,
                         idx,
                     },
                     span,
@@ -8383,7 +8823,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8419,7 +8859,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let span = subpat.span;
         let dst = self.alloc_reg()?;
         match scrut {
-            Scrutinee::PeeledPlace { reg, is_mut, .. } if pat_wants_ref_scrutinee(subpat) => {
+            Scrutinee::PeeledPlace {
+                reg,
+                is_mut,
+                owned,
+                ..
+            } if pat_wants_ref_scrutinee(subpat) => {
                 self.emit(
                     Op::RefIndex {
                         dst,
@@ -8430,17 +8875,56 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     },
                     span,
                 );
+                let origin = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    Some(MoveOrigin::ContainerSlot {
+                        base: cval,
+                        field_idx: 0,
+                        dyn_idx: Some(idx_reg),
+                    })
+                } else {
+                    None
+                };
                 Ok(Scrutinee::PeeledPlace {
                     reg: dst,
                     is_mut: *is_mut,
                     inner_ty: elem_ty,
+                    owned: *owned,
+                    origin,
                 })
             }
-            Scrutinee::PeeledPlace { reg, .. } => {
+            Scrutinee::PeeledPlace { reg, owned, .. } => {
+                let (src_reg, origin) = if *owned {
+                    let cval = self.alloc_reg()?;
+                    self.emit(
+                        Op::DerefRead {
+                            dst: cval,
+                            ptr_reg: *reg,
+                        },
+                        span,
+                    );
+                    (
+                        cval,
+                        Some(MoveOrigin::ContainerSlot {
+                            base: cval,
+                            field_idx: 0,
+                            dyn_idx: Some(idx_reg),
+                        }),
+                    )
+                } else {
+                    (*reg, None)
+                };
                 self.emit(
                     Op::ReadIndex {
                         dst,
-                        base: *reg,
+                        base: src_reg,
                         idx: idx_reg,
                         kind: IndexKind::Slice,
                     },
@@ -8449,7 +8933,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(Scrutinee::Direct {
                     reg: dst,
                     ty: elem_ty,
-                    origin: None,
+                    origin,
                 })
             }
             Scrutinee::Direct { reg, .. } => {
@@ -8616,7 +9100,9 @@ fn ty_needs_drop_with_tables(
         | CheckedTy::Weak(_)
         | CheckedTy::RefGuard { .. }
         | CheckedTy::Future(_)
-        | CheckedTy::DynTrait(_) => true,
+        | CheckedTy::DynTrait(_)
+        | CheckedTy::DynError
+        | CheckedTy::Iterator { .. } => true,
         CheckedTy::Box(inner)
         | CheckedTy::RefCell(inner)
         | CheckedTy::Cell(inner)
@@ -8625,9 +9111,6 @@ fn ty_needs_drop_with_tables(
         | CheckedTy::Array { elem: inner, .. }
         | CheckedTy::BTreeSet(inner)
         | CheckedTy::HashSet(inner) => ty_needs_drop_with_tables(inner, structs, enums, closures),
-        CheckedTy::Iterator { item, .. } => {
-            ty_needs_drop_with_tables(item, structs, enums, closures)
-        }
         CheckedTy::Result { ok, err } => {
             ty_needs_drop_with_tables(ok, structs, enums, closures)
                 || ty_needs_drop_with_tables(err, structs, enums, closures)
@@ -8854,6 +9337,26 @@ fn pat_wants_ref_scrutinee(pat: &CheckedPat) -> bool {
     }
 }
 
+fn expr_is_behind_ref(expr: &CheckedExpr) -> bool {
+    if matches!(
+        &expr.ty,
+        CheckedTy::Ref { .. } | CheckedTy::Rc(_) | CheckedTy::RefGuard { .. }
+    ) {
+        return true;
+    }
+    match &expr.kind {
+        CheckedExprKind::Field { base, .. }
+        | CheckedExprKind::Index { base, .. }
+        | CheckedExprKind::AutoDeref(base)
+        | CheckedExprKind::Unary {
+            op: UnaryOp::Deref,
+            expr: base,
+        }
+        | CheckedExprKind::Unsize { expr: base, .. } => expr_is_behind_ref(base),
+        _ => false,
+    }
+}
+
 fn make_scrutinee<'t>(
     reg: &Reg,
     expr_ty: &'t CheckedTy,
@@ -8865,6 +9368,8 @@ fn make_scrutinee<'t>(
             reg: *reg,
             is_mut,
             inner_ty: expr_ty,
+            owned: origin.is_some(),
+            origin,
         },
         None => Scrutinee::Direct {
             reg: *reg,

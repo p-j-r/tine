@@ -489,6 +489,17 @@ impl TypeCtx {
         }
     }
 
+    pub fn peek_shallow(&self, ty: &InferTy) -> InferTy {
+        let mut cur = ty.clone();
+        while let InferTy::TyVar(id) | InferTy::IntVar(id) | InferTy::FloatVar(id) = &cur {
+            match self.vars.get(*id) {
+                Some(VarState::Link(target)) => cur = target.clone(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
     /// Recursively resolves all union-find variables inside `ty`.
     pub fn resolve_deep(&mut self, ty: &InferTy) -> InferTy {
         let shallow = self.resolve_shallow(ty);
@@ -707,8 +718,6 @@ impl TypeCtx {
                 self.vars[*id] = VarState::Link(a);
                 Ok(())
             }
-
-            (InferTy::Never, _) | (_, InferTy::Never) => Ok(()),
 
             (InferTy::IntVar(id), other) if other.is_integer() => {
                 if let InferTy::IntVar(other_id) = other
@@ -1498,6 +1507,20 @@ impl BuiltinRegistry {
             "Result<String>",
             false,
         );
+        add_fn(
+            "tine_std::diff::unified_diff_file",
+            &[],
+            &["Option<&str>", "Option<&str>", "&str"],
+            "String",
+            false,
+        );
+        add_fn(
+            "tine_std::diff::unified_diff_bytes",
+            &[],
+            &["Option<&[u8]>", "Option<&[u8]>", "&str"],
+            "String",
+            false,
+        );
 
         // tine_std::path
         add_fn("tine_std::path::normalize", &[], &["&str"], "Result<String>", false);
@@ -1685,12 +1708,41 @@ fn build_cap_method_sig(m: &MethodSpec, self_ty: &InferTy) -> CapMethodSig {
 }
 
 fn build_free_cap_fn(f: &FreeFnSpec) -> BuiltinFnSig {
-    let params = f
-        .params
-        .iter()
-        .map(|p| parse_cap_ty_str(p.ty, None, f.generics))
-        .collect();
-    let ret_base = parse_cap_ty_str(f.ret_ty, None, f.generics);
+    let t_param = InferTy::GenericParam {
+        index: 0,
+        name: "T".to_string(),
+    };
+    let output_param = InferTy::GenericParam {
+        index: 1,
+        name: "Output".to_string(),
+    };
+    let (generics, params, ret_base) = match f.name {
+        "join_all" => (
+            vec!["T".to_string(), "Output".to_string()],
+            vec![InferTy::Vec(Box::new(t_param))],
+            InferTy::Vec(Box::new(output_param)),
+        ),
+        "join_any" => (
+            vec!["T".to_string(), "Output".to_string()],
+            vec![InferTy::Vec(Box::new(t_param.clone()))],
+            InferTy::Result {
+                ok: Box::new(InferTy::Tuple(vec![
+                    InferTy::Usize,
+                    output_param,
+                    InferTy::Vec(Box::new(t_param)),
+                ])),
+                err: Box::new(InferTy::TineError),
+            },
+        ),
+        _ => (
+            f.generics.iter().map(|s| (*s).to_string()).collect(),
+            f.params
+                .iter()
+                .map(|p| parse_cap_ty_str(p.ty, None, f.generics))
+                .collect(),
+            parse_cap_ty_str(f.ret_ty, None, f.generics),
+        ),
+    };
     let ret_ty = if f.is_async {
         InferTy::Future(Box::new(ret_base))
     } else {
@@ -1699,7 +1751,7 @@ fn build_free_cap_fn(f: &FreeFnSpec) -> BuiltinFnSig {
     BuiltinFnSig {
         path: format!("tine_std::cx::{}", f.name),
         is_async: f.is_async,
-        generics: f.generics.iter().map(|s| (*s).to_string()).collect(),
+        generics,
         param_names: f.params.iter().map(|p| p.name.to_string()).collect(),
         params,
         ret_ty,

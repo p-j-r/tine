@@ -3,7 +3,6 @@
 //! `tine_dev` — Developer-only CLI for Tine maintainers (`ifgen`, `oracle`, `bench`, `replay`, `fixture`).
 //! Kept separate from `tine_cli` so production deployments never compile or link dev tools.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +13,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tine_bc::BcModule;
+pub use tine_bench::{CheckerContentSpec, CheckerSpec};
 use tine_check::{
     CheckOptions, MemoryModuleProvider, NoopModuleProvider, check_source,
     check_source_with_provider,
@@ -357,7 +357,7 @@ fn cmd_bench(args: BenchArgs) -> Result<u8, String> {
         );
     }
 
-    if args.strict && (!failed_runners.is_empty() || !report.section7_target.overall_passed) {
+    if args.strict && (!failed_runners.is_empty() || !report.target_check.overall_passed) {
         return Ok(1);
     }
 
@@ -500,28 +500,6 @@ fn decode_vm_unit_result(heap: &MeteredHeap, val: Value) -> Result<(), String> {
     }
 }
 
-/// Strict schema for the optional `"checker"` block embedded in benchmark `fixture.json` files.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StrictCheckerSpec {
-    #[serde(default)]
-    pub stdout_contains: Vec<String>,
-    #[serde(default)]
-    pub stdout_not_contains: Vec<String>,
-    #[serde(default)]
-    pub work_files_exist: Vec<String>,
-    #[serde(default)]
-    pub work_file_contains: BTreeMap<String, CheckerContentSpec>,
-}
-
-/// Allowed expectation value for a `checker.work_file_contains` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CheckerContentSpec {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
 /// Structured validation result for one discovered fixture manifest or directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixtureValidationEntry {
@@ -575,11 +553,11 @@ impl FixtureJsonEnvelope {
     }
 
     /// Strictly parses the optional `"checker"` block (`#[serde(deny_unknown_fields)]`).
-    pub fn parse_checker(&self) -> Result<Option<StrictCheckerSpec>, String> {
+    pub fn parse_checker(&self) -> Result<Option<CheckerSpec>, String> {
         let Some(val) = &self.checker else {
             return Ok(None);
         };
-        let parsed: StrictCheckerSpec = serde_json::from_value(val.clone())
+        let parsed: CheckerSpec = serde_json::from_value(val.clone())
             .map_err(|e| format!("invalid `checker` schema: {e}"))?;
         Ok(Some(parsed))
     }
@@ -932,7 +910,8 @@ fn validate_fixture_dir(dir: &Path, check_source_code: bool) -> FixtureValidatio
     }
 
     let repo_dir = dir.join("repo");
-    let has_repo = if repo_dir.symlink_metadata().is_ok() {
+    let repo_present = repo_dir.symlink_metadata().is_ok();
+    let has_repo = if repo_present {
         let repo_errors = validate_repo_dir(&repo_dir);
         let ok = repo_errors.is_empty();
         errors.extend(repo_errors);
@@ -952,7 +931,7 @@ fn validate_fixture_dir(dir: &Path, check_source_code: bool) -> FixtureValidatio
     if check_source_code
         && let (Some(src_path), Some(src)) = (selected_source.as_ref(), source_text.as_deref())
     {
-        let profile = match (has_repo, has_vc_repos) {
+        let profile = match (repo_present, has_vc_repos) {
             (true, false) => CapProfile::LOCAL,
             (false, true) => CapProfile::WOT,
             _ => CapProfile::ALL,

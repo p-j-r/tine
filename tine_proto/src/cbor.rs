@@ -680,7 +680,7 @@ pub(crate) fn extract_best_effort_cbor_ids(bytes: &[u8]) -> (Option<JsonValue>, 
         if key == "session_id" && session_id.is_none() {
             if let Some(s) = try_read_cbor_text(&mut cursor) {
                 session_id = Some(s);
-            } else {
+            } else if !skip_cbor_item_iter(&mut cursor) {
                 break;
             }
         } else if key == "id" && id.is_none() {
@@ -702,65 +702,72 @@ pub(crate) fn extract_best_effort_cbor_ids(bytes: &[u8]) -> (Option<JsonValue>, 
 }
 
 fn try_read_cbor_text(cursor: &mut Cursor<'_>) -> Option<String> {
-    let ib = cursor.read_u8().ok()?;
-    if (ib >> 5) != 3 {
-        return None;
+    let val_start = cursor.pos;
+    let res = (|| {
+        let ib = cursor.read_u8().ok()?;
+        if (ib >> 5) != 3 {
+            return None;
+        }
+        let arg = read_canonical_uint(cursor, ib & 0x1f).ok()?;
+        let len = usize::try_from(arg).ok()?;
+        let raw = cursor.read_slice(len).ok()?;
+        std::str::from_utf8(raw).ok().map(str::to_owned)
+    })();
+    if res.is_none() {
+        cursor.pos = val_start;
     }
-    let arg = read_canonical_uint(cursor, ib & 0x1f).ok()?;
-    let len = usize::try_from(arg).ok()?;
-    let raw = cursor.read_slice(len).ok()?;
-    std::str::from_utf8(raw).ok().map(str::to_owned)
+    res
 }
 
 fn try_read_cbor_scalar(cursor: &mut Cursor<'_>) -> Option<JsonValue> {
-    let start_pos = cursor.pos;
-    let ib = cursor.read_u8().ok()?;
-    let major = ib >> 5;
-    let ai = ib & 0x1f;
-    match major {
-        0 => {
-            let u = read_canonical_uint(cursor, ai).ok()?;
-            Some(JsonValue::Number(u.into()))
-        }
-        1 => {
-            let arg = read_canonical_uint(cursor, ai).ok()?;
-            let signed = -1i128 - i128::from(arg);
-            let i = i64::try_from(signed).ok()?;
-            Some(JsonValue::Number(i.into()))
-        }
-        3 => {
-            let arg = read_canonical_uint(cursor, ai).ok()?;
-            let len = usize::try_from(arg).ok()?;
-            let raw = cursor.read_slice(len).ok()?;
-            let s = std::str::from_utf8(raw).ok()?;
-            Some(JsonValue::String(s.to_owned()))
-        }
-        7 => match ai {
-            20 => Some(JsonValue::Bool(false)),
-            21 => Some(JsonValue::Bool(true)),
-            22 => Some(JsonValue::Null),
-            25 => {
-                let bits = cursor.read_u16_be().ok()?;
-                JsonNumber::from_f64(f16_to_f64(bits)).map(JsonValue::Number)
+    let val_start = cursor.pos;
+    let res = (|| {
+        let ib = cursor.read_u8().ok()?;
+        let major = ib >> 5;
+        let ai = ib & 0x1f;
+        match major {
+            0 => {
+                let u = read_canonical_uint(cursor, ai).ok()?;
+                Some(JsonValue::Number(u.into()))
             }
-            26 => {
-                let bits = cursor.read_u32_be().ok()?;
-                JsonNumber::from_f64(f64::from(f32::from_bits(bits))).map(JsonValue::Number)
+            1 => {
+                let arg = read_canonical_uint(cursor, ai).ok()?;
+                let signed = -1i128 - i128::from(arg);
+                let i = i64::try_from(signed).ok()?;
+                Some(JsonValue::Number(i.into()))
             }
-            27 => {
-                let bits = cursor.read_u64_be().ok()?;
-                JsonNumber::from_f64(f64::from_bits(bits)).map(JsonValue::Number)
+            3 => {
+                let arg = read_canonical_uint(cursor, ai).ok()?;
+                let len = usize::try_from(arg).ok()?;
+                let raw = cursor.read_slice(len).ok()?;
+                let s = std::str::from_utf8(raw).ok()?;
+                Some(JsonValue::String(s.to_owned()))
             }
-            _ => {
-                cursor.pos = start_pos;
-                None
-            }
-        },
-        _ => {
-            cursor.pos = start_pos;
-            None
+            7 => match ai {
+                20 => Some(JsonValue::Bool(false)),
+                21 => Some(JsonValue::Bool(true)),
+                22 => Some(JsonValue::Null),
+                25 => {
+                    let bits = cursor.read_u16_be().ok()?;
+                    JsonNumber::from_f64(f16_to_f64(bits)).map(JsonValue::Number)
+                }
+                26 => {
+                    let bits = cursor.read_u32_be().ok()?;
+                    JsonNumber::from_f64(f64::from(f32::from_bits(bits))).map(JsonValue::Number)
+                }
+                27 => {
+                    let bits = cursor.read_u64_be().ok()?;
+                    JsonNumber::from_f64(f64::from_bits(bits)).map(JsonValue::Number)
+                }
+                _ => None,
+            },
+            _ => None,
         }
+    })();
+    if res.is_none() {
+        cursor.pos = val_start;
     }
+    res
 }
 
 fn skip_cbor_item_iter(cursor: &mut Cursor<'_>) -> bool {
@@ -858,7 +865,9 @@ fn skip_cbor_item_iter(cursor: &mut Cursor<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{f16_to_f64, f64_to_f16_exact};
+    use serde_json::json;
+
+    use super::{extract_best_effort_cbor_ids, f16_to_f64, f64_to_f16_exact};
 
     #[test]
     fn f16_roundtrip_exhaustive_all_finite_values() {
@@ -870,6 +879,43 @@ mod tests {
             } else {
                 assert!(f64_to_f16_exact(f).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn extract_best_effort_cbor_ids_skips_bad_values_and_restores_cursor() {
+        // 1. Non-string "session_id" followed by scalar "id": skips session_id and extracts id.
+        let non_str_sid = [
+            0xa2, // map(2)
+            0x6a, b's', b'e', b's', b's', b'i', b'o', b'n', b'_', b'i', b'd', // "session_id"
+            0x82, 0x01, 0x02, // [1, 2]
+            0x62, b'i', b'd', // "id"
+            0x18, 42, // 42
+        ];
+        assert_eq!(
+            extract_best_effort_cbor_ids(&non_str_sid),
+            (Some(json!(42)), None)
+        );
+
+        // 2. Non-finite f16/f32/f64 "id" followed by string "session_id": restores cursor & extracts session_id.
+        for non_finite in [
+            vec![0xf9, 0x7e, 0x00],
+            vec![0xfa, 0x7f, 0x80, 0x00, 0x00],
+            vec![0xfb, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            vec![0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // < i64::MIN
+            vec![0x62, 0xff, 0xfe],                                     // invalid UTF-8
+        ] {
+            let mut buf = vec![0xa2, 0x62, b'i', b'd'];
+            buf.extend_from_slice(&non_finite);
+            buf.extend_from_slice(&[
+                0x6a, b's', b'e', b's', b's', b'i', b'o', b'n', b'_', b'i', b'd', 0x63, b's',
+                b'-', b'9',
+            ]);
+            assert_eq!(
+                extract_best_effort_cbor_ids(&buf),
+                (None, Some("s-9".to_string())),
+                "failed on {non_finite:02x?}"
+            );
         }
     }
 }

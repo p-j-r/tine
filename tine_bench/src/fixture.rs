@@ -7,8 +7,27 @@ use tine_std::host::SimFixture;
 
 use crate::error::BenchError;
 
+/// Allowed expectation value for a `checker.work_file_contains` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CheckerContentSpec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl CheckerContentSpec {
+    /// Returns all expected substrings as a slice.
+    pub fn expected_substrings(&self) -> &[String] {
+        match self {
+            Self::Single(s) => std::slice::from_ref(s),
+            Self::Multiple(vs) => vs.as_slice(),
+        }
+    }
+}
+
 /// Checker assertions defined in `fixture.json` under `"checker"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckerSpec {
     #[serde(default)]
     pub stdout_contains: Vec<String>,
@@ -17,7 +36,7 @@ pub struct CheckerSpec {
     #[serde(default)]
     pub work_files_exist: Vec<String>,
     #[serde(default)]
-    pub work_file_contains: BTreeMap<String, String>,
+    pub work_file_contains: BTreeMap<String, CheckerContentSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,15 +208,22 @@ pub fn validate_checker(
     for (rel, expected) in &checker.work_file_contains {
         let key = rel.replace('\\', "/");
         match work_files.get(&key) {
-            None => failures.push(format!(
-                "missing work file {key:?} (expected substring {expected:?})"
-            )),
+            None => match expected {
+                CheckerContentSpec::Single(substr) => failures.push(format!(
+                    "missing work file {key:?} (expected substring {substr:?})"
+                )),
+                CheckerContentSpec::Multiple(substrs) => failures.push(format!(
+                    "missing work file {key:?} (expected substrings {substrs:?})"
+                )),
+            },
             Some(bytes) => {
                 let text = String::from_utf8_lossy(bytes);
-                if !text.contains(expected) {
-                    failures.push(format!(
-                        "work file {key:?} missing expected substring {expected:?}"
-                    ));
+                for substr in expected.expected_substrings() {
+                    if !text.contains(substr) {
+                        failures.push(format!(
+                            "work file {key:?} missing expected substring {substr:?}"
+                        ));
+                    }
                 }
             }
         }

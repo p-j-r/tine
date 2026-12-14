@@ -22,7 +22,6 @@ jobs:
         run: |
           rustc --version
           cargo --version
-          node --version
           python3 --version
           jq --version
       - name: Run workspace tests

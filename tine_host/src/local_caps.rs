@@ -381,8 +381,11 @@ impl LocalCaps {
                 match req.method.as_str() {
                     "now" => {
                         let val = self.clock_ms;
+                        let signed = i64::try_from(val).map_err(|_| {
+                            TineError::InvalidInput("clock_ms exceeds i64::MAX".into())
+                        })?;
                         self.clock_ms = self.clock_ms.wrapping_add(1);
-                        Ok(Value::Int(val as i64))
+                        Ok(Value::Int(signed))
                     }
                     other => Err(TineError::Host(format!("unknown clock method: {other}"))),
                 }
@@ -888,7 +891,7 @@ fn handle_fs(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let entry_logical = path_to_slash_norm(entry_path.strip_prefix(base).unwrap_or(&entry_path));
                 let ft = entry.file_type()?;
-                let (entry_canon, _is_file, is_dir) = if ft.is_symlink() {
+                let (entry_canon, is_file, is_dir) = if ft.is_symlink() {
                     let Ok(canon_ep) = fs::canonicalize(&entry_path) else {
                         continue;
                     };
@@ -916,8 +919,8 @@ fn handle_fs(
                 let mut obj = BTreeMap::new();
                 obj.insert("name".to_string(), Value::String(name.clone()));
                 obj.insert("path".to_string(), Value::String(entry_logical));
-                obj.insert("is_file".to_string(), Value::Bool(ft.is_file()));
-                obj.insert("is_dir".to_string(), Value::Bool(ft.is_dir()));
+                obj.insert("is_file".to_string(), Value::Bool(is_file));
+                obj.insert("is_dir".to_string(), Value::Bool(is_dir));
                 entries.push((name, Value::Object(obj)));
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1044,10 +1047,17 @@ fn handle_fs(
             }
             let from = req_str(args, "from")?;
             let to = req_str(args, "to")?;
+            let norm_from = validate_relative_path(from)?;
+            let norm_to = validate_relative_path(to)?;
+            if norm_from == "." || norm_to == "." {
+                return Err(TineError::PermissionDenied(
+                    "cannot rename root directory `.`".into(),
+                ));
+            }
             let t_from = LocalCaps::resolve_confined(base, root, from)?;
             let t_to = LocalCaps::resolve_confined(base, root, to)?;
-            let logical_from = to_fs_norm(&validate_relative_path(from)?);
-            let logical_to = to_fs_norm(&validate_relative_path(to)?);
+            let logical_from = to_fs_norm(&norm_from);
+            let logical_to = to_fs_norm(&norm_to);
             let canon_from = canonical_rel_path(base, &t_from)?;
             let canon_to = canonical_rel_path(base, &t_to)?;
             check_fs_write(fs_grant, &logical_from, &canon_from)?;
@@ -1084,17 +1094,17 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 pub(crate) fn collect_files_confined(
     root: &Path,
     dir: &Path,
-    visited: &mut HashSet<PathBuf>,
+    active_ancestors: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    collect_files_confined_with_grant(root, dir, None, visited, out)
+    collect_files_confined_with_grant(root, dir, None, active_ancestors, out)
 }
 
 pub(crate) fn collect_files_confined_with_grant(
     root: &Path,
     dir: &Path,
     fs_grant: Option<&CompiledFsGrant>,
-    visited: &mut HashSet<PathBuf>,
+    active_ancestors: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let Ok(canon_dir) = fs::canonicalize(dir) else {
@@ -1113,57 +1123,74 @@ pub(crate) fn collect_files_confined_with_grant(
     {
         return Ok(());
     }
-    if !visited.insert(canon_dir) {
+    if !active_ancestors.insert(canon_dir.clone()) {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            let Ok(canon) = fs::canonicalize(&path) else {
+    let res = (|| -> Result<()> {
+        let mut dir_entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        dir_entries.sort_by_key(|e| e.file_name());
+        for entry in dir_entries {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let Ok(canon_rel_p) = canon.strip_prefix(root) else {
-                continue;
-            };
-            let Some(logical_rel_p) = path.strip_prefix(root).ok() else {
-                continue;
-            };
-            let logical_rel = path_to_slash_norm(logical_rel_p);
-            let canon_rel = path_to_slash_norm(canon_rel_p);
-            if canon.is_dir() {
-                if let Some(g) = fs_grant
-                    && (!g.allows_subdir(&logical_rel) || !g.allows_subdir(&canon_rel))
-                {
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = fs::canonicalize(&path) else {
                     continue;
+                };
+                let Ok(canon_rel_p) = canon.strip_prefix(root) else {
+                    continue;
+                };
+                let Some(logical_rel_p) = path.strip_prefix(root).ok() else {
+                    continue;
+                };
+                let logical_rel = path_to_slash_norm(logical_rel_p);
+                let canon_rel = path_to_slash_norm(canon_rel_p);
+                if canon.is_dir() {
+                    if let Some(g) = fs_grant
+                        && (!g.allows_subdir(&logical_rel) || !g.allows_subdir(&canon_rel))
+                    {
+                        continue;
+                    }
+                    collect_files_confined_with_grant(
+                        root,
+                        &path,
+                        fs_grant,
+                        active_ancestors,
+                        out,
+                    )?;
+                } else if canon.is_file() {
+                    if let Some(g) = fs_grant
+                        && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_rel))
+                    {
+                        continue;
+                    }
+                    out.push(logical_rel);
                 }
-                collect_files_confined_with_grant(root, &path, fs_grant, visited, out)?;
-            } else if canon.is_file() {
+            } else if meta.is_dir() {
+                collect_files_confined_with_grant(
+                    root,
+                    &path,
+                    fs_grant,
+                    active_ancestors,
+                    out,
+                )?;
+            } else if meta.is_file()
+                && let Ok(rel_p) = path.strip_prefix(root)
+            {
+                let logical_rel = path_to_slash_norm(rel_p);
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let canon_file_rel = join_norm(&canon_dir_rel, &name);
                 if let Some(g) = fs_grant
-                    && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_rel))
+                    && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_file_rel))
                 {
                     continue;
                 }
                 out.push(logical_rel);
             }
-        } else if meta.is_dir() {
-            collect_files_confined_with_grant(root, &path, fs_grant, visited, out)?;
-        } else if meta.is_file()
-            && let Ok(rel_p) = path.strip_prefix(root)
-        {
-            let logical_rel = path_to_slash_norm(rel_p);
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let canon_file_rel = join_norm(&canon_dir_rel, &name);
-            if let Some(g) = fs_grant
-                && (!g.allows_read(&logical_rel) || !g.allows_read(&canon_file_rel))
-            {
-                continue;
-            }
-            out.push(logical_rel);
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    active_ancestors.remove(&canon_dir);
+    res
 }

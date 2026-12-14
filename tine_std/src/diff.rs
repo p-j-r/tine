@@ -111,7 +111,7 @@ pub fn unified_diff_bytes(old: Option<&[u8]>, new: Option<&[u8]>, path: &str) ->
 /// Apply a unified diff patch to `base` text cleanly (deterministic line-based patcher).
 pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
     let mut base_lines: Vec<String> = base.lines().map(ToString::to_string).collect();
-    let trailing_newline = base.ends_with('\n');
+    let mut trailing_newline = base.ends_with('\n');
     let patch_lines: Vec<&str> = patch.lines().collect();
     let mut i = 0usize;
     let mut offset: isize = 0;
@@ -129,13 +129,43 @@ pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
         }
         applied_hunk = true;
         let old_start = parse_hunk_old_start(line)?;
-        let mut cursor = ((old_start.saturating_sub(1)) as isize + offset)
-            .max(0) as usize;
+        let start_idx = isize::try_from(old_start.saturating_sub(1))
+            .map_err(|_| TineError::Patch(format!("hunk start out of range: {old_start}")))?;
+        let adjusted = start_idx
+            .checked_add(offset)
+            .ok_or_else(|| TineError::Patch("hunk cursor arithmetic overflow".into()))?;
+        let mut cursor = usize::try_from(adjusted).map_err(|_| {
+            TineError::Patch("hunk cursor underflow before start of file".into())
+        })?;
+        if cursor > base_lines.len() {
+            return Err(TineError::Patch(format!(
+                "hunk start line {} past end of file ({} lines)",
+                cursor + 1,
+                base_lines.len()
+            )));
+        }
         i += 1;
+        let mut last_op: Option<char> = None;
 
         while i < patch_lines.len() && !patch_lines[i].starts_with("@@") {
             let hline = patch_lines[i];
             if hline == r"\ No newline at end of file" {
+                match last_op {
+                    Some('+') | Some(' ') => {
+                        trailing_newline = false;
+                    }
+                    Some('-') => {
+                        if !base_lines.is_empty() && cursor == base_lines.len() {
+                            trailing_newline = true;
+                        }
+                    }
+                    _ => {
+                        return Err(TineError::Patch(
+                            "unexpected '\\ No newline at end of file' marker".into(),
+                        ));
+                    }
+                }
+                last_op = None;
                 i += 1;
                 continue;
             }
@@ -147,7 +177,10 @@ pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
                         rest
                     )));
                 }
-                cursor += 1;
+                cursor = cursor
+                    .checked_add(1)
+                    .ok_or_else(|| TineError::Patch("hunk cursor overflow".into()))?;
+                last_op = Some(' ');
             } else if let Some(rest) = hline.strip_prefix('-') {
                 if base_lines.get(cursor).map(String::as_str) != Some(rest) {
                     return Err(TineError::Patch(format!(
@@ -157,14 +190,25 @@ pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
                     )));
                 }
                 base_lines.remove(cursor);
-                offset -= 1;
+                offset = offset
+                    .checked_sub(1)
+                    .ok_or_else(|| TineError::Patch("hunk offset underflow".into()))?;
+                last_op = Some('-');
             } else if let Some(rest) = hline.strip_prefix('+') {
                 if cursor > base_lines.len() {
                     return Err(TineError::Patch("insert past end of file".into()));
                 }
                 base_lines.insert(cursor, rest.to_string());
-                cursor += 1;
-                offset += 1;
+                cursor = cursor
+                    .checked_add(1)
+                    .ok_or_else(|| TineError::Patch("hunk cursor overflow".into()))?;
+                if cursor == base_lines.len() {
+                    trailing_newline = true;
+                }
+                offset = offset
+                    .checked_add(1)
+                    .ok_or_else(|| TineError::Patch("hunk offset overflow".into()))?;
+                last_op = Some('+');
             } else {
                 return Err(TineError::Patch(format!("unexpected patch line: {hline}")));
             }
@@ -177,7 +221,7 @@ pub fn apply_patch(base: &str, patch: &str) -> Result<String> {
     }
 
     let mut out = base_lines.join("\n");
-    if (trailing_newline || !base_lines.is_empty()) && (!base.is_empty() || !out.is_empty()) {
+    if !base_lines.is_empty() && trailing_newline {
         out.push('\n');
     }
     Ok(out)

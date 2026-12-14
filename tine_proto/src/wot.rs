@@ -11,8 +11,14 @@ pub fn default_protected_vc_paths() -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` when `seg` starts with a Windows drive prefix (e.g. `C:` or `C:foo`).
+fn has_windows_drive_prefix(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Normalizes a POSIX-style relative path deterministically (collapsing `.` and redundant `/`).
-/// Rejects paths containing NUL bytes, leading `/`, or `..` escaping root.
+/// Rejects paths containing NUL bytes, leading `/`, Windows drive prefixes (`C:...`), or `..` escaping root.
 pub fn normalize_relative_path(path: &str) -> Result<String, String> {
     if path.contains('\0') {
         return Err("path contains NUL byte".to_string());
@@ -24,6 +30,9 @@ pub fn normalize_relative_path(path: &str) -> Result<String, String> {
                 .to_string(),
         );
     }
+    if has_windows_drive_prefix(&replaced) {
+        return Err(format!("drive-prefixed paths are forbidden: {path}"));
+    }
     let mut parts: Vec<&str> = Vec::new();
     for seg in replaced.split('/') {
         match seg {
@@ -33,7 +42,12 @@ pub fn normalize_relative_path(path: &str) -> Result<String, String> {
                     return Err(format!("path escapes capability root: {path}"));
                 }
             }
-            other => parts.push(other),
+            other => {
+                if parts.is_empty() && has_windows_drive_prefix(other) {
+                    return Err(format!("drive-prefixed paths are forbidden: {path}"));
+                }
+                parts.push(other);
+            }
         }
     }
     if parts.is_empty() {
@@ -43,12 +57,26 @@ pub fn normalize_relative_path(path: &str) -> Result<String, String> {
     }
 }
 
+/// Normalizes slashes, collapses redundant `/` and `.` segments, and trims leading/trailing `/`.
+fn normalize_slash_segments(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
 /// Returns `true` when `norm_path` touches any segment in [`DEFAULT_PROTECTED_VC_PATHS`].
 pub fn is_protected_vc_path(norm_path: &str) -> bool {
-    let trimmed = norm_path.trim_start_matches("./");
-    trimmed
-        .split('/')
-        .any(|seg| !seg.is_empty() && seg != "." && DEFAULT_PROTECTED_VC_PATHS.contains(&seg))
+    let path = normalize_slash_segments(norm_path);
+    if path.is_empty() {
+        return false;
+    }
+    path.split('/')
+        .any(|seg| DEFAULT_PROTECTED_VC_PATHS.contains(&seg))
 }
 
 /// Returns `true` when `norm_path` matches an entry in `protected` (either by any `/` path
@@ -57,29 +85,25 @@ pub fn is_protected_vc_path_with(norm_path: &str, protected: &[String]) -> bool 
     if protected.is_empty() {
         return false;
     }
-    let trimmed = norm_path.trim_start_matches("./");
-    let trimmed_end = trimmed.trim_end_matches('/');
-    if trimmed_end.is_empty() || trimmed_end == "." {
+    let path = normalize_slash_segments(norm_path);
+    if path.is_empty() {
         return false;
     }
 
     for entry in protected {
-        let p = entry.trim_start_matches("./").trim_end_matches('/');
-        if p.is_empty() || p == "." {
+        let p = normalize_slash_segments(entry);
+        if p.is_empty() {
             continue;
         }
         if p.contains('/') {
-            if trimmed_end == p
-                || (trimmed_end.len() > p.len()
-                    && trimmed_end.starts_with(p)
-                    && trimmed_end.as_bytes()[p.len()] == b'/')
+            if path == p
+                || (path.len() > p.len()
+                    && path.starts_with(&p)
+                    && path.as_bytes()[p.len()] == b'/')
             {
                 return true;
             }
-        } else if trimmed_end
-            .split('/')
-            .any(|seg| !seg.is_empty() && seg != "." && seg == p)
-        {
+        } else if path.split('/').any(|seg| seg == p) {
             return true;
         }
     }

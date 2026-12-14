@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tine_oracle::{
-    DifferentialReport, ExecutionOutcome, OracleOptions, run_differential, run_differential_sim,
-    run_differential_with_options, verify_entrypoint_rejection_parity, verify_rejection_parity,
+    DifferentialReport, ExecutionOutcome, OracleError, OracleOptions, run_differential,
+    run_differential_sim, run_differential_sim_with_options, run_differential_with_options,
+    verify_entrypoint_rejection_parity, verify_rejection_parity,
 };
 use tine_std::TineError;
 use tine_std::host::{
@@ -3754,4 +3755,569 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(deny_rep.vm.stdout, "denied=true,true,true\n");
     assert!(deny_rep.vm.host_log.records.is_empty());
 }
+
+#[test]
+fn c6_sim_allow_exec_false_override_and_backtrace_panic_parity() {
+    use tine_std::host::ExecReplyRule;
+
+    let src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let r1 = match cx.exec.run("echo hi", None).await {
+        Ok(res) => format!("ok:{}", res.output),
+        Err(TineError::PermissionDenied(_)) => "denied".to_string(),
+        Err(other) => format!("err:{other}"),
+    };
+    let r2 = match cx.exec.bash("echo bash", None).await {
+        Ok(res) => format!("ok:{}", res.output),
+        Err(TineError::PermissionDenied(_)) => "denied".to_string(),
+        Err(other) => format!("err:{other}"),
+    };
+    let r3 = match cx.exec.exec("echo exec", None).await {
+        Ok(res) => format!("ok:{}", res.output),
+        Err(TineError::PermissionDenied(_)) => "denied".to_string(),
+        Err(other) => format!("err:{other}"),
+    };
+    println!("{r1}|{r2}|{r3}");
+    Ok(())
+}
+"#;
+
+    let fixture_allow = SimFixture {
+        allow_exec: true,
+        exec: vec![ExecReplyRule {
+            cmd_contains: "echo".to_string(),
+            status: Some(0),
+            output: Some("ran".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // 1. OracleOptions { allow_exec: false } overrides fixture allow_exec: true on both VM and rustc.
+    let tmp_deny = tempfile::tempdir().expect("tempdir");
+    let denied_rep = run_differential_sim_with_options(
+        src,
+        tmp_deny.path(),
+        fixture_allow.clone(),
+        OracleOptions {
+            allow_exec: false,
+            ..OracleOptions::default()
+        },
+    )
+    .expect("sim allow_exec=false override parity");
+    assert_eq!(denied_rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(denied_rep.vm.stdout, "denied|denied|denied\n");
+    assert!(denied_rep.vm.host_log.records.is_empty());
+
+    // 2. OracleOptions::default() (allow_exec: true) preserves fixture allow_exec: true.
+    let tmp_allow = tempfile::tempdir().expect("tempdir");
+    let allowed_rep = run_differential_sim_with_options(
+        src,
+        tmp_allow.path(),
+        fixture_allow,
+        OracleOptions::default(),
+    )
+    .expect("sim allow_exec=true preserved");
+    assert_eq!(allowed_rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(allowed_rep.vm.stdout, "ok:ran|ok:ran|ok:ran\n");
+    assert_eq!(allowed_rep.vm.host_log.records.len(), 3);
+
+    // 3. OracleOptions::default() preserves fixture allow_exec: false.
+    let fixture_deny = SimFixture {
+        allow_exec: false,
+        ..Default::default()
+    };
+    let tmp_fix_deny = tempfile::tempdir().expect("tempdir");
+    let fix_denied_rep = run_differential_sim_with_options(
+        src,
+        tmp_fix_deny.path(),
+        fixture_deny,
+        OracleOptions::default(),
+    )
+    .expect("sim fixture allow_exec=false preserved");
+    assert_eq!(fix_denied_rep.vm.outcome, ExecutionOutcome::Ok);
+    assert_eq!(fix_denied_rep.vm.stdout, "denied|denied|denied\n");
+    assert!(fix_denied_rep.vm.host_log.records.is_empty());
+
+    // 4. Panic with guest stderr preserves guest eprintln! and matches rustc under clean stderr.
+    let panic_src = wrap_run(
+        r#"
+    eprintln!("guest-diag-before-panic");
+    assert_eq!(10i32, 20i32);
+"#,
+    );
+    let panic_rep = run_differential(&panic_src, HostCallLog::default())
+        .expect("panic with eprintln differential parity");
+    assert_eq!(panic_rep.vm.stderr, "guest-diag-before-panic\n");
+    assert!(matches!(
+        (&panic_rep.vm.outcome, &panic_rep.rustc.outcome),
+        (ExecutionOutcome::Panic(vp), ExecutionOutcome::Panic(rp))
+            if vp.contains("assertion `left == right` failed")
+                && rp.contains("assertion `left == right` failed")
+    ));
+}
+
+#[test]
+fn wave_b7_tine_json_and_parse_bool_char_differential_parity() {
+    let ok_src = r#"
+use tine_std::prelude::*;
+
+fn try_parse_char(s: &str) -> Result<char> {
+    let ch: char = s.parse()?;
+    Ok(ch)
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let v_i8: i8 = -128;
+    let v_i16: i16 = -32000;
+    let v_i128: i128 = -170_141_183_460_469_231_731_687_303_715_884_105_728;
+    let v_isize: isize = -4242;
+    let v_u16: u16 = 65535;
+    let v_u128: u128 = 340_282_366_920_938_463_463_374_607_431_768_211_455;
+    let v_f32: f32 = 1.5f32;
+    let v_char: char = '🚀';
+
+    let d_i8: i8 = from_json_str(&to_json_string(&v_i8))?;
+    let d_i16: i16 = from_json_str(&to_json_string(&v_i16))?;
+    let d_i128: i128 = from_json_str(&to_json_string(&v_i128))?;
+    let d_isize: isize = from_json_str(&to_json_string(&v_isize))?;
+    let d_u16: u16 = from_json_str(&to_json_string(&v_u16))?;
+    let d_u128: u128 = from_json_str(&to_json_string(&v_u128))?;
+    let d_f32: f32 = from_json_str(&to_json_string(&v_f32))?;
+    let d_char: char = from_json_str(&to_json_string(&v_char))?;
+
+    let mut hm: HashMap<String, i32> = HashMap::new();
+    hm.insert("zeta".to_string(), -9);
+    hm.insert("alpha".to_string(), 42);
+    let hm_json = to_json(&hm);
+    let hm_str = to_json_string(&hm);
+    let hm_back: HashMap<String, i32> = from_json(&hm_json)?;
+    let hm_back2: HashMap<String, i32> = from_json_str(&hm_str)?;
+
+    let mut hm_vec: HashMap<String, Vec<f32>> = HashMap::new();
+    hm_vec.insert("nums".to_string(), vec![0.5f32, -2.25f32]);
+    let hm_vec_str = to_json_string(&hm_vec);
+    let hm_vec_back: HashMap<String, Vec<f32>> = from_json_str(&hm_vec_str)?;
+
+    let b_t: bool = "true".parse()?;
+    let b_f: bool = "false".parse()?;
+    let c_ascii: char = "Z".parse()?;
+    let c_uni: char = "λ".parse()?;
+    let c_emoji: char = "🚀".parse()?;
+
+    let bad_c_empty = matches!(try_parse_char(""), Err(TineError::InvalidInput(_)));
+    let bad_c_multi = matches!(try_parse_char("ab"), Err(TineError::InvalidInput(_)));
+
+    println!(
+        "nums={d_i8}:{d_i16}:{d_i128}:{d_isize}:{d_u16}:{d_u128}:{d_f32}:{d_char}"
+    );
+    println!(
+        "hm={hm_str}|{},{}|{},{}|vec={hm_vec_str}:{}",
+        hm_back.get("alpha").unwrap(),
+        hm_back.get("zeta").unwrap(),
+        hm_back2.get("alpha").unwrap(),
+        hm_back2.get("zeta").unwrap(),
+        hm_vec_back.get("nums").unwrap().len()
+    );
+    println!(
+        "parse={b_t}:{b_f}:{c_ascii}:{c_uni}:{c_emoji}:{bad_c_empty}:{bad_c_multi}"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("b7_tine_json_and_parse_bool_char", ok_src);
+
+    let bad_bool_src = wrap_run(
+        r#"
+    let _b: bool = "not_a_bool".parse()?;
+"#,
+    );
+    assert_err_differential("b7_parse_bool_err", &bad_bool_src, |e| {
+        matches!(e, TineError::InvalidInput(_))
+    });
+
+    let bad_i8_json = wrap_run(
+        r#"
+    let _v: i8 = from_json_str("200")?;
+"#,
+    );
+    assert_err_differential("b7_i8_json_overflow_err", &bad_i8_json, |e| {
+        matches!(e, TineError::Json(_))
+    });
+
+    let bad_char_json = wrap_run(
+        r#"
+    let _c: char = from_json_str("\"ab\"")?;
+"#,
+    );
+    assert_err_differential("b7_char_json_multi_err", &bad_char_json, |e| {
+        matches!(e, TineError::Json(_))
+    });
+}
+
+#[test]
+fn wave_b8_c8_diff_file_bytes_and_apply_patch_differential_parity() {
+    let ok_src = r#"
+use tine_std::prelude::*;
+use tine_std::diff::{apply_patch, unified_diff, unified_diff_bytes, unified_diff_file};
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // B8: unified_diff_file across all None/Some/empty/equal/modified combinations
+    let f_none = unified_diff_file(None, None, "f.txt");
+    let f_add_empty = unified_diff_file(None, Some(""), "empty_add.txt");
+    let f_add = unified_diff_file(None, Some("hello\nworld\n"), "add.txt");
+    let f_del_empty = unified_diff_file(Some(""), None, "empty_del.txt");
+    let f_del = unified_diff_file(Some("old1\nold2\n"), None, "del.txt");
+    let f_same = unified_diff_file(Some("same\n"), Some("same\n"), "same.txt");
+    let f_mod = unified_diff_file(Some("a\nb\nc\n"), Some("a\nx\nc\n"), "mod.txt");
+
+    // B8: unified_diff_bytes across text, equal, NUL bytes, and invalid UTF-8
+    let b_same = unified_diff_bytes(Some(b"a\n"), Some(b"a\n"), "same.bin");
+    let b_txt = unified_diff_bytes(Some(b"hi\n"), Some(b"yo\n"), "txt.bin");
+    let b_nul = unified_diff_bytes(Some(b"\x00\x01"), Some(b"\x00\x02"), "nul.bin");
+    let b_bad_add = unified_diff_bytes(None, Some(b"\xff\xfe"), "add_bin.dat");
+    let b_bad_del = unified_diff_bytes(Some(b"\xff\xfe"), None, "del_bin.dat");
+
+    println!(
+        "f=[{f_none}]|[{f_add_empty}]|[{f_add}]|[{f_del_empty}]|[{f_del}]|[{f_same}]|[{f_mod}]"
+    );
+    println!("b=[{b_same}]|[{b_txt}]|[{b_nul}]|[{b_bad_add}]|[{b_bad_del}]");
+
+    // C8: apply_patch with missing trailing '\n' and deleting all lines
+    let cases = [
+        ("a\n", "a"),
+        ("a", "a\n"),
+        ("a\nb", "a\n"),
+        ("a\nb", "x\nb"),
+        ("", "hello"),
+        ("", "hello\n"),
+        ("hello\n", ""),
+        ("hello", ""),
+        ("alpha\nbeta", ""),
+        ("alpha\nbeta\n", ""),
+    ];
+    for (idx, (old, new)) in cases.iter().enumerate() {
+        let patch = unified_diff(old, new, "a.txt", "b.txt");
+        let applied = apply_patch(old, &patch)?;
+        assert_eq!(&applied, new, "case {idx} mismatch");
+        println!("case{idx}={:?}", applied);
+    }
+    Ok(())
+}
+"#;
+    assert_ok_differential("b8_c8_diff_and_apply_patch", ok_src);
+
+    let bad_patch_src = wrap_run(
+        r#"
+    let _ = tine_std::diff::apply_patch("a\n", "@@ -99,1 +1,1 @@\n-a\n")?;
+"#,
+    );
+    assert_err_differential("c8_apply_patch_bad_err", &bad_patch_src, |e| {
+        matches!(e, TineError::Patch(_))
+    });
+}
+
+#[test]
+fn wave_b12_qualified_macros_differential_parity() {
+    let ok_src = wrap_run(
+        r#"
+    let mut v = std::vec![10i32, 20, 30];
+    let rep = std::vec![7i32; 4];
+    v.push(40);
+    std::assert!(v.len() == 4);
+    std::assert_eq!(v[2], 30, "idx={}", 2);
+    std::assert_ne!(v[0], 99);
+    let m1 = std::matches!(Some(15i32), Some(x) if x > 10);
+    let m2 = core::matches!(rep.as_slice(), [7, 7, ..]);
+    let s1 = std::format!("v={v:?}|rep={rep:?}|m=({m1},{m2})");
+    let s2 = ::std::format!("ok:{}", s1.len());
+    let mut buf = String::new();
+    let _ = std::write!(&mut buf, "w1={};", v[0]);
+    let _ = std::writeln!(&mut buf, "w2={}", v[1]);
+    std::print!("P:{s2}:");
+    std::println!("{s1}|buf={buf:?}");
+    std::eprintln!("E:qualified-stderr:{}", v.len());
+"#,
+    );
+    let rep = assert_ok_differential("b12_qualified_macros_ok", &ok_src);
+    assert_eq!(rep.vm.stderr, "E:qualified-stderr:4\n");
+
+    assert_panic_differential(
+        "b12_qualified_assert_eq_panic",
+        &wrap_run("std::assert_eq!(1i32, 2i32);"),
+        "assertion `left == right` failed",
+    );
+}
+
+#[test]
+fn wave_c5_map_entry_or_default_differential_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+
+#[derive(Default, Debug, PartialEq)]
+struct BucketStats {
+    count: i64,
+    label: String,
+    items: Vec<i32>,
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    let mut bm_nums: BTreeMap<String, i64> = BTreeMap::new();
+    *bm_nums.entry("a".to_string()).or_default() += 10;
+    *bm_nums.entry("a".to_string()).or_default() += 5;
+    let b_def = *bm_nums.entry("b".to_string()).or_default();
+
+    let mut bm_structs: BTreeMap<String, BucketStats> = BTreeMap::new();
+    bm_structs.entry("s1".to_string()).or_default().count += 3;
+    bm_structs.entry("s1".to_string()).or_default().label.push_str("ok");
+    bm_structs.entry("s1".to_string()).or_default().items.push(9);
+    let s2_cnt = bm_structs.entry("s2".to_string()).or_default().count;
+
+    let mut hm_vecs: HashMap<String, Vec<i32>> = HashMap::new();
+    hm_vecs.entry("k".to_string()).or_default().push(11);
+    hm_vecs.entry("k".to_string()).or_default().push(22);
+    let empty_len = hm_vecs.entry("empty".to_string()).or_default().len();
+
+    let mut hm_opts: HashMap<String, Option<String>> = HashMap::new();
+    let opt_vacant = hm_opts.entry("o1".to_string()).or_default().is_none();
+    *hm_opts.entry("o1".to_string()).or_default() = Some("filled".to_string());
+    let opt_occ = hm_opts.entry("o1".to_string()).or_default().clone();
+
+    println!(
+        "bm_nums={bm_nums:?}|b_def={b_def}|bm_structs={bm_structs:?}|s2={s2_cnt}|hm_vecs={hm_vecs:?}|empty={empty_len}|opt=({opt_vacant},{opt_occ:?})"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential("c5_map_entry_or_default", src);
+}
+
+#[test]
+fn wave_patterns_twophase_box_dyn_fn_rc_cycles_and_dyn_error_parity() {
+    let src = r#"
+use tine_std::prelude::*;
+use std::cell::RefCell;
+use std::error::Error;
+use std::fmt::{self, Debug, Display, Formatter};
+use std::rc::{Rc, Weak};
+
+struct CycleNode {
+    id: i32,
+    next: Option<Rc<RefCell<CycleNode>>>,
+}
+
+struct TrackedErr {
+    tag: String,
+    rc: Rc<RefCell<i32>>,
+    cause: Option<TineError>,
+}
+
+impl Display for TrackedErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "tracked:{}", self.tag)
+    }
+}
+
+impl Debug for TrackedErr {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TrackedErr")
+            .field("tag", &self.tag)
+            .field("val", &*self.rc.borrow())
+            .finish()
+    }
+}
+
+impl Error for TrackedErr {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        if let Some(err) = &self.cause {
+            Some(err)
+        } else {
+            None
+        }
+    }
+}
+
+fn make_dyn_err_result(rc: Rc<RefCell<i32>>, fail: bool) -> std::result::Result<i32, Box<dyn Error>> {
+    if fail {
+        Err(Box::new(TrackedErr {
+            tag: "boom".to_string(),
+            rc,
+            cause: Some(TineError::InvalidInput("root-cause".to_string())),
+        }))
+    } else {
+        Ok(42)
+    }
+}
+
+fn make_counter_mut(start: i32) -> Box<dyn FnMut(i32) -> i32> {
+    let mut acc = start;
+    Box::new(move |delta| {
+        acc += delta;
+        acc
+    })
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    // 1. Two-phase borrow: v.push(v.len()) and map.insert(key, map.len())
+    let mut v = vec![100usize, 200];
+    v.push(v.len());
+    v.push(v.last().copied().unwrap_or(0) + v.len());
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    m.insert(format!("k{}", m.len()), m.len() + 10);
+    m.insert(format!("k{}", m.len()), m.len() + 10);
+
+    // 2. Fixed array & slice patterns: let [a, b] = arr;, [first, .., last], match on &[i32]
+    let arr: [i32; 2] = [11, 22];
+    let [a, b] = arr;
+    let arr4: [i32; 4] = [1, 2, 3, 4];
+    let [first4, .., last4] = arr4;
+    let mut slice_desc = Vec::new();
+    let slices: [&[i32]; 3] = [&arr4[..0usize], &arr4[..1usize], &arr4[0usize..4usize]];
+    for sl in slices {
+        let d = match sl {
+            [] => "empty".to_string(),
+            [only] => format!("one:{only}"),
+            [head, .., tail] => format!("ends:{head}:{tail}"),
+            _ => "other".to_string(),
+        };
+        slice_desc.push(d);
+    }
+
+    // 3. Tuple rest patterns: (a, ..) & (first, .., last) with Rc drop check on skipped middle
+    let tup_rc = Rc::new(99i32);
+    let tup = (7i32, Rc::clone(&tup_rc), "tail");
+    let (head_only, ..) = tup;
+    let sc_after_head_only = Rc::strong_count(&tup_rc);
+    let tup2 = (true, Rc::clone(&tup_rc), 55i32);
+    let matched_tup = match tup2 {
+        (true, .., val) => val,
+        (false, .., val) => -val,
+    };
+    let sc_after_match = Rc::strong_count(&tup_rc);
+
+    // 4. Box<dyn Fn*> / FnMut / FnOnce with Rc<RefCell<_>> drops
+    let fn_rc = Rc::new(RefCell::new(0i32));
+    let mut cmut = make_counter_mut(10);
+    let c1 = cmut(5);
+    let c2 = cmut(7);
+    let r_once = Rc::clone(&fn_rc);
+    let once_vec: Vec<Box<dyn FnOnce(i32) -> i32>> = vec![
+        Box::new(move |x| {
+            *r_once.borrow_mut() += x;
+            *r_once.borrow()
+        }),
+        Box::new(|x| x * 3),
+    ];
+    let mut once_out = Vec::new();
+    for f in once_vec {
+        once_out.push(f(4));
+    }
+    let fn_rc_after = Rc::strong_count(&fn_rc);
+
+    // 5. Rc cycle leak observed via Weak, then broken cleanly
+    let wa: Weak<RefCell<CycleNode>>;
+    let wb: Weak<RefCell<CycleNode>>;
+    {
+        let na = Rc::new(RefCell::new(CycleNode { id: 1, next: None }));
+        let nb = Rc::new(RefCell::new(CycleNode {
+            id: 2,
+            next: Some(Rc::clone(&na)),
+        }));
+        na.borrow_mut().next = Some(nb);
+        wa = Rc::downgrade(&na);
+        wb = Rc::downgrade(&na.borrow().next.as_ref().unwrap());
+    }
+    let cyc_leaked = (wa.strong_count(), wb.strong_count(), wa.upgrade().is_some());
+    if let Some(na_up) = wa.upgrade() {
+        na_up.borrow_mut().next = None;
+    }
+    let cyc_broken = (wa.strong_count(), wb.strong_count(), wa.upgrade().is_none());
+
+    // 6. Box<dyn Error> / &(dyn Error + 'static) + source() + Rc drop parity
+    let err_rc = Rc::new(RefCell::new(77i32));
+    {
+        let errs: Vec<Box<dyn Error>> = vec![
+            Box::new(TineError::NotFound("nf".to_string())),
+            Box::new(TrackedErr {
+                tag: "inner".to_string(),
+                rc: Rc::clone(&err_rc),
+                cause: None,
+            }),
+        ];
+        println!(
+            "dyn_errs=({},{:?},{})|({},{:?},{})",
+            errs[0],
+            errs[0],
+            errs[0].source().is_none(),
+            errs[1],
+            errs[1],
+            errs[1].source().is_none(),
+        );
+    }
+    let err_rc_after_vec = Rc::strong_count(&err_rc);
+    let res_ok = make_dyn_err_result(Rc::clone(&err_rc), false).unwrap();
+    let res_err_txt = match make_dyn_err_result(Rc::clone(&err_rc), true) {
+        Ok(_) => String::new(),
+        Err(e) => format!(
+            "{}|{:?}|src={}",
+            e,
+            e,
+            e.source().map(|s| s.to_string()).unwrap_or_default()
+        ),
+    };
+    let err_rc_after_res = Rc::strong_count(&err_rc);
+
+    println!(
+        "twophase=({v:?},{m:?})|pat=({a},{b},{first4},{last4},{slice_desc:?})|tup=({head_only},{sc_after_head_only},{matched_tup},{sc_after_match})|dynfn=({c1},{c2},{once_out:?},{fn_rc_after})|cyc=({cyc_leaked:?},{cyc_broken:?})|dynerr=({err_rc_after_vec},{res_ok},{res_err_txt},{err_rc_after_res})"
+    );
+    Ok(())
+}
+"#;
+    assert_ok_differential(
+        "patterns_twophase_box_dyn_fn_rc_cycles_and_dyn_error",
+        src,
+    );
+
+    // Also verify un-broken Rc cycle leak hits LimitKind::Memory under tight VmLimits.
+    let cycle_oom_src = r#"
+use tine_std::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct Node {
+    next: Option<Rc<RefCell<Node>>>,
+    payload: Vec<u8>,
+}
+
+pub async fn run(_cx: Cx) -> Result<()> {
+    for _ in 0..10_000 {
+        let a = Rc::new(RefCell::new(Node { next: None, payload: vec![1, 2, 3, 4] }));
+        let b = Rc::new(RefCell::new(Node { next: Some(Rc::clone(&a)), payload: vec![5, 6, 7, 8] }));
+        a.borrow_mut().next = Some(b);
+    }
+    Ok(())
+}
+"#;
+    let oom_err = run_differential_with_options(
+        cycle_oom_src,
+        HostCallLog::default(),
+        OracleOptions {
+            vm_limits: tine_vm::VmLimits {
+                max_memory_bytes: 32 * 1024,
+                ..tine_vm::VmLimits::default()
+            },
+            ..OracleOptions::default()
+        },
+    )
+    .expect_err("Rc cycle leak must hit memory limit");
+    assert!(
+        matches!(
+            oom_err,
+            OracleError::VmLimitExceeded(tine_vm::LimitKind::Memory)
+        ),
+        "expected VmLimitExceeded(Memory), got {oom_err:?}"
+    );
+}
+
 

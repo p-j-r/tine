@@ -39,7 +39,7 @@ pub struct RunnerSummary {
 
 /// Target evaluation comparing Tine VM against `rustc` + `SimHost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Section7TargetCheck {
+pub struct TargetCheck {
     pub tine_first_try_check_pct: f64,
     pub meets_check_target_ge_85pct: bool,
     pub tine_vm_pass_rate_pct: f64,
@@ -94,7 +94,7 @@ pub struct BenchReport {
     pub total_tasks: usize,
     pub include_rustc: bool,
     pub runner_summaries: Vec<RunnerSummary>,
-    pub section7_target: Section7TargetCheck,
+    pub target_check: TargetCheck,
     pub category_summaries: Vec<CategorySummary>,
     pub fuel_profiles: Vec<TaskFuelProfile>,
     pub tasks: Vec<TaskBenchResult>,
@@ -144,7 +144,7 @@ pub fn run_suite(fixtures_dir: &Path, include_rustc: bool) -> Result<BenchReport
     }
 
     let runner_summaries = build_runner_summaries(&tasks, include_rustc);
-    let section7_target = build_section7_target(&tasks, &runner_summaries);
+    let target_check = build_target_check(&tasks, &runner_summaries);
     let category_summaries = build_category_summaries(&tasks, include_rustc);
     let fuel_profiles = build_fuel_profiles(&tasks);
 
@@ -153,7 +153,7 @@ pub fn run_suite(fixtures_dir: &Path, include_rustc: bool) -> Result<BenchReport
         total_tasks: tasks.len(),
         include_rustc,
         runner_summaries,
-        section7_target,
+        target_check,
         category_summaries,
         fuel_profiles,
         tasks,
@@ -223,10 +223,10 @@ fn build_runner_summaries(tasks: &[TaskBenchResult], include_rustc: bool) -> Vec
     summaries
 }
 
-fn build_section7_target(
+fn build_target_check(
     tasks: &[TaskBenchResult],
     summaries: &[RunnerSummary],
-) -> Section7TargetCheck {
+) -> TargetCheck {
     let vm = summaries
         .iter()
         .find(|s| s.runner == RunnerKind::TineVm)
@@ -263,7 +263,7 @@ fn build_section7_target(
             (None, None, true, None, None, true)
         };
 
-    Section7TargetCheck {
+    TargetCheck {
         tine_first_try_check_pct: check_pct,
         meets_check_target_ge_85pct: meets_check,
         tine_vm_pass_rate_pct: vm.pass_rate_pct,
@@ -367,32 +367,32 @@ pub fn render_markdown(report: &BenchReport) -> String {
     let _ = writeln!(out, "- `rustc` + `SimHost` included: `{}`", report.include_rustc);
     let _ = writeln!(out);
 
-    let s7 = &report.section7_target;
+    let target = &report.target_check;
     let _ = writeln!(out, "## Target Check");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "- First-try `tine_check` success: **{:.1}%** (target `>= 85.0%`: **{}**)",
-        s7.tine_first_try_check_pct,
-        if s7.meets_check_target_ge_85pct {
+        target.tine_first_try_check_pct,
+        if target.meets_check_target_ge_85pct {
             "PASS"
         } else {
             "FAIL"
         }
     );
     if let (Some(rc_rate), Some(gap), Some(sp), Some(wp)) = (
-        s7.tine_rustc_pass_rate_pct,
-        s7.pass_rate_gap_pp,
-        s7.stdout_parity_pct,
-        s7.work_files_parity_pct,
+        target.tine_rustc_pass_rate_pct,
+        target.pass_rate_gap_pp,
+        target.stdout_parity_pct,
+        target.work_files_parity_pct,
     ) {
         let _ = writeln!(
             out,
             "- Tine VM pass rate: **{:.1}%** vs `rustc` (**{:.1}%**, gap `{:+.1}pp`, target `<= 5.0pp`: **{}**)",
-            s7.tine_vm_pass_rate_pct,
+            target.tine_vm_pass_rate_pct,
             rc_rate,
             gap,
-            if s7.within_5pp_of_rustc { "PASS" } else { "FAIL" }
+            if target.within_5pp_of_rustc { "PASS" } else { "FAIL" }
         );
         let _ = writeln!(
             out,
@@ -400,12 +400,12 @@ pub fn render_markdown(report: &BenchReport) -> String {
             sp, wp
         );
     } else {
-        let _ = writeln!(out, "- Tine VM pass rate: **{:.1}%**", s7.tine_vm_pass_rate_pct);
+        let _ = writeln!(out, "- Tine VM pass rate: **{:.1}%**", target.tine_vm_pass_rate_pct);
     }
     let _ = writeln!(
         out,
         "- Overall target status: **{}**",
-        if s7.overall_passed { "PASS" } else { "FAIL" }
+        if target.overall_passed { "PASS" } else { "FAIL" }
     );
     let _ = writeln!(out);
 

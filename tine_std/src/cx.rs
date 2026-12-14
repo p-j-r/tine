@@ -565,7 +565,7 @@ impl Task {
         let mut obj = BTreeMap::new();
         obj.insert("prompt".to_string(), Value::String(self.prompt.clone()));
         if let Some(b) = self.budget_microusd {
-            obj.insert("budget_microusd".to_string(), Value::Int(b as i64));
+            obj.insert("budget_microusd".to_string(), u64_to_wire_json(b));
         }
         if let Some(ref p) = self.profile {
             obj.insert("profile".to_string(), Value::String(p.clone()));
@@ -1275,7 +1275,7 @@ impl ExecOpts {
             m.insert("cwd".to_string(), Value::String(cwd.clone()));
         }
         if let Some(timeout_ms) = self.timeout_ms {
-            m.insert("timeout_ms".to_string(), Value::Int(timeout_ms as i64));
+            m.insert("timeout_ms".to_string(), u64_to_wire_json(timeout_ms));
         }
         if let Some(env) = &self.env {
             let obj = env
@@ -1565,8 +1565,16 @@ impl Rand {
     }
 }
 
+fn u64_to_wire_json(v: u64) -> Value {
+    if let Ok(i) = i64::try_from(v) {
+        Value::Int(i)
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
 fn encode_bytes(bytes: &[u8]) -> Value {
-    Value::Array(bytes.iter().map(|b| Value::Int(*b as i64)).collect())
+    Value::Array(bytes.iter().map(|b| Value::Int(i64::from(*b))).collect())
 }
 
 /// Directory entry returned by [`VcTree::list`].
@@ -1694,7 +1702,7 @@ impl Vc {
         let val = self.call_async("repo", Value::Object(args)).await?;
         let decoded = unwrap_bad_reply(crate::reply_schema::decode_vc_repo(&val));
         Ok(VcRepo {
-            repo: repo.to_string(),
+            repo: decoded.repo.unwrap_or_else(|| repo.to_string()),
             writable: decoded.writable,
             backend: Arc::clone(&self.backend),
         })
@@ -1791,11 +1799,12 @@ impl VcTree {
         args.insert("path".to_string(), Value::String(resolved.clone()));
         let val = self.call_async("subdir", args).await?;
         let decoded = unwrap_bad_reply(crate::reply_schema::decode_vc_subdir(&val));
+        let root = decoded.root.unwrap_or(resolved);
         let writable = self.writable && decoded.writable;
         Ok(VcTree {
             repo: self.repo.clone(),
             rev: self.rev.clone(),
-            root: resolved,
+            root,
             writable,
             backend: Arc::clone(&self.backend),
         })
@@ -1899,7 +1908,7 @@ impl VcTree {
         };
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), path_val);
-        args.insert("limit".to_string(), Value::Int(limit as i64));
+        args.insert("limit".to_string(), Value::Int(i64::from(limit)));
         let val = self.call_async("log", args).await?;
         Ok(unwrap_bad_reply(crate::reply_schema::decode_vc_log(&val)))
     }

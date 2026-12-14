@@ -701,6 +701,7 @@ impl FrameCodec {
                 "expected op `hello` or `ping`, got `{op}`"
             )));
         }
+        let explicit_vsn = frame.header.get("vsn").is_some();
         let vsn = match frame.header.get("vsn") {
             Some(v) => v.as_u64().ok_or_else(|| {
                 FrameError::HandshakeFailed("invalid non-integer `vsn` in handshake".into())
@@ -737,6 +738,12 @@ impl FrameCodec {
                 }
             },
         };
+        if explicit_vsn && vsn != u64::from(negotiated.protocol_version()) {
+            return Err(FrameError::HandshakeFailed(format!(
+                "handshake version {vsn} conflicts with encoding `{}`",
+                negotiated.as_str()
+            )));
+        }
 
         let resp_op = if op == "ping" { "pong" } else { "welcome" };
         let resp_vsn = negotiated.protocol_version();
@@ -929,7 +936,13 @@ fn read_raw_frame_body<R: Read>(
     max_frame_bytes: usize,
 ) -> Result<Option<Vec<u8>>, FrameError> {
     let mut len_buf = [0u8; 4];
-    let first = reader.read(&mut len_buf[0..1])?;
+    let first = loop {
+        match reader.read(&mut len_buf[0..1]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    };
     if first == 0 {
         return Ok(None);
     }

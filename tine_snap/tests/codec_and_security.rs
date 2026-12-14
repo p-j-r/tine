@@ -25,8 +25,9 @@ use tine_vm::vm::{
 use tine_vm::VmSnapshotData;
 
 use tine_snap::{
-    LATEST_VERSION, MAGIC, SnapError, VERSION_V3, decode_and_migrate, decode_latest, encode_v2,
-    encode_v3, inspect, migrate_to_latest, restore_vm, sign_snapshot, snapshot_vm, verify_snapshot,
+    LATEST_VERSION, MAGIC, SnapError, VERSION_V1, VERSION_V2, VERSION_V3, decode_and_migrate,
+    decode_latest, encode_v1, encode_v2, encode_v3, inspect, migrate_to_latest, restore_vm,
+    sign_snapshot, snapshot_vm, verify_snapshot,
 };
 
 fn compile_tine(src: &str) -> BcModule {
@@ -1217,4 +1218,38 @@ fn b5_v3_future_join_codec_roundtrip_and_v2_rejects() {
             Err(SnapError::UnsupportedVersion(_))
         ));
     }
+}
+
+#[test]
+fn v1_v2_v3_snapshot_compatibility_and_free_list_rejection() {
+    let (module, v3_bytes) = minimal_valid_snapshot();
+    assert_eq!(inspect(&v3_bytes).unwrap().version, VERSION_V3);
+    let snap = decode_latest(&v3_bytes).unwrap();
+
+    // V1/V2 backward encode & migration roundtrip for compatible snapshots
+    let v1_bytes = encode_v1(&snap).expect("encode_v1");
+    assert_eq!(inspect(&v1_bytes).unwrap().version, VERSION_V1);
+    let migrated_v1 = decode_and_migrate(&v1_bytes, module.functions.len()).expect("migrate v1");
+    assert_eq!(migrated_v1, snap);
+    let migrated_v1_to_latest =
+        migrate_to_latest(&v1_bytes, module.functions.len()).expect("migrate_to_latest v1");
+    assert_eq!(inspect(&migrated_v1_to_latest).unwrap().version, VERSION_V3);
+    let mut vm_from_v1 = restore_vm(&migrated_v1_to_latest, module.clone()).expect("restore v1");
+    assert!(matches!(
+        vm_from_v1.resume(Ok(JsonValue::Int(123))),
+        VmOutcome::Finished(_)
+    ));
+
+    let v2_bytes = encode_v2(&snap).expect("encode_v2");
+    assert_eq!(inspect(&v2_bytes).unwrap().version, VERSION_V2);
+    let migrated_v2 = decode_and_migrate(&v2_bytes, module.functions.len()).expect("migrate v2");
+    assert_eq!(migrated_v2, snap);
+    let migrated_v2_to_latest =
+        migrate_to_latest(&v2_bytes, module.functions.len()).expect("migrate_to_latest v2");
+    assert_eq!(inspect(&migrated_v2_to_latest).unwrap().version, VERSION_V3);
+    let mut vm_from_v2 = restore_vm(&migrated_v2_to_latest, module).expect("restore v2");
+    assert!(matches!(
+        vm_from_v2.resume(Ok(JsonValue::Int(456))),
+        VmOutcome::Finished(_)
+    ));
 }

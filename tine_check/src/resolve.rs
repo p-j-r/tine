@@ -337,7 +337,7 @@ pub struct ResolvedProgram {
     pub type_aliases: Vec<RawTypeAlias>,
     pub fns: Vec<RawFnDef>,
     pub consts: Vec<RawConstDef>,
-    pub inherent_methods: BTreeMap<MethodOwnerKey, BTreeMap<String, RawFnId>>,
+    pub inherent_methods: BTreeMap<MethodOwnerKey, BTreeMap<String, Vec<RawFnId>>>,
     pub trait_impls: Vec<RawTraitImpl>,
     pub next_impl_iter_id: usize,
 }
@@ -539,12 +539,14 @@ pub fn load_and_resolve_with_profile(
             }
         }
     }
-    for _pass in 0..3 {
+    for pass in 0..3 {
+        let mut scratch_diags = Vec::new();
+        let target_diags = if pass == 2 { &mut *diags } else { &mut scratch_diags };
         for &(mod_id, tid, ta) in &ta_asts {
-            let gp = res.resolve_generic_params(mod_id, &ta.generic_params, &[], None, diags);
+            let gp = res.resolve_generic_params(mod_id, &ta.generic_params, &[], None, target_diags);
             res.type_aliases[tid.0].generic_params = gp.clone();
             if let Some(ty) = &ta.ty {
-                let resolved = res.resolve_ty(mod_id, ty, &gp, None, diags);
+                let resolved = res.resolve_ty(mod_id, ty, &gp, None, target_diags);
                 res.type_aliases[tid.0].resolved_ty = Some(resolved);
             }
         }
@@ -677,7 +679,11 @@ impl ResolvedProgram {
                         qual_name,
                         is_pub: s.visibility.is_pub(),
                         generic_params: Vec::new(),
-                        kind: RawStructKind::Unit,
+                        kind: match &s.kind {
+                            StructKind::Named(_) => RawStructKind::Named(Vec::new()),
+                            StructKind::Tuple(_) => RawStructKind::Tuple(Vec::new()),
+                            StructKind::Unit => RawStructKind::Unit,
+                        },
                         is_copy: derives.contains(&DeriveKind::Copy),
                         derives,
                         span: s.span,
@@ -936,7 +942,13 @@ impl ResolvedProgram {
             self.modules[mod_id.0]
                 .imported_mods
                 .insert("DiffTag".to_string(), (ResolvedModTarget::BuiltinEnum(BuiltinTypeTarget::DiffTag), is_reexport));
-            for f in ["diff_lines", "unified_diff", "apply_patch"] {
+            for f in [
+                "diff_lines",
+                "unified_diff",
+                "apply_patch",
+                "unified_diff_file",
+                "unified_diff_bytes",
+            ] {
                 self.modules[mod_id.0].imported_values.insert(
                     f.to_string(),
                     (ResolvedValueTarget::BuiltinFn(format!("tine_std::diff::{f}")), is_reexport),
@@ -1144,12 +1156,14 @@ impl ResolvedProgram {
         if let Some(target_mod) = self.resolve_module_path(mod_id, segs, span, emit_errors, diags) {
             match target_mod {
                 ResolvedModTarget::UserMod(target_id) => {
-                    let can_see_priv = self.is_visible(mod_id, target_id, true);
+                    let can_see_priv = self.is_visible(mod_id, target_id, false);
                     let src = self.modules[target_id.0].clone();
                     for (name, &(sid, is_pub)) in &src.structs {
                         if is_pub || can_see_priv {
                             self.modules[mod_id.0].imported_types.insert(name.clone(), (ResolvedTypeTarget::Struct(sid), is_reexport));
-                            self.modules[mod_id.0].imported_values.insert(name.clone(), (ResolvedValueTarget::StructCtor(sid), is_reexport));
+                            if !matches!(self.structs[sid.0].kind, RawStructKind::Named(_)) {
+                                self.modules[mod_id.0].imported_values.insert(name.clone(), (ResolvedValueTarget::StructCtor(sid), is_reexport));
+                            }
                         }
                     }
                     for (name, &(eid, is_pub)) in &src.enums {
@@ -1181,6 +1195,26 @@ impl ResolvedProgram {
                     for (name, &(sub_id, is_pub)) in &src.submods {
                         if is_pub || can_see_priv {
                             self.modules[mod_id.0].imported_mods.insert(name.clone(), (ResolvedModTarget::UserMod(sub_id), is_reexport));
+                        }
+                    }
+                    for (name, (tt, is_pub)) in &src.imported_types {
+                        if *is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_types.insert(name.clone(), (tt.clone(), is_reexport));
+                        }
+                    }
+                    for (name, (vt, is_pub)) in &src.imported_values {
+                        if *is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_values.insert(name.clone(), (vt.clone(), is_reexport));
+                        }
+                    }
+                    for (name, (tr, is_pub)) in &src.imported_traits {
+                        if *is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_traits.insert(name.clone(), (tr.clone(), is_reexport));
+                        }
+                    }
+                    for (name, (mt, is_pub)) in &src.imported_mods {
+                        if *is_pub || can_see_priv {
+                            self.modules[mod_id.0].imported_mods.insert(name.clone(), (mt.clone(), is_reexport));
                         }
                     }
                     return true;
@@ -1803,7 +1837,7 @@ impl ResolvedProgram {
                 true
             }
             "assert_matches" | "matches" => true,
-            "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" | "rc" | "cell" => {
+            "fmt" | "cmp" | "collections" | "iter" | "ops" | "error" | "rc" | "cell" | "future" => {
                 self.modules[mod_id.0].imported_mods.insert(
                     bind_name.to_string(),
                     (ResolvedModTarget::StdMod(format!("std::{joined}")), is_reexport),
@@ -1958,7 +1992,7 @@ impl ResolvedProgram {
         diags: &mut Vec<Diagnostic>,
     ) -> bool {
         let mut found_any = false;
-        let can_see_priv = self.is_visible(dest_mod, src_mod, true);
+        let can_see_priv = self.is_visible(dest_mod, src_mod, false);
         let src = self.modules[src_mod.0].clone();
 
         if let Some(&(sid, is_pub)) = src.structs.get(leaf) {
@@ -2057,37 +2091,54 @@ impl ResolvedProgram {
 
         // Also check re-exports in `src_mod`
         if !found_any {
-            if let Some((t, is_pub)) = src.imported_types.get(leaf)
-                && (*is_pub || can_see_priv)
-            {
-                self.modules[dest_mod.0]
-                    .imported_types
-                    .insert(bind_name.to_string(), (t.clone(), is_reexport));
-                found_any = true;
+            let mut saw_private = false;
+            if let Some((t, is_pub)) = src.imported_types.get(leaf) {
+                if *is_pub || can_see_priv {
+                    self.modules[dest_mod.0]
+                        .imported_types
+                        .insert(bind_name.to_string(), (t.clone(), is_reexport));
+                    found_any = true;
+                } else {
+                    saw_private = true;
+                }
             }
-            if let Some((v, is_pub)) = src.imported_values.get(leaf)
-                && (*is_pub || can_see_priv)
-            {
-                self.modules[dest_mod.0]
-                    .imported_values
-                    .insert(bind_name.to_string(), (v.clone(), is_reexport));
-                found_any = true;
+            if let Some((v, is_pub)) = src.imported_values.get(leaf) {
+                if *is_pub || can_see_priv {
+                    self.modules[dest_mod.0]
+                        .imported_values
+                        .insert(bind_name.to_string(), (v.clone(), is_reexport));
+                    found_any = true;
+                } else {
+                    saw_private = true;
+                }
             }
-            if let Some((tr, is_pub)) = src.imported_traits.get(leaf)
-                && (*is_pub || can_see_priv)
-            {
-                self.modules[dest_mod.0]
-                    .imported_traits
-                    .insert(bind_name.to_string(), (tr.clone(), is_reexport));
-                found_any = true;
+            if let Some((tr, is_pub)) = src.imported_traits.get(leaf) {
+                if *is_pub || can_see_priv {
+                    self.modules[dest_mod.0]
+                        .imported_traits
+                        .insert(bind_name.to_string(), (tr.clone(), is_reexport));
+                    found_any = true;
+                } else {
+                    saw_private = true;
+                }
             }
-            if let Some((m, is_pub)) = src.imported_mods.get(leaf)
-                && (*is_pub || can_see_priv)
-            {
-                self.modules[dest_mod.0]
-                    .imported_mods
-                    .insert(bind_name.to_string(), (m.clone(), is_reexport));
-                found_any = true;
+            if let Some((m, is_pub)) = src.imported_mods.get(leaf) {
+                if *is_pub || can_see_priv {
+                    self.modules[dest_mod.0]
+                        .imported_mods
+                        .insert(bind_name.to_string(), (m.clone(), is_reexport));
+                    found_any = true;
+                } else {
+                    saw_private = true;
+                }
+            }
+            if !found_any && saw_private && emit_errors {
+                diags.push(Diagnostic::new(
+                    "T0104",
+                    format!("item `{leaf}` is private"),
+                    span,
+                ));
+                return false;
             }
         }
 
@@ -2208,7 +2259,7 @@ impl ResolvedProgram {
                         cur = ResolvedModTarget::UserMod(self.modules[m.0].parent?);
                         continue;
                     }
-                    let can_see_priv = self.is_visible(from_mod, m, true);
+                    let can_see_priv = self.is_visible(from_mod, m, false);
                     if let Some(&(sub, is_pub)) = self.modules[m.0].submods.get(seg) {
                         if !is_pub && !can_see_priv {
                             if emit_errors {
@@ -2282,6 +2333,25 @@ impl ResolvedProgram {
         assoc_types: Option<&BTreeMap<String, InferTy>>,
         diags: &mut Vec<Diagnostic>,
     ) -> InferTy {
+        if let Some(qs) = &path.qualified_self {
+            let _ = self.resolve_ty_with_assoc(
+                mod_id,
+                &qs.ty,
+                generic_params,
+                self_ty,
+                assoc_types,
+                diags,
+            );
+            diags.push(Diagnostic::new(
+                "T0014",
+                format!(
+                    "qualified associated type path `{}` is not supported in Tine",
+                    path.joined_names()
+                ),
+                path.span,
+            ));
+            return InferTy::Error;
+        }
         let segs: Vec<&str> = path.segments.iter().map(|s| s.ident.as_str()).collect();
         if segs.is_empty() {
             return InferTy::Error;
@@ -2331,7 +2401,7 @@ impl ResolvedProgram {
             let (parent_segs, leaf) = (&segs[..segs.len() - 1], segs[segs.len() - 1]);
             match self.resolve_module_path(mod_id, parent_segs, path.span, true, diags) {
                 Some(ResolvedModTarget::UserMod(m)) => {
-                    let can_see_priv = self.is_visible(mod_id, m, true);
+                    let can_see_priv = self.is_visible(mod_id, m, false);
                     if let Some(&(sid, is_pub)) = self.modules[m.0].structs.get(leaf) {
                         if !is_pub && !can_see_priv {
                             diags.push(Diagnostic::new("T0104", format!("struct `{leaf}` is private"), path.span));
@@ -2513,6 +2583,18 @@ impl ResolvedProgram {
             }
             ResolvedTypeTarget::TypeAlias(tid) => {
                 let ta = &self.type_aliases[tid.0];
+                let expected = ta.generic_params.len();
+                if args.len() != expected {
+                    diags.push(Diagnostic::new(
+                        "T0101",
+                        format!(
+                            "type alias `{}` expects {expected} generic argument(s), found {}",
+                            ta.name,
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
                 if let Some(body) = &ta.resolved_ty {
                     substitute_infer_ty(body, &args, None)
                 } else {
@@ -2973,15 +3055,25 @@ impl ResolvedProgram {
         let parent_segs = &segs[..segs.len() - 1];
         match self.resolve_module_path(mod_id, parent_segs, path.span, false, diags) {
             Some(ResolvedModTarget::UserMod(m)) => {
-                let can_see_priv = self.is_visible(mod_id, m, true);
-                if let Some(&(tid, is_pub)) = self.modules[m.0].traits.get(leaf)
-                    && (is_pub || can_see_priv)
-                {
+                let can_see_priv = self.is_visible(mod_id, m, false);
+                if let Some(&(tid, is_pub)) = self.modules[m.0].traits.get(leaf) {
+                    if !is_pub && !can_see_priv {
+                        diags.push(Diagnostic::new(
+                            "T0104",
+                            format!("trait `{leaf}` is private"),
+                            path.span,
+                        ));
+                    }
                     return Some(ResolvedTraitTarget::User(tid));
                 }
-                if let Some((imp, is_pub)) = self.modules[m.0].imported_traits.get(leaf)
-                    && (*is_pub || can_see_priv)
-                {
+                if let Some((imp, is_pub)) = self.modules[m.0].imported_traits.get(leaf) {
+                    if !*is_pub && !can_see_priv {
+                        diags.push(Diagnostic::new(
+                            "T0104",
+                            format!("trait `{leaf}` is private"),
+                            path.span,
+                        ));
+                    }
                     return Some(imp.clone());
                 }
                 None
@@ -2993,6 +3085,9 @@ impl ResolvedProgram {
                     }
                     ("std::error", "Error") => {
                         Some(ResolvedTraitTarget::Builtin(BuiltinTrait::Error))
+                    }
+                    ("std::future", "Future" | "IntoFuture") => {
+                        BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
                     }
                     ("std::iter", "Iterator" | "IntoIterator" | "FromIterator" | "DoubleEndedIterator" | "ExactSizeIterator") => {
                         BuiltinTrait::from_name(leaf).map(ResolvedTraitTarget::Builtin)
@@ -3116,7 +3211,14 @@ impl ResolvedProgram {
         let TypeBound::Trait { path, .. } = bound else {
             return None;
         };
-        let target = self.resolve_trait_path(mod_id, path, diags)?;
+        let Some(target) = self.resolve_trait_path(mod_id, path, diags) else {
+            diags.push(Diagnostic::new(
+                "T0101",
+                format!("cannot find trait `{}` in this scope", path.joined_names()),
+                path.span,
+            ));
+            return None;
+        };
         let mut type_args = Vec::new();
         let mut assoc_item = None;
         if let Some(last) = path.segments.last()
@@ -3683,18 +3785,28 @@ impl ResolvedProgram {
                                 req.name
                             );
                             cloned.owner_self_ty = Some(self_ty.clone());
-                            if !gp.is_empty() {
-                                let mut full_gp = gp.clone();
-                                for mut mg in std::mem::take(&mut cloned.generic_params) {
-                                    mg.index += gp.len();
-                                    full_gp.push(mg);
-                                }
-                                cloned.generic_params = full_gp;
+                            let trait_gp_len = trait_def.generic_params.len();
+                            let orig_gp = std::mem::take(&mut cloned.generic_params);
+                            let mut new_gp = gp.clone();
+                            let mut sub_args = Vec::with_capacity(orig_gp.len());
+                            for i in 0..trait_gp_len {
+                                sub_args.push(trait_args.get(i).cloned().unwrap_or(InferTy::Error));
                             }
+                            for mut mg in orig_gp.into_iter().skip(trait_gp_len) {
+                                let new_idx = new_gp.len();
+                                sub_args.push(InferTy::GenericParam {
+                                    index: new_idx,
+                                    name: mg.name.clone(),
+                                });
+                                mg.index = new_idx;
+                                new_gp.push(mg);
+                            }
+                            cloned.generic_params = new_gp;
                             for p in &mut cloned.params {
-                                p.ty = substitute_infer_ty(&p.ty, &[], Some(&self_ty));
+                                p.ty = substitute_infer_ty(&p.ty, &sub_args, Some(&self_ty));
                             }
-                            cloned.ret_ty = substitute_infer_ty(&cloned.ret_ty, &[], Some(&self_ty));
+                            cloned.ret_ty =
+                                substitute_infer_ty(&cloned.ret_ty, &sub_args, Some(&self_ty));
                             self.fns.push(cloned);
                             methods.insert(req.name.clone(), fid);
                         } else {
@@ -3733,21 +3845,33 @@ impl ResolvedProgram {
                 span: imp.span,
             });
         } else {
-            let owner_key = match &self_ty {
-                InferTy::Struct { id, .. } => Some(MethodOwnerKey::Struct(*id)),
-                InferTy::Enum { id, .. } => Some(MethodOwnerKey::Enum(*id)),
+            let (owner_key, owner_mod) = match &self_ty {
+                InferTy::Struct { id, .. } => {
+                    (Some(MethodOwnerKey::Struct(*id)), Some(self.structs[id.0].module_id))
+                }
+                InferTy::Enum { id, .. } => {
+                    (Some(MethodOwnerKey::Enum(*id)), Some(self.enums[id.0].module_id))
+                }
                 _ => {
                     diags.push(Diagnostic::new(
                         "T0101",
-                        "inherent `impl` blocks are only allowed on structs and enums defined in this module",
+                        "inherent `impl` blocks are only allowed on structs and enums defined in this crate",
                         imp.self_ty.span(),
                     ));
-                    None
+                    (None, None)
                 }
             };
-            let Some(key) = owner_key else {
+            let (Some(key), Some(def_mod)) = (owner_key, owner_mod) else {
                 return;
             };
+            if self.modules[mod_id.0].crate_root != self.modules[def_mod.0].crate_root {
+                diags.push(Diagnostic::new(
+                    "T0101",
+                    "cannot define inherent `impl` for a type defined outside the current crate",
+                    imp.self_ty.span(),
+                ));
+                return;
+            }
             let owner_name = type_short_name(&self_ty, &self.structs, &self.enums);
             for it in &imp.items {
                 if let Item::Fn(f) = it {
@@ -3771,17 +3895,26 @@ impl ResolvedProgram {
                         span: f.span,
                     });
                     self.resolve_fn_sig(mod_id, fid, f, Some(&self_ty), &gp, None, None, diags);
-                    if self.inherent_methods
+                    let candidates = self
+                        .inherent_methods
                         .entry(key.clone())
                         .or_default()
-                        .insert(f.name.clone(), fid)
-                        .is_some()
-                    {
+                        .entry(f.name.clone())
+                        .or_default();
+                    let overlaps_existing = candidates.iter().any(|existing_fid| {
+                        self.fns[existing_fid.0]
+                            .owner_self_ty
+                            .as_ref()
+                            .is_none_or(|other_self| impl_self_tys_overlap(other_self, &self_ty))
+                    });
+                    if overlaps_existing {
                         diags.push(Diagnostic::new(
                             "T0100",
                             format!("duplicate method `{}` on `{owner_name}`", f.name),
                             f.name_span,
                         ));
+                    } else {
+                        candidates.push(fid);
                     }
                 }
             }
@@ -3895,6 +4028,8 @@ fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
                 }
             }
             Item::Fn(f) => {
+                collect_lib_refs_in_generic_params(&f.generic_params, out);
+                collect_lib_refs_in_where_clause(&f.where_clause, out);
                 for p in &f.params {
                     if let FnParam::Typed(tp) = p {
                         collect_lib_refs_in_ty(&tp.ty, out);
@@ -3908,6 +4043,8 @@ fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
                 }
             }
             Item::Struct(s) => {
+                collect_lib_refs_in_generic_params(&s.generic_params, out);
+                collect_lib_refs_in_where_clause(&s.where_clause, out);
                 match &s.kind {
                     StructKind::Named(fields) => {
                         for f in fields {
@@ -3923,6 +4060,8 @@ fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
                 }
             }
             Item::Enum(e) => {
+                collect_lib_refs_in_generic_params(&e.generic_params, out);
+                collect_lib_refs_in_where_clause(&e.where_clause, out);
                 for v in &e.variants {
                     match &v.kind {
                         StructKind::Named(fields) => {
@@ -3939,7 +4078,24 @@ fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
                     }
                 }
             }
+            Item::Trait(tr) => {
+                collect_lib_refs_in_generic_params(&tr.generic_params, out);
+                collect_lib_refs_in_where_clause(&tr.where_clause, out);
+                for b in &tr.supertraits {
+                    collect_lib_refs_in_bound(b, out);
+                }
+                collect_lib_refs_in_items(&tr.items, out);
+            }
+            Item::TypeAlias(ta) => {
+                collect_lib_refs_in_generic_params(&ta.generic_params, out);
+                collect_lib_refs_in_where_clause(&ta.where_clause, out);
+                if let Some(ty) = &ta.ty {
+                    collect_lib_refs_in_ty(ty, out);
+                }
+            }
             Item::Impl(imp) => {
+                collect_lib_refs_in_generic_params(&imp.generic_params, out);
+                collect_lib_refs_in_where_clause(&imp.where_clause, out);
                 if let Some(tp) = &imp.trait_path {
                     collect_lib_refs_in_path(tp, out);
                 }
@@ -3952,24 +4108,172 @@ fn collect_lib_refs_in_items(items: &[Item], out: &mut Vec<(String, Span)>) {
                     collect_lib_refs_in_expr(v, out);
                 }
             }
+            Item::Static(s) => {
+                collect_lib_refs_in_ty(&s.ty, out);
+                if let Some(v) = &s.value {
+                    collect_lib_refs_in_expr(v, out);
+                }
+            }
             _ => {}
         }
     }
 }
 
+fn impl_self_tys_overlap(a: &InferTy, b: &InferTy) -> bool {
+    match (a, b) {
+        (InferTy::GenericParam { .. } | InferTy::TyVar(_) | InferTy::Error, _)
+        | (_, InferTy::GenericParam { .. } | InferTy::TyVar(_) | InferTy::Error) => true,
+        (InferTy::Struct { id: id1, args: a1 }, InferTy::Struct { id: id2, args: a2 }) => {
+            id1 == id2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| impl_self_tys_overlap(x, y))
+        }
+        (InferTy::Enum { id: id1, args: a1 }, InferTy::Enum { id: id2, args: a2 }) => {
+            id1 == id2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| impl_self_tys_overlap(x, y))
+        }
+        (InferTy::Tuple(e1), InferTy::Tuple(e2)) => {
+            e1.len() == e2.len()
+                && e1.iter().zip(e2).all(|(x, y)| impl_self_tys_overlap(x, y))
+        }
+        (InferTy::Ref { is_mut: m1, inner: i1 }, InferTy::Ref { is_mut: m2, inner: i2 }) => {
+            m1 == m2 && impl_self_tys_overlap(i1, i2)
+        }
+        (InferTy::Slice(i1), InferTy::Slice(i2))
+        | (InferTy::Vec(i1), InferTy::Vec(i2))
+        | (InferTy::Option(i1), InferTy::Option(i2))
+        | (InferTy::Box(i1), InferTy::Box(i2))
+        | (InferTy::Rc(i1), InferTy::Rc(i2))
+        | (InferTy::Weak(i1), InferTy::Weak(i2))
+        | (InferTy::RefCell(i1), InferTy::RefCell(i2))
+        | (InferTy::Cell(i1), InferTy::Cell(i2))
+        | (InferTy::BTreeSet(i1), InferTy::BTreeSet(i2))
+        | (InferTy::HashSet(i1), InferTy::HashSet(i2))
+        | (InferTy::Future(i1), InferTy::Future(i2)) => impl_self_tys_overlap(i1, i2),
+        (InferTy::Array { elem: e1, len: l1 }, InferTy::Array { elem: e2, len: l2 }) => {
+            l1 == l2 && impl_self_tys_overlap(e1, e2)
+        }
+        (InferTy::Result { ok: o1, err: e1 }, InferTy::Result { ok: o2, err: e2 }) => {
+            impl_self_tys_overlap(o1, o2) && impl_self_tys_overlap(e1, e2)
+        }
+        (
+            InferTy::BTreeMap { key: k1, val: v1 },
+            InferTy::BTreeMap { key: k2, val: v2 },
+        )
+        | (
+            InferTy::HashMap { key: k1, val: v1 },
+            InferTy::HashMap { key: k2, val: v2 },
+        ) => impl_self_tys_overlap(k1, k2) && impl_self_tys_overlap(v1, v2),
+        _ => a == b,
+    }
+}
+
+fn collect_lib_refs_in_generic_params(params: &[GenericParam], out: &mut Vec<(String, Span)>) {
+    for p in params {
+        if let GenericParam::Type(tp) = p {
+            for b in &tp.bounds {
+                collect_lib_refs_in_bound(b, out);
+            }
+            if let Some(def) = &tp.default {
+                collect_lib_refs_in_ty(def, out);
+            }
+        }
+    }
+}
+
+fn collect_lib_refs_in_where_clause(preds: &[WherePred], out: &mut Vec<(String, Span)>) {
+    for pred in preds {
+        if let WherePredKind::Type { ty, bounds } = &pred.kind {
+            collect_lib_refs_in_ty(ty, out);
+            for b in bounds {
+                collect_lib_refs_in_bound(b, out);
+            }
+        }
+    }
+}
+
+fn collect_lib_refs_in_bound(bound: &TypeBound, out: &mut Vec<(String, Span)>) {
+    if let TypeBound::Trait { path, .. } = bound {
+        collect_lib_refs_in_path(path, out);
+    }
+}
+
+fn collect_lib_refs_in_pat(pat: &Pat, out: &mut Vec<(String, Span)>) {
+    match pat {
+        Pat::Path { path, .. } => collect_lib_refs_in_path(path, out),
+        Pat::TupleStruct { path, elems, .. } => {
+            collect_lib_refs_in_path(path, out);
+            for e in elems {
+                collect_lib_refs_in_pat(e, out);
+            }
+        }
+        Pat::Struct { path, fields, .. } => {
+            collect_lib_refs_in_path(path, out);
+            for f in fields {
+                collect_lib_refs_in_pat(&f.pat, out);
+            }
+        }
+        Pat::Tuple { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { pats: elems, .. } => {
+            for e in elems {
+                collect_lib_refs_in_pat(e, out);
+            }
+        }
+        Pat::Ident { subpat: Some(p), .. } | Pat::Ref { pat: p, .. } | Pat::Paren { pat: p, .. } => {
+            collect_lib_refs_in_pat(p, out);
+        }
+        Pat::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_lib_refs_in_pat(s, out);
+            }
+            if let Some(e) = end {
+                collect_lib_refs_in_pat(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_lib_refs_in_path(path: &Path, out: &mut Vec<(String, Span)>) {
+    if let Some(qs) = &path.qualified_self {
+        collect_lib_refs_in_ty(&qs.ty, out);
+        if let Some(tr) = &qs.as_trait {
+            collect_lib_refs_in_path(tr, out);
+        }
+    }
     if path.segments.first().map(|s| s.ident.as_str()) == Some("lib")
         && let Some(seg) = path.segments.get(1)
     {
         out.push((seg.ident.clone(), path.span));
     }
     for s in &path.segments {
-        if let Some(PathArgs::AngleBracketed { args, .. }) = &s.args {
-            for a in args {
-                if let GenericArg::Type(t) = a {
-                    collect_lib_refs_in_ty(t, out);
+        match &s.args {
+            Some(PathArgs::AngleBracketed { args, .. }) => {
+                for a in args {
+                    match a {
+                        GenericArg::Type(t) => collect_lib_refs_in_ty(t, out),
+                        GenericArg::Const { expr, .. } => collect_lib_refs_in_expr(expr, out),
+                        GenericArg::AssocType { ty, bounds, .. } => {
+                            if let Some(t) = ty {
+                                collect_lib_refs_in_ty(t, out);
+                            }
+                            for b in bounds {
+                                collect_lib_refs_in_bound(b, out);
+                            }
+                        }
+                        GenericArg::Lifetime { .. } => {}
+                    }
                 }
             }
+            Some(PathArgs::Parenthesized { inputs, output, .. }) => {
+                for t in inputs {
+                    collect_lib_refs_in_ty(t, out);
+                }
+                if let Some(ret) = output {
+                    collect_lib_refs_in_ty(ret, out);
+                }
+            }
+            None => {}
         }
     }
 }
@@ -3978,12 +4282,32 @@ fn collect_lib_refs_in_ty(ty: &Ty, out: &mut Vec<(String, Span)>) {
     match ty {
         Ty::Path(p) => collect_lib_refs_in_path(p, out),
         Ty::Ref { inner, .. }
+        | Ty::RawPtr { inner, .. }
         | Ty::Slice { inner, .. }
-        | Ty::Array { inner, .. }
-        | Ty::Paren { inner, .. } => collect_lib_refs_in_ty(inner, out),
+        | Ty::Paren { inner, .. }
+        | Ty::For { inner, .. } => collect_lib_refs_in_ty(inner, out),
+        Ty::Array { inner, len, .. } => {
+            collect_lib_refs_in_ty(inner, out);
+            if let Some(l) = len {
+                collect_lib_refs_in_expr(l, out);
+            }
+        }
         Ty::Tuple { elems, .. } => {
             for e in elems {
                 collect_lib_refs_in_ty(e, out);
+            }
+        }
+        Ty::ImplTrait { bounds, .. } | Ty::DynTrait { bounds, .. } => {
+            for b in bounds {
+                collect_lib_refs_in_bound(b, out);
+            }
+        }
+        Ty::FnPtr { params, ret, .. } => {
+            for p in params {
+                collect_lib_refs_in_ty(p, out);
+            }
+            if let Some(r) = ret {
+                collect_lib_refs_in_ty(r, out);
             }
         }
         _ => {}
@@ -3994,6 +4318,7 @@ fn collect_lib_refs_in_block(block: &Block, out: &mut Vec<(String, Span)>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let(ls) => {
+                collect_lib_refs_in_pat(&ls.pat, out);
                 if let Some(ty) = &ls.ty {
                     collect_lib_refs_in_ty(ty, out);
                 }
@@ -4023,8 +4348,18 @@ fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                 collect_lib_refs_in_expr(a, out);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            receiver,
+            turbofish,
+            args,
+            ..
+        } => {
             collect_lib_refs_in_expr(receiver, out);
+            for a in turbofish {
+                if let GenericArg::Type(t) = a {
+                    collect_lib_refs_in_ty(t, out);
+                }
+            }
             for a in args {
                 collect_lib_refs_in_expr(a, out);
             }
@@ -4032,6 +4367,7 @@ fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
         Expr::Field { base, .. }
         | Expr::Unary { expr: base, .. }
         | Expr::Reference { expr: base, .. }
+        | Expr::RawRef { expr: base, .. }
         | Expr::Try { expr: base, .. }
         | Expr::Await { expr: base, .. }
         | Expr::Paren { expr: base, .. } => collect_lib_refs_in_expr(base, out),
@@ -4047,6 +4383,13 @@ fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             for e in elems {
                 collect_lib_refs_in_expr(e, out);
             }
+        }
+        Expr::Array {
+            kind: ArrayKind::Repeat { value, count },
+            ..
+        } => {
+            collect_lib_refs_in_expr(value, out);
+            collect_lib_refs_in_expr(count, out);
         }
         Expr::StructLit { path, fields, rest, .. } => {
             collect_lib_refs_in_path(path, out);
@@ -4065,9 +4408,14 @@ fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                 collect_lib_refs_in_expr(eb, out);
             }
         }
+        Expr::Let { pat, expr: scrut, .. } => {
+            collect_lib_refs_in_pat(pat, out);
+            collect_lib_refs_in_expr(scrut, out);
+        }
         Expr::Match { expr: e, arms, .. } => {
             collect_lib_refs_in_expr(e, out);
             for a in arms {
+                collect_lib_refs_in_pat(&a.pat, out);
                 if let Some(g) = &a.guard {
                     collect_lib_refs_in_expr(g, out);
                 }
@@ -4079,11 +4427,118 @@ fn collect_lib_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             collect_lib_refs_in_expr(cond, out);
             collect_lib_refs_in_block(body, out);
         }
-        Expr::For { iter, body, .. } => {
+        Expr::For { pat, iter, body, .. } => {
+            collect_lib_refs_in_pat(pat, out);
             collect_lib_refs_in_expr(iter, out);
             collect_lib_refs_in_block(body, out);
         }
-        Expr::Closure { body, .. } => collect_lib_refs_in_expr(body, out),
+        Expr::Closure { params, ret_ty, body, .. } => {
+            for p in params {
+                collect_lib_refs_in_pat(&p.pat, out);
+                if let Some(ty) = &p.ty {
+                    collect_lib_refs_in_ty(ty, out);
+                }
+            }
+            if let Some(rt) = ret_ty {
+                collect_lib_refs_in_ty(rt, out);
+            }
+            collect_lib_refs_in_expr(body, out);
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_lib_refs_in_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_lib_refs_in_expr(e, out);
+            }
+        }
+        Expr::MacroCall(mc) => {
+            match &mc.args {
+                MacroArgs::Exprs(exprs) => {
+                    for e in exprs {
+                        collect_lib_refs_in_expr(e, out);
+                    }
+                }
+                MacroArgs::Repeat { value, count } => {
+                    collect_lib_refs_in_expr(value, out);
+                    collect_lib_refs_in_expr(count, out);
+                }
+                MacroArgs::Format {
+                    writer,
+                    template_expr,
+                    args,
+                    ..
+                } => {
+                    if let Some(w) = writer {
+                        collect_lib_refs_in_expr(w, out);
+                    }
+                    if let Some(te) = template_expr {
+                        collect_lib_refs_in_expr(te, out);
+                    }
+                    for a in args {
+                        collect_lib_refs_in_expr(&a.value, out);
+                    }
+                }
+                MacroArgs::Assert {
+                    cond,
+                    template_expr,
+                    args,
+                    ..
+                } => {
+                    collect_lib_refs_in_expr(cond, out);
+                    if let Some(te) = template_expr {
+                        collect_lib_refs_in_expr(te, out);
+                    }
+                    for a in args {
+                        collect_lib_refs_in_expr(&a.value, out);
+                    }
+                }
+                MacroArgs::AssertEq {
+                    left,
+                    right,
+                    template_expr,
+                    args,
+                    ..
+                } => {
+                    collect_lib_refs_in_expr(left, out);
+                    collect_lib_refs_in_expr(right, out);
+                    if let Some(te) = template_expr {
+                        collect_lib_refs_in_expr(te, out);
+                    }
+                    for a in args {
+                        collect_lib_refs_in_expr(&a.value, out);
+                    }
+                }
+                MacroArgs::AssertMatches {
+                    expr,
+                    pat,
+                    guard,
+                    template_expr,
+                    args,
+                    ..
+                } => {
+                    collect_lib_refs_in_expr(expr, out);
+                    collect_lib_refs_in_pat(pat, out);
+                    if let Some(g) = guard {
+                        collect_lib_refs_in_expr(g, out);
+                    }
+                    if let Some(te) = template_expr {
+                        collect_lib_refs_in_expr(te, out);
+                    }
+                    for a in args {
+                        collect_lib_refs_in_expr(&a.value, out);
+                    }
+                }
+                MacroArgs::Matches { expr, pat, guard } => {
+                    collect_lib_refs_in_expr(expr, out);
+                    collect_lib_refs_in_pat(pat, out);
+                    if let Some(g) = guard {
+                        collect_lib_refs_in_expr(g, out);
+                    }
+                }
+                MacroArgs::Raw(_) => {}
+            }
+        }
         Expr::Break { value: Some(v), .. } | Expr::Return { value: Some(v), .. } => {
             collect_lib_refs_in_expr(v, out);
         }

@@ -11,11 +11,11 @@ pub mod runners;
 
 pub use error::BenchError;
 pub use fixture::{
-    CheckValidation, CheckerSpec, LoadedFixture, TaskCodeMetrics, collect_work_files,
-    discover_fixtures, estimate_tokens, load_fixture, validate_checker,
+    CheckValidation, CheckerContentSpec, CheckerSpec, LoadedFixture, TaskCodeMetrics,
+    collect_work_files, discover_fixtures, estimate_tokens, load_fixture, validate_checker,
 };
 pub use report::{
-    BenchReport, CategorySummary, RunnerKind, RunnerSummary, Section7TargetCheck, TaskBenchResult,
+    BenchReport, CategorySummary, RunnerKind, RunnerSummary, TargetCheck, TaskBenchResult,
     TaskFuelProfile, render_markdown, run_suite,
 };
 pub use runners::{RustcRunnerOutput, VmRunnerOutput, run_tine_rustc, run_tine_vm};

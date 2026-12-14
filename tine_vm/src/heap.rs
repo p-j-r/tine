@@ -490,8 +490,25 @@ impl MeteredHeap {
         Ok(())
     }
 
-    /// Recomputes `slot[id].byte_cost` after shrinking or updating an object.
+    /// Updates `slot[id].byte_cost` upward when an object grows beyond reserved capacity.
+    /// Does not discard reserved capacity from `with_capacity` or `ensure_growth`.
     pub fn sync_slot_cost(&mut self, id: HeapId) -> Result<(), VmError> {
+        let idx = id.0 as usize;
+        let Some(slot) = self.slots.get(idx) else {
+            return Err(VmError::InvalidBytecode(format!("invalid HeapId({})", id.0)));
+        };
+        let actual = slot.obj.estimated_bytes();
+        let old = slot.byte_cost;
+        if actual > old {
+            let delta = actual - old;
+            self.charge_bytes(delta)?;
+            self.slots[idx].byte_cost = actual;
+        }
+        Ok(())
+    }
+
+    /// Recomputes `slot[id].byte_cost` after shrinking or clearing a container.
+    pub fn shrink_slot_cost(&mut self, id: HeapId) -> Result<(), VmError> {
         let idx = id.0 as usize;
         let Some(slot) = self.slots.get(idx) else {
             return Err(VmError::InvalidBytecode(format!("invalid HeapId({})", id.0)));
@@ -608,6 +625,33 @@ impl MeteredHeap {
         val: &Value,
         mut gc: Option<&mut HeapGcState>,
     ) -> Result<Value, VmError> {
+        enum IterClonePlan {
+            VecIntoIter { count: usize },
+            MapIntoIter { count: usize, kind: MapIntoKind },
+            SetIntoIter { count: usize },
+            OptionIntoIter,
+            Once,
+            Repeat,
+            FromFn,
+            Successors { has_next: bool, has_cur: bool },
+            UserIter { next_fn: FnIdx, next_back_fn: Option<FnIdx>, len_fn: Option<FnIdx> },
+            Map,
+            FilterMap,
+            Filter { has_pending: bool },
+            Inspect { has_pending: bool },
+            FlatMap { has_sub: bool },
+            Flatten { has_sub: bool },
+            Enumerate { count: usize },
+            Take { remaining: usize },
+            Skip { remaining: usize },
+            Rev,
+            Copied,
+            Cloned,
+            Zip,
+            Chain { first_done: bool, second_done: bool },
+            Peekable { has_peeked: bool, peeked_some: bool },
+        }
+
         // Explicit iterative post-order cloning so deep heap graphs cannot overflow host stack.
         enum Task {
             Visit(Value),
@@ -619,6 +663,9 @@ impl MeteredHeap {
             BuildCapStruct { kind: CapTyKind, keys: Vec<String> },
             BuildBox,
             BuildDynTrait { vtable_id: u32 },
+            BuildDynError,
+            BuildClosure { fn_idx: FnIdx, cap_is_owned: Vec<bool>, ref_places: Vec<Place> },
+            BuildIter { plan: IterClonePlan, pop_count: usize },
             BuildOptionSome,
             BuildResultOk,
             BuildResultErr,
@@ -642,60 +689,97 @@ impl MeteredHeap {
         let mut results: Vec<Value> = Vec::new();
         let mut total_ops = 0usize;
 
-        while let Some(task) = tasks.pop() {
-            total_ops += 1;
-            if total_ops > 10_000_000 {
-                return Err(VmError::Limit(LimitKind::Memory));
-            }
-            match task {
-                Task::Visit(v) => match v {
-                    Value::Unit
-                    | Value::Bool(_)
-                    | Value::Char(_)
-                    | Value::I8(_)
-                    | Value::I16(_)
-                    | Value::I32(_)
-                    | Value::I64(_)
-                    | Value::I128(_)
-                    | Value::Isize(_)
-                    | Value::U8(_)
-                    | Value::U16(_)
-                    | Value::U32(_)
-                    | Value::U64(_)
-                    | Value::U128(_)
-                    | Value::Usize(_)
-                    | Value::F32(_)
-                    | Value::F64(_)
-                    | Value::Ordering(_)
-                    | Value::DiffTag(_)
-                    | Value::FmtAlignment(_)
-                    | Value::FmtError
-                    | Value::FnPtr(_)
-                    | Value::Cap(_)
-                    | Value::Ref(_) => {
-                        results.push(v);
-                    }
-                    Value::Rc(hid) => {
-                        let HeapObj::RcBox { strong, .. } = self.get_mut(hid)? else {
-                            return Err(VmError::InvalidBytecode("Value::Rc not pointing to RcBox".into()));
-                        };
-                        *strong = strong.saturating_add(1);
-                        results.push(Value::Rc(hid));
-                    }
-                    Value::Weak(opt_hid) => {
-                        if let Some(hid) = opt_hid {
-                            let HeapObj::RcBox { weak, .. } = self.get_mut(hid)? else {
-                                return Err(VmError::InvalidBytecode("Value::Weak not pointing to RcBox".into()));
-                            };
-                            *weak = weak.saturating_add(1);
+        let clone_res: Result<(), VmError> = (|| {
+            while let Some(task) = tasks.pop() {
+                total_ops += 1;
+                if total_ops > 10_000_000 {
+                    return Err(VmError::Limit(LimitKind::Memory));
+                }
+                match task {
+                    Task::Visit(v) => match v {
+                        Value::Unit
+                        | Value::Bool(_)
+                        | Value::Char(_)
+                        | Value::I8(_)
+                        | Value::I16(_)
+                        | Value::I32(_)
+                        | Value::I64(_)
+                        | Value::I128(_)
+                        | Value::Isize(_)
+                        | Value::U8(_)
+                        | Value::U16(_)
+                        | Value::U32(_)
+                        | Value::U64(_)
+                        | Value::U128(_)
+                        | Value::Usize(_)
+                        | Value::F32(_)
+                        | Value::F64(_)
+                        | Value::Ordering(_)
+                        | Value::DiffTag(_)
+                        | Value::FmtAlignment(_)
+                        | Value::FmtError
+                        | Value::FnPtr(_)
+                        | Value::Cap(_)
+                        | Value::Ref(_) => {
+                            results.push(v);
                         }
-                        results.push(Value::Weak(opt_hid));
-                    }
-                    Value::RefGuard(_) => {
-                        return Err(VmError::InvalidBytecode(
-                            "Ref/RefMut cannot be cloned".into(),
-                        ));
-                    }
+                        Value::Rc(hid) => {
+                            let HeapObj::RcBox { strong, .. } = self.get_mut(hid)? else {
+                                return Err(VmError::InvalidBytecode("Value::Rc not pointing to RcBox".into()));
+                            };
+                            *strong = strong.saturating_add(1);
+                            results.push(Value::Rc(hid));
+                        }
+                        Value::Weak(opt_hid) => {
+                            if let Some(hid) = opt_hid {
+                                let HeapObj::RcBox { weak, .. } = self.get_mut(hid)? else {
+                                    return Err(VmError::InvalidBytecode("Value::Weak not pointing to RcBox".into()));
+                                };
+                                *weak = weak.saturating_add(1);
+                            }
+                            results.push(Value::Weak(opt_hid));
+                        }
+                        Value::RefGuard(ghid) => {
+                            let HeapObj::RefGuard {
+                                cell_hid,
+                                is_mut,
+                                active,
+                            } = *self.get(ghid)?
+                            else {
+                                return Err(VmError::InvalidBytecode(
+                                    "Value::RefGuard not pointing to RefGuard".into(),
+                                ));
+                            };
+                            if is_mut {
+                                return Err(VmError::InvalidBytecode(
+                                    "cannot clone RefMut guard".into(),
+                                ));
+                            }
+                            if active {
+                                match self.get(cell_hid)? {
+                                    HeapObj::RefCell { borrow_state, .. } if *borrow_state >= 0 => {}
+                                    _ => {
+                                        return Err(VmError::InvalidBytecode(
+                                            "active shared RefGuard target is invalid".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            let new_id = self.alloc_with_gc(
+                                HeapObj::RefGuard {
+                                    cell_hid,
+                                    is_mut: false,
+                                    active,
+                                },
+                                gc.as_deref_mut(),
+                            )?;
+                            if active
+                                && let HeapObj::RefCell { borrow_state, .. } = self.get_mut(cell_hid)?
+                            {
+                                *borrow_state = borrow_state.saturating_add(1);
+                            }
+                            results.push(Value::RefGuard(new_id));
+                        }
                     Value::Heap(hid) => {
                         let obj = self.get(hid)?.clone();
                         match obj {
@@ -926,10 +1010,383 @@ impl MeteredHeap {
                                     "cannot deep-clone Future heap object".into(),
                                 ));
                             }
-                            other => {
-                                let new_id = self.alloc_with_gc(other, gc.as_deref_mut())?;
+                            HeapObj::Formatter(_) => {
+                                return Err(VmError::InvalidBytecode(
+                                    "cannot deep-clone Formatter heap object".into(),
+                                ));
+                            }
+                            HeapObj::DebugBuilder(_) => {
+                                return Err(VmError::InvalidBytecode(
+                                    "cannot deep-clone DebugBuilder heap object".into(),
+                                ));
+                            }
+                            HeapObj::MapEntry { .. } => {
+                                return Err(VmError::InvalidBytecode(
+                                    "cannot deep-clone MapEntry heap object".into(),
+                                ));
+                            }
+                            HeapObj::RcBox { val, strong, .. } => {
+                                if val.is_none() || strong == 0 {
+                                    return Err(VmError::InvalidBytecode(
+                                        "cannot clone dropped RcBox".into(),
+                                    ));
+                                }
+                                if let HeapObj::RcBox { strong: s, .. } = self.get_mut(hid)? {
+                                    *s = s.saturating_add(1);
+                                }
+                                results.push(Value::Heap(hid));
+                            }
+                            HeapObj::RefGuard {
+                                cell_hid,
+                                is_mut,
+                                active,
+                            } => {
+                                if is_mut {
+                                    return Err(VmError::InvalidBytecode(
+                                        "cannot clone RefMut guard".into(),
+                                    ));
+                                }
+                                if active {
+                                    match self.get(cell_hid)? {
+                                        HeapObj::RefCell { borrow_state, .. } if *borrow_state >= 0 => {}
+                                        _ => {
+                                            return Err(VmError::InvalidBytecode(
+                                                "active shared RefGuard target is invalid".into(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                let new_id = self.alloc_with_gc(
+                                    HeapObj::RefGuard {
+                                        cell_hid,
+                                        is_mut: false,
+                                        active,
+                                    },
+                                    gc.as_deref_mut(),
+                                )?;
+                                if active
+                                    && let HeapObj::RefCell { borrow_state, .. } = self.get_mut(cell_hid)?
+                                {
+                                    *borrow_state = borrow_state.saturating_add(1);
+                                }
                                 results.push(Value::Heap(new_id));
                             }
+                            HeapObj::Closure { fn_idx, captures } => {
+                                let mut cap_is_owned = Vec::with_capacity(captures.len());
+                                let mut ref_places = Vec::new();
+                                let mut owned_vals = Vec::new();
+                                for cap in captures {
+                                    match cap {
+                                        ClosureCapture::Owned(v) => {
+                                            cap_is_owned.push(true);
+                                            owned_vals.push(v);
+                                        }
+                                        ClosureCapture::Ref(p) => {
+                                            cap_is_owned.push(false);
+                                            ref_places.push(p);
+                                        }
+                                    }
+                                }
+                                tasks.push(Task::BuildClosure {
+                                    fn_idx,
+                                    cap_is_owned,
+                                    ref_places,
+                                });
+                                for ov in owned_vals.into_iter().rev() {
+                                    tasks.push(Task::Visit(ov));
+                                }
+                            }
+                            HeapObj::DynError(inner) => {
+                                tasks.push(Task::BuildDynError);
+                                tasks.push(Task::Visit(inner));
+                            }
+                            HeapObj::Iter(node) => match node {
+                                IterNode::SliceIter { .. }
+                                | IterNode::SliceWindows { .. }
+                                | IterNode::SliceChunks { .. }
+                                | IterNode::StrChars { .. }
+                                | IterNode::StrBytes { .. }
+                                | IterNode::StrLines { .. }
+                                | IterNode::StrSplit { .. }
+                                | IterNode::StrRsplit { .. }
+                                | IterNode::StrSplitWhitespace { .. }
+                                | IterNode::MapIter { .. }
+                                | IterNode::SetIter { .. }
+                                | IterNode::OptionIter { .. }
+                                | IterNode::Range { .. }
+                                | IterNode::Empty
+                                | IterNode::OptionIntoIter { item: None }
+                                | IterNode::Once { item: None } => {
+                                    let new_id = self.alloc_with_gc(
+                                        HeapObj::Iter(node),
+                                        gc.as_deref_mut(),
+                                    )?;
+                                    results.push(Value::Heap(new_id));
+                                }
+                                IterNode::VecIntoIter { items, front, back } => {
+                                    let slice = &items[front..back];
+                                    let count = slice.len();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::VecIntoIter { count },
+                                        pop_count: count,
+                                    });
+                                    for item in slice.iter().rev() {
+                                        tasks.push(Task::Visit(item.clone()));
+                                    }
+                                }
+                                IterNode::MapIntoIter {
+                                    entries,
+                                    front,
+                                    back,
+                                    kind,
+                                } => {
+                                    let slice = &entries[front..back];
+                                    let count = slice.len();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::MapIntoIter { count, kind },
+                                        pop_count: count * 2,
+                                    });
+                                    for (k, v) in slice.iter().rev() {
+                                        tasks.push(Task::Visit(v.clone()));
+                                        tasks.push(Task::Visit(k.clone()));
+                                    }
+                                }
+                                IterNode::SetIntoIter { items, front, back } => {
+                                    let slice = &items[front..back];
+                                    let count = slice.len();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::SetIntoIter { count },
+                                        pop_count: count,
+                                    });
+                                    for item in slice.iter().rev() {
+                                        tasks.push(Task::Visit(item.clone()));
+                                    }
+                                }
+                                IterNode::OptionIntoIter { item: Some(v) } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::OptionIntoIter,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(v));
+                                }
+                                IterNode::Once { item: Some(v) } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Once,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(v));
+                                }
+                                IterNode::Repeat { item } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Repeat,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(item));
+                                }
+                                IterNode::FromFn { closure } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::FromFn,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(closure));
+                                }
+                                IterNode::Successors {
+                                    next,
+                                    cur_item,
+                                    func,
+                                } => {
+                                    let has_next = next.is_some();
+                                    let has_cur = cur_item.is_some();
+                                    let pop_count =
+                                        1 + usize::from(has_next) + usize::from(has_cur);
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Successors { has_next, has_cur },
+                                        pop_count,
+                                    });
+                                    tasks.push(Task::Visit(func));
+                                    if let Some(c) = cur_item {
+                                        tasks.push(Task::Visit(c));
+                                    }
+                                    if let Some(n) = next {
+                                        tasks.push(Task::Visit(n));
+                                    }
+                                }
+                                IterNode::UserIter {
+                                    state,
+                                    next_fn,
+                                    next_back_fn,
+                                    len_fn,
+                                } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::UserIter {
+                                            next_fn,
+                                            next_back_fn,
+                                            len_fn,
+                                        },
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(state));
+                                }
+                                IterNode::Map { inner, func } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Map,
+                                        pop_count: 2,
+                                    });
+                                    tasks.push(Task::Visit(func));
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::FilterMap { inner, func } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::FilterMap,
+                                        pop_count: 2,
+                                    });
+                                    tasks.push(Task::Visit(func));
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Filter {
+                                    inner,
+                                    pred,
+                                    pending_item,
+                                } => {
+                                    let has_pending = pending_item.is_some();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Filter { has_pending },
+                                        pop_count: 2 + usize::from(has_pending),
+                                    });
+                                    if let Some(p) = pending_item {
+                                        tasks.push(Task::Visit(p));
+                                    }
+                                    tasks.push(Task::Visit(pred));
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Inspect {
+                                    inner,
+                                    func,
+                                    pending_item,
+                                } => {
+                                    let has_pending = pending_item.is_some();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Inspect { has_pending },
+                                        pop_count: 2 + usize::from(has_pending),
+                                    });
+                                    if let Some(p) = pending_item {
+                                        tasks.push(Task::Visit(p));
+                                    }
+                                    tasks.push(Task::Visit(func));
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::FlatMap {
+                                    inner,
+                                    func,
+                                    current_sub,
+                                } => {
+                                    let has_sub = current_sub.is_some();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::FlatMap { has_sub },
+                                        pop_count: 2 + usize::from(has_sub),
+                                    });
+                                    if let Some(sub) = current_sub {
+                                        tasks.push(Task::Visit(Value::Heap(sub)));
+                                    }
+                                    tasks.push(Task::Visit(func));
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Flatten { inner, current_sub } => {
+                                    let has_sub = current_sub.is_some();
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Flatten { has_sub },
+                                        pop_count: 1 + usize::from(has_sub),
+                                    });
+                                    if let Some(sub) = current_sub {
+                                        tasks.push(Task::Visit(Value::Heap(sub)));
+                                    }
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Enumerate { inner, count } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Enumerate { count },
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Take { inner, remaining } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Take { remaining },
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Skip { inner, remaining } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Skip { remaining },
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Rev { inner } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Rev,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Copied { inner } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Copied,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Cloned { inner } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Cloned,
+                                        pop_count: 1,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                                IterNode::Zip { left, right } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Zip,
+                                        pop_count: 2,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(right)));
+                                    tasks.push(Task::Visit(Value::Heap(left)));
+                                }
+                                IterNode::Chain {
+                                    first,
+                                    second,
+                                    first_done,
+                                    second_done,
+                                } => {
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Chain {
+                                            first_done,
+                                            second_done,
+                                        },
+                                        pop_count: 2,
+                                    });
+                                    tasks.push(Task::Visit(Value::Heap(second)));
+                                    tasks.push(Task::Visit(Value::Heap(first)));
+                                }
+                                IterNode::Peekable { inner, peeked } => {
+                                    let (has_peeked, peeked_some, inner_v) = match peeked {
+                                        None => (false, false, None),
+                                        Some(None) => (true, false, None),
+                                        Some(Some(v)) => (true, true, Some(v)),
+                                    };
+                                    tasks.push(Task::BuildIter {
+                                        plan: IterClonePlan::Peekable {
+                                            has_peeked,
+                                            peeked_some,
+                                        },
+                                        pop_count: 1 + usize::from(peeked_some),
+                                    });
+                                    if let Some(v) = inner_v {
+                                        tasks.push(Task::Visit(v));
+                                    }
+                                    tasks.push(Task::Visit(Value::Heap(inner)));
+                                }
+                            },
                         }
                     }
                 },
@@ -1156,7 +1613,208 @@ impl MeteredHeap {
                     let id = self.alloc_with_gc(HeapObj::Cell(inner), gc.as_deref_mut())?;
                     results.push(Value::Heap(id));
                 }
+                Task::BuildDynError => {
+                    let inner = results.pop().unwrap();
+                    let id = self.alloc_with_gc(HeapObj::DynError(inner), gc.as_deref_mut())?;
+                    results.push(Value::Heap(id));
+                }
+                Task::BuildClosure {
+                    fn_idx,
+                    cap_is_owned,
+                    ref_places,
+                } => {
+                    let owned_cnt = cap_is_owned.iter().filter(|&&b| b).count();
+                    let start = results.len() - owned_cnt;
+                    let drained: Vec<Value> = results.drain(start..).collect();
+                    let mut owned_it = drained.into_iter();
+                    let mut ref_it = ref_places.into_iter();
+                    let mut captures = Vec::with_capacity(cap_is_owned.len());
+                    for is_owned in cap_is_owned {
+                        if is_owned {
+                            captures.push(ClosureCapture::Owned(owned_it.next().unwrap()));
+                        } else {
+                            captures.push(ClosureCapture::Ref(ref_it.next().unwrap()));
+                        }
+                    }
+                    let id = self.alloc_with_gc(
+                        HeapObj::Closure { fn_idx, captures },
+                        gc.as_deref_mut(),
+                    )?;
+                    results.push(Value::Heap(id));
+                }
+                Task::BuildIter { plan, pop_count } => {
+                    let start = results.len() - pop_count;
+                    let drained: Vec<Value> = results.drain(start..).collect();
+                    let mut it = drained.into_iter();
+                    let pop_hid = |val: Value| -> Result<HeapId, VmError> {
+                        match val {
+                            Value::Heap(h) => Ok(h),
+                            other => Err(VmError::InvalidBytecode(format!(
+                                "cloned Iter child expected Heap, got {other:?}"
+                            ))),
+                        }
+                    };
+                    let node = match plan {
+                        IterClonePlan::VecIntoIter { count } => IterNode::VecIntoIter {
+                            items: it.collect(),
+                            front: 0,
+                            back: count,
+                        },
+                        IterClonePlan::MapIntoIter { count, kind } => {
+                            let mut entries = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                let k = it.next().unwrap();
+                                let v = it.next().unwrap();
+                                entries.push((k, v));
+                            }
+                            IterNode::MapIntoIter {
+                                entries,
+                                front: 0,
+                                back: count,
+                                kind,
+                            }
+                        }
+                        IterClonePlan::SetIntoIter { count } => IterNode::SetIntoIter {
+                            items: it.collect(),
+                            front: 0,
+                            back: count,
+                        },
+                        IterClonePlan::OptionIntoIter => IterNode::OptionIntoIter {
+                            item: Some(it.next().unwrap()),
+                        },
+                        IterClonePlan::Once => IterNode::Once {
+                            item: Some(it.next().unwrap()),
+                        },
+                        IterClonePlan::Repeat => IterNode::Repeat {
+                            item: it.next().unwrap(),
+                        },
+                        IterClonePlan::FromFn => IterNode::FromFn {
+                            closure: it.next().unwrap(),
+                        },
+                        IterClonePlan::Successors { has_next, has_cur } => {
+                            let next = if has_next { Some(it.next().unwrap()) } else { None };
+                            let cur_item = if has_cur { Some(it.next().unwrap()) } else { None };
+                            let func = it.next().unwrap();
+                            IterNode::Successors {
+                                next,
+                                cur_item,
+                                func,
+                            }
+                        }
+                        IterClonePlan::UserIter {
+                            next_fn,
+                            next_back_fn,
+                            len_fn,
+                        } => IterNode::UserIter {
+                            state: it.next().unwrap(),
+                            next_fn,
+                            next_back_fn,
+                            len_fn,
+                        },
+                        IterClonePlan::Map => IterNode::Map {
+                            inner: pop_hid(it.next().unwrap())?,
+                            func: it.next().unwrap(),
+                        },
+                        IterClonePlan::FilterMap => IterNode::FilterMap {
+                            inner: pop_hid(it.next().unwrap())?,
+                            func: it.next().unwrap(),
+                        },
+                        IterClonePlan::Filter { has_pending } => IterNode::Filter {
+                            inner: pop_hid(it.next().unwrap())?,
+                            pred: it.next().unwrap(),
+                            pending_item: if has_pending {
+                                Some(it.next().unwrap())
+                            } else {
+                                None
+                            },
+                        },
+                        IterClonePlan::Inspect { has_pending } => IterNode::Inspect {
+                            inner: pop_hid(it.next().unwrap())?,
+                            func: it.next().unwrap(),
+                            pending_item: if has_pending {
+                                Some(it.next().unwrap())
+                            } else {
+                                None
+                            },
+                        },
+                        IterClonePlan::FlatMap { has_sub } => IterNode::FlatMap {
+                            inner: pop_hid(it.next().unwrap())?,
+                            func: it.next().unwrap(),
+                            current_sub: if has_sub {
+                                Some(pop_hid(it.next().unwrap())?)
+                            } else {
+                                None
+                            },
+                        },
+                        IterClonePlan::Flatten { has_sub } => IterNode::Flatten {
+                            inner: pop_hid(it.next().unwrap())?,
+                            current_sub: if has_sub {
+                                Some(pop_hid(it.next().unwrap())?)
+                            } else {
+                                None
+                            },
+                        },
+                        IterClonePlan::Enumerate { count } => IterNode::Enumerate {
+                            inner: pop_hid(it.next().unwrap())?,
+                            count,
+                        },
+                        IterClonePlan::Take { remaining } => IterNode::Take {
+                            inner: pop_hid(it.next().unwrap())?,
+                            remaining,
+                        },
+                        IterClonePlan::Skip { remaining } => IterNode::Skip {
+                            inner: pop_hid(it.next().unwrap())?,
+                            remaining,
+                        },
+                        IterClonePlan::Rev => IterNode::Rev {
+                            inner: pop_hid(it.next().unwrap())?,
+                        },
+                        IterClonePlan::Copied => IterNode::Copied {
+                            inner: pop_hid(it.next().unwrap())?,
+                        },
+                        IterClonePlan::Cloned => IterNode::Cloned {
+                            inner: pop_hid(it.next().unwrap())?,
+                        },
+                        IterClonePlan::Zip => IterNode::Zip {
+                            left: pop_hid(it.next().unwrap())?,
+                            right: pop_hid(it.next().unwrap())?,
+                        },
+                        IterClonePlan::Chain {
+                            first_done,
+                            second_done,
+                        } => IterNode::Chain {
+                            first: pop_hid(it.next().unwrap())?,
+                            second: pop_hid(it.next().unwrap())?,
+                            first_done,
+                            second_done,
+                        },
+                        IterClonePlan::Peekable {
+                            has_peeked,
+                            peeked_some,
+                        } => {
+                            let inner = pop_hid(it.next().unwrap())?;
+                            let peeked = if !has_peeked {
+                                None
+                            } else if !peeked_some {
+                                Some(None)
+                            } else {
+                                Some(Some(it.next().unwrap()))
+                            };
+                            IterNode::Peekable { inner, peeked }
+                        }
+                    };
+                    let id = self.alloc_with_gc(HeapObj::Iter(node), gc.as_deref_mut())?;
+                    results.push(Value::Heap(id));
+                }
             }
+        }
+        Ok(())
+        })();
+        if let Err(err) = clone_res {
+            for item in results {
+                let _ = self.drop_value(item);
+            }
+            return Err(err);
         }
         Ok(results.pop().unwrap_or(Value::Unit))
     }
@@ -1442,7 +2100,7 @@ impl MeteredHeap {
                                     if idx >= f && idx < b {
                                         extra.push(val_v);
                                         extra.push(key_v);
-                                    } else if idx < f {
+                                    } else {
                                         match k {
                                             MapIntoKind::Keys => extra.push(val_v),
                                             MapIntoKind::Values => extra.push(key_v),

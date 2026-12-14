@@ -84,7 +84,7 @@ impl MemoryBlobStore {
 
     /// Returns the number of deduplicated blobs stored in memory.
     pub fn len(&self) -> usize {
-        self.blobs.read().expect("memory blob store lock").len()
+        self.blobs.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Returns `true` if no blobs have been stored.
@@ -96,7 +96,7 @@ impl MemoryBlobStore {
 impl OverlayBlobStore for MemoryBlobStore {
     fn put(&self, bytes: &[u8]) -> Result<String> {
         let key = hash_bytes(bytes);
-        let mut guard = self.blobs.write().expect("memory blob store lock");
+        let mut guard = self.blobs.write().unwrap_or_else(|e| e.into_inner());
         guard.entry(key.clone()).or_insert_with(|| bytes.to_vec());
         Ok(key)
     }
@@ -104,7 +104,7 @@ impl OverlayBlobStore for MemoryBlobStore {
     fn get(&self, hash: &str) -> Result<Vec<u8>> {
         validate_blake3_hash(hash)?;
         let bytes = {
-            let guard = self.blobs.read().expect("memory blob store lock");
+            let guard = self.blobs.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(hash)
                 .cloned()
@@ -118,7 +118,7 @@ impl OverlayBlobStore for MemoryBlobStore {
         if validate_blake3_hash(hash).is_err() {
             return false;
         }
-        let guard = self.blobs.read().expect("memory blob store lock");
+        let guard = self.blobs.read().unwrap_or_else(|e| e.into_inner());
         guard.contains_key(hash)
     }
 }
@@ -399,6 +399,8 @@ impl OverlayFs {
                 })?;
             }
         }
+        validate_manifest_consistency(&manifest.entries)
+            .map_err(OverlayRestoreError::InvalidManifest)?;
 
         if computed_bytes != manifest.total_bytes {
             return Err(OverlayRestoreError::InvalidManifest(format!(
@@ -757,12 +759,58 @@ impl OverlayFs {
         Ok(target.is_dir())
     }
 
-    fn base_has_file(&self, norm_path: &str) -> Result<bool> {
+    fn base_has_entry(&self, norm_path: &str) -> Result<bool> {
         if norm_path == "." {
             return Ok(false);
         }
         let target = LocalCaps::resolve_confined(&self.base_root, ".", norm_path)?;
-        Ok(is_regular_file(&target))
+        match fs::symlink_metadata(&target) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn collect_base_subtree(&self, norm_dir: &str) -> Result<(bool, BTreeSet<String>, BTreeSet<String>)> {
+        if norm_dir == "." {
+            return Ok((false, BTreeSet::new(), BTreeSet::new()));
+        }
+        let base_dir = LocalCaps::resolve_confined(&self.base_root, ".", norm_dir)?;
+        let is_dir = match fs::metadata(&base_dir) {
+            Ok(m) => m.is_dir(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok((false, BTreeSet::new(), BTreeSet::new()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !is_dir {
+            return Ok((false, BTreeSet::new(), BTreeSet::new()));
+        }
+
+        let mut base_files = BTreeSet::new();
+        let mut base_dirs = BTreeSet::new();
+        let mut active_ancestors = std::collections::HashSet::new();
+        collect_subtree_confined(
+            &self.base_root,
+            &base_dir,
+            &base_dir,
+            &mut active_ancestors,
+            &mut base_files,
+            &mut base_dirs,
+        )?;
+        Ok((true, base_files, base_dirs))
     }
 
     fn op_read_bytes(
@@ -923,7 +971,7 @@ impl OverlayFs {
             VirtualKind::File { .. } => {}
         }
 
-        let in_base = self.base_has_file(&norm)?;
+        let in_base = self.base_has_entry(&norm)?;
         if in_base && !self.entries.contains_key(&norm) && self.entries.len() + 1 > self.max_entries {
             return Err(TineError::Limit(format!(
                 "overlay entry limit exceeded: {} > {}",
@@ -1009,7 +1057,7 @@ impl OverlayFs {
                     )));
                 }
 
-                let from_in_base = self.base_has_file(&norm_from)?;
+                let from_in_base = self.base_has_entry(&norm_from)?;
                 let mut entry_delta: isize = 0;
                 if !self.entries.contains_key(&norm_to) {
                     entry_delta += 1;
@@ -1083,36 +1131,76 @@ impl OverlayFs {
                     VirtualKind::Missing => {}
                 }
 
-                // Collect live files & explicit dirs inside `norm_from`.
+                // Walk confined base_root under `norm_from` AND live overlay entries.
                 let from_prefix = format!("{norm_from}/");
-                let mut live_files: BTreeMap<String, (Option<String>, u64, bool)> =
-                    BTreeMap::new(); // rel_suffix -> (existing_hash, len, exists_in_base_under_from)
+                let (base_has_from, base_files, base_dirs) = self.collect_base_subtree(&norm_from)?;
+                let mut live_files: BTreeMap<String, (Option<String>, u64)> = BTreeMap::new();
                 let mut live_dirs: BTreeSet<String> = BTreeSet::new();
 
-                for base_rel in self.collect_live_base_files(None)? {
-                    if let Some(suffix) = base_rel.strip_prefix(&from_prefix) {
-                        let target = LocalCaps::resolve_confined(&self.base_root, ".", &base_rel)?;
+                let is_blocked_by_overlay = |full_path: &str, is_dir: bool| -> bool {
+                    if ancestors_of(full_path).into_iter().any(|anc| {
+                        matches!(
+                            self.entries.get(&anc),
+                            Some(OverlayEntry::Tombstone | OverlayEntry::File { .. })
+                        )
+                    }) {
+                        return true;
+                    }
+                    match self.entries.get(full_path) {
+                        Some(OverlayEntry::Tombstone | OverlayEntry::File { .. }) => true,
+                        Some(OverlayEntry::Dir) => !is_dir,
+                        None => false,
+                    }
+                };
+
+                for suffix in &base_dirs {
+                    let full = format!("{norm_from}/{suffix}");
+                    if !is_blocked_by_overlay(&full, true) {
+                        live_dirs.insert(suffix.clone());
+                    }
+                }
+                for suffix in &base_files {
+                    let full = format!("{norm_from}/{suffix}");
+                    if !is_blocked_by_overlay(&full, false) {
+                        let target = LocalCaps::resolve_confined(&self.base_root, ".", &full)?;
                         let len = fs::metadata(&target)?.len();
-                        live_files.insert(suffix.to_string(), (None, len, true));
+                        live_files.insert(suffix.clone(), (None, len));
                     }
                 }
                 for (path, entry) in &self.entries {
                     if let Some(suffix) = path.strip_prefix(&from_prefix) {
                         match entry {
                             OverlayEntry::File { hash, len } => {
-                                let in_base = self.base_has_file(path)?;
-                                live_files.insert(
-                                    suffix.to_string(),
-                                    (Some(hash.clone()), *len, in_base),
-                                );
+                                live_files.insert(suffix.to_string(), (Some(hash.clone()), *len));
+                                live_dirs.remove(suffix);
+                                let sub_prefix = format!("{suffix}/");
+                                live_dirs.retain(|d| !d.starts_with(&sub_prefix));
                             }
                             OverlayEntry::Dir => {
                                 live_dirs.insert(suffix.to_string());
+                                live_files.remove(suffix);
                             }
                             OverlayEntry::Tombstone => {
                                 live_files.remove(suffix);
+                                live_dirs.remove(suffix);
+                                let sub_prefix = format!("{suffix}/");
+                                live_files.retain(|k, _| !k.starts_with(&sub_prefix));
+                                live_dirs.retain(|d| !d.starts_with(&sub_prefix));
                             }
                         }
+                    }
+                }
+                // Clean up any replaced base-file -> overlay-dir `live_files` collisions.
+                let mut implied_dirs: BTreeSet<String> = live_dirs.clone();
+                for suffix in live_files.keys() {
+                    for anc in ancestors_of(suffix) {
+                        implied_dirs.insert(anc);
+                    }
+                }
+                for dir_suffix in &implied_dirs {
+                    live_files.remove(dir_suffix);
+                    for anc in ancestors_of(dir_suffix) {
+                        live_files.remove(&anc);
                     }
                 }
 
@@ -1128,7 +1216,12 @@ impl OverlayFs {
                             "cannot rename directory `{from}` containing denied paths"
                         )));
                     }
-                    for suffix in live_files.keys().chain(live_dirs.iter()) {
+                    for suffix in live_files
+                        .keys()
+                        .chain(live_dirs.iter())
+                        .chain(base_files.iter())
+                        .chain(base_dirs.iter())
+                    {
                         let old_rel = join_norm(&norm_from, suffix);
                         let new_rel = join_norm(&norm_to, suffix);
                         self.check_write_path(&old_rel, Some(g))?;
@@ -1141,7 +1234,7 @@ impl OverlayFs {
                 let mut base_files_to_read: Vec<(String, String)> = Vec::new();
                 let mut staged_base_bytes: Vec<(String, Vec<u8>)> = Vec::new();
 
-                // Remove/tombstone old entries under `norm_from`.
+                // Remove old entries under `norm_from` and tombstone `norm_from` + all base descendants.
                 let keys_under_from: Vec<String> = next_entries
                     .keys()
                     .filter(|k| *k == &norm_from || k.starts_with(&from_prefix))
@@ -1150,19 +1243,27 @@ impl OverlayFs {
                 for k in keys_under_from {
                     next_entries.remove(&k);
                 }
-                for (suffix, (_, _, in_base)) in &live_files {
-                    if *in_base {
+                if base_has_from {
+                    next_entries.insert(norm_from.clone(), OverlayEntry::Tombstone);
+                    for suffix in &base_dirs {
+                        next_entries.insert(format!("{norm_from}/{suffix}"), OverlayEntry::Tombstone);
+                    }
+                    for suffix in &base_files {
                         next_entries.insert(format!("{norm_from}/{suffix}"), OverlayEntry::Tombstone);
                     }
                 }
 
-                // Place destination directory & children.
+                // Place destination directory & children (promoting any tombstoned ancestors along destination).
+                promote_tombstoned_ancestors_in(&mut next_entries, &norm_to);
                 next_entries.insert(norm_to.clone(), OverlayEntry::Dir);
                 for suffix in &live_dirs {
-                    next_entries.insert(format!("{norm_to}/{suffix}"), OverlayEntry::Dir);
+                    let dst_dir = format!("{norm_to}/{suffix}");
+                    promote_tombstoned_ancestors_in(&mut next_entries, &dst_dir);
+                    next_entries.insert(dst_dir, OverlayEntry::Dir);
                 }
-                for (suffix, (existing_hash, len, _)) in &live_files {
+                for (suffix, (existing_hash, len)) in &live_files {
                     let dst_path = format!("{norm_to}/{suffix}");
+                    promote_tombstoned_ancestors_in(&mut next_entries, &dst_path);
                     if let Some(h) = existing_hash {
                         next_entries.insert(
                             dst_path,
@@ -1176,10 +1277,14 @@ impl OverlayFs {
                     }
                 }
 
-                if next_entries.len() + base_files_to_read.len() > self.max_entries {
+                let extra_entries = base_files_to_read
+                    .iter()
+                    .filter(|(_, dst)| !next_entries.contains_key(dst))
+                    .count();
+                if next_entries.len() + extra_entries > self.max_entries {
                     return Err(TineError::Limit(format!(
                         "overlay entry limit exceeded: {} > {}",
-                        next_entries.len() + base_files_to_read.len(),
+                        next_entries.len() + extra_entries,
                         self.max_entries
                     )));
                 }
@@ -1438,12 +1543,140 @@ impl OverlayFs {
     }
 
     fn promote_tombstoned_ancestors(&mut self, norm_path: &str) {
-        for anc in ancestors_of(norm_path) {
-            if matches!(self.entries.get(&anc), Some(OverlayEntry::Tombstone)) {
-                self.entries.insert(anc, OverlayEntry::Dir);
+        promote_tombstoned_ancestors_in(&mut self.entries, norm_path);
+    }
+}
+
+fn promote_tombstoned_ancestors_in(entries: &mut BTreeMap<String, OverlayEntry>, norm_path: &str) {
+    for anc in ancestors_of(norm_path) {
+        if matches!(entries.get(&anc), Some(OverlayEntry::Tombstone)) {
+            entries.insert(anc, OverlayEntry::Dir);
+        }
+    }
+}
+
+fn validate_manifest_consistency(
+    entries: &BTreeMap<String, OverlayEntry>,
+) -> std::result::Result<(), String> {
+    for (path, entry) in entries {
+        if matches!(entry, OverlayEntry::File { .. } | OverlayEntry::Dir) {
+            for anc in ancestors_of(path) {
+                match entries.get(&anc) {
+                    Some(OverlayEntry::File { .. }) => {
+                        return Err(format!(
+                            "inconsistent manifest: live entry `{path}` lies beneath file `{anc}`"
+                        ));
+                    }
+                    Some(OverlayEntry::Tombstone) => {
+                        return Err(format!(
+                            "inconsistent manifest: live entry `{path}` lies beneath tombstone `{anc}`"
+                        ));
+                    }
+                    Some(OverlayEntry::Dir) | None => {}
+                }
             }
         }
     }
+    Ok(())
+}
+
+fn collect_subtree_confined(
+    root: &Path,
+    subtree_root: &Path,
+    dir: &Path,
+    active_ancestors: &mut std::collections::HashSet<PathBuf>,
+    out_files: &mut BTreeSet<String>,
+    out_dirs: &mut BTreeSet<String>,
+) -> Result<()> {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return Ok(());
+    };
+    if !canon_dir.starts_with(root) || !active_ancestors.insert(canon_dir.clone()) {
+        return Ok(());
+    }
+    let res = (|| -> Result<()> {
+        let mut dir_entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        dir_entries.sort_by_key(|e| e.file_name());
+        for entry in dir_entries {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(rel_p) = path.strip_prefix(subtree_root) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || rel == "." {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(root) {
+                    continue;
+                }
+                if canon.is_dir() {
+                    out_dirs.insert(rel);
+                    collect_subtree_confined(
+                        root,
+                        subtree_root,
+                        &path,
+                        active_ancestors,
+                        out_files,
+                        out_dirs,
+                    )?;
+                } else if canon.is_file() {
+                    out_files.insert(rel);
+                }
+            } else if meta.is_dir() {
+                out_dirs.insert(rel);
+                collect_subtree_confined(
+                    root,
+                    subtree_root,
+                    &path,
+                    active_ancestors,
+                    out_files,
+                    out_dirs,
+                )?;
+            } else if meta.is_file() {
+                out_files.insert(rel);
+            }
+        }
+        Ok(())
+    })();
+    active_ancestors.remove(&canon_dir);
+    res
+}
+
+fn verify_no_symlinks_in_chain(base: &Path, joined: &Path) -> Result<()> {
+    let rel = joined
+        .strip_prefix(base)
+        .map_err(|_| TineError::PermissionDenied("path outside commit target".into()))?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(TineError::PermissionDenied(format!(
+                        "refusing to traverse or modify symlink `{}`",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Validates and applies an [`OverlayManifest`] into `target_dir` using `store`.
@@ -1459,14 +1692,13 @@ pub fn commit_manifest_to(
         )));
     }
     let canon_target = canonicalize_dir(target_dir, "commit target")?;
+    validate_manifest_consistency(&manifest.entries).map_err(TineError::InvalidInput)?;
 
-    // Phase 1: validate paths, confinement, blobs, and lengths before mutating disk.
-    enum PlannedOp {
-        Dir(PathBuf),
-        Write(PathBuf, Vec<u8>),
-        Remove(PathBuf),
-    }
-    let mut plan = Vec::with_capacity(manifest.entries.len());
+    // Validation & planning phase before mutating disk.
+    let mut removals: Vec<(usize, String, PathBuf)> = Vec::new();
+    let mut explicit_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     for (path, entry) in &manifest.entries {
         let norm = validate_relative_path(path)?;
@@ -1476,8 +1708,16 @@ pub fn commit_manifest_to(
             )));
         }
         let confined = LocalCaps::resolve_confined(&canon_target, ".", path)?;
+        verify_no_symlinks_in_chain(&canon_target, &confined)?;
+
         match entry {
-            OverlayEntry::Dir => plan.push(PlannedOp::Dir(confined)),
+            OverlayEntry::Dir => {
+                explicit_dirs.insert(norm.clone());
+                all_dirs.insert(norm.clone());
+                for anc in ancestors_of(&norm) {
+                    all_dirs.insert(anc);
+                }
+            }
             OverlayEntry::File { hash, len } => {
                 let bytes = store.get(hash)?;
                 if bytes.len() as u64 != *len {
@@ -1486,78 +1726,109 @@ pub fn commit_manifest_to(
                         bytes.len()
                     )));
                 }
-                plan.push(PlannedOp::Write(confined, bytes));
+                for anc in ancestors_of(&norm) {
+                    all_dirs.insert(anc);
+                }
+                files.push((confined, bytes));
             }
             OverlayEntry::Tombstone => {
-                if confined.exists() {
-                    let meta = fs::symlink_metadata(&confined)?;
-                    if meta.is_dir() {
-                        return Err(TineError::InvalidInput(format!(
-                            "cannot apply file tombstone to directory `{}`",
-                            confined.display()
-                        )));
-                    }
-                }
-                plan.push(PlannedOp::Remove(confined));
+                let depth = norm.split('/').count();
+                removals.push((depth, norm, confined));
             }
         }
     }
 
-    // Phase 2: apply directories, writes, and file removals.
     let mut stats = CommitStats {
         files_written: 0,
         dirs_created: 0,
         files_removed: 0,
     };
 
-    for op in &plan {
-        if let PlannedOp::Dir(dir) = op
-            && !dir.is_dir()
-        {
-            fs::create_dir_all(dir)?;
-            stats.dirs_created += 1;
-        }
-    }
-    for op in &plan {
-        if let PlannedOp::Write(dst, bytes) = op {
-            if let Some(parent) = dst.parent() {
-                let rel_parent = parent
-                    .strip_prefix(&canon_target)
-                    .map_err(|_| TineError::PermissionDenied("parent escapes commit target".into()))?;
-                if !rel_parent.as_os_str().is_empty() {
-                    let rel_str = rel_parent.to_string_lossy().replace('\\', "/");
-                    let _ = LocalCaps::resolve_confined(&canon_target, ".", &rel_str)?;
+    // Phase 1: Removals FIRST, deepest-first (regular files & empty directories).
+    removals.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, dst) in removals {
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(TineError::PermissionDenied(format!(
+                        "refusing to delete symlink `{}`",
+                        dst.display()
+                    )));
                 }
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(dst, bytes)?;
-            stats.files_written += 1;
-        }
-    }
-    for op in &plan {
-        if let PlannedOp::Remove(dst) = op {
-            match fs::symlink_metadata(dst) {
-                Ok(meta) => {
-                    if meta.is_dir() {
-                        return Err(TineError::InvalidInput(format!(
-                            "refusing to delete directory via file tombstone: {}",
-                            dst.display()
-                        )));
-                    }
-                    fs::remove_file(dst)?;
+                if meta.is_dir() {
+                    fs::remove_dir(&dst)?;
+                } else {
+                    fs::remove_file(&dst)?;
                     stats.files_removed += 1;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e.into()),
         }
+    }
+
+    // Phase 2: Dirs SECOND, shallowest-first (removing colliding regular files before mkdir).
+    let mut sorted_dirs: Vec<String> = all_dirs.into_iter().collect();
+    sorted_dirs.sort_by(|a, b| a.split('/').count().cmp(&b.split('/').count()).then_with(|| a.cmp(b)));
+    for rel_dir in sorted_dirs {
+        let dir_path = canon_target.join(&rel_dir);
+        match fs::symlink_metadata(&dir_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(TineError::PermissionDenied(format!(
+                        "refusing to traverse or replace symlink `{}`",
+                        dir_path.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    fs::remove_file(&dir_path)?;
+                    fs::create_dir(&dir_path)?;
+                    if explicit_dirs.contains(&rel_dir) {
+                        stats.dirs_created += 1;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir_path)?;
+                if explicit_dirs.contains(&rel_dir) {
+                    stats.dirs_created += 1;
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Phase 3: Files THIRD (removing empty colliding directory before write).
+    for (dst, bytes) in files {
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(TineError::PermissionDenied(format!(
+                        "refusing to overwrite symlink `{}`",
+                        dst.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    fs::remove_dir(&dst)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        fs::write(&dst, bytes)?;
+        stats.files_written += 1;
     }
 
     Ok(stats)
 }
 
-/// Resolves opt-in `vc.read` object-id replay entries (`{ "object_id": "blake3:..." }`) against a
-/// content-addressed [`OverlayBlobStore`], returning `TineError::NotFound` if any object was purged.
+/// Resolves opt-in `vc.read` (`{ "object_id": "blake3:..." }`) and `vc.commit`
+/// (`edits[*].content_object_id`) replay entries against a content-addressed [`OverlayBlobStore`],
+/// returning `TineError::NotFound` if any object was purged.
 pub fn hydrate_vc_replay_log(log: &HostCallLog, store: &dyn OverlayBlobStore) -> Result<HostCallLog> {
     let mut out = log.clone();
     for rec in &mut out.records {
@@ -1576,6 +1847,30 @@ pub fn hydrate_vc_replay_log(log: &HostCallLog, store: &dyn OverlayBlobStore) ->
             })?;
             let byte_vals: Vec<Value> = bytes.into_iter().map(|b| Value::Int(b as i64)).collect();
             map.insert("bytes".to_string(), Value::Array(byte_vals));
+        }
+        if rec.capability == "vc"
+            && rec.method == "commit"
+            && let Value::Object(ref mut args_map) = rec.args
+            && let Some(Value::Array(edits)) = args_map.get_mut("edits")
+        {
+            for edit in edits {
+                if let Value::Object(edit_map) = edit
+                    && edit_map.get("content").is_none_or(|c| c.is_null())
+                    && let Some(Value::String(oid)) = edit_map.get("content_object_id").cloned()
+                {
+                    validate_blake3_hash(&oid)?;
+                    let bytes = store.get(&oid).map_err(|err| match err {
+                        TineError::NotFound(_) => TineError::NotFound(format!(
+                            "vc commit replay object `{oid}` was purged or missing"
+                        )),
+                        other => other,
+                    })?;
+                    let byte_vals: Vec<Value> =
+                        bytes.into_iter().map(|b| Value::Int(b as i64)).collect();
+                    edit_map.remove("content_object_id");
+                    edit_map.insert("content".to_string(), Value::Array(byte_vals));
+                }
+            }
         }
     }
     Ok(out)

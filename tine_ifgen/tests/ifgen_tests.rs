@@ -405,6 +405,11 @@ fn generated_erlang_and_doc_cover_all_capabilities() {
     let doc = fs::read_to_string(temp.path().join(GENERATED_TOOL_DOC_REL_PATH)).unwrap();
     assert!(doc.contains("use tine_std::prelude::*;"));
     assert!(doc.contains("pub async fn run(cx: Cx) -> Result<()>"));
+    assert!(doc.contains("`parent_dir`"));
+    assert!(doc.contains("`assert_matches!`"));
+    assert!(doc.contains("`Future` and `IntoFuture` are not in the prelude"));
+    assert!(doc.contains("Read-only local workspace directory capability"));
+    assert!(doc.contains("Read-write scratch directory capability"));
     for snippet in [
         "`cx.repo`",
         "`cx.work`",

@@ -65,13 +65,8 @@ pub fn is_irrefutable(
     if is_uninhabited(scrutinee_ty, structs, enums, 0) {
         return true;
     }
-    if let CheckedPatKind::CapStruct { fields, .. } = &pat.kind {
-        return fields
-            .iter()
-            .all(|(_, p)| is_irrefutable(p, &p.ty, structs, enums));
-    }
     let mut matrix = Vec::new();
-    expand_or_rows(pat, &mut matrix);
+    expand_or_rows(pat, structs, enums, &mut matrix);
     find_missing_witness(&matrix, std::slice::from_ref(scrutinee_ty), structs, enums, 0).is_none()
 }
 
@@ -90,7 +85,7 @@ pub fn check_match_exhaustiveness(
             // Guarded arms cannot guarantee coverage.
             continue;
         }
-        expand_or_rows(&arm.pat, &mut matrix);
+        expand_or_rows(&arm.pat, structs, enums, &mut matrix);
     }
 
     if let Some(witness) = find_missing_witness(&matrix, std::slice::from_ref(scrutinee_ty), structs, enums, 0) {
@@ -110,6 +105,11 @@ enum PatCell {
     Wild,
     Bool(bool),
     Product(Vec<PatCell>),
+    FixedSeq(Vec<PatCell>),
+    RestSeq {
+        prefix: Vec<PatCell>,
+        suffix: Vec<PatCell>,
+    },
     Variant {
         idx: usize,
         args: Vec<PatCell>,
@@ -118,8 +118,13 @@ enum PatCell {
     Or(Vec<PatCell>),
 }
 
-fn expand_or_rows(pat: &CheckedPat, out: &mut Vec<Vec<PatCell>>) {
-    let cell = pat_to_cell(pat);
+fn expand_or_rows(
+    pat: &CheckedPat,
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+    out: &mut Vec<Vec<PatCell>>,
+) {
+    let cell = pat_to_cell(pat, structs, enums);
     match cell {
         PatCell::Or(alts) => {
             for a in alts {
@@ -130,7 +135,47 @@ fn expand_or_rows(pat: &CheckedPat, out: &mut Vec<Vec<PatCell>>) {
     }
 }
 
-fn pat_to_cell(pat: &CheckedPat) -> PatCell {
+fn seq_to_cell(
+    elems: &[CheckedPat],
+    is_tuple_fixed_fallback: bool,
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+) -> PatCell {
+    if let Some(rest_pos) = elems
+        .iter()
+        .position(|p| matches!(p.kind, CheckedPatKind::Rest))
+    {
+        let prefix = elems[..rest_pos]
+            .iter()
+            .map(|p| pat_to_cell(p, structs, enums))
+            .collect();
+        let suffix = elems[rest_pos + 1..]
+            .iter()
+            .map(|p| pat_to_cell(p, structs, enums))
+            .collect();
+        PatCell::RestSeq { prefix, suffix }
+    } else if is_tuple_fixed_fallback {
+        PatCell::Product(
+            elems
+                .iter()
+                .map(|p| pat_to_cell(p, structs, enums))
+                .collect(),
+        )
+    } else {
+        PatCell::FixedSeq(
+            elems
+                .iter()
+                .map(|p| pat_to_cell(p, structs, enums))
+                .collect(),
+        )
+    }
+}
+
+fn pat_to_cell(
+    pat: &CheckedPat,
+    structs: &[CheckedStruct],
+    enums: &[CheckedEnum],
+) -> PatCell {
     match &pat.kind {
         CheckedPatKind::Wildcard | CheckedPatKind::Rest => PatCell::Wild,
         CheckedPatKind::Binding { subpat: None, .. } => PatCell::Wild,
@@ -138,14 +183,12 @@ fn pat_to_cell(pat: &CheckedPat) -> PatCell {
             subpat: Some(inner),
             ..
         }
-        | CheckedPatKind::Ref { pat: inner, .. } => pat_to_cell(inner),
+        | CheckedPatKind::Ref { pat: inner, .. } => pat_to_cell(inner, structs, enums),
         CheckedPatKind::Lit { lit } => match lit {
             crate::hir::CheckedLit::Bool(b) => PatCell::Bool(*b),
             _ => PatCell::OpaqueLit,
         },
-        CheckedPatKind::Tuple(elems) => {
-            PatCell::Product(elems.iter().map(pat_to_cell).collect())
-        }
+        CheckedPatKind::Tuple(elems) => seq_to_cell(elems, true, structs, enums),
         CheckedPatKind::Struct {
             struct_id: _,
             fields,
@@ -156,14 +199,20 @@ fn pat_to_cell(pat: &CheckedPat) -> PatCell {
             let mut cells = vec![PatCell::Wild; max_idx];
             for (idx, p) in fields {
                 if *idx < cells.len() {
-                    cells[*idx] = pat_to_cell(p);
+                    cells[*idx] = pat_to_cell(p, structs, enums);
                 }
             }
             PatCell::Product(cells)
         }
-        CheckedPatKind::CapStruct { .. } => {
-            // Treat cap structs matched by partial fields as wildcards unless nested.
-            PatCell::Product(Vec::new())
+        CheckedPatKind::CapStruct { fields, .. } => {
+            if fields
+                .iter()
+                .all(|(_, p)| is_irrefutable(p, &p.ty, structs, enums))
+            {
+                PatCell::Wild
+            } else {
+                PatCell::OpaqueLit
+            }
         }
         CheckedPatKind::EnumVariant {
             variant_idx,
@@ -174,7 +223,7 @@ fn pat_to_cell(pat: &CheckedPat) -> PatCell {
             let mut args = vec![PatCell::Wild; max_idx];
             for (idx, p) in fields {
                 if *idx < args.len() {
-                    args[*idx] = pat_to_cell(p);
+                    args[*idx] = pat_to_cell(p, structs, enums);
                 }
             }
             PatCell::Variant {
@@ -184,11 +233,19 @@ fn pat_to_cell(pat: &CheckedPat) -> PatCell {
         }
         CheckedPatKind::BuiltinVariant { kind, fields, .. } => {
             let idx = builtin_variant_index(kind);
-            let args = fields.iter().map(|(_, p)| pat_to_cell(p)).collect();
+            let args = fields
+                .iter()
+                .map(|(_, p)| pat_to_cell(p, structs, enums))
+                .collect();
             PatCell::Variant { idx, args }
         }
-        CheckedPatKind::Or(alts) => PatCell::Or(alts.iter().map(pat_to_cell).collect()),
-        CheckedPatKind::Slice(_) | CheckedPatKind::Range { .. } => PatCell::OpaqueLit,
+        CheckedPatKind::Or(alts) => PatCell::Or(
+            alts.iter()
+                .map(|p| pat_to_cell(p, structs, enums))
+                .collect(),
+        ),
+        CheckedPatKind::Slice(elems) => seq_to_cell(elems, false, structs, enums),
+        CheckedPatKind::Range { .. } => PatCell::OpaqueLit,
     }
 }
 
@@ -264,6 +321,7 @@ fn ctor_space(
         CheckedTy::Unit => CtorSpace::Product(Vec::new()),
         CheckedTy::Bool => CtorSpace::Bool,
         CheckedTy::Tuple(elems) => CtorSpace::Product(elems.clone()),
+        CheckedTy::Array { elem, len } => CtorSpace::Product(vec![(**elem).clone(); *len]),
         CheckedTy::Struct(sid) => {
             if let Some(s) = structs.get(sid.0) {
                 match &s.kind {
@@ -463,6 +521,21 @@ fn find_missing_witness(
                         new_row.extend_from_slice(&row[1..]);
                         sub.push(new_row);
                     }
+                    PatCell::FixedSeq(cells) if cells.len() == arity => {
+                        let mut new_row = Vec::with_capacity(arity + row.len() - 1);
+                        new_row.extend(cells.iter().cloned());
+                        new_row.extend_from_slice(&row[1..]);
+                        sub.push(new_row);
+                    }
+                    PatCell::RestSeq { prefix, suffix } if prefix.len() + suffix.len() <= arity => {
+                        let middle = arity - prefix.len() - suffix.len();
+                        let mut new_row = Vec::with_capacity(arity + row.len() - 1);
+                        new_row.extend(prefix.iter().cloned());
+                        new_row.extend(std::iter::repeat_n(PatCell::Wild, middle));
+                        new_row.extend(suffix.iter().cloned());
+                        new_row.extend_from_slice(&row[1..]);
+                        sub.push(new_row);
+                    }
                     PatCell::Wild => {
                         let mut new_row = vec![PatCell::Wild; arity];
                         new_row.extend_from_slice(&row[1..]);
@@ -520,8 +593,14 @@ fn find_missing_witness(
         CtorSpace::Infinite => {
             let mut sub = Vec::new();
             for row in &matrix {
-                if matches!(row[0], PatCell::Wild) {
-                    sub.push(row[1..].to_vec());
+                match &row[0] {
+                    PatCell::Wild => sub.push(row[1..].to_vec()),
+                    PatCell::RestSeq { prefix, suffix }
+                        if prefix.is_empty() && suffix.is_empty() =>
+                    {
+                        sub.push(row[1..].to_vec());
+                    }
+                    _ => {}
                 }
             }
             if sub.is_empty() {

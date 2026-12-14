@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use tine_bench::{
-    BenchReport, CheckerSpec, collect_work_files, discover_fixtures, estimate_tokens,
-    load_fixture, render_markdown, run_suite, validate_checker,
+    BenchReport, CheckerContentSpec, CheckerSpec, collect_work_files, discover_fixtures,
+    estimate_tokens, load_fixture, render_markdown, run_suite, validate_checker,
 };
 
 fn workspace_fixtures_dir() -> PathBuf {
@@ -28,7 +28,7 @@ fn token_estimator_and_checker_validation() {
         work_files_exist: vec!["out/report.json".to_string()],
         work_file_contains: BTreeMap::from([(
             "out/report.json".to_string(),
-            "\"ok\":true".to_string(),
+            CheckerContentSpec::Single("\"ok\":true".to_string()),
         )]),
     };
 
@@ -93,9 +93,9 @@ fn full_55_fixture_suite_parity_and_report() {
     );
 
     // Check target summary and fuel profiles
-    assert!(report.section7_target.meets_check_target_ge_85pct);
-    assert!(report.section7_target.within_5pp_of_rustc);
-    assert!(report.section7_target.overall_passed);
+    assert!(report.target_check.meets_check_target_ge_85pct);
+    assert!(report.target_check.within_5pp_of_rustc);
+    assert!(report.target_check.overall_passed);
     let pure_profiles: Vec<_> = report
         .fuel_profiles
         .iter()
@@ -111,6 +111,8 @@ fn full_55_fixture_suite_parity_and_report() {
 
     // Check report JSON roundtrip and Markdown rendering
     let json = serde_json::to_string_pretty(&report).expect("serialize BenchReport");
+    assert!(json.contains("\"target_check\""));
+    assert!(!json.contains("\"section7_target\""));
     let roundtrip: BenchReport = serde_json::from_str(&json).expect("deserialize BenchReport");
     assert_eq!(roundtrip.total_tasks, 55);
     assert_eq!(roundtrip.runner_summaries.len(), 2);
@@ -118,6 +120,7 @@ fn full_55_fixture_suite_parity_and_report() {
     assert_eq!(roundtrip.fuel_profiles.len(), 55);
 
     let md = render_markdown(&report);
+    assert!(md.contains("## Target Check"));
     assert!(md.contains("55/55"));
     assert!(md.contains("pure_compute"));
     assert!(md.contains("task_01_sql_audit"));
@@ -178,10 +181,113 @@ pub async fn run(cx: Cx) -> Result<()> {
     assert_eq!(report.tasks.len(), 1);
     assert!(report.tasks[0].tine_vm.pass);
     assert!(report.tasks[0].tine_rustc.is_none());
-    assert!(report.section7_target.overall_passed);
+    assert!(report.target_check.overall_passed);
 
     // Missing fixtures dir error
     assert!(run_suite(&tmp.path().join("does_not_exist"), false).is_err());
+}
+
+#[test]
+fn checker_spec_multiple_substrings_and_deny_unknown_fields() {
+    // 1. `CheckerSpec` supports `work_file_contains` arrays (`CheckerContentSpec::Multiple`).
+    let parsed: CheckerSpec = serde_json::from_value(serde_json::json!({
+        "stdout_contains": ["done"],
+        "work_files_exist": ["out.txt"],
+        "work_file_contains": {
+            "out.txt": ["a", "b"]
+        }
+    }))
+    .expect("deserialize CheckerSpec with multiple substrings");
+    assert_eq!(
+        parsed.work_file_contains.get("out.txt"),
+        Some(&CheckerContentSpec::Multiple(vec![
+            "a".to_string(),
+            "b".to_string()
+        ]))
+    );
+
+    let work_ok = BTreeMap::from([("out.txt".to_string(), b"prefix a middle b suffix".to_vec())]);
+    let pass = validate_checker(&parsed, "done\n", &work_ok);
+    assert!(pass.passed, "expected pass, got {:?}", pass.failures);
+
+    let work_partial = BTreeMap::from([("out.txt".to_string(), b"only a here".to_vec())]);
+    let partial_fail = validate_checker(&parsed, "done\n", &work_partial);
+    assert!(!partial_fail.passed);
+    assert_eq!(partial_fail.failures.len(), 1);
+    assert!(
+        partial_fail.failures[0].contains("\"b\""),
+        "expected failure mentioning missing substring \"b\", got {:?}",
+        partial_fail.failures
+    );
+
+    let missing_fail = validate_checker(&parsed, "done\n", &BTreeMap::new());
+    assert!(!missing_fail.passed);
+    assert_eq!(missing_fail.failures.len(), 2);
+
+    // 2. `CheckerSpec` rejects unknown keys (`#[serde(deny_unknown_fields)]`).
+    let err = serde_json::from_str::<CheckerSpec>(
+        r#"{"stdout_contains": [], "bogus_checker_key": true}"#,
+    )
+    .expect_err("unknown field inside checker should be rejected");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "unexpected error: {err}"
+    );
+
+    // 3. `load_fixture` accepts array `work_file_contains` and rejects unknown `"checker"` keys.
+    let tmp = TempDir::new().unwrap();
+    let suite_dir = tmp.path().join("suite");
+    let task_dir = suite_dir.join("task_01_multi");
+    fs::create_dir_all(task_dir.join("repo")).unwrap();
+    fs::write(task_dir.join("repo/input.txt"), "a and b").unwrap();
+    fs::write(
+        task_dir.join("fixture.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "id": "multi_check",
+            "category": "coordination",
+            "prompt": "test multi",
+            "allow_exec": false,
+            "checker": {
+                "stdout_contains": ["ok"],
+                "work_files_exist": ["out.txt"],
+                "work_file_contains": {
+                    "out.txt": ["a", "b"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        task_dir.join("solution.rs"),
+        r#"use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let txt = cx.repo.read_to_string("input.txt").await?;
+    cx.work.write("out.txt", &txt).await?;
+    println!("ok");
+    Ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    let report = run_suite(&suite_dir, false).expect("run_suite with multi work_file_contains");
+    assert!(report.tasks[0].tine_vm.pass);
+    assert!(report.target_check.overall_passed);
+
+    let bad_dir = tmp.path().join("bad_checker");
+    fs::create_dir_all(bad_dir.join("repo")).unwrap();
+    fs::write(bad_dir.join("solution.rs"), "").unwrap();
+    fs::write(
+        bad_dir.join("fixture.json"),
+        r#"{"id":"bad","checker":{"stdout_contains":[],"unexpected_key":1}}"#,
+    )
+    .unwrap();
+    let load_err = load_fixture(&bad_dir).expect_err("load_fixture must reject unknown checker key");
+    assert!(
+        load_err.to_string().contains("unknown field"),
+        "unexpected load_fixture error: {load_err}"
+    );
 }
 
 fn tmp_noop_path() -> &'static Path {

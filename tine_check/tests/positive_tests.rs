@@ -984,4 +984,351 @@ fn check_dyn_fn() -> i64 {
     assert_ok(src, lib_opts());
 }
 
+#[test]
+fn b1_to_b12_positive_regressions() {
+    // B1: cross-module pub access + child reading ancestor private helper
+    let b1_src = r#"
+use tine_std::prelude::*;
+
+mod inner {
+    pub struct PubBox { pub val: i32 }
+    pub enum PubChoice { A(i32), B }
+    pub type PubInt = i32;
+    pub trait PubShow { fn show(&self) -> i32; }
+    pub const PUB_VAL: i32 = 7;
+    impl PubBox {
+        pub fn get(&self) -> i32 { self.val }
+    }
+    impl PubShow for PubBox {
+        fn show(&self) -> i32 { self.val }
+    }
+    pub fn make_box(v: PubInt) -> PubBox { PubBox { val: v } }
+}
+
+mod parent {
+    fn secret_val() -> i32 { 42 }
+    pub mod child {
+        pub fn read_parent() -> i32 { super::secret_val() }
+    }
+}
+
+use inner::*;
+
+fn use_b1() -> i32 {
+    let b = make_box(PUB_VAL);
+    let _c = PubChoice::A(b.get());
+    b.show() + parent::child::read_parent()
+}
+"#;
+    assert_ok(b1_src, lib_opts());
+
+    // B2 + B5: nested/compound closures + generic FnOnce + FnMut closure calls + ClosureId remapping
+    let b2_b5_src = r#"
+use tine_std::prelude::*;
+
+fn apply_once<F: FnOnce() -> usize>(f: F) -> usize {
+    f()
+}
+
+fn make_pair_closures(n: i32) -> (Option<i32>, (i32, i32)) {
+    let f = || n + 1;
+    let g = || n + 2;
+    let opt = Some(|| f() + g());
+    let _ = opt.map(|c| c());
+    (Some(f()), (f(), g()))
+}
+
+fn nested_closures() -> i32 {
+    let mut x = 0i32;
+    let mut inc = |d: i32| { x += d; x };
+    let a = inc(3);
+    let b = inc(4);
+    let s = String::from("owned");
+    let once_res = apply_once(|| s.len());
+    let wrapped = Some(|v: i32| v * 2);
+    let c = wrapped.map(|cb| cb(a + b)).unwrap_or(0);
+    let _ = make_pair_closures(1);
+    c + once_res as i32
+}
+"#;
+    let b2_out = assert_ok(b2_b5_src, lib_opts());
+    assert!(
+        !b2_out.program.closures.is_empty(),
+        "expected lowered closures in program"
+    );
+
+    // B3: diverging branch keeps init; mutable MaybeInit reassignable; PartialMoved unaffected field
+    let b3_src = r#"
+struct PairStr { a: String, b: String }
+
+fn b3_ok(cond: bool, p: PairStr) -> (i32, String) {
+    let x: i32;
+    if cond {
+        return (0, p.b);
+    } else {
+        x = 10;
+    }
+    let mut y: i32;
+    if cond {
+        y = 1;
+    }
+    y = 2;
+    let _moved_a = p.a;
+    (x + y, p.b)
+}
+"#;
+    assert_ok(b3_src, lib_opts());
+
+    // B4: two-phase borrow v.push(v.len()), shared closure args, scoped container borrow dropped in time
+    let b4_src = r#"
+use tine_std::prelude::*;
+
+fn pair_fn<A: Fn() -> usize, B: Fn() -> usize>(a: A, b: B) -> usize {
+    a() + b()
+}
+
+fn b4_ok() -> usize {
+    let mut v = vec![10usize, 20];
+    v.push(v.len());
+    let shared_caps = pair_fn(|| v.len(), || v.len());
+    let x = 5i32;
+    let y = {
+        let mut refs = Vec::new();
+        refs.push(&x);
+        refs.len()
+    };
+    let mut z = x;
+    z += 1;
+    v.len() + shared_caps + y + (z as usize)
+}
+"#;
+    assert_ok(b4_src, lib_opts());
+
+    // B5: uncalled generic template with concrete structs before it
+    let b5_src = r#"
+struct ConcreteFirst { x: i32 }
+struct GenericWrap<T> { inner: T }
+enum GenericChoice<T> { One(T), Two(T) }
+
+fn uncalled_generic<T>(w: GenericWrap<T>, c: GenericChoice<T>) -> T {
+    let GenericWrap { inner } = w;
+    let _ = inner;
+    match c {
+        GenericChoice::One(v) => v,
+        GenericChoice::Two(v) => v,
+    }
+}
+
+fn run_concrete() -> i32 {
+    let cf = ConcreteFirst { x: 1 };
+    cf.x
+}
+"#;
+    assert_ok(b5_src, lib_opts());
+
+    // B6: asymmetric `!` and loop tails
+    let b6_src = r#"
+fn diverging_if(c: bool) -> i32 {
+    if c { return 99; } else { 1 }
+}
+
+fn diverging_match(b: bool) -> i32 {
+    match b {
+        true => panic!("boom"),
+        false => 7,
+    }
+}
+
+fn loop_unit_tails(mut i: i32) {
+    loop {
+        if i <= 0 {
+            break;
+        }
+        i -= 1;
+    }
+    while i < 3 {
+        i += 1;
+        continue;
+    }
+    if i > 0 {
+        return;
+    }
+}
+"#;
+    assert_ok(b6_src, lib_opts());
+
+    // B7: TineJson f32/f64 + HashMap<String, V>, &mut Iter: Iterator, From<Vec<String>> for Value, generic From
+    let b7_src = r#"
+use tine_std::prelude::*;
+use tine_std::json::{to_json, Value};
+
+struct Wrap<T>(T);
+impl<T> From<T> for Wrap<T> {
+    fn from(v: T) -> Wrap<T> { Wrap(v) }
+}
+
+fn iter_sum<I: Iterator<Item = i32>>(it: I) -> i32 {
+    let mut total = 0i32;
+    for v in it {
+        total += v;
+    }
+    total
+}
+
+fn b7_ok() -> Result<Value> {
+    let _j32 = to_json(&1.5f32);
+    let _j64 = to_json(&2.5f64);
+    let mut hm: HashMap<String, i64> = HashMap::new();
+    hm.insert(String::from("k"), 42);
+    let _jmap = to_json(&hm);
+    let _jvec: Value = vec![String::from("a"), String::from("b")].into();
+    let _w: Wrap<i32> = Wrap::from(5i32);
+    let _w2: Wrap<String> = String::from("hi").into();
+
+    let mut it = 0..4i32;
+    let _s1 = iter_sum(&mut it);
+    for _rem in &mut it {}
+    Ok(Value::Null)
+}
+"#;
+    assert_ok(b7_src, lib_opts());
+
+    // B8: unified_diff_file, unified_diff_bytes, std::future::{Future, IntoFuture}
+    let b8_src = r#"
+use tine_std::prelude::*;
+use tine_std::diff::{unified_diff_file, unified_diff_bytes};
+use std::future::*;
+
+fn check_future_bound<F: Future<Output = i32>>(_f: F) {}
+fn check_into_future<F: IntoFuture<Output = Result<Report>>>(_f: F) {}
+
+fn b8_diff_ok() -> String {
+    let a = unified_diff_file(Some("hi\n"), Some("bye\n"), "a.txt");
+    let b = unified_diff_bytes(Some(b"hi"), Some(b"bye"), "b.bin");
+    format!("{a}{b}")
+}
+"#;
+    assert_ok(b8_src, lib_opts());
+
+    // B9: no InferTy::Error in builtins().free_fns
+    for (name, sig) in &tine_check::types::builtins().free_fns {
+        fn has_err(ty: &tine_check::types::InferTy) -> bool {
+            use tine_check::types::InferTy;
+            match ty {
+                InferTy::Error => true,
+                InferTy::Vec(t)
+                | InferTy::Option(t)
+                | InferTy::Box(t)
+                | InferTy::Future(t)
+                | InferTy::Slice(t) => has_err(t),
+                InferTy::Result { ok, err } => has_err(ok) || has_err(err),
+                InferTy::Tuple(ts) => ts.iter().any(has_err),
+                _ => false,
+            }
+        }
+        assert!(
+            !sig.params.iter().any(has_err) && !has_err(&sig.ret_ty),
+            "free_fns[{name}] unexpectedly contains InferTy::Error: {:?}",
+            sig
+        );
+    }
+
+    // B10: CapStruct (Metadata { .. }), fixed [T; N] patterns, tuple `..` rest patterns
+    let b10_src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let meta = cx.repo.metadata("foo.txt").await?;
+    let Metadata { is_file, .. } = meta;
+    let meta2 = cx.repo.metadata("bar.txt").await?;
+    let m2 = match meta2 {
+        Metadata { .. } => 1,
+    };
+    let arr: [i32; 3] = [1, 2, 3];
+    let [first, _mid, last] = arr;
+    let sum_match = match arr {
+        [0, ..] => 0,
+        [a, .., b] => a + b,
+    };
+    let tup = (true, String::from("skip"), 42i32, 9i32);
+    let (flag, .., tail) = tup;
+    let tup2 = (true, String::from("b"), 42i32, 9i32);
+    let tup_m = match tup2 {
+        (true, .., v) => v,
+        (false, .., v) => -v,
+    };
+    let slice: &[i32] = &arr;
+    let [..] = slice;
+    if is_file && flag {
+        println!("{} {} {} {} {}", m2, first + last, sum_match, tail, tup_m);
+    }
+    Ok(())
+}
+"#;
+    assert_ok(b10_src, CheckOptions::local());
+
+    // B11: Vec::<_>::new(), generic trait default method, specialized inherent impls, forward type alias
+    let b11_src = r#"
+use tine_std::prelude::*;
+
+type AliasFirst = AliasSecond;
+type AliasSecond = Vec<i32>;
+
+trait Transformer<T> {
+    fn pass(&self, v: T) -> T { v }
+}
+
+struct Holder<T>(T);
+impl<T> Holder<T> {
+    fn make(v: T) -> Self { Holder(v) }
+}
+impl Transformer<i32> for Holder<i32> {}
+impl<U> Transformer<U> for Holder<Option<U>> {}
+
+impl Holder<String> {
+    fn specialized(&self) -> usize { self.0.len() }
+}
+impl Holder<Vec<i32>> {
+    fn specialized(&self) -> usize { self.0.len() }
+}
+
+fn b11_ok() -> usize {
+    let mut v: AliasFirst = Vec::<_>::new();
+    v.push(10);
+    let h_int = Holder::make(5i32);
+    let _ = h_int.pass(12);
+    let h_opt = Holder::make(Some(3i32));
+    let _ = h_opt.pass(Some(4i32));
+    let h_str = Holder::make(String::from("abc"));
+    let h_vec = Holder::make(v);
+    h_str.specialized() + h_vec.specialized()
+}
+"#;
+    assert_ok(b11_src, lib_opts());
+
+    // B12: qualified builtin macros, Box::<dyn Trait>::new, local `use inner::*;`, valid format specs
+    let b12_src = r#"
+use tine_std::prelude::*;
+
+mod local_items {
+    pub trait Greeter { fn greet(&self) -> i32; }
+    pub struct Hello;
+    impl Greeter for Hello {
+        fn greet(&self) -> i32 { 7 }
+    }
+}
+
+use local_items::*;
+
+fn b12_ok() -> i32 {
+    let b = Box::<dyn Greeter>::new(Hello);
+    let v = tine_std::prelude::vec![1, 2, 3];
+    std::println!("{:?} {:>5.2}", v, 1.5f64);
+    core::assert_eq!(v.len(), 3);
+    b.greet()
+}
+"#;
+    assert_ok(b12_src, lib_opts());
+}
+
 
