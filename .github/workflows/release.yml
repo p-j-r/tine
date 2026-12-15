@@ -193,9 +193,6 @@ jobs:
           cp README.md "dist/${pkg_dir}/README.md"
           cp LICENSE-APACHE "dist/${pkg_dir}/LICENSE-APACHE"
           cp LICENSE-MIT "dist/${pkg_dir}/LICENSE-MIT"
-          cp DECISIONS.md "dist/${pkg_dir}/DECISIONS.md"
-          cp docs/wire-protocol.md "dist/${pkg_dir}/wire-protocol.md"
-          cp docs/wire-protocol.md "dist/${pkg_dir}/docs/wire-protocol.md"
           cp docs/tine-spec-v1.md "dist/${pkg_dir}/docs/tine-spec-v1.md"
           cp docs/bench-report.md "dist/${pkg_dir}/docs/bench-report.md"
           cp docs/generated/rust_tool_doc.md "dist/${pkg_dir}/rust_tool_doc.md"
@@ -218,10 +215,7 @@ jobs:
             "${pkg_dir}/README.md" \
             "${pkg_dir}/LICENSE-APACHE" \
             "${pkg_dir}/LICENSE-MIT" \
-            "${pkg_dir}/DECISIONS.md" \
-            "${pkg_dir}/wire-protocol.md" \
             "${pkg_dir}/rust_tool_doc.md" \
-            "${pkg_dir}/docs/wire-protocol.md" \
             "${pkg_dir}/docs/tine-spec-v1.md" \
             "${pkg_dir}/docs/bench-report.md" \
             "${pkg_dir}/docs/generated/rust_tool_doc.md" \
@@ -316,7 +310,7 @@ jobs:
             '' \
             '### Prebuilt Binaries' \
             '' \
-            'Each archive bundles `tine` (built with `tine_cli` default `sim` support for `--fixture` / `--vc`), `README.md`, `wire-protocol.md`, `rust_tool_doc.md`, `fixtures/task_01_sql_audit/`, and `fixtures/task_vc_demo/`.' \
+            'Each archive bundles `tine` (built with `tine_cli` default `sim` support for `--fixture` / `--vc`), `README.md`, `rust_tool_doc.md`, `fixtures/task_01_sql_audit/`, and `fixtures/task_vc_demo/`.' \
             '' \
             "${macos_note}" \
             '' \

@@ -39,7 +39,7 @@ cd tine-v0.3.1-<target>
 xattr -d com.apple.quarantine ./tine
 ```
 
-Each release archive is self-contained and bundles `tine`, this [`README.md`](README.md), [`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT), [`docs/wire-protocol.md`](docs/wire-protocol.md) (`wire-protocol.md`), [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md) (`rust_tool_doc.md`), [`fixtures/README.md`](fixtures/README.md), [`fixtures/task_01_sql_audit/`](fixtures/task_01_sql_audit), and [`fixtures/task_vc_demo/`](fixtures/task_vc_demo). Prebuilt binaries enable `sim` (`--fixture`, `--vc`, `tine resume`).
+Each release archive is self-contained and bundles `tine`, this [`README.md`](README.md), [`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT), [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md) (`rust_tool_doc.md`), [`fixtures/README.md`](fixtures/README.md), [`fixtures/task_01_sql_audit/`](fixtures/task_01_sql_audit), and [`fixtures/task_vc_demo/`](fixtures/task_vc_demo). Prebuilt binaries enable `sim` (`--fixture`, `--vc`, `tine resume`).
 
 ### From source
 
@@ -149,7 +149,7 @@ pub async fn run(cx: Cx) -> Result<()> {
 }
 ```
 
-While the agents work, the coordinator can be saved to bytes and resumed when their reports arrive (see [`docs/wire-protocol.md`](docs/wire-protocol.md) for the `snapshot` / `restore` / `resume` wire lifecycle). Outside a live host, `tine run --fixture` plays the agents' part with scripted replies, so the program runs as-is: `tine run fixtures/task_01_sql_audit/solution.rs --fixture fixtures/task_01_sql_audit` prints `2 of 4 modules flagged`.
+While the agents work, the coordinator can be saved to bytes and resumed when their reports arrive (using the `snapshot` / `restore` / `resume` lifecycle). Outside a live host, `tine run --fixture` plays the agents' part with scripted replies, so the program runs as-is: `tine run fixtures/task_01_sql_audit/solution.rs --fixture fixtures/task_01_sql_audit` prints `2 of 4 modules flagged`.
 
 ## Guarantees
 
@@ -292,10 +292,8 @@ Tine v0.3.0 runs as a pure interpreter-only bytecode VM (`tine_cli` is the sole 
 ## Documentation
 
 - [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md): generated `rust(code)` API and subset reference.
-- [`docs/wire-protocol.md`](docs/wire-protocol.md): concise `"eh-tine"` wire protocol reference (Canonical RFC 8949 CBOR `vsn: 2` / JSON `vsn: 1` framing, `--nouse-stdio`, `RawPayload`, `CapProfile`, `grant.fs`, strict reply validation, `fuel_exhausted`/`mem_exhausted` recovery, and Wot error mapping).
 - [`fixtures/README.md`](fixtures/README.md): the 56 fixtures (55 benchmark tasks + `task_vc_demo`), `fixture.json` schema, and `tine-dev fixture validate`.
 - [`docs/tine-spec-v1.md`](docs/tine-spec-v1.md): the v1 + v0.3.0 specification, with decisions on open questions.
-- [`DECISIONS.md`](DECISIONS.md): the decision and retirement log (including git archive restoration commands).
 - [`docs/bench-report.md`](docs/bench-report.md): benchmark results and fuel profiles.
 
 ## License

@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use tine_ifgen::{
-    CX_SOURCE_REL_PATH, CapRouting, GENERATED_CAPS_REL_PATH, GENERATED_ERLANG_REL_PATH,
-    GENERATED_TOOL_DOC_REL_PATH, ReceiverKind, WIRE_METHODS_BEGIN_MARKER, WIRE_METHODS_END_MARKER,
-    WIRE_PROTOCOL_REL_PATH, check_up_to_date, generate_all, parse_cx_file,
+    CX_SOURCE_REL_PATH, CapRouting, GENERATED_CAPS_REL_PATH, GENERATED_TOOL_DOC_REL_PATH,
+    ReceiverKind, WIRE_METHODS_BEGIN_MARKER, WIRE_METHODS_END_MARKER, WIRE_PROTOCOL_REL_PATH,
+    check_up_to_date, generate_all, generate_wire_doc, parse_cx_file, render_all,
     render_doc::{render_rust_tool_doc, render_rust_tool_doc_for_profile},
-    render_wire::{render_wire_methods_block, splice_wire_methods_doc},
+    render_wire::{
+        is_wire_methods_doc_up_to_date, render_wire_methods_block, splice_wire_methods_doc,
+    },
 };
 use tine_proto::CapProfile;
 
@@ -205,12 +207,12 @@ fn generate_temp_workspace_and_detect_stale_files() {
     let temp = setup_temp_workspace();
     let root = temp.path();
 
-    // Initially all 4 outputs are missing -> all 4 reported out-of-date.
+    // Initially all 2 tracked outputs are missing -> both reported out-of-date.
     let missing = check_up_to_date(root).expect("check missing files");
-    assert_eq!(missing.len(), 4);
+    assert_eq!(missing.len(), 2);
 
     let generated_paths = generate_all(root).expect("generate all in temp workspace");
-    assert_eq!(generated_paths.len(), 4);
+    assert_eq!(generated_paths.len(), 2);
     for path in &generated_paths {
         assert!(path.is_file(), "expected generated file {}", path.display());
     }
@@ -222,7 +224,6 @@ fn generate_temp_workspace_and_detect_stale_files() {
 
     // Determinism check: second run yields byte-identical output.
     let first_caps = fs::read_to_string(root.join(GENERATED_CAPS_REL_PATH)).unwrap();
-    let first_erl = fs::read_to_string(root.join(GENERATED_ERLANG_REL_PATH)).unwrap();
     let first_doc = fs::read_to_string(root.join(GENERATED_TOOL_DOC_REL_PATH)).unwrap();
 
     generate_all(root).expect("second generate_all");
@@ -231,26 +232,22 @@ fn generate_temp_workspace_and_detect_stale_files() {
         fs::read_to_string(root.join(GENERATED_CAPS_REL_PATH)).unwrap()
     );
     assert_eq!(
-        first_erl,
-        fs::read_to_string(root.join(GENERATED_ERLANG_REL_PATH)).unwrap()
-    );
-    assert_eq!(
         first_doc,
         fs::read_to_string(root.join(GENERATED_TOOL_DOC_REL_PATH)).unwrap()
     );
 
     // Modify one file and confirm check_up_to_date detects only that file.
-    let erl_path = root.join(GENERATED_ERLANG_REL_PATH);
-    fs::write(&erl_path, format!("{first_erl}\n% stale edit\n")).unwrap();
-    let stale = check_up_to_date(root).expect("check stale erl");
-    assert_eq!(stale, vec![erl_path]);
+    let caps_path = root.join(GENERATED_CAPS_REL_PATH);
+    fs::write(&caps_path, format!("{first_caps}\n// stale edit\n")).unwrap();
+    let stale = check_up_to_date(root).expect("check stale caps");
+    assert_eq!(stale, vec![caps_path.clone()]);
 
-    // Remove another file and confirm both stale and missing are detected.
+    // Remove the other file and confirm both stale and missing are detected.
     let doc_path = root.join(GENERATED_TOOL_DOC_REL_PATH);
     fs::remove_file(&doc_path).unwrap();
     let stale_two = check_up_to_date(root).expect("check stale + missing");
     assert_eq!(stale_two.len(), 2);
-    assert!(stale_two.contains(&root.join(GENERATED_ERLANG_REL_PATH)));
+    assert!(stale_two.contains(&caps_path));
     assert!(stale_two.contains(&doc_path));
 
     // Regenerate heals everything.
@@ -362,7 +359,8 @@ fn generated_erlang_and_doc_cover_all_capabilities() {
     let temp = setup_temp_workspace();
     generate_all(temp.path()).expect("generate in temp");
 
-    let erl = fs::read_to_string(temp.path().join(GENERATED_ERLANG_REL_PATH)).unwrap();
+    let iface = parse_cx_file(&temp.path().join(CX_SOURCE_REL_PATH)).unwrap();
+    let erl = render_all(&iface).unwrap().erlang_dispatch;
     assert!(erl.contains("-module(eh_tine_dispatch)."));
     assert!(erl.contains("-export([route/2, capabilities/0, methods/1, is_local/1])."));
     assert!(erl.contains("[repo, work, agents, judge, exec, transcript, clock, rand, vc]"));
@@ -766,9 +764,8 @@ fn wire_methods_block_splices_cleanly_without_clobbering_surrounding_docs() {
     );
     fs::write(&wire_path, &initial_wire).unwrap();
 
-    // First generate_all heals the delimited block while leaving prefix & suffix untouched.
-    generate_all(root).expect("generate with existing wire-protocol.md");
-    assert!(check_up_to_date(root).unwrap().is_empty());
+    // First generate_wire_doc heals the delimited block while leaving prefix & suffix untouched.
+    generate_wire_doc(root).expect("generate with existing wire-protocol.md");
 
     let updated_wire = fs::read_to_string(&wire_path).unwrap();
     assert!(updated_wire.starts_with(prefix), "prefix was altered");
@@ -778,6 +775,7 @@ fn wire_methods_block_splices_cleanly_without_clobbering_surrounding_docs() {
     let iface = parse_cx_file(&root.join(CX_SOURCE_REL_PATH)).unwrap();
     let specs = iface.dispatch_specs().unwrap();
     let block = render_wire_methods_block(&iface).unwrap();
+    assert!(is_wire_methods_doc_up_to_date(&updated_wire, &block).unwrap());
     for spec in &specs {
         for method in &spec.methods {
             let needle = format!("| `{}.{}` | `{}` |", spec.capability, method, spec.routing.as_str());
@@ -791,11 +789,9 @@ fn wire_methods_block_splices_cleanly_without_clobbering_surrounding_docs() {
     assert!(block.contains("`agents.join_all`"));
     assert!(block.contains("bytes_in_payload: true"));
 
-    // Mutating inside the delimited block makes check_up_to_date flag ONLY wire-protocol.md.
+    // Mutating inside the delimited block makes is_wire_methods_doc_up_to_date return false.
     let stale_wire = updated_wire.replace("`vc.read`", "`vc.tampered`");
-    fs::write(&wire_path, stale_wire).unwrap();
-    let stale = check_up_to_date(root).unwrap();
-    assert_eq!(stale, vec![wire_path.clone()]);
+    assert!(!is_wire_methods_doc_up_to_date(&stale_wire, &block).unwrap());
 
     // Unmatched marker is rejected as a schema error instead of clobbering the file.
     let err = splice_wire_methods_doc(Some(WIRE_METHODS_BEGIN_MARKER), &block).unwrap_err();

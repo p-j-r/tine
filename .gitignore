@@ -10,3 +10,6 @@ __pycache__/
 *.py[cod]
 /fuzz/corpus/
 /fuzz/artifacts/
+
+# Local private/internal docs archive
+/local-docs/

@@ -290,13 +290,11 @@ pub struct RenderedArtifacts {
     pub wire_methods_block: String,
 }
 
-/// Return the expected output paths under `workspace_root`.
-pub fn artifact_paths(workspace_root: &Path) -> [PathBuf; 4] {
+/// Return the expected tracked output paths under `workspace_root`.
+pub fn artifact_paths(workspace_root: &Path) -> [PathBuf; 2] {
     [
         workspace_root.join(GENERATED_CAPS_REL_PATH),
-        workspace_root.join(GENERATED_ERLANG_REL_PATH),
         workspace_root.join(GENERATED_TOOL_DOC_REL_PATH),
-        workspace_root.join(WIRE_PROTOCOL_REL_PATH),
     ]
 }
 
@@ -331,23 +329,15 @@ pub fn generate_wire_doc(workspace_root: &Path) -> Result<PathBuf, IfgenError> {
     Ok(wire_path)
 }
 
-/// Parse `<workspace_root>/tine_std/src/cx.rs` and write all generated artifacts to disk
-/// (splicing the delimited wire-method block inside `docs/wire-protocol.md` without
-/// modifying surrounding documentation).
+/// Parse `<workspace_root>/tine_std/src/cx.rs` and write the tracked generated
+/// artifacts (`tine_check/src/generated_caps.rs` and `docs/generated/rust_tool_doc.md`)
+/// to disk.
 pub fn generate_all(workspace_root: &Path) -> Result<Vec<PathBuf>, IfgenError> {
     let cx_path = workspace_root.join(CX_SOURCE_REL_PATH);
     let iface = parse_cx_file(&cx_path)?;
     let rendered = render_all(&iface)?;
-    let standalone_paths = [
-        workspace_root.join(GENERATED_CAPS_REL_PATH),
-        workspace_root.join(GENERATED_ERLANG_REL_PATH),
-        workspace_root.join(GENERATED_TOOL_DOC_REL_PATH),
-    ];
-    let standalone_contents = [
-        rendered.rust_caps,
-        rendered.erlang_dispatch,
-        rendered.rust_tool_doc,
-    ];
+    let standalone_paths = artifact_paths(workspace_root);
+    let standalone_contents = [rendered.rust_caps, rendered.rust_tool_doc];
 
     for (path, content) in standalone_paths.iter().zip(standalone_contents.iter()) {
         if let Some(parent) = path.parent() {
@@ -362,53 +352,19 @@ pub fn generate_all(workspace_root: &Path) -> Result<Vec<PathBuf>, IfgenError> {
         })?;
     }
 
-    let wire_path = workspace_root.join(WIRE_PROTOCOL_REL_PATH);
-    let existing_wire = match fs::read_to_string(&wire_path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(IfgenError::Io {
-                path: wire_path,
-                source,
-            });
-        }
-    };
-    let updated_wire = render_wire::splice_wire_methods_doc(
-        existing_wire.as_deref(),
-        &rendered.wire_methods_block,
-    )?;
-    if let Some(parent) = wire_path.parent() {
-        fs::create_dir_all(parent).map_err(|source| IfgenError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    fs::write(&wire_path, updated_wire).map_err(|source| IfgenError::Io {
-        path: wire_path.clone(),
-        source,
-    })?;
-
-    Ok(artifact_paths(workspace_root).to_vec())
+    Ok(standalone_paths.to_vec())
 }
 
-/// Check whether all generated artifacts under `workspace_root` match `cx.rs` and
-/// `tine_std::reply_schema`.
+/// Check whether the tracked generated artifacts under `workspace_root` match
+/// `cx.rs` and `tine_std::reply_schema`.
 ///
 /// Returns a `Vec<PathBuf>` containing every missing or stale output file.
 pub fn check_up_to_date(workspace_root: &Path) -> Result<Vec<PathBuf>, IfgenError> {
     let cx_path = workspace_root.join(CX_SOURCE_REL_PATH);
     let iface = parse_cx_file(&cx_path)?;
     let rendered = render_all(&iface)?;
-    let standalone_paths = [
-        workspace_root.join(GENERATED_CAPS_REL_PATH),
-        workspace_root.join(GENERATED_ERLANG_REL_PATH),
-        workspace_root.join(GENERATED_TOOL_DOC_REL_PATH),
-    ];
-    let expected_contents = [
-        rendered.rust_caps,
-        rendered.erlang_dispatch,
-        rendered.rust_tool_doc,
-    ];
+    let standalone_paths = artifact_paths(workspace_root);
+    let expected_contents = [rendered.rust_caps, rendered.rust_tool_doc];
 
     let mut out_of_date = Vec::new();
     for (path, expected) in standalone_paths.iter().zip(expected_contents.iter()) {
@@ -424,27 +380,6 @@ pub fn check_up_to_date(workspace_root: &Path) -> Result<Vec<PathBuf>, IfgenErro
                     source,
                 });
             }
-        }
-    }
-
-    let wire_path = workspace_root.join(WIRE_PROTOCOL_REL_PATH);
-    match fs::read_to_string(&wire_path) {
-        Ok(actual) => {
-            if !render_wire::is_wire_methods_doc_up_to_date(
-                &actual,
-                &rendered.wire_methods_block,
-            )? {
-                out_of_date.push(wire_path);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            out_of_date.push(wire_path);
-        }
-        Err(source) => {
-            return Err(IfgenError::Io {
-                path: wire_path,
-                source,
-            });
         }
     }
 
