@@ -4,7 +4,7 @@ set -eu
 # Fail-closed installer for Tine release binaries.
 # Environment overrides:
 #   TINE_REPO         GitHub slug "<owner>/<repo>" (default: p-j-r/tine)
-#   TINE_VERSION      Release tag such as "v0.3.0" (default: latest GitHub release)
+#   TINE_VERSION      Release tag such as "v0.3.1" (default: latest GitHub release)
 #   TINE_INSTALL_DIR  Destination bin directory (default: ${HOME}/.local/bin)
 #   TINE_BASE_URL     Optional base download URL override (requires TINE_VERSION)
 

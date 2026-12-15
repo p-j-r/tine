@@ -374,12 +374,13 @@ pub async fn run(cx: Cx) -> Result<()> {
 fn dev_cli_fixture_envelope_and_vc_demo_oracle_and_version() {
     let ws = workspace_root();
 
-    // 1. Version bump matches 0.3.0
+    // 1. Version output matches workspace package version
+    let expected_ver = env!("CARGO_PKG_VERSION");
     let ver_out = run_tine_dev(&["--version"]);
     assert!(ver_out.status.success());
     assert!(
-        stdout_str(&ver_out).contains("0.3.0"),
-        "expected 0.3.0 in version output, got: {}",
+        stdout_str(&ver_out).contains(expected_ver),
+        "expected {expected_ver} in version output, got: {}",
         stdout_str(&ver_out)
     );
 

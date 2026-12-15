@@ -24,12 +24,12 @@ Pin a release tag or custom target directory with `TINE_VERSION` / `TINE_INSTALL
 
 ### Manual release download
 
-Download `tine-v0.3.0-<target>.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/p-j-r/tine/releases), verify the checksum, and unpack:
+Download `tine-v0.3.1-<target>.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/p-j-r/tine/releases), verify the checksum, and unpack:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing   # or: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf tine-v0.3.0-<target>.tar.gz
-cd tine-v0.3.0-<target>
+tar -xzf tine-v0.3.1-<target>.tar.gz
+cd tine-v0.3.1-<target>
 ./tine --version
 ```
 
