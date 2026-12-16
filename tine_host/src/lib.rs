@@ -22,10 +22,11 @@ pub use local_caps::{
 };
 pub use modules::{ModuleEntry, ModuleFetchCallback, ModuleRegistry, compute_module_hash};
 pub use overlay::{
-    BLAKE3_PREFIX, CommitStats, DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_ENTRIES,
-    FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION, OverlayBlobStore, OverlayDiffEntry,
-    OverlayEntry, OverlayFs, OverlayGrantConfig, OverlayManifest, OverlayRestoreError,
-    commit_manifest_to, compute_tree_hash, hydrate_vc_replay_log, validate_blake3_hash,
+    BLAKE3_PREFIX, BLOCKED_VCS_METADATA_DIRS, CommitOptions, CommitStats, DEFAULT_MAX_OVERLAY_BYTES,
+    DEFAULT_MAX_OVERLAY_ENTRIES, FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION,
+    OverlayBlobStore, OverlayDiffEntry, OverlayEntry, OverlayFs, OverlayGrantConfig,
+    OverlayManifest, OverlayRestoreError, commit_manifest_to, commit_manifest_to_with_options,
+    compute_tree_hash, hydrate_vc_replay_log, path_touches_vcs_metadata, validate_blake3_hash,
 };
 pub use server::{
     CapProfile, CheckDiagnostic, FsGrantConfig, GrantConfig, HostLimits, HostServer,

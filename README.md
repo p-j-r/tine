@@ -294,6 +294,7 @@ Tine v0.3.0 runs as a pure interpreter-only bytecode VM (`tine_cli` is the sole 
 - [`docs/generated/rust_tool_doc.md`](docs/generated/rust_tool_doc.md): generated `rust(code)` API and subset reference.
 - [`fixtures/README.md`](fixtures/README.md): the 56 fixtures (55 benchmark tasks + `task_vc_demo`), `fixture.json` schema, and `tine-dev fixture validate`.
 - [`docs/tine-spec-v1.md`](docs/tine-spec-v1.md): the v1 + v0.3.0 specification, with decisions on open questions.
+- [`docs/cbor-codec-spec.md`](docs/cbor-codec-spec.md): standalone Canonical RFC 8949 CBOR & binary frame codec specification and golden conformance vectors.
 - [`docs/bench-report.md`](docs/bench-report.md): benchmark results and fuel profiles.
 
 ## License

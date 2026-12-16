@@ -29,6 +29,25 @@ pub use tine_proto::{
 /// Prefix used for all content-addressed BLAKE3 digests in manifests and stores.
 pub const BLAKE3_PREFIX: &str = "blake3:";
 
+/// VCS internal metadata directory names blocked from overlay mutation/commit by default.
+pub const BLOCKED_VCS_METADATA_DIRS: &[&str] = &[".git", ".wot-ws"];
+
+/// Returns `true` if any `/` path component of `norm_path` targets VCS metadata
+/// (`.git` or `.wot-ws`, matched ASCII case-insensitively to defend macOS/Windows hosts).
+pub fn path_touches_vcs_metadata(norm_path: &str) -> bool {
+    norm_path.split('/').any(|seg| {
+        BLOCKED_VCS_METADATA_DIRS
+            .iter()
+            .any(|blocked| seg.eq_ignore_ascii_case(blocked))
+    })
+}
+
+/// Options controlling [`commit_manifest_to_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    pub allow_vcs_metadata: bool,
+}
+
 static TEMP_BLOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Content-addressed blob storage backing [`OverlayFs`] dirty file writes.
@@ -307,6 +326,7 @@ pub struct OverlayFs {
     max_bytes: u64,
     max_entries: usize,
     verify_base_hash: bool,
+    allow_vcs_metadata: bool,
 }
 
 impl OverlayFs {
@@ -329,10 +349,12 @@ impl OverlayFs {
             max_bytes,
             max_entries,
             verify_base_hash,
+            allow_vcs_metadata: false,
         })
     }
 
-    /// Reconstructs an [`OverlayFs`] from a previously saved [`OverlayManifest`].
+    /// Reconstructs an [`OverlayFs`] from a previously saved [`OverlayManifest`], rejecting VCS
+    /// metadata paths unless overridden via [`OverlayFs::from_manifest_with_vcs_policy`].
     pub fn from_manifest(
         base_root: &Path,
         store: Arc<dyn OverlayBlobStore>,
@@ -340,6 +362,28 @@ impl OverlayFs {
         max_bytes: u64,
         max_entries: usize,
         verify_base_hash: bool,
+    ) -> std::result::Result<Self, OverlayRestoreError> {
+        Self::from_manifest_with_vcs_policy(
+            base_root,
+            store,
+            manifest,
+            max_bytes,
+            max_entries,
+            verify_base_hash,
+            false,
+        )
+    }
+
+    /// Reconstructs an [`OverlayFs`] from a previously saved [`OverlayManifest`] with explicit
+    /// control over whether VCS metadata directories (`.git`, `.wot-ws`) are permitted.
+    pub fn from_manifest_with_vcs_policy(
+        base_root: &Path,
+        store: Arc<dyn OverlayBlobStore>,
+        manifest: OverlayManifest,
+        max_bytes: u64,
+        max_entries: usize,
+        verify_base_hash: bool,
+        allow_vcs_metadata: bool,
     ) -> std::result::Result<Self, OverlayRestoreError> {
         if manifest.version != OVERLAY_MANIFEST_VERSION {
             return Err(OverlayRestoreError::InvalidManifest(format!(
@@ -375,6 +419,11 @@ impl OverlayFs {
             if norm == "." || norm != *path {
                 return Err(OverlayRestoreError::InvalidManifest(format!(
                     "manifest path `{path}` is not canonical relative form `{norm}`"
+                )));
+            }
+            if !allow_vcs_metadata && path_touches_vcs_metadata(&norm) {
+                return Err(OverlayRestoreError::InvalidManifest(format!(
+                    "refusing to restore VCS metadata path `{path}` (opt in via `allow_vcs_metadata: true` to override)"
                 )));
             }
             if let OverlayEntry::File { hash, len } = entry {
@@ -423,7 +472,19 @@ impl OverlayFs {
             max_bytes,
             max_entries,
             verify_base_hash,
+            allow_vcs_metadata,
         })
+    }
+
+    /// Enables or disables mutation of VCS metadata paths (`.git`, `.wot-ws`) in this overlay.
+    pub fn with_allow_vcs_metadata(mut self, allow: bool) -> Self {
+        self.allow_vcs_metadata = allow;
+        self
+    }
+
+    /// Returns `true` if mutations targeting `.git` or `.wot-ws` paths are permitted.
+    pub fn allow_vcs_metadata(&self) -> bool {
+        self.allow_vcs_metadata
     }
 
     /// Exports the lightweight manifest referencing blobs stored in [`OverlayBlobStore`].
@@ -491,7 +552,14 @@ impl OverlayFs {
 
     /// Materializes this overlay's manifest into `target_dir`.
     pub fn commit_to(&self, target_dir: &Path) -> Result<CommitStats> {
-        commit_manifest_to(self.store.as_ref(), &self.manifest(), target_dir)
+        commit_manifest_to_with_options(
+            self.store.as_ref(),
+            &self.manifest(),
+            target_dir,
+            CommitOptions {
+                allow_vcs_metadata: self.allow_vcs_metadata,
+            },
+        )
     }
 
     /// Serves all `cx.work` filesystem methods (`glob`, `read`, `write`, `rename`, etc.)
@@ -565,7 +633,9 @@ impl OverlayFs {
                     .get("writable")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let eff_writable = arg_writable && fs_file_writable(fs_grant, &logical, &canon);
+                let eff_writable = arg_writable
+                    && (self.allow_vcs_metadata || !path_touches_vcs_metadata(&norm))
+                    && fs_file_writable(fs_grant, &logical, &canon);
                 let mut obj = TineBTreeMap::new();
                 obj.insert("path".to_string(), Value::String(norm));
                 obj.insert("writable".to_string(), Value::Bool(eff_writable));
@@ -583,7 +653,9 @@ impl OverlayFs {
                     .get("writable")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let eff_writable = arg_writable && fs_dir_writable(fs_grant, &logical, &canon);
+                let eff_writable = arg_writable
+                    && (self.allow_vcs_metadata || !path_touches_vcs_metadata(&norm))
+                    && fs_dir_writable(fs_grant, &logical, &canon);
                 let mut obj = TineBTreeMap::new();
                 obj.insert("root".to_string(), Value::String(norm));
                 obj.insert("writable".to_string(), Value::Bool(eff_writable));
@@ -658,6 +730,11 @@ impl OverlayFs {
     }
 
     fn check_write_path(&self, norm: &str, fs_grant: Option<&CompiledFsGrant>) -> Result<()> {
+        if !self.allow_vcs_metadata && path_touches_vcs_metadata(norm) {
+            return Err(TineError::PermissionDenied(format!(
+                "refusing to mutate VCS metadata path `{norm}` (opt in via `allow_vcs_metadata: true` to override)"
+            )));
+        }
         if fs_grant.is_some() {
             let (logical, canon) = self.logical_and_canon(norm)?;
             check_fs_write(fs_grant, &logical, &canon)?;
@@ -1204,6 +1281,21 @@ impl OverlayFs {
                     }
                 }
 
+                if !self.allow_vcs_metadata {
+                    for suffix in live_files
+                        .keys()
+                        .chain(live_dirs.iter())
+                        .chain(base_files.iter())
+                        .chain(base_dirs.iter())
+                    {
+                        if path_touches_vcs_metadata(suffix) {
+                            return Err(TineError::PermissionDenied(format!(
+                                "refusing to rename directory `{from}` containing VCS metadata path `{suffix}` (opt in via `allow_vcs_metadata: true` to override)"
+                            )));
+                        }
+                    }
+                }
+
                 if let Some(g) = fs_grant {
                     let (lf, cf) = self.logical_and_canon(&norm_from)?;
                     let (lt, ct) = self.logical_and_canon(&norm_to)?;
@@ -1679,11 +1771,23 @@ fn verify_no_symlinks_in_chain(base: &Path, joined: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validates and applies an [`OverlayManifest`] into `target_dir` using `store`.
+/// Validates and applies an [`OverlayManifest`] into `target_dir` using `store`, blocking
+/// VCS metadata paths (`.git`, `.wot-ws`) by default.
 pub fn commit_manifest_to(
     store: &dyn OverlayBlobStore,
     manifest: &OverlayManifest,
     target_dir: &Path,
+) -> Result<CommitStats> {
+    commit_manifest_to_with_options(store, manifest, target_dir, CommitOptions::default())
+}
+
+/// Validates and applies an [`OverlayManifest`] into `target_dir` using `store` with explicit
+/// [`CommitOptions`].
+pub fn commit_manifest_to_with_options(
+    store: &dyn OverlayBlobStore,
+    manifest: &OverlayManifest,
+    target_dir: &Path,
+    opts: CommitOptions,
 ) -> Result<CommitStats> {
     if manifest.version != OVERLAY_MANIFEST_VERSION {
         return Err(TineError::InvalidInput(format!(
@@ -1705,6 +1809,11 @@ pub fn commit_manifest_to(
         if norm == "." || norm != *path {
             return Err(TineError::InvalidInput(format!(
                 "invalid manifest entry path `{path}`"
+            )));
+        }
+        if !opts.allow_vcs_metadata && path_touches_vcs_metadata(&norm) {
+            return Err(TineError::PermissionDenied(format!(
+                "refusing to commit VCS metadata path `{path}` (set `allow_vcs_metadata: true` to override)"
             )));
         }
         let confined = LocalCaps::resolve_confined(&canon_target, ".", path)?;
@@ -1836,6 +1945,7 @@ pub fn hydrate_vc_replay_log(log: &HostCallLog, store: &dyn OverlayBlobStore) ->
             && rec.method == "read"
             && let Ok(Value::Object(map)) = &mut rec.result
             && map.get("bytes").is_none_or(|b| b.is_null())
+            && map.get("bytes_b64").is_none_or(|b| b.is_null())
             && let Some(Value::String(oid)) = map.get("object_id").cloned()
         {
             validate_blake3_hash(&oid)?;
@@ -1845,8 +1955,10 @@ pub fn hydrate_vc_replay_log(log: &HostCallLog, store: &dyn OverlayBlobStore) ->
                 }
                 other => other,
             })?;
-            let byte_vals: Vec<Value> = bytes.into_iter().map(|b| Value::Int(b as i64)).collect();
-            map.insert("bytes".to_string(), Value::Array(byte_vals));
+            map.insert(
+                "bytes_b64".to_string(),
+                Value::String(tine_std::reply_schema::encode_base64(&bytes)),
+            );
         }
         if rec.capability == "vc"
             && rec.method == "commit"

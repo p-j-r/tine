@@ -1113,6 +1113,7 @@ fn grant_config_effective_profile_and_protocol_request_defaults() {
             entries: BTreeMap::new(),
         },
         target_dir: PathBuf::from("/tmp/out"),
+        allow_vcs_metadata: false,
     };
     let _mod_reply: ModuleReplyMsg =
         serde_json::from_value(json!({ "name": "helper", "found": false })).unwrap();
@@ -1746,6 +1747,7 @@ fn grant_config_attenuate_work_overlay_and_vc_monotonicity() {
             max_bytes: 10_000,
             max_entries: 100,
             verify_base_hash: true,
+            allow_vcs_metadata: false,
         }),
         ..Default::default()
     };
@@ -1759,6 +1761,7 @@ fn grant_config_attenuate_work_overlay_and_vc_monotonicity() {
                 max_bytes: 4_096,
                 max_entries: 50,
                 verify_base_hash: true,
+                allow_vcs_metadata: false,
             }),
             ..Default::default()
         })
@@ -1768,6 +1771,55 @@ fn grant_config_attenuate_work_overlay_and_vc_monotonicity() {
     assert_eq!(ov.max_bytes, 4_096);
     assert_eq!(ov.max_entries, 50);
     assert!(ov.verify_base_hash);
+    assert!(!ov.allow_vcs_metadata);
+
+    // Widening allow_vcs_metadata from false -> true fails; narrowing true -> false succeeds.
+    assert!(
+        parent_with_overlay
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    allow_vcs_metadata: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    let parent_allow_vcs = GrantConfig {
+        work_overlay: Some(OverlayGrantConfig {
+            allow_vcs_metadata: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        parent_allow_vcs
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    allow_vcs_metadata: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .work_overlay
+            .unwrap()
+            .allow_vcs_metadata
+    );
+    assert!(
+        !parent_allow_vcs
+            .attenuate(&GrantConfig {
+                work_overlay: Some(OverlayGrantConfig {
+                    allow_vcs_metadata: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .work_overlay
+            .unwrap()
+            .allow_vcs_metadata
+    );
 
     // Widening / redirecting / disabling verify_base_hash fails
     assert!(

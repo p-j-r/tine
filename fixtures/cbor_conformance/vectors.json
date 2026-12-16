@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "default_max_depth": 64,
+  "encode_decode_roundtrip": [
+    { "name": "null", "json": null, "cbor_hex": "f6" },
+    { "name": "bool_false", "json": false, "cbor_hex": "f4" },
+    { "name": "bool_true", "json": true, "cbor_hex": "f5" },
+    { "name": "uint_0", "json": 0, "cbor_hex": "00" },
+    { "name": "uint_23", "json": 23, "cbor_hex": "17" },
+    { "name": "uint_24", "json": 24, "cbor_hex": "1818" },
+    { "name": "uint_255", "json": 255, "cbor_hex": "18ff" },
+    { "name": "uint_256", "json": 256, "cbor_hex": "190100" },
+    { "name": "uint_65535", "json": 65535, "cbor_hex": "19ffff" },
+    { "name": "uint_65536", "json": 65536, "cbor_hex": "1a00010000" },
+    { "name": "uint_u32_max", "json": 4294967295, "cbor_hex": "1affffffff" },
+    { "name": "uint_u32_max_plus_1", "json": 4294967296, "cbor_hex": "1b0000000100000000" },
+    { "name": "uint_u64_max", "json": 18446744073709551615, "cbor_hex": "1bffffffffffffffff" },
+    { "name": "negint_minus_1", "json": -1, "cbor_hex": "20" },
+    { "name": "negint_minus_24", "json": -24, "cbor_hex": "37" },
+    { "name": "negint_minus_25", "json": -25, "cbor_hex": "3818" },
+    { "name": "negint_minus_256", "json": -256, "cbor_hex": "38ff" },
+    { "name": "negint_minus_257", "json": -257, "cbor_hex": "390100" },
+    { "name": "negint_minus_65536", "json": -65536, "cbor_hex": "39ffff" },
+    { "name": "negint_minus_65537", "json": -65537, "cbor_hex": "3a00010000" },
+    { "name": "negint_i64_min", "json": -9223372036854775808, "cbor_hex": "3b7fffffffffffffff" },
+    { "name": "float_f16_zero", "json": 0.0, "cbor_hex": "f90000" },
+    { "name": "float_f16_one_point_five", "json": 1.5, "cbor_hex": "f93e00" },
+    { "name": "float_f32_100000", "json": 100000.0, "cbor_hex": "fa47c35000" },
+    { "name": "float_f64_one_point_one", "json": 1.1, "cbor_hex": "fb3ff199999999999a" },
+    { "name": "text_empty", "json": "", "cbor_hex": "60" },
+    { "name": "text_ascii", "json": "hello", "cbor_hex": "6568656c6c6f" },
+    { "name": "text_utf8_emoji", "json": "🦀", "cbor_hex": "64f09fa680" },
+    { "name": "outbound_byte_array_major4", "json": [0, 1, 23, 24, 255], "cbor_hex": "85000117181818ff" },
+    {
+      "name": "map_canonical_key_ordering",
+      "json": { "aa": 1, "b": 2, "a": 3 },
+      "cbor_hex": "a361610361620262616101"
+    },
+    {
+      "name": "nested_map_and_array",
+      "json": { "outer": { "nested": {}, "arr": [true, null, -5] } },
+      "cbor_hex": "a1656f75746572a26361727283f5f624666e6573746564a0"
+    }
+  ],
+  "decode_only_valid": [
+    { "name": "major2_bytes_empty", "cbor_hex": "40", "expected_json": [] },
+    { "name": "major2_bytes_nonempty", "cbor_hex": "44000118ff", "expected_json": [0, 1, 24, 255] },
+    { "name": "map_unsorted_keys_accepted", "cbor_hex": "a262626201616102", "expected_json": { "a": 2, "bb": 1 } }
+  ],
+  "decode_reject": [
+    { "name": "non_string_int_map_key_root", "cbor_hex": "a1016176", "expected_error": "invalid_cbor" },
+    { "name": "non_string_int_map_key_nested", "cbor_hex": "a1626f6ba10102", "expected_error": "invalid_cbor" },
+    { "name": "non_string_bytes_map_key_root", "cbor_hex": "a1416101", "expected_error": "invalid_cbor" },
+    { "name": "duplicate_map_key", "cbor_hex": "a2616101616102", "expected_error": "invalid_cbor" },
+    { "name": "negint_below_i64_min_boundary", "cbor_hex": "3b8000000000000000", "expected_error": "invalid_cbor" },
+    { "name": "negint_minus_2_pow_64", "cbor_hex": "3bffffffffffffffff", "expected_error": "invalid_cbor" },
+    { "name": "semantic_tag_major6_root", "cbor_hex": "c000", "expected_error": "invalid_cbor" },
+    { "name": "semantic_tag_major6_nested", "cbor_hex": "81c102", "expected_error": "invalid_cbor" },
+    { "name": "noncanonical_uint_1byte_zero", "cbor_hex": "1800", "expected_error": "invalid_cbor" },
+    { "name": "noncanonical_uint_1byte_23", "cbor_hex": "1817", "expected_error": "invalid_cbor" },
+    { "name": "noncanonical_uint_2byte_24", "cbor_hex": "190018", "expected_error": "invalid_cbor" },
+    { "name": "noncanonical_negint_1byte", "cbor_hex": "3800", "expected_error": "invalid_cbor" },
+    { "name": "noncanonical_text_len_1byte", "cbor_hex": "7800", "expected_error": "invalid_cbor" },
+    { "name": "indefinite_length_array", "cbor_hex": "9f01ff", "expected_error": "invalid_cbor" },
+    { "name": "indefinite_length_map", "cbor_hex": "bf616101ff", "expected_error": "invalid_cbor" },
+    { "name": "indefinite_length_bytes", "cbor_hex": "5f4101ff", "expected_error": "invalid_cbor" },
+    { "name": "bare_break_0xff", "cbor_hex": "ff", "expected_error": "invalid_cbor" },
+    { "name": "nonfinite_f16_nan", "cbor_hex": "f97e00", "expected_error": "invalid_cbor" },
+    { "name": "nonfinite_f16_pos_inf", "cbor_hex": "f97c00", "expected_error": "invalid_cbor" },
+    { "name": "nonfinite_f32_nan", "cbor_hex": "fa7fc00000", "expected_error": "invalid_cbor" },
+    { "name": "nonfinite_f64_neg_inf", "cbor_hex": "fbfff0000000000000", "expected_error": "invalid_cbor" },
+    { "name": "unsupported_simple_undefined", "cbor_hex": "f7", "expected_error": "invalid_cbor" },
+    { "name": "invalid_utf8_text_string", "cbor_hex": "62fffe", "expected_error": "invalid_cbor" },
+    { "name": "invalid_utf8_map_key", "cbor_hex": "a161ff01", "expected_error": "invalid_cbor" },
+    { "name": "trailing_bytes", "cbor_hex": "0102", "expected_error": "invalid_cbor" },
+    { "name": "empty_buffer", "cbor_hex": "", "expected_error": "invalid_cbor" },
+    {
+      "name": "depth_65_exceeds_default_64",
+      "cbor_hex": "818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818100",
+      "expected_error": "json_nesting_exceeded"
+    }
+  ],
+  "frame_vectors": [
+    {
+      "name": "frame_header_only_ping",
+      "header": { "id": 1, "op": "ping" },
+      "payload_hex": "",
+      "wire_hex": "000000110000000da262696401626f706470696e67"
+    },
+    {
+      "name": "frame_header_and_raw_payload",
+      "header": { "len": 4, "op": "blob" },
+      "payload_hex": "deadbeef",
+      "wire_hex": "000000160000000ea2626f7064626c6f62636c656e04deadbeef"
+    }
+  ]
+}

@@ -10,9 +10,10 @@ use tempfile::TempDir;
 use tine_host::frame::{FrameCodec, FrameLimits, RawFrame};
 use tine_host::local_caps::{FsGrantConfig, LocalCaps, LocalCapsConfig};
 use tine_host::overlay::{
-    BLAKE3_PREFIX, FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION, OverlayBlobStore,
-    OverlayDiffEntry, OverlayEntry, OverlayFs, OverlayManifest, OverlayRestoreError,
-    commit_manifest_to, compute_tree_hash, validate_blake3_hash,
+    BLAKE3_PREFIX, CommitOptions, FsBlobStore, MemoryBlobStore, OVERLAY_MANIFEST_VERSION,
+    OverlayBlobStore, OverlayDiffEntry, OverlayEntry, OverlayFs, OverlayManifest,
+    OverlayRestoreError, commit_manifest_to, commit_manifest_to_with_options, compute_tree_hash,
+    path_touches_vcs_metadata, validate_blake3_hash,
 };
 use tine_host::server::{HostServer, HostServerConfig};
 use tine_std::error::TineError;
@@ -1421,4 +1422,304 @@ fn local_caps_and_overlay_read_dir_symlinks_tree_hash_determinism_and_dot_rename
             Err(TineError::PermissionDenied(_))
         ));
     }
+}
+
+#[test]
+fn overlay_blocks_vcs_metadata_by_default_and_allows_opt_in() {
+    assert!(path_touches_vcs_metadata(".git"));
+    assert!(path_touches_vcs_metadata(".git/hooks/pre-commit"));
+    assert!(path_touches_vcs_metadata("sub/.GIT/config"));
+    assert!(path_touches_vcs_metadata(".wot-ws/workspace.toml"));
+    assert!(path_touches_vcs_metadata("nested/.Wot-Ws/local_store/db"));
+    assert!(!path_touches_vcs_metadata(".gitignore"));
+    assert!(!path_touches_vcs_metadata(".gitattributes"));
+    assert!(!path_touches_vcs_metadata("src/git.rs"));
+    assert!(!path_touches_vcs_metadata(".wot-ws-notes.txt"));
+
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("base");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(base_dir.join(".git/hooks")).unwrap();
+    fs::create_dir_all(base_dir.join("sub/.wot-ws")).unwrap();
+    fs::write(base_dir.join(".git/config"), "orig-git").unwrap();
+    fs::write(base_dir.join("sub/.wot-ws/workspace.toml"), "orig-wot").unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("safe.txt"), "keep").unwrap();
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let mut ov = OverlayFs::new(&base_dir, store.clone(), 1024 * 1024, 128, true).unwrap();
+    assert!(!ov.allow_vcs_metadata());
+
+    // Default policy blocks all direct mutations to `.git` and `.wot-ws` components (including case variants).
+    for blocked in [
+        ".git/hooks/pre-commit",
+        "sub/.git/config",
+        ".GIT/config",
+        ".wot-ws/workspace.toml",
+        "nested/.WOT-WS/local_store/state",
+    ] {
+        assert!(
+            matches!(
+                ov.handle_fs(
+                    "write",
+                    &TineJsonValue::from_serde_json(json!({"path": blocked, "contents": "pwn"})),
+                ),
+                Err(TineError::PermissionDenied(_))
+            ),
+            "write must reject `{blocked}`"
+        );
+        assert!(
+            matches!(
+                ov.handle_fs(
+                    "write_bytes",
+                    &TineJsonValue::from_serde_json(json!({"path": blocked, "bytes": [1, 2, 3]})),
+                ),
+                Err(TineError::PermissionDenied(_))
+            ),
+            "write_bytes must reject `{blocked}`"
+        );
+        assert!(
+            matches!(
+                ov.handle_fs(
+                    "create_dir_all",
+                    &TineJsonValue::from_serde_json(json!({"path": blocked})),
+                ),
+                Err(TineError::PermissionDenied(_))
+            ),
+            "create_dir_all must reject `{blocked}`"
+        );
+    }
+
+    assert!(matches!(
+        ov.handle_fs(
+            "remove_file",
+            &TineJsonValue::from_serde_json(json!({"path": ".git/config"})),
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ov.handle_fs(
+            "remove_file",
+            &TineJsonValue::from_serde_json(json!({"path": "sub/.wot-ws/workspace.toml"})),
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ov.handle_fs(
+            "rename",
+            &TineJsonValue::from_serde_json(json!({"from": ".git/config", "to": "safe.txt"})),
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(
+        ov.handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": "safe.txt", "contents": "ok"})),
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        ov.handle_fs(
+            "rename",
+            &TineJsonValue::from_serde_json(json!({"from": "safe.txt", "to": ".git/pwn"})),
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+    // Directory rename containing VCS metadata in base_root must also be blocked!
+    assert!(matches!(
+        ov.handle_fs(
+            "rename",
+            &TineJsonValue::from_serde_json(json!({"from": "sub", "to": "moved_sub"})),
+        ),
+        Err(TineError::PermissionDenied(_))
+    ));
+
+    // `file` / `subdir` handles on `.git` / `.wot-ws` downgrade `writable` to `false`.
+    let git_file = ov
+        .handle_fs(
+            "file",
+            &TineJsonValue::from_serde_json(json!({"path": ".git/config", "writable": true})),
+        )
+        .unwrap();
+    assert_eq!(git_file["writable"].as_bool(), Some(false));
+    let wot_dir = ov
+        .handle_fs(
+            "subdir",
+            &TineJsonValue::from_serde_json(json!({"path": "sub/.wot-ws", "writable": true})),
+        )
+        .unwrap();
+    assert_eq!(wot_dir["writable"].as_bool(), Some(false));
+
+    // Similar non-metadata filenames remain writable!
+    for allowed in [".gitignore", ".gitattributes", "src/git.rs", ".wot-ws-notes.txt"] {
+        ov.handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": allowed, "contents": "allowed"})),
+        )
+        .unwrap();
+    }
+
+    // Crafted OverlayManifest targeting `.git` or `.wot-ws` is rejected by both `from_manifest` and `commit_manifest_to`.
+    let evil_bytes = b"evil-hook".to_vec();
+    let evil_hash = store.put(&evil_bytes).unwrap();
+    let base_hash = compute_tree_hash(&target_dir).unwrap();
+    for bad_path in [
+        ".git/hooks/pre-commit",
+        "nested/.GIT/config",
+        ".wot-ws/workspace.toml",
+        "pkg/.wot-ws/local_store/idx",
+    ] {
+        let mut bad_entries = BTreeMap::new();
+        bad_entries.insert(
+            bad_path.to_string(),
+            OverlayEntry::File {
+                hash: evil_hash.clone(),
+                len: evil_bytes.len() as u64,
+            },
+        );
+        let bad_manifest = OverlayManifest {
+            version: OVERLAY_MANIFEST_VERSION,
+            base_tree_hash: base_hash.clone(),
+            total_bytes: evil_bytes.len() as u64,
+            entries: bad_entries,
+        };
+        assert!(matches!(
+            OverlayFs::from_manifest(
+                &target_dir,
+                store.clone(),
+                bad_manifest.clone(),
+                1024 * 1024,
+                128,
+                true,
+            ),
+            Err(OverlayRestoreError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            commit_manifest_to(store.as_ref(), &bad_manifest, &target_dir),
+            Err(TineError::PermissionDenied(_))
+        ));
+    }
+    // Even directory or tombstone entries in `.git`/`.wot-ws` are rejected on commit.
+    let mut bad_dir_entries = BTreeMap::new();
+    bad_dir_entries.insert(".git/hooks".to_string(), OverlayEntry::Dir);
+    bad_dir_entries.insert(".wot-ws/old".to_string(), OverlayEntry::Tombstone);
+    let bad_dir_manifest = OverlayManifest {
+        version: OVERLAY_MANIFEST_VERSION,
+        base_tree_hash: base_hash.clone(),
+        total_bytes: 0,
+        entries: bad_dir_entries,
+    };
+    assert!(matches!(
+        commit_manifest_to(store.as_ref(), &bad_dir_manifest, &target_dir),
+        Err(TineError::PermissionDenied(_))
+    ));
+    assert!(!target_dir.join(".git").exists());
+    assert!(!target_dir.join(".wot-ws").exists());
+    assert_eq!(fs::read_to_string(target_dir.join("safe.txt")).unwrap(), "keep");
+
+    // Opt-in override (`with_allow_vcs_metadata(true)`, `CommitOptions { allow_vcs_metadata: true }`) succeeds.
+    let mut ov_opt_in = ov.clone().with_allow_vcs_metadata(true);
+    assert!(ov_opt_in.allow_vcs_metadata());
+    ov_opt_in
+        .handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": ".git/hooks/pre-commit", "contents": "hook"})),
+        )
+        .unwrap();
+    ov_opt_in
+        .handle_fs(
+            "write",
+            &TineJsonValue::from_serde_json(json!({"path": ".wot-ws/workspace.toml", "contents": "cfg"})),
+        )
+        .unwrap();
+    let opt_in_manifest = ov_opt_in.manifest();
+    assert!(matches!(
+        commit_manifest_to(store.as_ref(), &opt_in_manifest, &target_dir),
+        Err(TineError::PermissionDenied(_))
+    ));
+    let stats = commit_manifest_to_with_options(
+        store.as_ref(),
+        &opt_in_manifest,
+        &target_dir,
+        CommitOptions {
+            allow_vcs_metadata: true,
+        },
+    )
+    .unwrap();
+    assert!(stats.files_written >= 6);
+    assert_eq!(
+        fs::read_to_string(target_dir.join(".git/hooks/pre-commit")).unwrap(),
+        "hook"
+    );
+    assert_eq!(
+        fs::read_to_string(target_dir.join(".wot-ws/workspace.toml")).unwrap(),
+        "cfg"
+    );
+    assert_eq!(
+        fs::read_to_string(target_dir.join(".gitignore")).unwrap(),
+        "allowed"
+    );
+
+    // HostServer end-to-end check: `work_overlay` blocks `.git`/`.wot-ws` by default, allows when
+    // `allow_vcs_metadata: true` is granted, and `op: "overlay_commit"` requires `allow_vcs_metadata: true`.
+    let srv_src = r#"
+use tine_std::prelude::*;
+pub async fn run(cx: Cx) -> Result<()> {
+    let r1 = cx.work.write(".git/config", "evil").await;
+    let r2 = cx.work.write(".wot-ws/workspace.toml", "evil").await;
+    println!("git_ok={} wot_ok={}", r1.is_ok(), r2.is_ok());
+    Ok(())
+}
+"#;
+    let mut srv = HostServer::new(make_server_cfg(None));
+    let denied_done = &srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "vcs-deny",
+        "source": srv_src,
+        "grant": {
+            "work_dir": base_dir,
+            "work_overlay": {}
+        }
+    })))[0];
+    assert_eq!(denied_done.op(), Some("done"), "got {denied_done:?}");
+    assert_eq!(denied_done.header["stdout"], "git_ok=false wot_ok=false\n");
+
+    let allowed_done = &srv.handle_frame(&RawFrame::json(json!({
+        "op": "start",
+        "session_id": "vcs-allow",
+        "source": srv_src,
+        "grant": {
+            "work_dir": base_dir,
+            "work_overlay": { "allow_vcs_metadata": true }
+        }
+    })))[0];
+    assert_eq!(allowed_done.op(), Some("done"), "got {allowed_done:?}");
+    assert_eq!(allowed_done.header["stdout"], "git_ok=true wot_ok=true\n");
+    let srv_manifest = allowed_done.header["work_overlay"].clone();
+
+    let commit_target = tmp.path().join("srv_commit");
+    fs::create_dir_all(&commit_target).unwrap();
+    let commit_denied = &srv.handle_frame(&RawFrame::json(json!({
+        "op": "overlay_commit",
+        "manifest": srv_manifest,
+        "target_dir": commit_target,
+    })))[0];
+    assert_eq!(commit_denied.op(), Some("error"));
+    assert_eq!(commit_denied.header["kind"], "overlay_commit_error");
+
+    let commit_ok = &srv.handle_frame(&RawFrame::json(json!({
+        "op": "overlay_commit",
+        "manifest": srv_manifest,
+        "target_dir": commit_target,
+        "allow_vcs_metadata": true,
+    })))[0];
+    assert_eq!(commit_ok.op(), Some("overlay_committed"));
+    assert_eq!(
+        fs::read_to_string(commit_target.join(".git/config")).unwrap(),
+        "evil"
+    );
+    assert_eq!(
+        fs::read_to_string(commit_target.join(".wot-ws/workspace.toml")).unwrap(),
+        "evil"
+    );
 }

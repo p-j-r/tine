@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,8 @@ use crate::frame::{FrameCodec, FrameError, FrameLimits, RawFrame};
 use crate::local_caps::{LocalCaps, LocalCapsConfig, is_local_capability};
 use crate::modules::{ModuleEntry, ModuleRegistry};
 use crate::overlay::{
-    FsBlobStore, MemoryBlobStore, OverlayBlobStore, OverlayFs, OverlayRestoreError,
-    commit_manifest_to, validate_blake3_hash,
+    CommitOptions, FsBlobStore, MemoryBlobStore, OverlayBlobStore, OverlayFs, OverlayRestoreError,
+    commit_manifest_to_with_options, hydrate_vc_replay_log, validate_blake3_hash,
 };
 
 /// Default bounded LRU capacity for compiled [`BcModule`] entries.
@@ -253,6 +253,7 @@ impl BytecodeCache {
 // ── Session State & Shared Server Context ────────────────────────────────
 
 struct SessionState {
+    vm_instance_id: String,
     vm: Vm,
     local_caps: LocalCaps,
     grant: GrantConfig,
@@ -262,6 +263,7 @@ struct SessionState {
     next_call_seq: u64,
     active_call_id: Option<String>,
     limit_exhausted: Option<LimitKind>,
+    replay_session: Option<tine_snap::ReplaySession>,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +272,7 @@ struct ServerCtx<'a> {
     modules: &'a ModuleRegistry,
     blob_store: &'a Arc<dyn OverlayBlobStore>,
     bytecode_cache: &'a Mutex<BytecodeCache>,
+    next_vm_instance_id: &'a AtomicU64,
 }
 
 /// Stateful Appendix A.4 protocol multiplexer managing concurrent Tine sessions.
@@ -279,6 +282,7 @@ pub struct HostServer {
     modules: ModuleRegistry,
     blob_store: Arc<dyn OverlayBlobStore>,
     bytecode_cache: Arc<Mutex<BytecodeCache>>,
+    next_vm_instance_id: Arc<AtomicU64>,
     sessions: HashMap<String, SessionState>,
 }
 
@@ -305,6 +309,7 @@ impl HostServer {
             modules,
             blob_store,
             bytecode_cache: Arc::new(Mutex::new(BytecodeCache::new(cache_cap))),
+            next_vm_instance_id: Arc::new(AtomicU64::new(1)),
             sessions: HashMap::new(),
         }
     }
@@ -366,6 +371,7 @@ impl HostServer {
             modules: &self.modules,
             blob_store: &self.blob_store,
             bytecode_cache: &self.bytecode_cache,
+            next_vm_instance_id: &self.next_vm_instance_id,
         }
     }
 
@@ -385,6 +391,7 @@ impl HostServer {
             modules: &self.modules,
             blob_store: &self.blob_store,
             bytecode_cache: &self.bytecode_cache,
+            next_vm_instance_id: &self.next_vm_instance_id,
         };
 
         enum SessionSlot {
@@ -1859,7 +1866,14 @@ fn op_overlay_commit_with_ctx(ctx: ServerCtx<'_>, frame: RawFrame) -> RawFrame {
             );
         }
     };
-    match commit_manifest_to(ctx.blob_store.as_ref(), &req.manifest, &req.target_dir) {
+    match commit_manifest_to_with_options(
+        ctx.blob_store.as_ref(),
+        &req.manifest,
+        &req.target_dir,
+        CommitOptions {
+            allow_vcs_metadata: req.allow_vcs_metadata,
+        },
+    ) {
         Ok(stats) => {
             let mut header = serde_json::json!({
                 "op": "overlay_committed",
@@ -2148,6 +2162,8 @@ fn build_start_session(
         )?
     };
 
+    let replay_session = parse_start_replay_log(ctx, &sid, &bytecode_hash, req.replay_log)?;
+
     let record_replay_log = req
         .record_replay_log
         .unwrap_or(ctx.config.default_record_replay_log || ctx.config.vc_replay_by_object_id);
@@ -2197,7 +2213,8 @@ fn build_start_session(
             ov_cfg.max_entries,
             ov_cfg.verify_base_hash,
         )
-        .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?;
+        .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?
+        .with_allow_vcs_metadata(ov_cfg.allow_vcs_metadata);
         local_caps = local_caps.with_work_overlay(overlay);
     }
 
@@ -2215,6 +2232,7 @@ fn build_start_session(
 
     let _ = bytecode_hash;
     Ok(SessionState {
+        vm_instance_id: alloc_vm_instance_id(ctx.next_vm_instance_id),
         vm,
         local_caps,
         grant: req.grant,
@@ -2224,7 +2242,58 @@ fn build_start_session(
         next_call_seq: 0,
         active_call_id: None,
         limit_exhausted: None,
+        replay_session,
     })
+}
+
+fn parse_start_replay_log(
+    ctx: ServerCtx<'_>,
+    sid: &str,
+    bytecode_hash: &str,
+    raw: Option<JsonValue>,
+) -> Result<Option<tine_snap::ReplaySession>, RawFrame> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let log = match val {
+        JsonValue::String(jsonl) => {
+            let (hdr_opt, log) = tine_snap::read_replay_jsonl_with_header(&jsonl).map_err(|e| {
+                error_frame(
+                    Some(sid),
+                    "invalid_request",
+                    format!("invalid replay_log JSONL in start: {e}"),
+                )
+            })?;
+            if let Some(hdr) = hdr_opt
+                && hdr.bytecode_hash != bytecode_hash
+            {
+                return Err(error_frame(
+                    Some(sid),
+                    "replay_error",
+                    format!(
+                        "replay bytecode hash `{bytecode_hash}` differs from recorded header `{}`",
+                        hdr.bytecode_hash
+                    ),
+                ));
+            }
+            log
+        }
+        other => serde_json::from_value::<HostCallLog>(other).map_err(|e| {
+            error_frame(
+                Some(sid),
+                "invalid_request",
+                format!("invalid replay_log in start: {e}"),
+            )
+        })?,
+    };
+    let hydrated = hydrate_vc_replay_log(&log, ctx.blob_store.as_ref()).map_err(|e| {
+        error_frame(
+            Some(sid),
+            "replay_error",
+            format!("failed to hydrate vc replay log: {e}"),
+        )
+    })?;
+    Ok(Some(tine_snap::ReplaySession::new(hydrated)))
 }
 
 fn build_restore_session(
@@ -2455,13 +2524,14 @@ fn build_restore_session(
             ));
         };
         let overlay = if let Some(manifest) = req.work_overlay {
-            OverlayFs::from_manifest(
+            OverlayFs::from_manifest_with_vcs_policy(
                 &base_dir,
                 ctx.blob_store.clone(),
                 manifest,
                 ov_cfg.max_bytes,
                 ov_cfg.max_entries,
                 ov_cfg.verify_base_hash,
+                ov_cfg.allow_vcs_metadata,
             )
             .map_err(|e| {
                 let kind = match e {
@@ -2483,6 +2553,7 @@ fn build_restore_session(
                 ov_cfg.verify_base_hash,
             )
             .map_err(|e| error_frame(Some(&sid), "grant_error", e.to_string()))?
+            .with_allow_vcs_metadata(ov_cfg.allow_vcs_metadata)
         };
         local_caps = local_caps.with_work_overlay(overlay);
     }
@@ -2497,6 +2568,7 @@ fn build_restore_session(
     };
 
     Ok(SessionState {
+        vm_instance_id: alloc_vm_instance_id(ctx.next_vm_instance_id),
         vm,
         local_caps,
         grant: req.grant,
@@ -2506,6 +2578,7 @@ fn build_restore_session(
         next_call_seq: 0,
         active_call_id: None,
         limit_exhausted: None,
+        replay_session: None,
     })
 }
 
@@ -2711,8 +2784,9 @@ fn resume_session_with_call_id(
     payload: Vec<u8>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> ResumeOutcome {
+    let vm_instance_id = sess.vm_instance_id.clone();
     if let Some(limit_kind) = sess.limit_exhausted {
-        return ResumeOutcome::KeepIdle(error_frame_with_id(
+        let mut err = error_frame_with_id(
             Some(sid),
             id_hint,
             "limit_exhausted",
@@ -2720,21 +2794,25 @@ fn resume_session_with_call_id(
                 "session `{sid}` stopped at recoverable `{}` limit; snapshot and restore with raised limits to continue",
                 limit_kind_str(limit_kind)
             ),
-        ));
+        );
+        attach_session_meta(&mut err.header, &vm_instance_id, false);
+        return ResumeOutcome::KeepIdle(err);
     }
     if let Some(req_call_id) = call_id
         && sess.pending_vm_call().is_some()
         && sess.active_call_id.as_deref() != Some(req_call_id)
     {
         let expected = sess.active_call_id.as_deref().unwrap_or("<none>");
-        return ResumeOutcome::KeepIdle(error_frame_with_id(
+        let mut err = error_frame_with_id(
             Some(sid),
             id_hint,
             "call_id_mismatch",
             format!(
                 "resume call_id mismatch for session `{sid}`: expected `{expected}`, got `{req_call_id}`"
             ),
-        ));
+        );
+        attach_session_meta(&mut err.header, &vm_instance_id, false);
+        return ResumeOutcome::KeepIdle(err);
     }
     match resume_session_once(ctx, sid, sess, raw_reply, payload, cancel) {
         Ok(outcome) => {
@@ -2743,6 +2821,7 @@ fn resume_session_with_call_id(
         }
         Err(mut err) => {
             attach_optional_id(&mut err.header, id_hint);
+            attach_session_meta(&mut err.header, &vm_instance_id, true);
             ResumeOutcome::Evict(err)
         }
     }
@@ -2824,18 +2903,15 @@ fn resume_session_once(
                     TineJsonValue::Null
                 }
             } else if is_recording {
-                let arr: Vec<TineJsonValue> = payload
-                    .iter()
-                    .map(|&b| TineJsonValue::Int(i64::from(b)))
-                    .collect();
+                let mut m = BTreeMap::new();
                 if let Some(oid) = object_id {
-                    let mut m = BTreeMap::new();
                     m.insert("object_id".to_string(), TineJsonValue::String(oid));
-                    m.insert("bytes".to_string(), TineJsonValue::Array(arr));
-                    TineJsonValue::Object(m)
-                } else {
-                    TineJsonValue::Array(arr)
                 }
+                m.insert(
+                    "bytes_b64".to_string(),
+                    TineJsonValue::String(tine_std::reply_schema::encode_base64(&payload)),
+                );
+                TineJsonValue::Object(m)
             } else {
                 TineJsonValue::Null
             };
@@ -2858,20 +2934,35 @@ fn resume_session_once(
                 && cap == "vc"
                 && method == "read"
                 && let TineJsonValue::Object(ref map) = tine_val
-                && let (Some(TineJsonValue::String(oid)), Some(TineJsonValue::Array(arr))) =
-                    (map.get("object_id"), map.get("bytes"))
+                && let Some(TineJsonValue::String(oid)) = map.get("object_id")
+                && let Some(raw_bytes) = (match (map.get("bytes"), map.get("bytes_b64")) {
+                    (Some(TineJsonValue::Array(arr)), None) => {
+                        let mut buf = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(b) = item.as_u64().and_then(|u| u8::try_from(u).ok()) else {
+                                return Err(error_frame(
+                                    Some(sid),
+                                    "bad_reply",
+                                    "vc.read: expected u8 byte array, got invalid byte",
+                                ));
+                            };
+                            buf.push(b);
+                        }
+                        Some(buf)
+                    }
+                    (None, Some(TineJsonValue::String(b64))) => {
+                        let buf = tine_std::reply_schema::decode_base64(b64).map_err(|e| {
+                            error_frame(
+                                Some(sid),
+                                "bad_reply",
+                                format!("vc.read: invalid base64 in `bytes_b64`: {e}"),
+                            )
+                        })?;
+                        Some(buf)
+                    }
+                    _ => None,
+                })
             {
-                let mut raw_bytes = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let Some(b) = item.as_u64().and_then(|u| u8::try_from(u).ok()) else {
-                        return Err(error_frame(
-                            Some(sid),
-                            "bad_reply",
-                            "vc.read: expected u8 byte array, got invalid byte",
-                        ));
-                    };
-                    raw_bytes.push(b);
-                }
                 validate_blake3_hash(oid)
                     .map_err(|e| error_frame(Some(sid), "bad_reply", e.to_string()))?;
                 let actual_hash = ctx
@@ -3145,7 +3236,38 @@ fn authorize_host_call(sess: &SessionState, req: &tine_vm::HostCallRequest) -> O
     }
 }
 
+fn alloc_vm_instance_id(counter: &AtomicU64) -> String {
+    let id = counter.fetch_add(1, Ordering::Relaxed);
+    format!("vm-{id}")
+}
+
+fn attach_session_meta(header: &mut JsonValue, vm_instance_id: &str, slot_evicted: bool) {
+    if let Some(obj) = header.as_object_mut() {
+        obj.insert(
+            "vm_instance_id".to_string(),
+            JsonValue::String(vm_instance_id.to_string()),
+        );
+        obj.insert("slot_evicted".to_string(), JsonValue::Bool(slot_evicted));
+    }
+}
+
 fn drive_session_loop(
+    sid: &str,
+    sess: SessionState,
+    next_outcome: Option<VmOutcome>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> (Option<SessionState>, Option<RawFrame>) {
+    let vm_instance_id = sess.vm_instance_id.clone();
+    let (next_sess, mut frame_opt) = drive_session_loop_inner(sid, sess, next_outcome, cancel);
+    if let Some(ref mut frame) = frame_opt
+        && matches!(frame.op(), Some("done" | "limit" | "error"))
+    {
+        attach_session_meta(&mut frame.header, &vm_instance_id, next_sess.is_none());
+    }
+    (next_sess, frame_opt)
+}
+
+fn drive_session_loop_inner(
     sid: &str,
     mut sess: SessionState,
     mut next_outcome: Option<VmOutcome>,
@@ -3178,6 +3300,29 @@ fn drive_session_loop(
 
         match outcome {
             VmOutcome::HostCall(req) => {
+                if let Some(ref replay) = sess.replay_session {
+                    match replay.next_reply(&req) {
+                        Ok(reply) => {
+                            if sess.local_caps.is_recording() {
+                                sess.local_caps
+                                    .record_external(req.to_host_request(), reply.clone());
+                            }
+                            next_outcome = Some(sess.resume_vm_with_payload(
+                                reply,
+                                None,
+                                cancel.clone(),
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            return (
+                                None,
+                                Some(error_frame(Some(sid), "replay_error", e.to_string())),
+                            );
+                        }
+                    }
+                }
+
                 if let Some(reason) = authorize_host_call(&sess, &req) {
                     let err = Err(TineError::PermissionDenied(reason));
                     match sess.apply_reply_step(err.clone(), None, cancel.clone()) {
@@ -3250,6 +3395,22 @@ fn drive_session_loop(
                 return (Some(sess), Some(frame));
             }
             VmOutcome::Finished(val) => {
+                if let Some(ref replay) = sess.replay_session
+                    && !replay.is_exhausted()
+                {
+                    return (
+                        None,
+                        Some(error_frame(
+                            Some(sid),
+                            "replay_error",
+                            format!(
+                                "replay log not exhausted: {} of {} record(s) remaining",
+                                replay.remaining(),
+                                replay.len()
+                            ),
+                        )),
+                    );
+                }
                 let result_json = match decode_guest_unit_result(sess.heap(), val) {
                     Ok(GuestUnitResult::Ok) => serde_json::json!({ "ok": true }),
                     Ok(GuestUnitResult::Err { kind, message }) => serde_json::json!({
@@ -3901,6 +4062,7 @@ pub async fn run(cx: Cx) -> Result<()> {
             rand_seed: 200,
             require_entrypoint: true,
             record_replay_log: Some(true),
+            replay_log: None,
         };
         let registry = ModuleRegistry::new();
         let mut sess = build_start_session(ctx, req, Vec::new(), &registry).unwrap();

@@ -73,6 +73,8 @@ pub struct OverlayGrantConfig {
     pub max_entries: usize,
     #[serde(default = "default_true")]
     pub verify_base_hash: bool,
+    #[serde(default)]
+    pub allow_vcs_metadata: bool,
 }
 
 impl Default for OverlayGrantConfig {
@@ -82,6 +84,7 @@ impl Default for OverlayGrantConfig {
             max_bytes: DEFAULT_MAX_OVERLAY_BYTES,
             max_entries: DEFAULT_MAX_OVERLAY_ENTRIES,
             verify_base_hash: true,
+            allow_vcs_metadata: false,
         }
     }
 }
@@ -1205,11 +1208,15 @@ impl GrantConfig {
                 if c_ov.base_dir.is_some() && p_ov.base_dir != c_ov.base_dir {
                     return Err("cannot redirect work_overlay base_dir".to_string());
                 }
+                if !p_ov.allow_vcs_metadata && c_ov.allow_vcs_metadata {
+                    return Err("cannot widen work_overlay allow_vcs_metadata".to_string());
+                }
                 Some(OverlayGrantConfig {
                     base_dir: c_ov.base_dir.clone().or_else(|| p_ov.base_dir.clone()),
                     max_bytes: p_ov.max_bytes.min(c_ov.max_bytes),
                     max_entries: p_ov.max_entries.min(c_ov.max_entries),
                     verify_base_hash: p_ov.verify_base_hash || c_ov.verify_base_hash,
+                    allow_vcs_metadata: p_ov.allow_vcs_metadata && c_ov.allow_vcs_metadata,
                 })
             }
         };
@@ -1341,7 +1348,7 @@ pub struct CheckReq {
 }
 
 /// Request payload for `op: "start"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartReq {
     pub session_id: String,
     #[serde(default)]
@@ -1362,6 +1369,8 @@ pub struct StartReq {
     pub require_entrypoint: bool,
     #[serde(default)]
     pub record_replay_log: Option<bool>,
+    #[serde(default)]
+    pub replay_log: Option<JsonValue>,
 }
 
 /// Request payload for `op: "resume"`.
@@ -1426,6 +1435,8 @@ pub struct RestoreReq {
 pub struct OverlayCommitReq {
     pub manifest: OverlayManifest,
     pub target_dir: PathBuf,
+    #[serde(default)]
+    pub allow_vcs_metadata: bool,
 }
 
 /// Reply payload for `op: "module_reply"`.

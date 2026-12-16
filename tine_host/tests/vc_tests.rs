@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
 use tine_host::frame::{FrameLimits, RawFrame};
-use tine_host::overlay::{FsBlobStore, hydrate_vc_replay_log};
+use tine_host::overlay::{FsBlobStore, MemoryBlobStore, hydrate_vc_replay_log};
 use tine_host::server::{HostServer, HostServerConfig, VcGrantConfig};
 use tine_snap::{sign_snapshot, verify_snapshot};
 use tine_std::error::TineError;
@@ -927,4 +927,133 @@ pub async fn run(cx: Cx) -> Result<()> {
         done_e.header["stdout"],
         format!("{}\n", expected_lines.join("\n"))
     );
+}
+
+#[test]
+fn vc_read_raw_payload_records_compact_b64_without_array_bloat() {
+    // 64 KiB binary payload covering all 0..=255 byte values.
+    let payload: Vec<u8> = (0..65_536).map(|i| (i % 256) as u8).collect();
+    let expected_oid = format!("blake3:{}", blake3::hash(&payload).to_hex());
+
+    let src = r#"
+use tine_std::prelude::*;
+
+pub async fn run(cx: Cx) -> Result<()> {
+    let tree = cx.vc.repo("billing").await?.at("main@tip").await?;
+    let bytes = tree.read("artifact.bin").await?;
+    let mut xor_sum: u64 = 0;
+    for b in &bytes {
+        xor_sum = xor_sum.wrapping_add(*b as u64);
+    }
+    println!("len={} sum={} first={} last={}", bytes.len(), xor_sum, bytes[0], bytes[bytes.len() - 1]);
+    Ok(())
+}
+"#;
+
+    // vc_replay_by_object_id = false, record_replay_log = true
+    let mut srv = HostServer::new(make_vc_server_cfg(None, false));
+    let mut cur = srv
+        .handle_frame(&RawFrame::json(json!({
+            "op": "start",
+            "session_id": "vc-raw-b64",
+            "source": src,
+            "grant": {},
+            "limits": {
+                "max_fuel": 50_000_000,
+                "max_memory_bytes": 16 * 1024 * 1024
+            },
+            "record_replay_log": true
+        })))
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let done = loop {
+        match cur.op() {
+            Some("host_call") => {
+                let sid = cur.header["session_id"].as_str().unwrap().to_string();
+                let method = cur.header["method"].as_str().unwrap();
+                let (reply_hdr, reply_payload) = match method {
+                    "repo" => (json!({ "ok": true, "value": { "writable": false } }), Vec::new()),
+                    "at" => (
+                        json!({ "ok": true, "value": { "rev": "main@1", "writable": false } }),
+                        Vec::new(),
+                    ),
+                    "read" => (
+                        json!({
+                            "ok": true,
+                            "value": {
+                                "bytes_in_payload": true,
+                                "object_id": expected_oid
+                            }
+                        }),
+                        payload.clone(),
+                    ),
+                    other => panic!("unexpected vc.{other}"),
+                };
+                cur = srv
+                    .handle_frame(&RawFrame::new(
+                        json!({
+                            "op": "resume",
+                            "session_id": sid,
+                            "reply": reply_hdr,
+                        }),
+                        reply_payload,
+                    ))
+                    .into_iter()
+                    .next()
+                    .unwrap();
+            }
+            Some("done") => break cur,
+            other => panic!("unexpected frame {other:?}: {cur:?}"),
+        }
+    };
+
+    let expected_sum: u64 = payload.iter().map(|&b| u64::from(b)).sum();
+    let expected_stdout = format!("len=65536 sum={expected_sum} first=0 last=255\n");
+    assert_eq!(done.header["stdout"], expected_stdout);
+
+    // Recorded `vc.read` must store compact `bytes_b64` string and omit per-byte JSON `bytes` array!
+    let log: HostCallLog = serde_json::from_value(done.header["replay_log"].clone()).unwrap();
+    let read_rec = log
+        .records
+        .iter()
+        .find(|r| r.capability == "vc" && r.method == "read")
+        .expect("vc.read record");
+    let rec_val = read_rec.result.as_ref().expect("Ok read record");
+    assert_eq!(rec_val["object_id"].as_str(), Some(expected_oid.as_str()));
+    assert!(
+        rec_val["bytes"].is_null(),
+        "binary vc.read replay_log must not expand into JSON integer `bytes` array"
+    );
+    let b64 = rec_val["bytes_b64"]
+        .as_str()
+        .expect("vc.read replay_log must store compact `bytes_b64` string");
+    assert_eq!(
+        tine_std::reply_schema::decode_base64(b64).unwrap(),
+        payload
+    );
+
+    // `hydrate_vc_replay_log` must treat already-inlined `bytes_b64` entries as a no-op even on an empty store.
+    let empty_store = MemoryBlobStore::new();
+    let hydrated = hydrate_vc_replay_log(&log, &empty_store).unwrap();
+    assert_eq!(hydrated, log);
+
+    // Verify self-contained `ReplayHost` replays bit-for-bit without hitting any external host or blob store.
+    let bc = compile_tine(src);
+    let mut replay_vm = Vm::new(
+        bc,
+        false,
+        VmLimits {
+            max_fuel: 50_000_000,
+            max_memory_bytes: 16 * 1024 * 1024,
+            ..VmLimits::default()
+        },
+    )
+    .unwrap();
+    let replay_host = ReplayHost::new(hydrated);
+    let outcome = replay_vm.run_with_backend(&replay_host);
+    assert!(matches!(outcome, VmOutcome::Finished(_)));
+    assert_eq!(replay_vm.stdout, expected_stdout);
+    assert!(replay_host.is_exhausted());
 }

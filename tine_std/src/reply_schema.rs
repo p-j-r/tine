@@ -671,6 +671,16 @@ pub fn parse_host_reply<'a, V: ReplyJson>(
                                     &bytes_val.describe(),
                                 ));
                             }
+                            if let Some(b64_val) = val.get_field("bytes_b64")
+                                && !b64_val.is_null_val()
+                            {
+                                return Err(bad(
+                                    cap,
+                                    method,
+                                    "absent or null `bytes_b64` when `bytes_in_payload` is true",
+                                    &b64_val.describe(),
+                                ));
+                            }
                             let object_id = opt_str(cap, method, val, "object_id")?;
                             return Ok(ParsedHostReply::VcReadRawPayload { object_id });
                         }
@@ -1428,8 +1438,98 @@ pub fn decode_vc_subdir<V: ReplyJson>(val: &V) -> Result<DecodedVcSubdir, ReplyD
     })
 }
 
-/// Decodes `vc.read` from either a byte array, `{ bytes, object_id? }`, or
-/// `{ bytes_in_payload: true, object_id? }`.
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes `bytes` as standard RFC 4648 base64 (`=`-padded).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(BASE64_ALPHABET[usize::from(b0 >> 2)] as char);
+        out.push(BASE64_ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[usize::from(b2 & 0x3f)] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[inline]
+fn decode_base64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes standard RFC 4648 `=`-padded base64 strictly, rejecting non-canonical pad bits.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = input.as_bytes();
+    if !raw.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4".to_string());
+    }
+    let chunks = raw.len() / 4;
+    let mut out = Vec::with_capacity(chunks * 3);
+    let (quads, _) = raw.as_chunks::<4>();
+    for (idx, quad) in quads.iter().enumerate() {
+        let is_last = idx + 1 == chunks;
+        let d0 = decode_base64_sextet(quad[0])
+            .ok_or_else(|| "invalid character in base64 data".to_string())?;
+        let d1 = decode_base64_sextet(quad[1])
+            .ok_or_else(|| "invalid character in base64 data".to_string())?;
+        match (quad[2], quad[3]) {
+            (b'=', b'=') if is_last => {
+                if (d1 & 0x0f) != 0 {
+                    return Err("non-canonical trailing bits before `==` padding".to_string());
+                }
+                out.push((d0 << 2) | (d1 >> 4));
+            }
+            (c2, b'=') if is_last && c2 != b'=' => {
+                let d2 = decode_base64_sextet(c2)
+                    .ok_or_else(|| "invalid character in base64 data".to_string())?;
+                if (d2 & 0x03) != 0 {
+                    return Err("non-canonical trailing bits before `=` padding".to_string());
+                }
+                out.push((d0 << 2) | (d1 >> 4));
+                out.push((d1 << 4) | (d2 >> 2));
+            }
+            (c2, c3) if c2 != b'=' && c3 != b'=' => {
+                let d2 = decode_base64_sextet(c2)
+                    .ok_or_else(|| "invalid character in base64 data".to_string())?;
+                let d3 = decode_base64_sextet(c3)
+                    .ok_or_else(|| "invalid character in base64 data".to_string())?;
+                out.push((d0 << 2) | (d1 >> 4));
+                out.push((d1 << 4) | (d2 >> 2));
+                out.push((d2 << 6) | d3);
+            }
+            _ => return Err("misplaced or invalid `=` padding in base64".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes `vc.read` from a byte array, `{ bytes, object_id? }`, `{ bytes_b64, object_id? }`,
+/// or `{ bytes_in_payload: true, object_id? }`.
 pub fn decode_vc_read<V: ReplyJson>(val: &V) -> Result<DecodedVcRead, ReplyDecodeError> {
     if val.as_array_val().is_some() {
         let bytes = decode_byte_array("vc", "read", val, "byte array")?;
@@ -1437,6 +1537,8 @@ pub fn decode_vc_read<V: ReplyJson>(val: &V) -> Result<DecodedVcRead, ReplyDecod
     }
     if val.is_object_val() {
         let object_id = opt_str("vc", "read", val, "object_id")?;
+        let has_bytes = val.get_field("bytes").is_some_and(|v| !v.is_null_val());
+        let has_bytes_b64 = val.get_field("bytes_b64").is_some_and(|v| !v.is_null_val());
         if let Some(bip_val) = val.get_field("bytes_in_payload") {
             let bip = bip_val.as_bool_val().ok_or_else(|| {
                 bad(
@@ -1447,25 +1549,50 @@ pub fn decode_vc_read<V: ReplyJson>(val: &V) -> Result<DecodedVcRead, ReplyDecod
                 )
             })?;
             if bip {
-                if let Some(bytes_val) = val.get_field("bytes")
-                    && !bytes_val.is_null_val()
-                {
+                if has_bytes || has_bytes_b64 {
                     return Err(bad(
                         "vc",
                         "read",
-                        "absent or null `bytes` when `bytes_in_payload` is true",
-                        &bytes_val.describe(),
+                        "absent or null `bytes`/`bytes_b64` when `bytes_in_payload` is true",
+                        &val.describe(),
                     ));
                 }
                 return Ok(DecodedVcRead::PayloadRef { object_id });
             }
+        }
+        if has_bytes && has_bytes_b64 {
+            return Err(bad(
+                "vc",
+                "read",
+                "either `bytes` or `bytes_b64`, not both",
+                &val.describe(),
+            ));
+        }
+        if let Some(b64_val) = val.get_field("bytes_b64").filter(|v| !v.is_null_val()) {
+            let b64_str = b64_val.as_str_val().ok_or_else(|| {
+                bad(
+                    "vc",
+                    "read",
+                    "base64 string field `bytes_b64`",
+                    &b64_val.describe(),
+                )
+            })?;
+            let bytes = decode_base64(b64_str).map_err(|msg| {
+                bad(
+                    "vc",
+                    "read",
+                    &format!("valid base64 (`{msg}`)"),
+                    &b64_val.describe(),
+                )
+            })?;
+            return Ok(DecodedVcRead::Bytes(bytes));
         }
         let bytes_val = req_field(
             "vc",
             "read",
             val,
             "bytes",
-            "byte array or `{ bytes: [u8] }` or `{ bytes_in_payload: true }`",
+            "byte array or `{ bytes: [u8] }` or `{ bytes_b64: string }` or `{ bytes_in_payload: true }`",
         )?;
         let bytes = decode_byte_array("vc", "read", bytes_val, "`bytes` array")?;
         return Ok(DecodedVcRead::Bytes(bytes));
@@ -1473,7 +1600,7 @@ pub fn decode_vc_read<V: ReplyJson>(val: &V) -> Result<DecodedVcRead, ReplyDecod
     Err(bad(
         "vc",
         "read",
-        "byte array or `{ bytes: [u8] }` or `{ bytes_in_payload: true }`",
+        "byte array or `{ bytes: [u8] }` or `{ bytes_b64: string }` or `{ bytes_in_payload: true }`",
         &val.describe(),
     ))
 }
@@ -3062,6 +3189,72 @@ mod tests {
             "data": null
         }));
         assert!(crate::cx::Report::from_json_value(&bad_rep).is_err());
+    }
+
+    #[test]
+    fn base64_and_vc_read_compact_b64_roundtrip_and_rejections() {
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        for slice in [
+            &b""[..],
+            &b"f"[..],
+            &b"fo"[..],
+            &b"foo"[..],
+            &b"foob"[..],
+            &b"fooba"[..],
+            &b"foobar"[..],
+            &all_bytes[..],
+        ] {
+            let enc = encode_base64(slice);
+            let dec = decode_base64(&enc).expect("valid base64 roundtrip");
+            assert_eq!(dec.as_slice(), slice);
+        }
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+
+        // Invalid base64 forms: bad length, bad chars, bad padding, non-zero trailing pad bits
+        for bad_b64 in ["abc", "ab$d", "aa=a", "a===", "====", "aGVsbG8=aGVs", "QR=="] {
+            assert!(
+                decode_base64(bad_b64).is_err(),
+                "expected decode_base64 to reject `{bad_b64}`"
+            );
+        }
+
+        // `vc.read` accepts `{ bytes_b64, object_id? }` in both PayloadRef-less decode & strict bytes decode
+        let b64_payload = encode_base64(b"\x00\xffbinary-vc-data");
+        assert_eq!(
+            decode_vc_read_bytes(&json!({
+                "bytes_b64": b64_payload,
+                "object_id": "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+            }))
+            .unwrap(),
+            b"\x00\xffbinary-vc-data"
+        );
+        assert_eq!(
+            decode_vc_read(&serde_to_tine_value(json!({ "bytes_b64": "AQID" }))).unwrap(),
+            DecodedVcRead::Bytes(vec![1, 2, 3])
+        );
+
+        // Reject mutually exclusive combinations and non-string / invalid base64
+        for bad_vc in [
+            json!({ "bytes": [1, 2], "bytes_b64": "AQI=" }),
+            json!({ "bytes_in_payload": true, "bytes_b64": "AQI=" }),
+            json!({ "bytes_b64": 123 }),
+            json!({ "bytes_b64": "not-valid-b64!" }),
+        ] {
+            assert!(
+                decode_vc_read(&bad_vc).unwrap_err().is_bad_reply(),
+                "expected BadReply for {bad_vc}"
+            );
+        }
+        assert!(
+            parse_host_reply(
+                "vc",
+                "read",
+                &json!({ "ok": true, "value": { "bytes_in_payload": true, "bytes_b64": "AQI=" } }),
+                true
+            )
+            .unwrap_err()
+            .is_bad_reply()
+        );
     }
 }
 

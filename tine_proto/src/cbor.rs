@@ -1,14 +1,18 @@
 //! Pure safe-Rust RFC 8949 §4.2 deterministic/canonical CBOR codec for `serde_json::Value`.
 //!
 //! Enforces:
-//! - Shortest-length unsigned (major 0) and negative (major 1) integers, rejecting overlong encodings.
+//! - Shortest-length unsigned (major 0: `0..=u64::MAX`) and negative (major 1: clamped to
+//!   `i64::MIN`, rejecting `-2^64 ..< -2^63`) integers, rejecting overlong encodings.
 //! - Shortest IEEE 754 floats (`f16` / `f32` / `f64`), rejecting NaN/Infinity.
-//! - Booleans (`0xf4` / `0xf5`), `null` (`0xf6`), definite-length byte strings (major 2),
-//!   UTF-8 text strings (major 3), definite-length arrays (major 4), and definite-length maps (major 5).
-//! - Canonical RFC 8949 §4.2.1 map-key ordering on encode (encoded length-first, then bytewise lexicographic).
-//! - Strict rejection of indefinite-length items (additional info `31`), duplicate map keys,
-//!   non-string map keys, semantic tags (major 6), unsupported simple values, and trailing bytes.
-//! - Iterative depth pre-scanning (`check_cbor_depth`) before allocating container values.
+//! - Booleans (`0xf4` / `0xf5`), `null` (`0xf6`), UTF-8 text strings (major 3), definite-length
+//!   arrays (major 4), and definite-length maps (major 5).
+//! - Incoming definite-length byte strings (major 2) decode to arrays of `u8` integers;
+//!   outbound byte arrays encode as definite-length CBOR arrays (major 4).
+//! - Map keys MUST be UTF-8 text strings (major 3) at every nesting depth; duplicate map keys
+//!   are rejected on decode, and outbound map keys use RFC 8949 §4.2.1 length-first ordering.
+//! - Iterative pre-scan (`check_cbor_depth`) enforces container depth, canonical integer/length
+//!   headers, and rejects semantic tags (major 6), indefinite-length items (`ai = 31` / `0xff`),
+//!   unsupported simple values, and trailing bytes before allocating containers.
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
